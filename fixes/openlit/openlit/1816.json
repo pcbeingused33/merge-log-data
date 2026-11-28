@@ -1,0 +1,69 @@
+{
+ "repo": "openlit/openlit",
+ "number": 1816,
+ "url": "https://github.com/openlit/openlit/pull/1816",
+ "title": "fix(python-sdk): end mistral and groq streaming spans when a read raises",
+ "merged_at": "2026-11-28T13:59:08Z",
+ "files": [
+  {
+   "filename": "sdk/python/src/openlit/instrumentation/groq/async_groq.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 2,
+   "patch": "@@ -74,6 +74,7 @@ def __init__(\n             self._server_address = server_address\n             self._server_port = server_port\n             self._streaming_response_processed = False\n+            self._streaming_failed = False\n \n         async def __aenter__(self):\n             await self.__wrapped__.__aenter__()\n@@ -108,8 +109,13 @@ async def __anext__(self):\n             except StopAsyncIteration:\n                 self._finalize_streaming_span()\n                 raise\n+            except BaseException as e:\n+                # A read error or Ctrl-C mid-stream never reaches\n+                # StopAsyncIteration; end the span with the error instead of leaking it.\n+                self._finalize_streaming_span(e)\n+                raise\n \n-        def _finalize_streaming_span(self):\n+        def _finalize_streaming_span(self, error=None):\n             \"\"\"Complete and end the span exactly once.\n \n             Called on stream exhaustion and again from close()/manager exit;\n@@ -119,8 +125,11 @@ def _finalize_streaming_span(self):\n             if self._streaming_response_processed:\n                 return\n             self._streaming_response_processed = True\n+            self._streaming_failed = error is not None\n             try:\n                 with self._span:\n+                    if error is not None:\n+                        handle_exception(self._span, error)\n                     process_streaming_chat_response(\n                         self,\n                         pricing_info=pricing_info,\n@@ -134,7 +143,8 @@ def _finalize_streaming_span(self):\n                     )\n \n             except Exception as e:\n-                handle_exception(self._span, e)\n+                if error is None:\n+                    handle_exception(self._span, e)\n \n         async def close(self):\n             \"\"\"Close the wrapped stream and finalize the span if not ended."
+  },
+  {
+   "filename": "sdk/python/src/openlit/instrumentation/groq/groq.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 2,
+   "patch": "@@ -74,6 +74,7 @@ def __init__(\n             self._server_address = server_address\n             self._server_port = server_port\n             self._streaming_response_processed = False\n+            self._streaming_failed = False\n \n         def __enter__(self):\n             self.__wrapped__.__enter__()\n@@ -108,8 +109,13 @@ def __next__(self):\n             except StopIteration:\n                 self._finalize_streaming_span()\n                 raise\n+            except BaseException as e:\n+                # A read error or Ctrl-C mid-stream never reaches\n+                # StopIteration; end the span with the error instead of leaking it.\n+                self._finalize_streaming_span(e)\n+                raise\n \n-        def _finalize_streaming_span(self):\n+        def _finalize_streaming_span(self, error=None):\n             \"\"\"Complete and end the span exactly once.\n \n             Called on stream exhaustion and again from close()/manager exit;\n@@ -119,8 +125,11 @@ def _finalize_streaming_span(self):\n             if self._streaming_response_processed:\n                 return\n             self._streaming_response_processed = True\n+            self._streaming_failed = error is not None\n             try:\n                 with self._span:\n+                    if error is not None:\n+                        handle_exception(self._span, error)\n                     process_streaming_chat_response(\n                         self,\n                         pricing_info=pricing_info,\n@@ -134,7 +143,8 @@ def _finalize_streaming_span(self):\n                     )\n \n             except Exception as e:\n-                handle_exception(self._span, e)\n+                if error is None:\n+                    handle_exception(self._span, e)\n \n         def close(self):\n             \"\"\"Close the wrapped stream and finalize the span if not ended.\"\"\""
+  },
+  {
+   "filename": "sdk/python/src/openlit/instrumentation/groq/utils.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -577,7 +577,8 @@ def common_chat_logic(\n         except Exception as e:\n             logger.warning(\"Failed to emit inference event: %s\", e, exc_info=True)\n \n-    scope._span.set_status(Status(StatusCode.OK))\n+    if not getattr(scope, \"_streaming_failed\", False):\n+        scope._span.set_status(Status(StatusCode.OK))\n \n     # Metrics\n     if not disable_metrics:"
+  },
+  {
+   "filename": "sdk/python/src/openlit/instrumentation/mistral/async_mistral.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 2,
+   "patch": "@@ -151,6 +151,7 @@ def __init__(\n             self._server_address = server_address\n             self._server_port = server_port\n             self._streaming_response_processed = False\n+            self._streaming_failed = False\n \n         async def __aenter__(self):\n             await self.__wrapped__.__aenter__()\n@@ -185,8 +186,13 @@ async def __anext__(self):\n             except StopAsyncIteration:\n                 self._finalize_streaming_span()\n                 raise\n+            except BaseException as e:\n+                # A read error or Ctrl-C mid-stream never reaches\n+                # StopAsyncIteration; end the span with the error instead of leaking it.\n+                self._finalize_streaming_span(e)\n+                raise\n \n-        def _finalize_streaming_span(self):\n+        def _finalize_streaming_span(self, error=None):\n             \"\"\"Complete and end the span exactly once.\n \n             Called on stream exhaustion and again from close()/manager exit;\n@@ -196,8 +202,11 @@ def _finalize_streaming_span(self):\n             if self._streaming_response_processed:\n                 return\n             self._streaming_response_processed = True\n+            self._streaming_failed = error is not None\n             try:\n                 with self._span:\n+                    if error is not None:\n+                        handle_exception(self._span, error)\n                     process_streaming_chat_response(\n                         self,\n                         pricing_info=pricing_info,\n@@ -211,7 +220,8 @@ def _finalize_streaming_span(self):\n                     )\n \n             except Exception as e:\n-                handle_exception(self._span, e)\n+                if error is None:\n+                    handle_exception(self._span, e)\n \n         async def close(self):\n             \"\"\"Close the wrapped stream and finalize the span if not ended."
+  },
+  {
+   "filename": "sdk/python/src/openlit/instrumentation/mistral/mistral.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 2,
+   "patch": "@@ -151,6 +151,7 @@ def __init__(\n             self._server_address = server_address\n             self._server_port = server_port\n             self._streaming_response_processed = False\n+            self._streaming_failed = False\n \n         def __enter__(self):\n             self.__wrapped__.__enter__()\n@@ -185,8 +186,13 @@ def __next__(self):\n             except StopIteration:\n                 self._finalize_streaming_span()\n                 raise\n+            except BaseException as e:\n+                # A read error or Ctrl-C mid-stream never reaches\n+                # StopIteration; end the span with the error instead of leaking it.\n+                self._finalize_streaming_span(e)\n+                raise\n \n-        def _finalize_streaming_span(self):\n+        def _finalize_streaming_span(self, error=None):\n             \"\"\"Complete and end the span exactly once.\n \n             Called on stream exhaustion and again from close()/manager exit;\n@@ -196,8 +202,11 @@ def _finalize_streaming_span(self):\n             if self._streaming_response_processed:\n                 return\n             self._streaming_response_processed = True\n+            self._streaming_failed = error is not None\n             try:\n                 with self._span:\n+                    if error is not None:\n+                        handle_exception(self._span, error)\n                     process_streaming_chat_response(\n                         self,\n                         pricing_info=pricing_info,\n@@ -211,7 +220,8 @@ def _finalize_streaming_span(self):\n                     )\n \n             except Exception as e:\n-                handle_exception(self._span, e)\n+                if error is None:\n+                    handle_exception(self._span, e)\n \n         def close(self):\n             \"\"\"Close the wrapped stream and finalize the span if not ended.\"\"\""
+  },
+  {
+   "filename": "sdk/python/src/openlit/instrumentation/mistral/utils.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -610,7 +610,8 @@ def common_chat_logic(\n             logger.warning(\"Failed to emit inference event: %s\", e, exc_info=True)\n \n     # Span status and metrics\n-    scope._span.set_status(Status(StatusCode.OK))\n+    if not getattr(scope, \"_streaming_failed\", False):\n+        scope._span.set_status(Status(StatusCode.OK))\n     if not disable_metrics:\n         inter_chunk_durations = None\n         if getattr(scope, \"_timestamps\", None) and len(scope._timestamps) > 1:"
+  },
+  {
+   "filename": "sdk/python/tests/test_groq_stream_span_lifecycle.py",
+   "status": "modified",
+   "additions": 47,
+   "deletions": 0,
+   "patch": "@@ -288,3 +288,50 @@ async def test_async_exception_inside_with_ends_error_span():\n             raise RuntimeError(\"stream failed\")\n \n     _assert_one_error_span(exporter)\n+\n+\n+\n+def test_sync_read_error_ends_error_span_without_close():\n+    tracer, exporter = _tracer_with_exporter()\n+    wrapper = _factory(tracer, is_async=False)\n+\n+    class _Stream(FakeSyncStream):\n+        def __next__(self):\n+            if self._read:\n+                raise RuntimeError(\"stream failed\")\n+            self._read = True\n+            return super().__next__()\n+\n+        _read = False\n+\n+    stream = wrapper(lambda *a, **k: _Stream(), None, (), REQUEST_KWARGS)\n+    next(stream)\n+    with pytest.raises(RuntimeError, match=\"stream failed\"):\n+        next(stream)\n+\n+    _assert_one_error_span(exporter)\n+\n+\n+@pytest.mark.asyncio\n+async def test_async_read_error_ends_error_span_without_close():\n+    tracer, exporter = _tracer_with_exporter()\n+    wrapper = _factory(tracer, is_async=True)\n+\n+    class _Stream(FakeAsyncStream):\n+        _read = False\n+\n+        async def __anext__(self):\n+            if self._read:\n+                raise RuntimeError(\"stream failed\")\n+            self._read = True\n+            return await super().__anext__()\n+\n+    async def acreate(*_a, **_k):\n+        return _Stream()\n+\n+    stream = await wrapper(acreate, None, (), REQUEST_KWARGS)\n+    await anext(stream)\n+    with pytest.raises(RuntimeError, match=\"stream failed\"):\n+        await anext(stream)\n+\n+    _assert_one_error_span(exporter)"
+  },
+  {
+   "filename": "sdk/python/tests/test_mistral_stream_span_lifecycle.py",
+   "status": "modified",
+   "additions": 47,
+   "deletions": 0,
+   "patch": "@@ -263,3 +263,50 @@ async def test_async_exception_inside_with_ends_error_span():\n             raise RuntimeError(\"stream failed\")\n \n     _assert_one_error_span(exporter)\n+\n+\n+\n+def test_sync_read_error_ends_error_span_without_close():\n+    tracer, exporter = _tracer_with_exporter()\n+    wrapper = _factory(tracer, is_async=False)\n+\n+    class _Stream(FakeSyncStream):\n+        def __next__(self):\n+            if self._read:\n+                raise RuntimeError(\"stream failed\")\n+            self._read = True\n+            return super().__next__()\n+\n+        _read = False\n+\n+    stream = wrapper(lambda *a, **k: _Stream(), None, (), REQUEST_KWARGS)\n+    next(stream)\n+    with pytest.raises(RuntimeError, match=\"stream failed\"):\n+        next(stream)\n+\n+    _assert_one_error_span(exporter)\n+\n+\n+@pytest.mark.asyncio\n+async def test_async_read_error_ends_error_span_without_close():\n+    tracer, exporter = _tracer_with_exporter()\n+    wrapper = _factory(tracer, is_async=True)\n+\n+    class _Stream(FakeAsyncStream):\n+        _read = False\n+\n+        async def __anext__(self):\n+            if self._read:\n+                raise RuntimeError(\"stream failed\")\n+            self._read = True\n+            return await super().__anext__()\n+\n+    async def acreate(*_a, **_k):\n+        return _Stream()\n+\n+    stream = await wrapper(acreate, None, (), REQUEST_KWARGS)\n+    await anext(stream)\n+    with pytest.raises(RuntimeError, match=\"stream failed\"):\n+        await anext(stream)\n+\n+    _assert_one_error_span(exporter)"
+  }
+ ],
+ "test_files": [
+  "sdk/python/tests/test_groq_stream_span_lifecycle.py",
+  "sdk/python/tests/test_mistral_stream_span_lifecycle.py"
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "Kong/unirest-java",
+ "number": 630,
+ "url": "https://github.com/Kong/unirest-java/pull/630",
+ "title": "fix: don't replay cached retryable responses when retryAfter is on",
+ "merged_at": "2026-11-28T15:18:33Z",
+ "files": [
+  {
+   "filename": "unirest-bdd-tests/src/test/java/BehaviorTests/CachingTest.java",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 0,
+   "patch": "@@ -247,4 +247,24 @@ void willCacheIfEnabled_json() {\n         );\n         assertEquals(1,  MockServer.timesCalled);\n     }\n+\n+    @Test\n+    void retryAfterDoesNotReplayACachedRetryableResponse() {\n+        Unirest.config().cacheResponses(true).retryAfter(true, 3);\n+        MockServer.retryTimes(1, 429, 0.01);\n+\n+        assertEquals(200, Unirest.get(MockServer.GET).asEmpty().getStatus());\n+        assertEquals(200, Unirest.get(MockServer.GET).asEmpty().getStatus());\n+        MockServer.assertRequestCount(2);\n+    }\n+\n+    @Test\n+    void retryAfterDoesNotReplayACachedRetryableResponseAsync() throws Exception {\n+        Unirest.config().cacheResponses(true).retryAfter(true, 3);\n+        MockServer.retryTimes(1, 429, 0.01);\n+\n+        assertEquals(200, Unirest.get(MockServer.GET).asEmptyAsync().get().getStatus());\n+        assertEquals(200, Unirest.get(MockServer.GET).asEmptyAsync().get().getStatus());\n+        MockServer.assertRequestCount(2);\n+    }\n }"
+  },
+  {
+   "filename": "unirest/src/main/java/kong/unirest/core/CacheManager.java",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 1,
+   "patch": "@@ -63,6 +63,13 @@ public CacheManager(Cache backing) {\n         backingCache = backing;\n     }\n \n+    // Responses the retry strategy would retry must not be replayed from the cache\n+    void setRetryStrategy(RetryStrategy strategy) {\n+        if (backingCache instanceof CacheMap) {\n+            ((CacheMap) backingCache).retryStrategy = strategy;\n+        }\n+    }\n+\n     Client wrap(Client client) {\n         this.originalClient = client;\n         return wrapper;\n@@ -170,6 +177,7 @@ static class CacheMap extends LinkedHashMap<Key, Object> implements Cache {\n         private final int maxSize;\n         private long ttl;\n         private KeyGenerator keyGen = HashKey::new;\n+        private volatile RetryStrategy retryStrategy;\n \n         CacheMap(int maxSize, long ttl) {\n             this.maxSize = maxSize;\n@@ -196,7 +204,10 @@ private Object getOrFetch(Key key, Supplier<?> fetcher) {\n                 clearOld();\n                 Object cached = super.get(key);\n                 if (cached != null) {\n-                    return cached;\n+                    if (!isRetryable(cached)) {\n+                        return cached;\n+                    }\n+                    super.remove(key);\n                 }\n             }\n             Object fetched = fetcher.get();\n@@ -209,6 +220,22 @@ private Object getOrFetch(Key key, Supplier<?> fetcher) {\n             }\n         }\n \n+        // A request still in flight stays shared; it is checked once it has a response.\n+        private boolean isRetryable(Object cached) {\n+            RetryStrategy strategy = retryStrategy;\n+            if (strategy == null) {\n+                return false;\n+            }\n+            if (cached instanceof CompletableFuture) {\n+                var future = (CompletableFuture<?>) cached;\n+                if (!future.isDone() || future.isCompletedExceptionally()) {\n+                    return false;\n+                }\n+                cached = future.join();\n+            }\n+            return strategy.isRetryable((HttpResponse<?>) cached);\n+        }\n+\n         private void clearOld() {\n             if (ttl > 0) {\n                 Instant now = Util.now();"
+  },
+  {
+   "filename": "unirest/src/main/java/kong/unirest/core/Config.java",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -945,6 +945,7 @@ private Client getFinalClient(){\n         if(cache == null){\n             return client.get();\n         } else {\n+            cache.setRetryStrategy(retry);\n             return cache.wrap(client.get());\n         }\n     }"
+  }
+ ],
+ "test_files": [
+  "unirest-bdd-tests/src/test/java/BehaviorTests/CachingTest.java"
+ ]
+}

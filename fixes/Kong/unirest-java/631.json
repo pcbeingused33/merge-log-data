@@ -1,0 +1,34 @@
+{
+ "repo": "Kong/unirest-java",
+ "number": 631,
+ "url": "https://github.com/Kong/unirest-java/pull/631",
+ "title": "fix: complete async callbacks on cache hits and don't cache failed requests",
+ "merged_at": "2026-11-28T15:41:14Z",
+ "files": [
+  {
+   "filename": "unirest-bdd-tests/src/test/java/BehaviorTests/CachingTest.java",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -33,6 +33,7 @@\n \n import java.time.Instant;\n import java.time.temporal.ChronoUnit;\n+import java.util.concurrent.CountDownLatch;\n import java.util.concurrent.TimeUnit;\n import java.util.stream.Collectors;\n import java.util.stream.IntStream;\n@@ -148,6 +149,18 @@ void canCacheResponsesForEqualRequests_async() throws Exception {\n         assertEquals(r1, r2);\n     }\n \n+    @Test\n+    void callbacksAreCalledForCachedAsyncResponses() throws Exception {\n+        Unirest.config().cacheResponses(true);\n+        var called = new CountDownLatch(1);\n+\n+        Unirest.get(MockServer.GET).asStringAsync().get();\n+        Unirest.get(MockServer.GET).asStringAsync(r -> called.countDown());\n+\n+        assertTrue(called.await(5, TimeUnit.SECONDS));\n+        assertEquals(1,  MockServer.timesCalled);\n+    }\n+\n     @Test\n     void theSameRequestForDifferentTypesAreDifferent() {\n         Unirest.config().cacheResponses(true);"
+  },
+  {
+   "filename": "unirest/src/main/java/kong/unirest/core/CacheManager.java",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 2,
+   "patch": "@@ -94,8 +94,19 @@ public <T> CompletableFuture<HttpResponse<T>> request(HttpRequest request,\n                                                               Function<RawResponse, HttpResponse<T>> transformer,\n                                                               CompletableFuture<HttpResponse<T>> callback,\n                                                               Class<?> responseType) {\n-            return backingCache.getAsync(request, responseType,\n+            CompletableFuture<HttpResponse<T>> response = backingCache.getAsync(request, responseType,\n                     () -> originalClient.request(request, transformer, callback, responseType));\n+            // A cached future belongs to an earlier request, so this callback still needs its result\n+            if (callback != null && response != callback) {\n+                response.whenComplete((value, error) -> {\n+                    if (error != null) {\n+                        callback.completeExceptionally(error);\n+                    } else {\n+                        callback.complete(value);\n+                    }\n+                });\n+            }\n+            return response;\n         }\n \n         @Override //\n@@ -185,7 +196,20 @@ public <T> HttpResponse<T> get(HttpRequest request, Class<?> responseType, Suppl\n         @Override\n         public <T> CompletableFuture getAsync(HttpRequest request, Class<?> responseType, Supplier<CompletableFuture<HttpResponse<T>>> fetcher) {\n             var key = keyGen.apply(request, true, responseType);\n-            return (CompletableFuture) getOrFetch(key, fetcher);\n+            var future = (CompletableFuture<?>) getOrFetch(key, fetcher);\n+            if (future != null) {\n+                future.whenComplete((response, error) -> {\n+                    if (error != null) {\n+                        evict(key, future);\n+                    }\n+                });\n+            }\n+            return future;\n+        }\n+\n+        // Like a sync request that throws, a failed async request must not stay in the cache\n+        private synchronized void evict(Key key, Object value) {\n+            super.remove(key, value);\n         }\n \n         // The fetcher runs the request, so it must not run while holding the lock or inside"
+  },
+  {
+   "filename": "unirest/src/test/java/kong/unirest/core/CacheManagerTest.java",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 1,
+   "patch": "@@ -74,6 +74,33 @@ void cacheSameRequestsAsync() {\n     }\n \n \n+    @Test\n+    void callbackIsCompletedOnAsyncCacheHit() {\n+        var response = new CompletableFuture<HttpResponse<Object>>();\n+        client.asyncResponse = response;\n+        var second = new CompletableFuture<HttpResponse<Object>>();\n+\n+        cache.wrapAsync(client).request(new HttpRequestNoBody(config, GET, \"/\"), null, new CompletableFuture<>(), Object.class);\n+        cache.wrapAsync(client).request(new HttpRequestNoBody(config, GET, \"/\"), null, second, Object.class);\n+        var expected = new MockResponse();\n+        response.complete(expected);\n+\n+        assertSame(expected, second.getNow(null));\n+        assertEquals(1, client.invokes);\n+    }\n+\n+    @Test\n+    void failedAsyncRequestsAreNotCached() {\n+        var response = new CompletableFuture<HttpResponse<Object>>();\n+        client.asyncResponse = response;\n+\n+        cache.wrapAsync(client).request(new HttpRequestNoBody(config, GET, \"/\"), null, new CompletableFuture<>(), Object.class);\n+        response.completeExceptionally(new UnirestException(\"boom\"));\n+        cache.wrapAsync(client).request(new HttpRequestNoBody(config, GET, \"/\"), null, new CompletableFuture<>(), Object.class);\n+\n+        assertEquals(2, client.invokes);\n+    }\n+\n     @Test\n     void asyncAndSyncrequestsAreDifferent() {\n         assertNotSame(\n@@ -159,10 +186,11 @@ private static void await(CountDownLatch latch) {\n \n     private static class MockClient implements Client {\n         public int invokes = 0;\n+        private CompletableFuture asyncResponse;\n         @Override\n         public <T> CompletableFuture<HttpResponse<T>> request(HttpRequest request, Function<RawResponse, HttpResponse<T>> transformer, CompletableFuture<HttpResponse<T>> callback, Class<?> resultType) {\n             invokes++;\n-            return new CompletableFuture<>();\n+            return asyncResponse == null ? new CompletableFuture<>() : asyncResponse;\n         }\n \n         @Override"
+  }
+ ],
+ "test_files": [
+  "unirest-bdd-tests/src/test/java/BehaviorTests/CachingTest.java",
+  "unirest/src/test/java/kong/unirest/core/CacheManagerTest.java"
+ ]
+}

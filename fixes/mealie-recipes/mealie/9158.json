@@ -1,0 +1,63 @@
+{
+ "repo": "mealie-recipes/mealie",
+ "number": 9158,
+ "url": "https://github.com/mealie-recipes/mealie/pull/9158",
+ "title": "fix: retain tools from JSON-LD recipe imports",
+ "merged_at": "2026-11-28T16:42:02Z",
+ "files": [
+  {
+   "filename": "mealie/routes/recipe/recipe_crud_routes.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -42,7 +42,7 @@\n from mealie.schema.recipe import RecipeOut, ScrapeRecipe, ScrapeRecipeData\n from mealie.schema.recipe.recipe import RecipeCreate, RecipeDraft, RecipeLastMade, RecipeSummary, RecipeUrlBulkCreate\n from mealie.schema.recipe.recipe_asset import RecipeAsset\n-from mealie.schema.recipe.recipe_organizers import CategoryDraft, TagDraft\n+from mealie.schema.recipe.recipe_organizers import CategoryDraft, TagDraft, ToolDraft\n from mealie.schema.recipe.recipe_scraper import ScrapeRecipeAI, ScrapeRecipeTest\n from mealie.schema.recipe.recipe_suggestion import RecipeSuggestionQuery, RecipeSuggestionResponse\n from mealie.schema.recipe.request_helpers import (\n@@ -414,6 +414,10 @@ def _finish_recipe_from_web(\n             ctx = ScraperContext(self.repos)\n             recipe.recipe_category = [CategoryDraft.model_validate(category) for category in extras.use_categories(ctx)]\n \n+        if extras:\n+            ctx = ScraperContext(self.repos)\n+            recipe.tools = [ToolDraft.model_validate(tool) for tool in extras.use_tools(ctx)]\n+\n         new_recipe = self.service.create_one(recipe)\n         self._publish_recipe_created(new_recipe)\n         return new_recipe.slug"
+  },
+  {
+   "filename": "mealie/services/scraper/cleaner.py",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 0,
+   "patch": "@@ -672,6 +672,20 @@ def clean_categories(category: str | list) -> list[str]:\n             raise TypeError(f\"Unexpected type for category: {type(category)}, {category}\")\n \n \n+def clean_tools(data: typing.Any) -> list[str]:\n+    if not isinstance(data, list):\n+        data = [data]\n+\n+    tools = []\n+    for tool in data:\n+        if isinstance(tool, dict):\n+            tool = tool.get(\"name\")\n+        if isinstance(tool, str) and tool.strip():\n+            tools.append(clean_string(tool))\n+\n+    return tools\n+\n+\n def clean_tags(data: str | list[str]) -> list[str]:\n     \"\"\"\n     Gets keywords as a list or natural language list and returns"
+  },
+  {
+   "filename": "mealie/services/scraper/recipe_bulk_scraper.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -5,6 +5,7 @@\n from mealie.lang.providers import Translator\n from mealie.repos.repository_factory import AllRepositories\n from mealie.schema.recipe.recipe import RecipeDraft, RecipeUrlBulkCreate\n+from mealie.schema.recipe.recipe_organizers import ToolDraft\n from mealie.schema.reports.reports import (\n     ReportCategory,\n     ReportCreate,\n@@ -15,6 +16,7 @@\n from mealie.schema.user.user import GroupOut\n from mealie.services._base_service import BaseService\n from mealie.services.recipe.recipe_service import RecipeService\n+from mealie.services.scraper.scraped_extras import ScraperContext\n from mealie.services.scraper.scraper import create_from_html\n \n \n@@ -83,7 +85,10 @@ async def scrape(self, urls: RecipeUrlBulkCreate) -> None:\n         async def _do(url: str) -> RecipeDraft | None:\n             async with sem:\n                 try:\n-                    recipe, _ = await create_from_html(url, self.repos, self.translator)\n+                    recipe, extras = await create_from_html(url, self.repos, self.translator)\n+                    if extras:\n+                        ctx = ScraperContext(self.repos)\n+                        recipe.tools = [ToolDraft.model_validate(tool) for tool in extras.use_tools(ctx)]\n                     return recipe\n                 except Exception as e:\n                     self.service.logger.error(f\"failed to scrape url during bulk url import {url}\")"
+  },
+  {
+   "filename": "mealie/services/scraper/scraper_strategies.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -297,6 +297,7 @@ def get_time(raw_time: Any) -> tuple[int | None, str | None]:\n \n         extras.set_tags(try_get_default(scraped_data.keywords, \"keywords\", \"\", cleaner.clean_tags))\n         extras.set_categories(try_get_default(scraped_data.category, \"recipeCategory\", \"\", cleaner.clean_categories))\n+        extras.set_tools(try_get_default(None, \"tool\", [], cleaner.clean_tools))\n \n         recipe = RecipeDraft(\n             name=try_get_default(scraped_data.title, \"name\", \"No Name Found\", cleaner.clean_string),"
+  },
+  {
+   "filename": "tests/integration_tests/user_recipe_tests/test_recipe_bulk_import.py",
+   "status": "modified",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -1,6 +1,16 @@\n+import json\n+\n import pytest\n from fastapi.testclient import TestClient\n+from pytest import MonkeyPatch\n \n+from mealie.lang.providers import Translator\n+from mealie.repos.repository_factory import AllRepositories\n+from mealie.schema.recipe.recipe import RecipeDraft\n+from mealie.services.recipe.recipe_data_service import RecipeDataService\n+from mealie.services.scraper import recipe_bulk_scraper\n+from mealie.services.scraper.scraped_extras import ScrapedExtras\n+from mealie.services.scraper.scraper_strategies import RecipeScraperPackage\n from tests.utils import api_routes\n from tests.utils.fixture_schemas import TestUser\n \n@@ -26,3 +36,36 @@ def test_bulk_import(api_client: TestClient, unique_user: TestUser):\n     for slug in slugs:\n         response = api_client.get(api_routes.recipes_slug(slug), headers=unique_user.token)\n         assert response.status_code == 200\n+\n+\n+def test_bulk_import_persists_tools(api_client: TestClient, unique_user: TestUser, monkeypatch: MonkeyPatch):\n+    monkeypatch.setattr(RecipeDataService, \"scrape_image\", lambda *_: \"TEST_IMAGE\")\n+    html = RecipeScraperPackage.ld_json_to_html(\n+        json.dumps(\n+            {\n+                \"@context\": \"https://schema.org\",\n+                \"@type\": \"Recipe\",\n+                \"name\": \"Bulk equipment regression\",\n+                \"recipeIngredient\": [\"1 apple\"],\n+                \"recipeInstructions\": [\"Slice the apple.\"],\n+                \"tool\": [\"Equipment 1\"],\n+            }\n+        )\n+    )\n+    create_from_html = recipe_bulk_scraper.create_from_html\n+\n+    async def scrape(\n+        url: str, repos: AllRepositories, translator: Translator\n+    ) -> tuple[RecipeDraft, ScrapedExtras | None]:\n+        return await create_from_html(url, repos, translator, html)\n+\n+    monkeypatch.setattr(recipe_bulk_scraper, \"create_from_html\", scrape)\n+    response = api_client.post(\n+        api_routes.recipes_create_url_bulk,\n+        json={\"imports\": [{\"url\": \"https://example.com/recipe\"}]},\n+        headers=unique_user.token,\n+    )\n+    assert response.status_code == 202\n+    recipe = api_client.get(api_routes.recipes_slug(\"bulk-equipment-regression\"), headers=unique_user.token)\n+    assert recipe.status_code == 200\n+    assert [tool[\"name\"] for tool in recipe.json()[\"tools\"]] == [\"Equipment 1\"]"
+  },
+  {
+   "filename": "tests/integration_tests/user_recipe_tests/test_recipe_crud.py",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 0,
+   "patch": "@@ -2709,3 +2709,27 @@ def test_create_recipe_slug_length_validation(api_client: TestClient, unique_use\n \n     response = api_client.get(api_routes.recipes_slug(created_slug), headers=unique_user.token)\n     assert response.status_code == 200\n+\n+\n+@pytest.mark.parametrize(\"include_organizers\", [False, True])\n+def test_create_json_ld_persists_tools(\n+    api_client: TestClient, unique_user: TestUser, monkeypatch: MonkeyPatch, include_organizers: bool\n+):\n+    monkeypatch.setattr(RecipeDataService, \"scrape_image\", lambda *_: \"TEST_IMAGE\")\n+    data = {\n+        \"@context\": \"https://schema.org\",\n+        \"@type\": \"Recipe\",\n+        \"name\": \"Equipment import regression\",\n+        \"recipeIngredient\": [\"1 apple\"],\n+        \"recipeInstructions\": [\"Slice the apple.\"],\n+        \"tool\": [\"Equipment 1\"],\n+    }\n+    response = api_client.post(\n+        api_routes.recipes_create_html_or_json,\n+        json={\"data\": json.dumps(data), \"include_tags\": include_organizers, \"include_categories\": include_organizers},\n+        headers=unique_user.token,\n+    )\n+    assert response.status_code == 201\n+    recipe = api_client.get(api_routes.recipes_slug(response.json()), headers=unique_user.token)\n+    assert recipe.status_code == 200\n+    assert [tool[\"name\"] for tool in recipe.json()[\"tools\"]] == [\"Equipment 1\"]"
+  },
+  {
+   "filename": "tests/unit_tests/services_tests/scraper_tests/test_scraper_strategies.py",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -1,5 +1,7 @@\n import json\n+from typing import Any\n \n+import pytest\n from recipe_scrapers import scrape_html\n \n from mealie.lang.providers import get_locale_provider\n@@ -265,3 +267,29 @@ def test_prefer_structured_instructions_for_line_breaks_only_when_the_text_match\n     assert prefer_structured_instructions(structured, [{\"text\": \"Boil a kettle. Make the stock.\"}]) is False\n     # with no line breaks there is nothing to gain\n     assert prefer_structured_instructions([{\"text\": \"Boil a full kettle.\"}], [{\"text\": \"Boil a full kettle.\"}]) is False\n+\n+\n+@pytest.mark.parametrize(\n+    (\"tool\", \"expected\"),\n+    [\n+        ([\"Equipment 1\"], [\"Equipment 1\"]),\n+        (\"Mixing bowl\", [\"Mixing bowl\"]),\n+        ({\"@type\": \"HowToTool\", \"name\": \"Mixing bowl\"}, [\"Mixing bowl\"]),\n+        ([\"Spatula\", {\"@type\": \"HowToTool\", \"name\": \"Mixing bowl\"}], [\"Spatula\", \"Mixing bowl\"]),\n+        ([None, {}, \"  \", {\"name\": 42}], []),\n+        (None, []),\n+    ],\n+)\n+def test_schema_tools_are_kept(tool: Any, expected: list[str]) -> None:\n+    recipe_data = dict(FLAT_RECIPE, tool=tool)\n+    html = RecipeScraperPackage.ld_json_to_html(json.dumps(recipe_data))\n+    scraped_data = scrape_html(html, org_url=\"https://example.com\", supported_only=False)\n+    strategy = RecipeScraperPackage(\n+        \"https://example.com\",\n+        get_locale_provider(),\n+        repos=None,  # type: ignore[arg-type]\n+    )\n+\n+    _, extras = strategy.clean_scraper(scraped_data, \"https://example.com\")\n+\n+    assert extras._tools == expected"
+  }
+ ],
+ "test_files": [
+  "tests/integration_tests/user_recipe_tests/test_recipe_bulk_import.py",
+  "tests/integration_tests/user_recipe_tests/test_recipe_crud.py",
+  "tests/unit_tests/services_tests/scraper_tests/test_scraper_strategies.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 393,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/393",
+ "title": "fix(streaming): keep name and arguments of Ollama streamed tool calls",
+ "merged_at": "2026-11-28T19:03:28Z",
+ "files": [
+  {
+   "filename": "npcpy/streaming.py",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 11,
+   "patch": "@@ -361,6 +361,13 @@ def execute_tool(tool_name: str, tool_args: dict, tool_id: str,\n         })\n \n \n+def _delta_field(obj, key):\n+    \"\"\"Read ``key`` from a tool_call delta given as an SDK object or a dict.\"\"\"\n+    if isinstance(obj, dict):\n+        return obj.get(key)\n+    return getattr(obj, key, None)\n+\n+\n def tool_call_slot(collected: list, tc_delta) -> int:\n     \"\"\"Position in ``collected`` a streamed tool_call delta belongs to.\n \n@@ -369,15 +376,15 @@ def tool_call_slot(collected: list, tc_delta) -> int:\n     call when it carries an id different from the last call's, or a name after\n     the last call already has one; any other delta continues the last call.\n     \"\"\"\n-    idx = getattr(tc_delta, 'index', None)\n+    idx = _delta_field(tc_delta, 'index')\n     if idx is not None:\n         return idx\n     if not collected:\n         return 0\n     last = collected[-1]\n-    new_id = getattr(tc_delta, 'id', None)\n-    fn = getattr(tc_delta, 'function', None)\n-    name = getattr(fn, 'name', None) if fn else None\n+    new_id = _delta_field(tc_delta, 'id')\n+    fn = _delta_field(tc_delta, 'function')\n+    name = _delta_field(fn, 'name') if fn else None\n     if new_id and last['id'] and new_id != last['id']:\n         return len(collected)\n     if not new_id and name and last['function']['name']:\n@@ -395,14 +402,14 @@ def accumulate_tool_call_deltas(collected: list, deltas) -> list:\n                 'type': 'function',\n                 'function': {'name': '', 'arguments': ''}\n             })\n-        if getattr(tc_delta, 'id', None):\n-            collected[idx]['id'] = tc_delta.id\n-        fn = getattr(tc_delta, 'function', None)\n+        if _delta_field(tc_delta, 'id'):\n+            collected[idx]['id'] = _delta_field(tc_delta, 'id')\n+        fn = _delta_field(tc_delta, 'function')\n         if fn:\n-            if getattr(fn, 'name', None):\n-                collected[idx]['function']['name'] = fn.name\n-            if getattr(fn, 'arguments', None):\n-                collected[idx]['function']['arguments'] += fn.arguments\n+            if _delta_field(fn, 'name'):\n+                collected[idx]['function']['name'] = _delta_field(fn, 'name')\n+            if _delta_field(fn, 'arguments'):\n+                collected[idx]['function']['arguments'] += _delta_field(fn, 'arguments')\n     return collected\n \n "
+  },
+  {
+   "filename": "tests/test_ollama_stream_tool_calls.py",
+   "status": "added",
+   "additions": 42,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,42 @@\n+from ollama import ChatResponse\n+\n+from npcpy.streaming import accumulate_tool_call_deltas, parse_stream_chunk\n+\n+\n+def chunk(*calls):\n+    return ChatResponse(\n+        model=\"qwen3\",\n+        message={\n+            \"role\": \"assistant\",\n+            \"content\": \"\",\n+            \"tool_calls\": [{\"function\": {\"name\": n, \"arguments\": a}} for n, a in calls],\n+        },\n+    )\n+\n+\n+def collect(chunks):\n+    collected = []\n+    for c in chunks:\n+        _, _, deltas = parse_stream_chunk(c, \"qwen3\", \"ollama\")\n+        accumulate_tool_call_deltas(collected, deltas)\n+    return collected\n+\n+\n+def test_ollama_tool_call_keeps_name_and_arguments():\n+    collected = collect([chunk((\"get_weather\", {\"city\": \"Paris\"}))])\n+\n+    assert [tc[\"function\"] for tc in collected] == [\n+        {\"name\": \"get_weather\", \"arguments\": '{\"city\": \"Paris\"}'}\n+    ]\n+\n+\n+def test_ollama_tool_calls_from_separate_chunks_stay_separate():\n+    collected = collect([\n+        chunk((\"get_weather\", {\"city\": \"Paris\"})),\n+        chunk((\"get_weather\", {\"city\": \"Rome\"})),\n+    ])\n+\n+    assert [tc[\"function\"][\"arguments\"] for tc in collected] == [\n+        '{\"city\": \"Paris\"}',\n+        '{\"city\": \"Rome\"}',\n+    ]"
+  }
+ ],
+ "test_files": [
+  "tests/test_ollama_stream_tool_calls.py"
+ ]
+}

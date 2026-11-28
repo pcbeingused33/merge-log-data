@@ -1,0 +1,33 @@
+{
+ "repo": "MervinPraison/PraisonAI",
+ "number": 6882,
+ "url": "https://github.com/MervinPraison/PraisonAI/pull/6882",
+ "title": "fix(ts): replay Gemini thought signatures with tool calls in GoogleProvider",
+ "merged_at": "2026-11-28T15:35:04Z",
+ "files": [
+  {
+   "filename": "src/praisonai-ts/src/llm/providers/google.ts",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -19,7 +19,7 @@ import { getEnv } from '../openaiClientOptions';\n \n interface GeminiContent {\n   role: 'user' | 'model';\n-  parts: Array<{ text?: string; functionCall?: any; functionResponse?: any }>;\n+  parts: Array<{ text?: string; functionCall?: any; functionResponse?: any; thoughtSignature?: string }>;\n }\n \n export class GoogleProvider extends BaseProvider {\n@@ -85,6 +85,7 @@ export class GoogleProvider extends BaseProvider {\n               name: part.functionCall.name,\n               arguments: JSON.stringify(part.functionCall.args || {}),\n             },\n+            thoughtSignature: part.thoughtSignature,\n           });\n         }\n       }\n@@ -168,6 +169,7 @@ export class GoogleProvider extends BaseProvider {\n                       name: part.functionCall.name,\n                       arguments: JSON.stringify(part.functionCall.args || {}),\n                     },\n+                    thoughtSignature: part.thoughtSignature,\n                   });\n                 }\n               }\n@@ -291,6 +293,8 @@ export class GoogleProvider extends BaseProvider {\n               name: tc.function.name,\n               args: JSON.parse(tc.function.arguments),\n             },\n+            // Gemini 3 rejects the next turn if the signature is not sent back\n+            thoughtSignature: tc.thoughtSignature,\n           });\n         }\n         result.push({ role: 'model', parts });"
+  },
+  {
+   "filename": "src/praisonai-ts/src/llm/providers/types.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -17,6 +17,8 @@ export interface ToolCall {\n     name: string;\n     arguments: string;\n   };\n+  /** Opaque Gemini reasoning signature, replayed with the call on later turns */\n+  thoughtSignature?: string;\n }\n \n export interface ToolDefinition {"
+  },
+  {
+   "filename": "src/praisonai-ts/tests/unit/providers/google-thought-signature.test.ts",
+   "status": "added",
+   "additions": 57,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,57 @@\n+/**\n+ * Gemini 3 requires the thoughtSignature of a functionCall part to be sent back\n+ * with the history, otherwise the turn after a tool call fails with HTTP 400.\n+ */\n+import { describe, it, expect, jest, afterEach } from '@jest/globals';\n+import { GoogleProvider } from '../../../src/llm/providers/google';\n+import type { Message, ToolCall } from '../../../src/llm/providers/types';\n+\n+const parts = [\n+  { functionCall: { name: 'get_weather', args: { city: 'Paris' } }, thoughtSignature: 'sig-abc' },\n+  { functionCall: { name: 'get_weather', args: { city: 'London' } } },\n+];\n+const response = { candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP' }] };\n+\n+describe('GoogleProvider thought signatures', () => {\n+  const originalFetch = global.fetch;\n+  afterEach(() => {\n+    global.fetch = originalFetch;\n+  });\n+\n+  async function secondTurnParts(provider: GoogleProvider, toolCalls: ToolCall[]) {\n+    const fetchMock = jest.fn(async (..._args: any[]) => new Response(JSON.stringify(response)));\n+    global.fetch = fetchMock as any;\n+    const messages: Message[] = [\n+      { role: 'user', content: 'Weather?' },\n+      { role: 'assistant', content: '', tool_calls: toolCalls },\n+      ...toolCalls.map((tc): Message => ({ role: 'tool', content: 'sunny', name: tc.function.name, tool_call_id: tc.id })),\n+    ];\n+    await provider.generateText({ messages });\n+    return JSON.parse((fetchMock.mock.calls[0][1] as any).body).contents[1].parts;\n+  }\n+\n+  const provider = () => new GoogleProvider('gemini-3-flash-preview', { apiKey: 'test-key' });\n+\n+  it('replays the signature returned by generateText', async () => {\n+    global.fetch = jest.fn(async () => new Response(JSON.stringify(response))) as any;\n+    const first = await provider().generateText({ messages: [{ role: 'user', content: 'Weather?' }] });\n+\n+    const sent = await secondTurnParts(provider(), first.toolCalls!);\n+\n+    expect(sent[0].thoughtSignature).toBe('sig-abc');\n+    expect(sent[1]).not.toHaveProperty('thoughtSignature');\n+  });\n+\n+  it('replays the signature returned by streamText', async () => {\n+    global.fetch = jest.fn(async () => new Response(`data: ${JSON.stringify(response)}\\n\\n`)) as any;\n+    let toolCalls: ToolCall[] = [];\n+    for await (const chunk of await provider().streamText({ messages: [{ role: 'user', content: 'Weather?' }] })) {\n+      if (chunk.toolCalls) toolCalls = chunk.toolCalls;\n+    }\n+\n+    const sent = await secondTurnParts(provider(), toolCalls);\n+\n+    expect(sent[0].thoughtSignature).toBe('sig-abc');\n+    expect(sent[1]).not.toHaveProperty('thoughtSignature');\n+  });\n+});"
+  }
+ ],
+ "test_files": [
+  "src/praisonai-ts/tests/unit/providers/google-thought-signature.test.ts"
+ ]
+}
