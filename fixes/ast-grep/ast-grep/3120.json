@@ -1,0 +1,33 @@
+{
+ "repo": "ast-grep/ast-grep",
+ "number": 3120,
+ "url": "https://github.com/ast-grep/ast-grep/pull/3120",
+ "title": "fix(cli): reject snapshot paths outside the test directory",
+ "merged_at": "2026-11-29T18:30:45Z",
+ "files": [
+  {
+   "filename": "crates/cli/src/utils/error_context.rs",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 2,
+   "patch": "@@ -36,6 +36,7 @@ pub enum ErrorContext {\n   InvalidRuleId(PathBuf),\n   ParseTest(PathBuf),\n   InvalidGlobalUtils,\n+  InvalidSnapshotDir(PathBuf),\n   GlobPattern,\n   BuildGlobs,\n   UnrecognizableLanguage(String),\n@@ -86,8 +87,16 @@ impl ErrorContext {\n       NoTestDirConfigured | NoUtilDirConfigured => 5,\n       ReadConfiguration | ReadRule(_) | WalkRuleDir(_) | WriteFile(_) => 6,\n       StdInIsNotInteractive | TrustRequiresInteractiveTerminal => 7,\n-      ParseTest(_) | ParseRule(_) | ParseConfiguration | ParsePattern | ParseSelector\n-      | InvalidGlobalUtils | LangInjection | DuplicateRuleId(_) | InvalidRuleId(_) => 8,\n+      ParseTest(_)\n+      | ParseRule(_)\n+      | ParseConfiguration\n+      | ParsePattern\n+      | ParseSelector\n+      | InvalidGlobalUtils\n+      | InvalidSnapshotDir(_)\n+      | LangInjection\n+      | DuplicateRuleId(_)\n+      | InvalidRuleId(_) => 8,\n       GlobPattern | BuildGlobs => 9,\n       CannotInferShell => 10,\n       ProjectAlreadyExist | FileAlreadyExist(_) => 17,\n@@ -190,6 +199,11 @@ impl ErrorMessage {\n         \"Please check the YAML rules inside the rule directory\",\n         UTILITY_RULE,\n       ),\n+      InvalidSnapshotDir(dir) => Self::new(\n+        format!(\"Invalid snapshotDir `{}`\", dir.display()),\n+        \"snapshotDir must be a subdirectory of testDir. Please use a relative path without `..`.\",\n+        CONFIG_REFERENCE,\n+      ),\n       UnrecognizableLanguage(lang) => Self::new(\n         format!(\"Language `{lang}` is not supported\"),\n         \"Please choose a built-in language or register a custom language in sgconfig.yml.\","
+  },
+  {
+   "filename": "crates/cli/src/verify/find_file.rs",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 3,
+   "patch": "@@ -2,15 +2,15 @@ use super::{SnapshotCollection, TestCase, TestSnapshots};\n use crate::config::ProjectConfig;\n use crate::utils::ErrorContext as EC;\n \n-use anyhow::{Context, Result};\n+use anyhow::{Context, Result, ensure};\n use ast_grep_config::{from_multiple, from_str};\n use ast_grep_language::config_file_type;\n use ignore::WalkBuilder;\n use regex::Regex;\n \n use std::collections::HashMap;\n use std::fs::read_to_string;\n-use std::path::{Path, PathBuf};\n+use std::path::{Component, Path, PathBuf};\n \n const SNAPSHOT_DIR: &str = \"__snapshots__\";\n \n@@ -66,7 +66,18 @@ impl HarnessBuilder<'_> {\n   ) -> Result<()> {\n     let test_path = self.base_dir.join(test_dirname);\n     let snapshot_dirname = snapshot_dirname.unwrap_or_else(|| SNAPSHOT_DIR.as_ref());\n-    let snapshot_path = test_path.join(snapshot_dirname);\n+    let relative_path: PathBuf = snapshot_dirname\n+      .components()\n+      .filter(|component| *component != Component::CurDir)\n+      .collect();\n+    ensure!(\n+      !relative_path.as_os_str().is_empty()\n+        && relative_path\n+          .components()\n+          .all(|c| matches!(c, Component::Normal(_))),\n+      EC::InvalidSnapshotDir(snapshot_dirname.to_path_buf())\n+    );\n+    let snapshot_path = test_path.join(relative_path);\n     let walker = WalkBuilder::new(&test_path)\n       .types(config_file_type())\n       .follow_links(self.follow)"
+  },
+  {
+   "filename": "crates/cli/tests/verify_test.rs",
+   "status": "modified",
+   "additions": 65,
+   "deletions": 0,
+   "patch": "@@ -301,3 +301,68 @@ fn test_sg_test_follow_symlinked_test_dir() -> Result<()> {\n   drop(dir);\n   Ok(())\n }\n+\n+#[test]\n+fn test_sg_test_reuses_generated_snapshots() -> Result<()> {\n+  for snapshot_dir in [\"__snapshots__\", \"snapshots\", \"./snapshots\"] {\n+    let config = format!(\"{CONFIG}  snapshotDir: {snapshot_dir}\\n\");\n+    let dir = create_test_files([\n+      (\"sgconfig.yml\", config.as_str()),\n+      (\"rules/test-rule.yml\", RULE),\n+      (\"rule-tests/test-rule-test.yml\", TEST),\n+    ])?;\n+    Command::new(cargo_bin!())\n+      .current_dir(dir.path())\n+      .args([\"test\", \"--update-all\"])\n+      .assert()\n+      .success();\n+    assert!(\n+      dir\n+        .path()\n+        .join(\"rule-tests\")\n+        .join(snapshot_dir)\n+        .join(\"test-rule-snapshot.yml\")\n+        .is_file()\n+    );\n+    Command::new(cargo_bin!())\n+      .current_dir(dir.path())\n+      .arg(\"test\")\n+      .assert()\n+      .success();\n+  }\n+  Ok(())\n+}\n+\n+#[test]\n+fn test_sg_test_rejects_invalid_snapshot_directories() -> Result<()> {\n+  let absolute_root = TempDir::new()?;\n+  let absolute_snapshot_dir = absolute_root.path().join(\"snapshots\");\n+  let absolute_snapshot_dir = absolute_snapshot_dir\n+    .to_str()\n+    .expect(\"valid temporary path\");\n+  for snapshot_dir in [\n+    \"\",\n+    \".\",\n+    \"../snapshots\",\n+    \"snapshots/../other\",\n+    absolute_snapshot_dir,\n+  ] {\n+    let snapshot_dir_yaml = serde_saphyr::to_string(&snapshot_dir)?;\n+    let config = format!(\"{CONFIG}  snapshotDir: {snapshot_dir_yaml}\");\n+    let dir = create_test_files([\n+      (\"sgconfig.yml\", config.as_str()),\n+      (\"rules/test-rule.yml\", RULE),\n+      (\"rule-tests/test-rule-test.yml\", TEST),\n+    ])?;\n+    Command::new(cargo_bin!())\n+      .current_dir(dir.path())\n+      .args([\"test\", \"--update-all\"])\n+      .assert()\n+      .code(8)\n+      .stderr(contains(format!(\"Invalid snapshotDir `{snapshot_dir}`\")));\n+    assert_eq!(std::fs::read_dir(dir.path().join(\"rule-tests\"))?.count(), 1);\n+    assert!(!dir.path().join(\"snapshots\").exists());\n+    assert!(!absolute_root.path().join(\"snapshots\").exists());\n+  }\n+  Ok(())\n+}"
+  }
+ ],
+ "test_files": [
+  "crates/cli/tests/verify_test.rs"
+ ]
+}

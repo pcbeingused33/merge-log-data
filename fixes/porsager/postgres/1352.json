@@ -1,0 +1,26 @@
+{
+ "repo": "porsager/postgres",
+ "number": 1352,
+ "url": "https://github.com/porsager/postgres/pull/1352",
+ "title": "fix: retry the type load when its connection is terminated",
+ "merged_at": "2026-11-29T13:53:52Z",
+ "files": [
+  {
+   "filename": "src/pool.js",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 2,
+   "patch": "@@ -453,7 +453,7 @@ export function Pool(options, types) {\n \n   function fetched(loading) {\n     let failure = null\n-    loading.then(() => typesLoaded = true, error => error instanceof PostgresError ? typesLoaded = true : failure = error).then(() => {\n+    loading.then(() => typesLoaded = true, error => answered(error) ? typesLoaded = true : failure = error).then(() => {\n       typesLoading = false\n       events.typed = typesLoaded\n       if (typesLoaded) {\n@@ -478,6 +478,11 @@ export function Pool(options, types) {\n     })\n   }\n \n+  // A connection exception (08) or a shutdown (57P) is a failed attempt, not the server's answer about types\n+  function answered(error) {\n+    return error instanceof PostgresError && !/^(08|57P)/.test(error.code)\n+  }\n+\n   function resume() {\n     const xs = [...paused]\n     paused.clear()\n@@ -528,7 +533,7 @@ export function Pool(options, types) {\n       types.named || (c.typing = q)\n       bound(c, q)\n       c.simple(q, text)\n-    })).then(() => typesLoaded = true, error => error instanceof PostgresError\n+    })).then(() => typesLoaded = true, error => answered(error)\n       ? typesLoaded = true\n       : error && error.code === 'TYPE_NOT_FOUND' && (typesError = error, typesFailed = now())\n     ).then(() => {"
+  },
+  {
+   "filename": "tests/connection.js",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 0,
+   "patch": "@@ -685,6 +685,28 @@ t('A lazy read of array types that keeps failing rejects the query once connect_\n   ]\n })\n \n+t('A lazy read of array types whose backend is terminated is retried after backoff', { timeout: 10 }, async() => {\n+  await sql`create type test_mood as enum ('ok', 'sad')`\n+  let killed = 0\n+  const proxy = net.createServer(client => {\n+    const server = net.connect(options.port || 5432, options.host || 'localhost')\n+    client.on('data', x => !killed && x.includes('pg_catalog.pg_type')\n+      ? (killed++, server.destroy(), client.end(errorResponse('FATAL', '57P01')))\n+      : server.write(x)\n+    )\n+    server.on('data', x => client.writable && client.write(x))\n+    client.on('error', () => server.destroy())\n+    server.on('error', () => client.destroy())\n+    client.on('close', () => server.destroy())\n+  })\n+  await new Promise(r => proxy.listen(0, 'localhost', r))\n+  const lazy = postgres({ ...options, host: 'localhost', port: proxy.address().port, max: 1, backoff: () => 0.1 })\n+  const [{ m }] = await lazy`select '{ok,sad}'::test_mood[] as m`\n+  await lazy.end()\n+  proxy.close()\n+  return ['ok|sad 1', [].concat(m).join('|') + ' ' + killed, await sql`drop type test_mood`]\n+})\n+\n t('A query refused with a FATAL error rejects with the peer error instead of reconnecting forever', async() => {\n   let attempts = 0\n     , unhandled = 0"
+  }
+ ],
+ "test_files": [
+  "tests/connection.js"
+ ]
+}

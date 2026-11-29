@@ -1,0 +1,33 @@
+{
+ "repo": "LottieFiles/dotlottie-web",
+ "number": 1014,
+ "url": "https://github.com/LottieFiles/dotlottie-web/pull/1014",
+ "title": "Fix worker player teardown during creation",
+ "merged_at": "2026-11-29T18:31:32Z",
+ "files": [
+  {
+   "filename": ".changeset/early-worker-teardown.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"@lottiefiles/dotlottie-web\": patch\n+---\n+\n+Release the worker-side player when DotLottieWorker is destroyed before the create response arrives."
+  },
+  {
+   "filename": "packages/web/src/worker/dotlottie.ts",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 5,
+   "patch": "@@ -186,6 +186,8 @@ export class DotLottieWorker {\n \n   private _created: boolean = false;\n \n+  private _creating: boolean = false;\n+\n   private _retired: boolean = false;\n \n   // Bound event listeners for state machine\n@@ -259,6 +261,8 @@ export class DotLottieWorker {\n   }\n \n   private async _handleWorkerEvent(event: MessageEvent): Promise<void> {\n+    if (this._retired) return;\n+\n     const rpcResponse: RpcResponse<\n       | 'onComplete'\n       | 'onLoad'\n@@ -480,6 +484,7 @@ export class DotLottieWorker {\n       offscreen = this._canvas;\n     }\n \n+    this._creating = true;\n     const { instanceId } = await this._sendMessage(\n       'create',\n       {\n@@ -491,14 +496,15 @@ export class DotLottieWorker {\n         ...getCanvasSize(this._canvas, config.renderConfig?.devicePixelRatio || getDefaultDPR()),\n       },\n       [offscreen],\n-    );\n+    ).finally(() => {\n+      this._creating = false;\n+    });\n \n     if (instanceId !== this._id) {\n       throw new Error('Instance ID mismatch');\n     }\n \n-    // Another facade may have adopted this worker-side instance while the create RPC\n-    // was in flight.\n+    // This facade may have been destroyed or replaced while the create RPC was in flight.\n     if (this._retired) return;\n \n     this._created = true;\n@@ -630,7 +636,7 @@ export class DotLottieWorker {\n       throw new Error('Worker-based DotLottie requires HTMLCanvasElement or OffscreenCanvas');\n     }\n \n-    if (this._canvas === canvas) return;\n+    if (this._retired || this._canvas === canvas) return;\n \n     if (this._created && this._canvas !== null) {\n       throw new Error('Cannot change canvas after worker instance is already created with a different canvas.');\n@@ -916,7 +922,10 @@ export class DotLottieWorker {\n    * @returns Promise that resolves when the facade has been made inert\n    */\n   public async destroy(): Promise<void> {\n-    if (!this._created) return;\n+    if (this._retired || (!this._created && !this._creating)) return;\n+\n+    // The worker handles create synchronously, so a destroy posted to the same\n+    // worker runs after create even if its reply has not arrived yet.\n \n     const canvas = this._canvas;\n     const entry = canvas instanceof HTMLCanvasElement ? canvasRegistry.get(canvas) : undefined;"
+  },
+  {
+   "filename": "packages/web/tests/worker.test.ts",
+   "status": "modified",
+   "additions": 44,
+   "deletions": 0,
+   "patch": "@@ -68,6 +68,50 @@ describe('DotLottieWorker canvas adoption (React StrictMode pattern)', () => {\n     canvas.remove();\n   });\n \n+  test('destroy before the create reply releases the worker-side instance', async () => {\n+    const canvas = createCanvas();\n+    const postSpy = vi.spyOn(Worker.prototype, 'postMessage');\n+    const player = new DotLottieWorker({ canvas, src, autoplay: true });\n+\n+    try {\n+      const createRequest = postSpy.mock.calls\n+        .map(([message]) => message as { method: string; params: { instanceId: string } })\n+        .find((message) => message.method === 'create');\n+\n+      expect(createRequest).toBeDefined();\n+      await player.destroy();\n+\n+      await vi.waitFor(() => {\n+        expect(postSpy).toHaveBeenCalledWith(\n+          expect.objectContaining({ method: 'destroy', params: { instanceId: createRequest?.params.instanceId } }),\n+          [],\n+        );\n+      });\n+\n+      postSpy.mockClear();\n+      await player.play();\n+      expect(postSpy.mock.calls.some(([message]) => message.method === 'play')).toBe(false);\n+    } finally {\n+      await player.destroy();\n+      canvas.remove();\n+    }\n+  });\n+\n+  test('destroy() on a facade adopted mid-create leaves the adopter alive', async () => {\n+    const canvas = createCanvas();\n+    const first = new DotLottieWorker({ canvas, src });\n+    const second = new DotLottieWorker({ canvas, src, autoplay: true });\n+    const loaded = new Promise<void>((resolve) => second.addEventListener('load', () => resolve()));\n+\n+    await first.destroy();\n+    await loaded;\n+\n+    expect(second.isLoaded).toBe(true);\n+\n+    await second.destroy();\n+    canvas.remove();\n+  });\n+\n   test('destroy after load → immediate re-create cancels the pending teardown and adopts', async () => {\n     const canvas = createCanvas();\n     const transferSpy = vi.spyOn(canvas, 'transferControlToOffscreen');"
+  }
+ ],
+ "test_files": [
+  "packages/web/tests/worker.test.ts"
+ ]
+}

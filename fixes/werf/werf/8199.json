@@ -1,0 +1,34 @@
+{
+ "repo": "werf/werf",
+ "number": 8199,
+ "url": "https://github.com/werf/werf/pull/8199",
+ "title": "fix(build): detect uncommitted files with quoted git status paths",
+ "merged_at": "2026-11-29T13:48:47Z",
+ "files": [
+  {
+   "filename": "pkg/true_git/status/status.go",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 13,
+   "patch": "@@ -1,7 +1,6 @@\n package status\n \n import (\n-\t\"bufio\"\n \t\"context\"\n \t\"fmt\"\n \t\"os\"\n@@ -38,20 +37,20 @@ func Status(ctx context.Context, workTreeDir string) (r Result, err error) {\n func status(ctx context.Context, workTreeDir string) (Result, error) {\n \tresult := Result{}\n \n-\tstatusCmd := true_git.NewGitCmd(ctx, &true_git.GitCmdOptions{RepoDir: workTreeDir}, \"-c\", \"core.quotePath=false\", \"status\", \"--porcelain=v2\", \"--untracked-files=all\", \"--no-renames\")\n+\tstatusCmd := true_git.NewGitCmd(ctx, &true_git.GitCmdOptions{RepoDir: workTreeDir}, \"status\", \"--porcelain=v2\", \"-z\", \"--untracked-files=all\", \"--no-renames\")\n \tif err := statusCmd.Run(ctx); err != nil {\n \t\treturn result, fmt.Errorf(\"git status command failed: %w\", err)\n \t}\n \n \tdetailedErrFunc := func(err error) error {\n-\t\treturn fmt.Errorf(\"%w\\n\\ncommand: %q\\noutput:\\n%s\", err, statusCmd, statusCmd.OutErrBuf)\n+\t\treturn fmt.Errorf(\"%w\\n\\ncommand: %q\\noutput:\\n%s\", err, statusCmd, strings.ReplaceAll(statusCmd.OutErrBuf.String(), \"\\x00\", \"\\n\"))\n \t}\n \n-\tscanner := bufio.NewScanner(statusCmd.OutBuf)\n-\tfor scanner.Scan() {\n-\t\tentryLine := scanner.Text()\n+\t// With -z entries are NUL-terminated and paths are printed verbatim, without C-style quoting.\n+\tfor _, entryLine := range strings.SplitAfter(statusCmd.OutBuf.String(), \"\\x00\") {\n+\t\tentryLine = strings.TrimSuffix(entryLine, \"\\x00\")\n \t\tif len(entryLine) == 0 {\n-\t\t\treturn result, detailedErrFunc(fmt.Errorf(\"invalid git status line format: \\\"\\\"\"))\n+\t\t\tcontinue\n \t\t}\n \n \t\tformatTypeCode := entryLine[0]\n@@ -90,7 +89,7 @@ type ordinaryEntry struct {\n \n // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>\n func parseOrdinaryEntry(r *Result, entryLine string) error {\n-\tfields := strings.Split(entryLine, \" \")\n+\tfields := strings.SplitN(entryLine, \" \", 9)\n \tentry := ordinaryEntry{\n \t\txy:   fields[1],\n \t\tsub:  fields[2],\n@@ -99,7 +98,7 @@ func parseOrdinaryEntry(r *Result, entryLine string) error {\n \t\tmw:   fields[5],\n \t\thH:   fields[6],\n \t\thI:   fields[7],\n-\t\tpath: strings.Join(fields[8:], \" \"), // name with spaces\n+\t\tpath: fields[8],\n \t\traw:  entryLine,\n \t}\n \n@@ -183,7 +182,7 @@ type unmergedEntry struct {\n \n // u <xy> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>\n func parseUnmergedEntry(result *Result, entryLine string) error {\n-\tfields := strings.Fields(entryLine)\n+\tfields := strings.SplitN(entryLine, \" \", 11)\n \tentry := unmergedEntry{\n \t\txy:   fields[1],\n \t\tsub:  fields[2],\n@@ -194,7 +193,7 @@ func parseUnmergedEntry(result *Result, entryLine string) error {\n \t\th1:   fields[7],\n \t\th2:   fields[8],\n \t\th3:   fields[9],\n-\t\tpath: strings.Join(fields[10:], \" \"), // name with spaces\n+\t\tpath: fields[10],\n \t\traw:  entryLine,\n \t}\n \n@@ -225,9 +224,8 @@ type untrackedEntry struct {\n \n // ? <path>\n func parseUntrackedEntry(result *Result, entryLine string) error {\n-\tfields := strings.Fields(entryLine)\n \tentry := untrackedEntry{\n-\t\tpath: strings.Join(fields[1:], \" \"), // name with spaces\n+\t\tpath: strings.TrimPrefix(entryLine, \"? \"),\n \t\traw:  entryLine,\n \t}\n "
+  },
+  {
+   "filename": "pkg/true_git/status/status_test.go",
+   "status": "added",
+   "additions": 55,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,55 @@\n+package status\n+\n+import (\n+\t\"context\"\n+\t\"os\"\n+\t\"os/exec\"\n+\t\"path/filepath\"\n+\n+\t. \"github.com/onsi/ginkgo/v2\"\n+\t. \"github.com/onsi/gomega\"\n+)\n+\n+var _ = Describe(\"Status\", func() {\n+\tDescribeTable(\"returns file names exactly as they are on disk\",\n+\t\tfunc(ctx context.Context, name string) {\n+\t\t\tdir := GinkgoT().TempDir()\n+\t\t\tgit := func(args ...string) {\n+\t\t\t\tcmd := exec.CommandContext(ctx, \"git\", append([]string{\"-c\", \"user.name=werf\", \"-c\", \"user.email=werf@example.com\", \"-c\", \"commit.gpgsign=false\"}, args...)...)\n+\t\t\t\tcmd.Dir = dir\n+\t\t\t\toutput, err := cmd.CombinedOutput()\n+\t\t\t\tExpect(err).NotTo(HaveOccurred(), string(output))\n+\t\t\t}\n+\t\t\twrite := func(path, data string) {\n+\t\t\t\tExpect(os.WriteFile(filepath.Join(dir, path), []byte(data), 0o600)).To(Succeed())\n+\t\t\t}\n+\n+\t\t\ttracked := \"tracked \" + name\n+\t\t\tuntracked := \"untracked \" + name\n+\n+\t\t\tgit(\"init\")\n+\t\t\twrite(tracked, \"one\")\n+\t\t\tgit(\"add\", \".\")\n+\t\t\tgit(\"commit\", \"-m\", \"init\")\n+\t\t\twrite(tracked, \"two\")\n+\t\t\twrite(untracked, \"new\")\n+\n+\t\t\tresult, err := Status(ctx, dir)\n+\t\t\tExpect(err).NotTo(HaveOccurred())\n+\t\t\tExpect(result.Worktree.PathList()).To(Equal([]string{tracked}))\n+\t\t\tExpect(result.UntrackedPathList).To(Equal([]string{untracked}))\n+\n+\t\t\tgit(\"add\", tracked)\n+\t\t\tresult, err = Status(ctx, dir)\n+\t\t\tExpect(err).NotTo(HaveOccurred())\n+\t\t\tExpect(result.Index.PathList()).To(Equal([]string{tracked}))\n+\t\t},\n+\t\tEntry(\"plain name\", \"file.yaml\"),\n+\t\tEntry(\"double quote\", `a\"b.yaml`),\n+\t\tEntry(\"backslash\", `a\\b.yaml`),\n+\t\tEntry(\"tab\", \"a\\tb.yaml\"),\n+\t\tEntry(\"newline\", \"a\\nb.yaml\"),\n+\t\tEntry(\"consecutive spaces\", \"a  b.yaml\"),\n+\t\tEntry(\"non-ASCII\", \"ñ.yaml\"),\n+\t)\n+})"
+  },
+  {
+   "filename": "pkg/true_git/status/suite_test.go",
+   "status": "added",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,13 @@\n+package status\n+\n+import (\n+\t\"testing\"\n+\n+\t. \"github.com/onsi/ginkgo/v2\"\n+\t. \"github.com/onsi/gomega\"\n+)\n+\n+func TestSuite(t *testing.T) {\n+\tRegisterFailHandler(Fail)\n+\tRunSpecs(t, \"True Git Status Suite\")\n+}"
+  }
+ ],
+ "test_files": [
+  "pkg/true_git/status/status_test.go",
+  "pkg/true_git/status/suite_test.go"
+ ]
+}

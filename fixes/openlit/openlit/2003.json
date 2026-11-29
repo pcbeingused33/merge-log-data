@@ -1,0 +1,33 @@
+{
+ "repo": "openlit/openlit",
+ "number": 2003,
+ "url": "https://github.com/openlit/openlit/pull/2003",
+ "title": "fix(typescript): use the provider's streamed usage in Together and HuggingFace",
+ "merged_at": "2026-11-29T16:15:52Z",
+ "files": [
+  {
+   "filename": "sdk/typescript/src/instrumentation/__tests__/stream-usage-together-huggingface.test.ts",
+   "status": "added",
+   "additions": 60,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,60 @@\n+/**\n+ * Streaming usage: the provider's real usage on the final chunk must win over\n+ * the local token estimator in the Together and HuggingFace wrappers.\n+ */\n+\n+import { trace } from '@opentelemetry/api';\n+import TogetherWrapper from '../together/wrapper';\n+import HuggingFaceWrapper from '../huggingface/wrapper';\n+import OpenlitConfig from '../../config';\n+import OpenLitHelper from '../../helpers';\n+\n+jest.mock('../../config');\n+jest.mock('../../helpers');\n+jest.mock('../base-wrapper');\n+\n+async function* chunks() {\n+  yield { id: 'c1', choices: [{ delta: { content: 'Hello' } }] };\n+  yield { id: 'c1', choices: [{ delta: { content: ' world' }, finish_reason: 'stop' }] };\n+  yield {\n+    id: 'c1',\n+    choices: [],\n+    usage: { prompt_tokens: 9, completion_tokens: 12, total_tokens: 21 },\n+  };\n+}\n+\n+const cases: [string, any, string][] = [\n+  ['Together', TogetherWrapper, 'openaiTokens'],\n+  ['HuggingFace', HuggingFaceWrapper, 'generalTokens'],\n+];\n+\n+describe.each(cases)('%s streaming usage', (_name, Wrapper, estimator) => {\n+  beforeEach(() => {\n+    jest.clearAllMocks();\n+    (OpenlitConfig as any).pricingInfo = {};\n+    (OpenlitConfig as any).captureMessageContent = true;\n+    // A local estimator that would disagree with the provider's numbers.\n+    (OpenLitHelper as any)[estimator] = jest.fn().mockReturnValue(100);\n+    jest.spyOn(OpenLitHelper, 'getChatModelCost').mockReturnValue(0.001);\n+  });\n+\n+  it('reports the provider usage from the final chunk, not the estimate', async () => {\n+    const span = trace.getTracer('t').startSpan('s');\n+    const args = [{ model: 'm', messages: [{ role: 'user', content: 'hi' }], stream: true }];\n+    const gen = Wrapper._chatCompletionGenerator({\n+      args,\n+      genAIEndpoint: 'chat',\n+      response: chunks(),\n+      span,\n+    });\n+    for await (const _ of gen) {\n+      // drain\n+    }\n+    expect(OpenLitHelper.getChatModelCost).toHaveBeenCalledWith(\n+      expect.anything(),\n+      expect.anything(),\n+      9,\n+      12\n+    );\n+  });\n+});"
+  },
+  {
+   "filename": "sdk/typescript/src/instrumentation/huggingface/wrapper.ts",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 11,
+   "patch": "@@ -190,6 +190,13 @@ class HuggingFaceWrapper extends BaseWrapper {\n         if (chunk.choices?.[0]?.finish_reason) {\n           result.choices[0].finish_reason = chunk.choices[0].finish_reason;\n         }\n+\n+        // The final chunk carries the provider's real usage when available.\n+        if (chunk.usage) {\n+          result.usage.prompt_tokens = chunk.usage.prompt_tokens || 0;\n+          result.usage.completion_tokens = chunk.usage.completion_tokens || 0;\n+          result.usage.total_tokens = chunk.usage.total_tokens || 0;\n+        }\n         if (chunk.choices?.[0]?.delta?.content) {\n           result.choices[0].message.content += chunk.choices[0].delta.content;\n         }\n@@ -231,17 +238,21 @@ class HuggingFaceWrapper extends BaseWrapper {\n         } as any;\n       }\n \n-      let promptTokens = 0;\n-      for (const message of messages || []) {\n-        promptTokens += OpenLitHelper.generalTokens(message.content as string) ?? 0;\n-      }\n-      const completionTokens = OpenLitHelper.generalTokens(result.choices[0].message.content ?? '');\n-      if (completionTokens) {\n-        result.usage = {\n-          prompt_tokens: promptTokens,\n-          completion_tokens: completionTokens,\n-          total_tokens: promptTokens + completionTokens,\n-        };\n+      if (!result.usage.prompt_tokens && !result.usage.completion_tokens) {\n+        let promptTokens = 0;\n+        for (const message of messages || []) {\n+          promptTokens += OpenLitHelper.generalTokens(message.content as string) ?? 0;\n+        }\n+        const completionTokens = OpenLitHelper.generalTokens(\n+          result.choices[0].message.content ?? ''\n+        );\n+        if (completionTokens) {\n+          result.usage = {\n+            prompt_tokens: promptTokens,\n+            completion_tokens: completionTokens,\n+            total_tokens: promptTokens + completionTokens,\n+          };\n+        }\n       }\n \n       args[0].tools = tools;"
+  },
+  {
+   "filename": "sdk/typescript/src/instrumentation/together/wrapper.ts",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -200,6 +200,13 @@ class TogetherWrapper extends BaseWrapper {\n         if (chunk.choices[0]?.finish_reason) {\n           result.choices[0].finish_reason = chunk.choices[0].finish_reason;\n         }\n+\n+        // Together emits the provider's real usage on the final chunk.\n+        if (chunk.usage) {\n+          result.usage.prompt_tokens = chunk.usage.prompt_tokens || 0;\n+          result.usage.completion_tokens = chunk.usage.completion_tokens || 0;\n+          result.usage.total_tokens = chunk.usage.total_tokens || 0;\n+        }\n         if (chunk.choices[0]?.delta?.content) {\n           result.choices[0].message.content += chunk.choices[0].delta.content;\n         }"
+  }
+ ],
+ "test_files": [
+  "sdk/typescript/src/instrumentation/__tests__/stream-usage-together-huggingface.test.ts"
+ ]
+}
