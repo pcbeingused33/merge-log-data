@@ -51,6 +51,18 @@
    "state": "COMMENTED",
    "submitted_at": "2026-11-27T09:26:39Z",
    "body": "⚠️ **Gate recommendation: approve with a non-blocking risk.**\n\nVerified the [author’s update](https://github.com/lancedb/lancedb/pull/4813#issuecomment-7214498436): the Parquet `profile: null` case now round-trips with `country` still non-nullable, while a present profile with a null country is rejected. Later dictionary fields and partial merges retain their intended behavior.\n\nMap values remain an exception to the parent-mask handling; rebuilding the Arrow input with the explicit schema is a verified workaround. Primitive fixed-size-list children also retain Lance’s existing [schema normalization](https://github.com/lancedb/lancedb/pull/5036), reopening as nullable.\n\nThe [blob-row limitation](https://github.com/lancedb/lancedb/pull/4813#discussion_r4455649438) remains unchanged: later ordinary fields can disappear during blob conversion. Including nullable keys in the first row avoids that loss; [#4485](https://github.com/lancedb/lancedb/pull/4485) remains an open alternative covering blob conversion."
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-11-29T03:27:08Z",
+   "body": ""
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-11-29T03:27:26Z",
+   "body": "⚠️ **Gate recommendation: approve with a non-blocking risk.**\n\nVerified the [author’s update](https://github.com/lancedb/lancedb/pull/4813#issuecomment-7250023868): the reported Parquet null-map-item case now round-trips with `country` still non-nullable, while a present item with a null country is rejected. The earlier null-profile and top-level constraint regressions also pass; later dictionary fields and partial merges retain their intended behavior.\n\nAs clarified in that update, blob conversion remains outside this patch. The [existing blob-row limitation](https://github.com/lancedb/lancedb/pull/4813#discussion_r4455649438) is unchanged: later ordinary fields can disappear during conversion. Including nullable keys in the first row avoids the loss; [#4485](https://github.com/lancedb/lancedb/pull/4485) remains an open alternative covering that path.\n\nPrimitive fixed-size-list children retain Lance’s existing [schema normalization](https://github.com/lancedb/lancedb/pull/5036), reopening as nullable; this patch does not make those child constraints durable."
   }
  ],
  "review_comments": [
@@ -65,6 +77,12 @@
    "path": "python/python/lancedb/table.py",
    "created_at": "2026-11-27T09:26:40Z",
    "body": "Nullable struct values inside maps still reject valid Parquet input. This cast reinstates the original non-nullable child fields before the null map/item parents are filtered, so a masked `country` slot raises the same Arrow error. The base accepts and reopens these rows. Keeping the relaxed type while extracting map items, then validating only present parents, would cover this boundary.\n\nThis fails visibly before creating the table; rebuilding the input with `pa.Table.from_pylist(source.to_pylist(), schema=schema)` permits a same-name retry and preserves the stored child constraint.\n\n<details>\n<summary>Reproducer</summary>\n\n```python\nimport tempfile\nimport lancedb\nimport pyarrow as pa\nimport pyarrow.parquet as pq\n\ncountry = pa.struct([pa.field(\"country\", pa.string(), nullable=False)])\nschema = pa.schema([pa.field(\"profile\", pa.map_(pa.string(), country))])\nsource = pa.table({\n    \"profile\": pa.array(\n        [[(\"a\", {\"country\": \"CN\"})], [(\"b\", None)]],\n        type=pa.map_(pa.string(), pa.struct([pa.field(\"country\", pa.string())])),\n    )\n})\nbuffer = pa.BufferOutputStream()\npq.write_table(source, buffer)\nsource = pq.read_table(pa.BufferReader(buffer.getvalue()))\nwith tempfile.TemporaryDirectory() as path:\n    db = lancedb.connect(path)\n    table = db.create_table(\"test\", data=source, schema=schema)\n    assert table.to_arrow().to_pylist() == source.to_pylist()\n```\n\nExpected: both rows round-trip. Observed: `RuntimeError` containing `field 'country' of type string has nulls. Can't cast to non-nullable field 'country' of type string`.\n\n</details>"
+  },
+  {
+   "role": "bot",
+   "path": "python/python/lancedb/table.py",
+   "created_at": "2026-11-29T03:27:08Z",
+   "body": "Fixed in [47d9c86](https://github.com/lancedb/lancedb/commit/47d9c86497e435244b295076786589bc75a6b566): the reported Parquet map input now creates and reopens with both rows intact and `country` still non-nullable. A present map item with a null `country` is still rejected.\n\n<!-- lance-gatekeeper-review-feedback:v2 agent=097c655f5bf457ed87c56f3333c05d2d root=PRRC_kwDOJDTTIs8AAAABGTHM7A head=47d9c86497e435244b295076786589bc75a6b566 action=addressed -->"
   }
  ],
  "comments": [
@@ -77,6 +95,11 @@
    "role": "author",
    "created_at": "2026-11-27T09:17:07Z",
    "body": "Fixed: a null `profile` now round-trips through `create_table`, `country` stays non-nullable in the stored schema, and a present `profile` with a null `country` is rejected. Arrow's cast checks child slots regardless of the parent, so struct children are now checked separately, only where the parent is present. The new test covers the Parquet round trip and the rejection.\n\nThis comment was drafted with Claude Code.\n\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-11-29T03:23:58Z",
+   "body": "Fixed the map case: the check was casting map entries back to the non-nullable child fields before null items were filtered out, so a valid Parquet round trip was rejected. It now keeps the relaxed type until after filtering, and the new test covers the null item (accepted) and a present item with a null `country` (still rejected). The nullability boundary here would benefit from another look. This PR does not cover blob-row conversion; #4485 does, so if that one is preferred, these regression tests can be moved there.\n\nThis comment was drafted with Claude Code.\n\n"
   }
  ]
 }

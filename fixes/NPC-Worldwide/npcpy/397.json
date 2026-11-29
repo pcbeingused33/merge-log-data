@@ -1,0 +1,33 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 397,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/397",
+ "title": "fix(audio): move OpenAI realtime TTS to the GA Realtime API",
+ "merged_at": "2026-11-28T20:46:47Z",
+ "files": [
+  {
+   "filename": "npcpy/gen/audio_gen.py",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 18,
+   "patch": "@@ -184,7 +184,7 @@ def get_elevenlabs_voices(api_key: Optional[str] = None) -> list:\n \n async def openai_realtime_connect(\n     api_key: Optional[str] = None,\n-    model: str = \"gpt-4o-realtime-preview-2024-12-17\",\n+    model: str = \"gpt-realtime-1.5\",\n     voice: str = \"alloy\",\n     instructions: str = \"You are a helpful assistant.\"\n ):\n@@ -199,27 +199,31 @@ async def openai_realtime_connect(\n     api_key = api_key or os.environ.get('OPENAI_API_KEY')\n \n     url = f\"wss://api.openai.com/v1/realtime?model={model}\"\n-    headers = {\n-        \"Authorization\": f\"Bearer {api_key}\",\n-        \"OpenAI-Beta\": \"realtime=v1\"\n-    }\n+    headers = {\"Authorization\": f\"Bearer {api_key}\"}\n \n-    ws = await websockets.connect(url, extra_headers=headers)\n+    ws = await websockets.connect(url, additional_headers=headers)\n \n     await ws.send(json.dumps({\n         \"type\": \"session.update\",\n         \"session\": {\n-            \"modalities\": [\"text\", \"audio\"],\n+            \"type\": \"realtime\",\n+            \"output_modalities\": [\"audio\"],\n             \"instructions\": instructions,\n-            \"voice\": voice,\n-            \"input_audio_format\": \"pcm16\",\n-            \"output_audio_format\": \"pcm16\",\n-            \"input_audio_transcription\": {\"model\": \"whisper-1\"},\n-            \"turn_detection\": {\n-                \"type\": \"server_vad\",\n-                \"threshold\": 0.5,\n-                \"prefix_padding_ms\": 300,\n-                \"silence_duration_ms\": 500\n+            \"audio\": {\n+                \"input\": {\n+                    \"format\": {\"type\": \"audio/pcm\", \"rate\": 24000},\n+                    \"transcription\": {\"model\": \"whisper-1\"},\n+                    \"turn_detection\": {\n+                        \"type\": \"server_vad\",\n+                        \"threshold\": 0.5,\n+                        \"prefix_padding_ms\": 300,\n+                        \"silence_duration_ms\": 500\n+                    }\n+                },\n+                \"output\": {\n+                    \"format\": {\"type\": \"audio/pcm\", \"rate\": 24000},\n+                    \"voice\": voice\n+                }\n             }\n         }\n     }))\n@@ -273,13 +277,13 @@ async def openai_realtime_receive(ws, on_audio=None, on_text=None):\n         event = json.loads(message)\n         event_type = event.get(\"type\", \"\")\n \n-        if event_type == \"response.audio.delta\":\n+        if event_type in (\"response.output_audio.delta\", \"response.audio.delta\"):\n             audio = base64.b64decode(event.get(\"delta\", \"\"))\n             audio_chunks.append(audio)\n             if on_audio:\n                 on_audio(audio)\n \n-        elif event_type == \"response.text.delta\":\n+        elif event_type in (\"response.output_text.delta\", \"response.text.delta\"):\n             text = event.get(\"delta\", \"\")\n             text_chunks.append(text)\n             if on_text:"
+  },
+  {
+   "filename": "setup.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -79,6 +79,7 @@ def package_files(directory):\n     \"pygame\",\n     \"faster_whisper\",\n     \"pyttsx3\",\n+    \"websockets>=14\",\n ]\n \n system1_requirements = ["
+  },
+  {
+   "filename": "tests/test_audio_gen_defaults.py",
+   "status": "modified",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -1,4 +1,5 @@\n import asyncio\n+import base64\n import json\n import sys\n import types\n@@ -30,6 +31,48 @@ async def connect(url):\n     assert model not in RETIRED\n \n \n+def test_openai_realtime_tts_uses_ga_api(monkeypatch):\n+    sent = []\n+    seen = {}\n+    events = [\n+        {\n+            \"type\": \"response.output_audio.delta\",\n+            \"delta\": base64.b64encode(b\"\\x01\\x02\").decode(),\n+        },\n+        {\"type\": \"response.done\"},\n+    ]\n+\n+    class FakeWebSocket:\n+        async def send(self, message):\n+            sent.append(json.loads(message))\n+\n+        async def recv(self):\n+            return json.dumps({\"type\": \"session.created\"})\n+\n+        async def __aiter__(self):\n+            for event in events:\n+                yield json.dumps(event)\n+\n+        async def close(self):\n+            pass\n+\n+    async def connect(url, additional_headers=None):\n+        seen[\"url\"] = url\n+        seen[\"headers\"] = additional_headers\n+        return FakeWebSocket()\n+\n+    monkeypatch.setitem(sys.modules, \"websockets\", types.SimpleNamespace(connect=connect))\n+\n+    audio = asyncio.run(audio_gen.tts_openai_realtime(\"hi\", api_key=\"test-key\"))\n+\n+    assert audio == b\"\\x01\\x02\"\n+    assert \"OpenAI-Beta\" not in seen[\"headers\"]\n+    assert \"gpt-4o-realtime-preview\" not in seen[\"url\"]\n+    session = sent[0][\"session\"]\n+    assert session[\"type\"] == \"realtime\"\n+    assert session[\"audio\"][\"output\"][\"voice\"] == \"alloy\"\n+\n+\n def test_kokoro_forwards_explicit_lang_code(monkeypatch):\n     def fake_tts(text, *, voice, lang_code, speed):\n         assert (text, voice, lang_code, speed) == (\"Bonjour\", \"ff_siwis\", \"f\", 1.2)"
+  }
+ ],
+ "test_files": [
+  "tests/test_audio_gen_defaults.py"
+ ]
+}

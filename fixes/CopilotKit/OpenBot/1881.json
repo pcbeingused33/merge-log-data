@@ -1,0 +1,33 @@
+{
+ "repo": "CopilotKit/OpenBot",
+ "number": 1881,
+ "url": "https://github.com/CopilotKit/OpenBot/pull/1881",
+ "title": "fix(management-agent): run a repeated command id once and only record expired ignored commands",
+ "merged_at": "2026-11-28T21:07:14Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -2400,6 +2400,8 @@ or a script has to say.\n   it, so its pages sent `OpenBot-Client: web/<previous>` and an `OPENBOT_MINIMUM_CLIENTS` naming\n   this release refused its own web app. `openbot release` prints it.\n - A step a rule refused, or one that failed, shows its whole reason, wrapped, where it was cut off.\n+- A command id repeated in one management-agent heartbeat now runs once, and a malformed command\n+  no longer uses up its id, so a later valid command with that id is not dropped.\n \n ## 1.1.0\n "
+  },
+  {
+   "filename": "management-agent/src/agent.ts",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 3,
+   "patch": "@@ -959,17 +959,24 @@ export class ManagementAgent {\n       this.config.commandPublicKey,\n       this.clock(),\n     );\n+    // Ids already handled, plus the ones taken in this reply: `state` is read once, so a repeated\n+    // id would otherwise look fresh again.\n+    const seen = new Set(state.handledCommands);\n     const fresh = (id: string | null): id is string =>\n-      id !== null && !state.handledCommands.includes(id);\n+      id !== null && !seen.has(id);\n     for (const entry of ignored) {\n       this.log(\"command ignored\", { ...entry });\n-      if (!fresh(entry.id) || entry.reason === \"signature does not verify\")\n-        continue;\n+      // Only a command that was signed and has terminally expired is recorded: any other reason\n+      // (malformed, unknown, not yet issued) could otherwise use up an id a later, correctly\n+      // signed command still needs.\n+      if (!fresh(entry.id) || entry.reason !== \"expired\") continue;\n+      seen.add(entry.id);\n       await this.markHandled(entry.id);\n       await this.report(entry.id, false, `ignored: ${entry.reason}`);\n     }\n     for (const command of accepted) {\n       if (!fresh(command.id)) continue;\n+      seen.add(command.id);\n       await this.markHandled(command.id);\n       this.log(\"command\", { id: command.id, kind: command.kind });\n       try {"
+  },
+  {
+   "filename": "management-agent/tests/handle-commands.test.ts",
+   "status": "added",
+   "additions": 109,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,109 @@\n+import { describe, expect, test } from \"bun:test\";\n+import {\n+  type CommandResult,\n+  signCommand,\n+  toBase64,\n+  type UnsignedCommand,\n+} from \"../../shared/management-contract\";\n+import { ManagementAgent } from \"../src/agent\";\n+\n+async function setup() {\n+  const pair = (await crypto.subtle.generateKey({ name: \"Ed25519\" }, true, [\n+    \"sign\",\n+    \"verify\",\n+  ])) as CryptoKeyPair;\n+  const publicKey = toBase64(\n+    new Uint8Array(await crypto.subtle.exportKey(\"raw\", pair.publicKey)),\n+  );\n+  const maps = new Map<string, Record<string, string>>();\n+  const patches: unknown[] = [];\n+  const kube = {\n+    get: async (_namespace: string, resource: string, name: string) =>\n+      resource === \"configmap\" && maps.has(name)\n+        ? { data: maps.get(name) }\n+        : null,\n+    apply: async (manifest: {\n+      metadata: { name: string };\n+      data: Record<string, string>;\n+    }) => {\n+      maps.set(manifest.metadata.name, manifest.data);\n+      return \"\";\n+    },\n+    patch: async (...args: unknown[]) => {\n+      patches.push(args);\n+      return \"\";\n+    },\n+  };\n+  const results: CommandResult[] = [];\n+  const client = {\n+    result: async (result: CommandResult) => {\n+      results.push(result);\n+    },\n+  };\n+  const now = new Date(\"2026-11-19T12:00:00Z\");\n+  const agent = new ManagementAgent(\n+    {\n+      config: {\n+        commandPublicKey: publicKey,\n+        agentNamespace: \"openbot-system\",\n+        stateConfigMap: \"openbot-agent-state\",\n+        product: { helmRelease: \"openbot\" },\n+      },\n+    } as never,\n+    kube as never,\n+    client as never,\n+    () => {},\n+    () => now,\n+  );\n+  const sign = (command: Partial<UnsignedCommand> & { id: string }) =>\n+    signCommand(\n+      {\n+        kind: \"pause\",\n+        args: {},\n+        issuedAt: new Date(now.getTime() - 1000).toISOString(),\n+        expiresAt: new Date(now.getTime() + 60_000).toISOString(),\n+        ...command,\n+      },\n+      pair.privateKey,\n+    );\n+  return { agent, sign, patches, results };\n+}\n+\n+describe(\"ManagementAgent.handleCommands\", () => {\n+  test(\"a signed command id repeated in one reply runs once\", async () => {\n+    const { agent, sign, patches } = await setup();\n+    const command = await sign({ id: \"pause-1\" });\n+    await agent.handleCommands([command, command]);\n+    expect(patches).toHaveLength(1);\n+  });\n+\n+  test(\"a command rejected before it could run is not recorded as handled\", async () => {\n+    const { agent, sign, patches } = await setup();\n+    const future = new Date(\"2026-11-19T12:30:00Z\").toISOString();\n+    const early = await sign({ id: \"pause-2\", issuedAt: future });\n+    await agent.handleCommands([early]);\n+    expect(patches).toHaveLength(0);\n+    // The same id, correctly issued, still runs.\n+    await agent.handleCommands([await sign({ id: \"pause-2\" })]);\n+    expect(patches).toHaveLength(1);\n+  });\n+\n+  test(\"a malformed command cannot pre-mark an id a later signed command uses\", async () => {\n+    const { agent, sign, patches } = await setup();\n+    await agent.handleCommands([{ id: \"pause-3\", kind: \"pause\" }]);\n+    await agent.handleCommands([await sign({ id: \"pause-3\" })]);\n+    expect(patches).toHaveLength(1);\n+  });\n+\n+  test(\"an expired command is recorded and answered once\", async () => {\n+    const { agent, sign, patches, results } = await setup();\n+    const old = new Date(\"2026-11-19T11:00:00Z\").toISOString();\n+    const expired = await sign({ id: \"pause-4\", expiresAt: old });\n+    await agent.handleCommands([expired]);\n+    await agent.handleCommands([expired]);\n+    expect(patches).toHaveLength(0);\n+    expect(results.map((result) => result.reason)).toEqual([\n+      \"ignored: expired\",\n+    ]);\n+  });\n+});"
+  }
+ ],
+ "test_files": [
+  "management-agent/tests/handle-commands.test.ts"
+ ]
+}
