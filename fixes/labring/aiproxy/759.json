@@ -1,0 +1,40 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 759,
+ "url": "https://github.com/labring/aiproxy/pull/759",
+ "title": "fix(baidu): detect Wenxin errors returned at the response root",
+ "merged_at": "2026-11-30T02:38:18Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/baidu/error_test.go",
+   "status": "added",
+   "additions": 93,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,93 @@\n+//nolint:testpackage\n+package baidu\n+\n+import (\n+\t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/gin-gonic/gin\"\n+\t\"github.com/labring/aiproxy/core/relay/adaptor\"\n+\t\"github.com/labring/aiproxy/core/relay/meta\"\n+)\n+\n+// Wenxin reports errors as top-level error_code/error_msg with HTTP 200.\n+func TestHandlers_RootError(t *testing.T) {\n+\tgin.SetMode(gin.TestMode)\n+\n+\tconst errorMessage = `{\"error_code\":110,\"error_msg\":\"Access token invalid or no longer valid\"}`\n+\n+\tcases := map[string]struct {\n+\t\thandle func(*meta.Meta, *gin.Context, *http.Response) (adaptor.DoResponseResult, adaptor.Error)\n+\t\tbody   string\n+\t\tstream bool\n+\t}{\n+\t\t\"chat\":        {Handler, errorMessage, false},\n+\t\t\"rerank\":      {RerankHandler, errorMessage, false},\n+\t\t\"chat stream\": {StreamHandler, \"data: \" + errorMessage + \"\\n\\n\", true},\n+\t}\n+\n+\tfor name, tc := range cases {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\trecorder := httptest.NewRecorder()\n+\t\t\tc, _ := gin.CreateTestContext(recorder)\n+\t\t\tc.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, \"/\", nil)\n+\n+\t\t\tcontentType := \"application/json\"\n+\t\t\tif tc.stream {\n+\t\t\t\tcontentType = \"text/event-stream\"\n+\t\t\t}\n+\n+\t\t\tresp := &http.Response{\n+\t\t\t\tStatusCode: http.StatusOK,\n+\t\t\t\tHeader:     http.Header{\"Content-Type\": {contentType}},\n+\t\t\t\tBody:       io.NopCloser(strings.NewReader(tc.body)),\n+\t\t\t}\n+\n+\t\t\t_, err := tc.handle(&meta.Meta{OriginModel: \"ernie\"}, c, resp)\n+\t\t\tif err == nil {\n+\t\t\t\tt.Fatalf(\"expected error, got body %s\", recorder.Body.String())\n+\t\t\t}\n+\n+\t\t\tif err.StatusCode() != http.StatusUnauthorized {\n+\t\t\t\tt.Fatalf(\"status = %d, want 401\", err.StatusCode())\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n+func TestStreamHandlerStopsOnMidStreamError(t *testing.T) {\n+\tgin.SetMode(gin.TestMode)\n+\n+\trecorder := httptest.NewRecorder()\n+\tc, _ := gin.CreateTestContext(recorder)\n+\tc.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, \"/\", nil)\n+\n+\tbody := strings.Join([]string{\n+\t\t`data: {\"id\":\"as-1\",\"result\":\"Hel\",\"is_end\":false}`,\n+\t\t`data: {\"error_code\":336501,\"error_msg\":\"rate limit\"}`,\n+\t\t`data: {\"id\":\"as-1\",\"result\":\"after\",\"is_end\":true}`,\n+\t\t\"\",\n+\t}, \"\\n\\n\")\n+\tresp := &http.Response{\n+\t\tStatusCode: http.StatusOK,\n+\t\tHeader:     http.Header{\"Content-Type\": {\"text/event-stream\"}},\n+\t\tBody:       io.NopCloser(strings.NewReader(body)),\n+\t}\n+\n+\t_, err := StreamHandler(&meta.Meta{OriginModel: \"ernie\"}, c, resp)\n+\tif err != nil {\n+\t\tt.Fatalf(\"unexpected error: %v\", err)\n+\t}\n+\n+\tout := recorder.Body.String()\n+\tif count := strings.Count(out, `\"chat.completion.chunk\"`); count != 1 {\n+\t\tt.Fatalf(\"chunks = %d, want 1\", count)\n+\t}\n+\n+\tif strings.Contains(out, \"after\") {\n+\t\tt.Fatalf(\"content after the error was forwarded: %s\", out)\n+\t}\n+}"
+  },
+  {
+   "filename": "core/relay/adaptor/baidu/main.go",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -171,6 +171,8 @@ func StreamHandler(\n \n \tvar usage relaymodel.ChatUsage\n \n+\twritten := false\n+\n \tscanner, cleanup := utils.NewScanner(resp.Body)\n \tdefer cleanup()\n \n@@ -193,12 +195,23 @@ func StreamHandler(\n \t\t\tcontinue\n \t\t}\n \n+\t\tif baiduResponse.Error != nil && baiduResponse.ErrorCode != 0 {\n+\t\t\tif !written {\n+\t\t\t\treturn adaptor.DoResponseResult{}, ErrorHandler(baiduResponse.Error)\n+\t\t\t}\n+\n+\t\t\tlog.Error(\"response stream failed after data was sent: \" + baiduResponse.ErrorMsg)\n+\n+\t\t\tbreak\n+\t\t}\n+\n \t\tresponse := streamResponse2OpenAI(meta, &baiduResponse)\n \t\tif response.Usage != nil {\n \t\t\tusage = *response.Usage\n \t\t}\n \n \t\t_ = render.OpenaiObjectData(c, response)\n+\t\twritten = true\n \t}\n \n \tif err := scanner.Err(); err != nil {"
+  },
+  {
+   "filename": "core/relay/adaptor/baidu/model.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -15,8 +15,8 @@ type ErrorResponse struct {\n }\n \n type ChatResponse struct {\n-\tUsage            *model.ChatUsage `json:\"usage\"`\n-\t*Error           `json:\"error\"`\n+\tUsage *model.ChatUsage `json:\"usage\"`\n+\t*Error\n \tID               string `json:\"id\"`\n \tObject           string `json:\"object\"`\n \tResult           string `json:\"result\"`"
+  },
+  {
+   "filename": "core/relay/adaptor/baidu/rerank.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -13,7 +13,7 @@ import (\n )\n \n type RerankResponse struct {\n-\tError *Error               `json:\"error\"`\n+\t*Error\n \tUsage relaymodel.ChatUsage `json:\"usage\"`\n }\n \n@@ -46,7 +46,7 @@ func RerankHandler(\n \t\t)\n \t}\n \n-\tif reRankResp.Error != nil && reRankResp.Error.ErrorCode != 0 {\n+\tif reRankResp.Error != nil && reRankResp.ErrorCode != 0 {\n \t\treturn adaptor.DoResponseResult{}, ErrorHandler(reRankResp.Error)\n \t}\n "
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/baidu/error_test.go"
+ ]
+}

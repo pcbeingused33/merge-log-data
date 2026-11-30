@@ -1,0 +1,26 @@
+{
+ "repo": "redis/mcp-redis",
+ "number": 212,
+ "url": "https://github.com/redis/mcp-redis/pull/212",
+ "title": "fix(tools): make scan_all_keys work in cluster mode",
+ "merged_at": "2026-11-29T23:45:27Z",
+ "files": [
+  {
+   "filename": "src/tools/misc.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 14,
+   "patch": "@@ -182,21 +182,13 @@ async def scan_all_keys(\n     \"\"\"\n     try:\n         r = RedisConnectionManager.get_connection()\n-        all_keys = []\n-        cursor = 0\n \n-        while True:\n-            cursor, keys = r.scan(cursor=cursor, match=pattern, count=batch_size)\n-\n-            # Convert bytes to strings if needed and add to results\n-            decoded_keys = [\n-                key.decode(\"utf-8\") if isinstance(key, bytes) else key for key in keys\n-            ]\n-            all_keys.extend(decoded_keys)\n-\n-            # Break when scan is complete (cursor returns to 0)\n-            if cursor == 0:\n-                break\n+        # scan_iter handles the cursor, including the per-node cursors in cluster mode\n+        # Convert bytes to strings if needed\n+        all_keys = [\n+            key.decode(\"utf-8\") if isinstance(key, bytes) else key\n+            for key in r.scan_iter(match=pattern, count=batch_size)\n+        ]\n \n         return all_keys\n     except RedisError as e:"
+  },
+  {
+   "filename": "tests/tools/test_misc.py",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 0,
+   "patch": "@@ -1,8 +1,39 @@\n+from functools import partial\n+from unittest.mock import MagicMock, patch\n+\n import pytest\n+from redis.cluster import RedisCluster\n+from redis.exceptions import DataError\n \n import src.tools.misc as misc\n \n \n+@pytest.mark.asyncio\n+async def test_scan_all_keys_cluster_mode():\n+    \"\"\"RedisCluster.scan returns a cursor per node, not a single integer.\"\"\"\n+    pages = {\n+        0: ({\"node-a\": 7, \"node-b\": 0}, [b\"user:1\", b\"user:2\"]),\n+        7: ({\"node-a\": 0}, [b\"user:3\"]),\n+    }\n+\n+    def scan(cursor=0, **kwargs):\n+        if isinstance(cursor, dict):\n+            raise DataError(\"Invalid input of type: 'dict'.\")\n+        return pages[cursor]\n+\n+    cluster = MagicMock(spec=RedisCluster)\n+    cluster.scan.side_effect = scan\n+    # Run redis-py's own cluster iteration on top of the mocked SCAN\n+    cluster.scan_iter = partial(RedisCluster.scan_iter, cluster)\n+\n+    with patch.object(\n+        misc.RedisConnectionManager, \"get_connection\", return_value=cluster\n+    ):\n+        result = await misc.scan_all_keys(\"user:*\")\n+\n+    assert result == [\"user:1\", \"user:2\", \"user:3\"]\n+\n+\n @pytest.mark.asyncio\n async def test_search_redis_documents_url_not_configured(monkeypatch):\n     \"\"\"Return a clear error if MCP_DOCS_SEARCH_URL is not set for search_redis_documents.\"\"\""
+  }
+ ],
+ "test_files": [
+  "tests/tools/test_misc.py"
+ ]
+}

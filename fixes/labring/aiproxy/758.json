@@ -1,0 +1,40 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 758,
+ "url": "https://github.com/labring/aiproxy/pull/758",
+ "title": "fix(gemini): report blocked prompts as content_filter/refusal",
+ "merged_at": "2026-11-30T02:26:04Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/gemini/claude.go",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -246,6 +246,10 @@ func ClaudeStreamHandler(\n \t\t\t&webSearchGemini3,\n \t\t)\n \n+\t\tif geminiResponse.IsPromptBlocked() {\n+\t\t\tstopReason = relaymodel.ClaudeStopReasonRefusal\n+\t\t}\n+\n \t\t// Process each candidate\n \t\tfor _, candidate := range geminiResponse.Candidates {\n \t\t\t// Handle finish reason\n@@ -461,6 +465,10 @@ func geminiResponse2Claude(\n \t\t}\n \t}\n \n+\tif response.IsPromptBlocked() {\n+\t\tclaudeResponse.StopReason = relaymodel.ClaudeStopReasonRefusal\n+\t}\n+\n \t// If no content was added, ensure at least an empty text block\n \t// This can happen when Gemini returns empty content after receiving a tool result,\n \t// indicating it has nothing more to add beyond the tool's response"
+  },
+  {
+   "filename": "core/relay/adaptor/gemini/openai.go",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 0,
+   "patch": "@@ -1541,6 +1541,19 @@ func responseChat2OpenAI(\n \t\tfullTextResponse.Choices = append(fullTextResponse.Choices, &choice)\n \t}\n \n+\tif response.IsPromptBlocked() {\n+\t\tfullTextResponse.Choices = append(\n+\t\t\tfullTextResponse.Choices,\n+\t\t\t&relaymodel.TextResponseChoice{\n+\t\t\t\tMessage: relaymodel.Message{\n+\t\t\t\t\tRole:    relaymodel.RoleAssistant,\n+\t\t\t\t\tContent: \"\",\n+\t\t\t\t},\n+\t\t\t\tFinishReason: relaymodel.FinishReasonContentFilter,\n+\t\t\t},\n+\t\t)\n+\t}\n+\n \treturn &fullTextResponse\n }\n \n@@ -1651,6 +1664,16 @@ func streamResponseChat2OpenAI(\n \t\tresponse.Choices = append(response.Choices, &choice)\n \t}\n \n+\tif geminiResponse.IsPromptBlocked() {\n+\t\tresponse.Choices = append(\n+\t\t\tresponse.Choices,\n+\t\t\t&relaymodel.ChatCompletionsStreamResponseChoice{\n+\t\t\t\tDelta:        relaymodel.Message{Content: \"\"},\n+\t\t\t\tFinishReason: relaymodel.FinishReasonContentFilter,\n+\t\t\t},\n+\t\t)\n+\t}\n+\n \treturn response\n }\n "
+  },
+  {
+   "filename": "core/relay/adaptor/gemini/prompt_blocked_test.go",
+   "status": "added",
+   "additions": 50,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,50 @@\n+//nolint:testpackage\n+package gemini\n+\n+import (\n+\t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/gin-gonic/gin\"\n+\t\"github.com/labring/aiproxy/core/relay/adaptor\"\n+\t\"github.com/labring/aiproxy/core/relay/meta\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestPromptBlockedResponse(t *testing.T) {\n+\tconst body = `{\"promptFeedback\":{\"blockReason\":\"PROHIBITED_CONTENT\"},\"usageMetadata\":{\"promptTokenCount\":10,\"totalTokenCount\":10},\"modelVersion\":\"gemini-2.5-flash\"}`\n+\n+\ttype handler func(*meta.Meta, *gin.Context, *http.Response) (adaptor.DoResponseResult, adaptor.Error)\n+\n+\tfor _, tt := range []struct {\n+\t\tname, body, want string\n+\t\thandle           handler\n+\t}{\n+\t\t{\"openai\", body, `\"finish_reason\":\"content_filter\"`, Handler},\n+\t\t{\"openai stream\", \"data: \" + body + \"\\n\\n\", `\"finish_reason\":\"content_filter\"`, StreamHandler},\n+\t\t{\"claude\", body, `\"stop_reason\":\"refusal\"`, ClaudeHandler},\n+\t\t{\"claude stream\", \"data: \" + body + \"\\n\\n\", `\"stop_reason\":\"refusal\"`, ClaudeStreamHandler},\n+\t\t{\"native\", body, `\"blockReason\":\"PROHIBITED_CONTENT\"`, NativeHandler},\n+\t} {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tw := httptest.NewRecorder()\n+\t\t\tc, _ := gin.CreateTestContext(w)\n+\t\t\tc.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, \"/\", nil)\n+\n+\t\t\tresult, err := tt.handle(\n+\t\t\t\t&meta.Meta{OriginModel: \"gemini-2.5-flash\"},\n+\t\t\t\tc,\n+\t\t\t\t&http.Response{\n+\t\t\t\t\tStatusCode: http.StatusOK,\n+\t\t\t\t\tBody:       io.NopCloser(strings.NewReader(tt.body)),\n+\t\t\t\t},\n+\t\t\t)\n+\t\t\trequire.Nil(t, err)\n+\t\t\trequire.Contains(t, w.Body.String(), tt.want)\n+\t\t\trequire.EqualValues(t, 10, result.Usage.InputTokens)\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "core/relay/model/gemini.go",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -122,6 +122,13 @@ type GeminiChatResponse struct {\n \tModelVersion   string                    `json:\"modelVersion,omitempty\"`\n }\n \n+// IsPromptBlocked reports whether the prompt was rejected before any candidate was generated.\n+func (r *GeminiChatResponse) IsPromptBlocked() bool {\n+\treturn len(r.Candidates) == 0 &&\n+\t\tr.PromptFeedback != nil &&\n+\t\tr.PromptFeedback.BlockReason != \"\"\n+}\n+\n // GetWebSearchCount returns billable Google Search grounding usage.\n func (r *GeminiChatResponse) GetWebSearchCount() int64 {\n \tif r.IsGemini3Model() {\n@@ -206,6 +213,7 @@ type GeminiGroundingMetadata struct {\n }\n \n type GeminiChatPromptFeedback struct {\n+\tBlockReason   string `json:\"blockReason,omitempty\"`\n \tSafetyRatings []struct {\n \t\tCategory    string `json:\"category\"`\n \t\tProbability string `json:\"probability\"`"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/gemini/prompt_blocked_test.go"
+ ]
+}

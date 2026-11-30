@@ -1,0 +1,40 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 755,
+ "url": "https://github.com/labring/aiproxy/pull/755",
+ "title": "fix(ollama): surface errors reported inside a 200 response",
+ "merged_at": "2026-11-30T02:28:18Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/ollama/error.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -12,6 +12,16 @@ type errorResponse struct {\n \tError string `json:\"error\"`\n }\n \n+// responseError converts an error reported inside a 200 response body.\n+func responseError(message string) adaptor.Error {\n+\treturn relaymodel.WrapperOpenAIErrorWithMessage(\n+\t\tmessage,\n+\t\trelaymodel.ErrorCodeBadResponse,\n+\t\thttp.StatusBadGateway,\n+\t\trelaymodel.ErrorTypeUpstream,\n+\t)\n+}\n+\n func ErrorHandler(resp *http.Response) adaptor.Error {\n \tdefer resp.Body.Close()\n "
+  },
+  {
+   "filename": "core/relay/adaptor/ollama/main.go",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 5,
+   "patch": "@@ -286,6 +286,7 @@ func StreamHandler(\n \tvar usage *relaymodel.ChatUsage\n \n \ttoolCallCount := 0\n+\twritten := false\n \n \tscanner, cleanup := utils.NewScanner(resp.Body)\n \tdefer cleanup()\n@@ -301,6 +302,16 @@ func StreamHandler(\n \t\t\tcontinue\n \t\t}\n \n+\t\tif ollamaResponse.Error != \"\" {\n+\t\t\tif !written {\n+\t\t\t\treturn adaptor.DoResponseResult{}, responseError(ollamaResponse.Error)\n+\t\t\t}\n+\n+\t\t\tlog.Error(\"response stream failed after data was sent: \" + ollamaResponse.Error)\n+\n+\t\t\tbreak\n+\t\t}\n+\n \t\tresponse := streamResponse2OpenAI(meta, &ollamaResponse, toolCallCount)\n \n \t\ttoolCallCount += len(response.Choices[0].Delta.ToolCalls)\n@@ -309,6 +320,7 @@ func StreamHandler(\n \t\t}\n \n \t\t_ = render.OpenaiObjectData(c, response)\n+\t\twritten = true\n \t}\n \n \tif err := scanner.Err(); err != nil {\n@@ -383,11 +395,7 @@ func EmbeddingHandler(\n \t}\n \n \tif ollamaResponse.Error != \"\" {\n-\t\treturn adaptor.DoResponseResult{}, relaymodel.WrapperOpenAIErrorWithMessage(\n-\t\t\tollamaResponse.Error,\n-\t\t\trelaymodel.ErrorTypeUpstream,\n-\t\t\tresp.StatusCode,\n-\t\t)\n+\t\treturn adaptor.DoResponseResult{}, responseError(ollamaResponse.Error)\n \t}\n \n \tfullTextResponse := embeddingResponseOllama2OpenAI(meta, &ollamaResponse)\n@@ -461,6 +469,10 @@ func Handler(\n \t\t)\n \t}\n \n+\tif ollamaResponse.Error != \"\" {\n+\t\treturn adaptor.DoResponseResult{}, responseError(ollamaResponse.Error)\n+\t}\n+\n \tfullTextResponse := response2OpenAI(meta, &ollamaResponse)\n \n \tjsonResponse, err := sonic.Marshal(fullTextResponse)"
+  },
+  {
+   "filename": "core/relay/adaptor/ollama/model.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -47,6 +47,7 @@ type ChatRequest struct {\n }\n \n type ChatResponse struct {\n+\tError           string   `json:\"error,omitempty\"`\n \tModel           string   `json:\"model,omitempty\"`\n \tCreatedAt       string   `json:\"created_at,omitempty\"`\n \tResponse        string   `json:\"response,omitempty\"`"
+  },
+  {
+   "filename": "core/relay/adaptor/ollama/stream_error_test.go",
+   "status": "added",
+   "additions": 107,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,107 @@\n+package ollama_test\n+\n+import (\n+\t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/gin-gonic/gin\"\n+\t\"github.com/labring/aiproxy/core/model\"\n+\t\"github.com/labring/aiproxy/core/relay/adaptor\"\n+\t\"github.com/labring/aiproxy/core/relay/adaptor/ollama\"\n+\t\"github.com/labring/aiproxy/core/relay/meta\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func runOllamaHandler(\n+\tt *testing.T,\n+\tstream bool,\n+\tbody string,\n+) (*httptest.ResponseRecorder, adaptor.Error) {\n+\tt.Helper()\n+\n+\tgin.SetMode(gin.TestMode)\n+\n+\trecorder := httptest.NewRecorder()\n+\tc, _ := gin.CreateTestContext(recorder)\n+\tc.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, \"/\", nil)\n+\n+\tm := meta.NewMeta(\n+\t\t&model.Channel{Type: model.ChannelTypeOllama},\n+\t\t0,\n+\t\t\"llama3\",\n+\t\tmodel.ModelConfig{},\n+\t)\n+\tresp := &http.Response{\n+\t\tStatusCode: http.StatusOK,\n+\t\tBody:       io.NopCloser(strings.NewReader(body)),\n+\t}\n+\n+\thandler := ollama.Handler\n+\tif stream {\n+\t\thandler = ollama.StreamHandler\n+\t}\n+\n+\t_, relayErr := handler(m, c, resp)\n+\tif relayErr != nil {\n+\t\treturn recorder, relayErr\n+\t}\n+\n+\treturn recorder, nil\n+}\n+\n+func TestHandlersReturnUpstreamErrorBody(t *testing.T) {\n+\tfor name, stream := range map[string]bool{\"stream\": true, \"non-stream\": false} {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\trecorder, err := runOllamaHandler(t, stream, `{\"error\":\"model runner stopped\"}`+\"\\n\")\n+\n+\t\t\trequire.Error(t, err)\n+\t\t\tassert.Contains(t, err.Error(), \"model runner stopped\")\n+\t\t\tassert.Equal(t, http.StatusBadGateway, err.StatusCode())\n+\t\t\tassert.Empty(t, recorder.Body.String())\n+\t\t})\n+\t}\n+}\n+\n+func TestEmbeddingHandlerReturnsUpstreamErrorBody(t *testing.T) {\n+\tgin.SetMode(gin.TestMode)\n+\n+\trecorder := httptest.NewRecorder()\n+\tc, _ := gin.CreateTestContext(recorder)\n+\tc.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, \"/\", nil)\n+\n+\tm := meta.NewMeta(\n+\t\t&model.Channel{Type: model.ChannelTypeOllama},\n+\t\t0,\n+\t\t\"llama3\",\n+\t\tmodel.ModelConfig{},\n+\t)\n+\tresp := &http.Response{\n+\t\tStatusCode: http.StatusOK,\n+\t\tBody:       io.NopCloser(strings.NewReader(`{\"error\":\"model runner stopped\"}`)),\n+\t}\n+\n+\t_, relayErr := ollama.EmbeddingHandler(m, c, resp)\n+\n+\trequire.Error(t, relayErr)\n+\tassert.Contains(t, relayErr.Error(), \"model runner stopped\")\n+\tassert.Equal(t, http.StatusBadGateway, relayErr.StatusCode())\n+\tassert.Empty(t, recorder.Body.String())\n+}\n+\n+func TestStreamHandlerStopsOnMidStreamError(t *testing.T) {\n+\trecorder, err := runOllamaHandler(t, true, strings.Join([]string{\n+\t\t`{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"done\":false}`,\n+\t\t`{\"error\":\"model runner stopped\"}`,\n+\t\t`{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"after\"},\"done\":false}`,\n+\t}, \"\\n\"))\n+\n+\trequire.NoError(t, err)\n+\n+\tbody := recorder.Body.String()\n+\tassert.Equal(t, 1, strings.Count(body, `\"chat.completion.chunk\"`))\n+\tassert.NotContains(t, body, \"after\")\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/ollama/stream_error_test.go"
+ ]
+}

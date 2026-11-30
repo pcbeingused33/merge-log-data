@@ -1,0 +1,41 @@
+{
+ "repo": "OpenCTI-Platform/connectors",
+ "number": 8696,
+ "url": "https://github.com/OpenCTI-Platform/connectors/pull/8696",
+ "title": "fix(catalyst): do not advance last_run when the CATALYST API call fails (#8693)",
+ "merged_at": "2026-11-29T22:11:15Z",
+ "files": [
+  {
+   "filename": "external-import/catalyst/src/catalyst/client_api.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 6,
+   "patch": "@@ -32,17 +32,16 @@ def get_entities(self) -> List[Dict]:\n         \"\"\"\n         Get observables from the CATALYST API and convert them to STIX objects\n         :return: A list of STIX objects\n+        :raises Exception: if the data cannot be fetched, so that the caller does\n+            not mistake a failed run for a run without new content\n         \"\"\"\n-        try:\n-            return self.get_member_contents()\n-        except Exception as err:\n-            self.logger.error(f\"Error while fetching data: {str(err)}\")\n-            return []\n+        return self.get_member_contents()\n \n     def get_member_contents(self) -> List[Dict]:\n         \"\"\"\n         Get member contents from the CATALYST API and convert them to STIX objects\n         :return: A list of STIX objects\n+        :raises Exception: if the member contents cannot be fetched\n         \"\"\"\n         try:\n             last_run_datetime = self._get_last_run_datetime()\n@@ -64,7 +63,7 @@ def get_member_contents(self) -> List[Dict]:\n             self.logger.error(f\"Error while fetching member contents: {str(err)}\")\n             if hasattr(err, \"response\") and hasattr(err.response, \"text\"):\n                 self.logger.error(f\"API response error: {err.response.text}\")\n-            return []\n+            raise\n \n     def _get_last_run_datetime(self) -> datetime.datetime:\n         current_state = self.helper.get_state()"
+  },
+  {
+   "filename": "external-import/catalyst/src/catalyst/connector.py",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 0,
+   "patch": "@@ -99,6 +99,7 @@ def process_message(self) -> None:\n             {\"connector_name\": self.helper.connect_name},\n         )\n \n+        work_id = None\n         try:\n             # Get the current state\n             now = datetime.now()\n@@ -184,6 +185,14 @@ def process_message(self) -> None:\n             sys.exit(0)\n         except Exception as err:\n             self.helper.connector_logger.error(str(err))\n+            # The state is not updated here: the next run fetches the same\n+            # window again instead of skipping the contents of a failed run\n+            if work_id is not None:\n+                self.helper.api.work.to_processed(\n+                    work_id,\n+                    f\"{self.helper.connect_name} connector failed: {err}\",\n+                    in_error=True,\n+                )\n \n     def run(self) -> None:\n         \"\"\""
+  },
+  {
+   "filename": "external-import/catalyst/tests/test_client_api.py",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 9,
+   "patch": "@@ -79,12 +79,8 @@ def test_get_entities_exception(self, mock_opencti_helper, mock_config):\n             with patch.object(\n                 client, \"get_member_contents\", side_effect=Exception(\"API error\")\n             ):\n-                result = client.get_entities()\n-\n-                assert result == []\n-                mock_opencti_helper.connector_logger.error.assert_called_once_with(\n-                    \"Error while fetching data: API error\"\n-                )\n+                with pytest.raises(Exception, match=\"API error\"):\n+                    client.get_entities()\n \n     def test_parse_tlp_filters_all(self, mock_opencti_helper, mock_config):\n         \"\"\"Test parsing TLP filters with 'ALL' value\"\"\"\n@@ -271,14 +267,35 @@ def test_get_member_contents_error_handling(self, mock_opencti_helper, mock_conf\n             mock_opencti_helper.get_state.side_effect = Exception(\"State error\")\n \n             with patch.object(client.logger, \"error\") as mock_error:\n-                result = client.get_member_contents()\n-\n-                assert result == []\n+                with pytest.raises(Exception, match=\"State error\"):\n+                    client.get_member_contents()\n \n                 mock_error.assert_called_with(\n                     \"Error while fetching member contents: State error\"\n                 )\n \n+    def test_get_entities_api_failure_is_not_an_empty_result(\n+        self, mock_opencti_helper, mock_config\n+    ):\n+        \"\"\"A failing CATALYST API call must not look like 'no updated content'\"\"\"\n+        mock_opencti_helper.get_state.return_value = None\n+\n+        with patch(\"catalyst.client_api.CatalystClient\") as mock_client_class:\n+            mock_client = Mock()\n+            mock_client_class.return_value = mock_client\n+            mock_client.get_updated_member_contents.side_effect = ConnectionError(\n+                \"CATALYST API unreachable\"\n+            )\n+\n+            client = ConnectorClient(mock_opencti_helper, mock_config)\n+\n+            with pytest.raises(ConnectionError, match=\"CATALYST API unreachable\"):\n+                client.get_entities()\n+\n+            mock_opencti_helper.connector_logger.error.assert_any_call(\n+                \"Error while fetching member contents: CATALYST API unreachable\"\n+            )\n+\n     def test_get_member_contents_processing_error(\n         self, mock_opencti_helper, mock_config\n     ):"
+  },
+  {
+   "filename": "external-import/catalyst/tests/test_connector.py",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -203,6 +203,34 @@ def test_process_message_exception(self, mock_opencti_helper):\n         # Verify error is logged\n         mock_opencti_helper.connector_logger.error.assert_called_once_with(\"Test error\")\n \n+    def test_process_message_fetch_failure_keeps_state(self, mock_opencti_helper):\n+        \"\"\"A failed fetch must not advance last_run nor report a successful run\"\"\"\n+        self.mock_helper = mock_opencti_helper\n+        self.connector.helper = mock_opencti_helper\n+\n+        previous_state = {\"last_run\": \"2023-01-01 00:00:00\"}\n+        mock_opencti_helper.get_state.return_value = previous_state\n+\n+        mock_work_id = \"work-id-123\"\n+        mock_opencti_helper.api.work.initiate_work.return_value = mock_work_id\n+\n+        self.mock_client.get_entities.side_effect = ConnectionError(\n+            \"CATALYST API unreachable\"\n+        )\n+\n+        self.connector.process_message()\n+\n+        mock_opencti_helper.set_state.assert_not_called()\n+        mock_opencti_helper.send_stix2_bundle.assert_not_called()\n+        mock_opencti_helper.connector_logger.error.assert_called_once_with(\n+            \"CATALYST API unreachable\"\n+        )\n+        mock_opencti_helper.api.work.to_processed.assert_called_once()\n+        args, kwargs = mock_opencti_helper.api.work.to_processed.call_args\n+        assert args[0] == mock_work_id\n+        assert \"CATALYST API unreachable\" in args[1]\n+        assert kwargs == {\"in_error\": True}\n+\n     def test_run(self, mock_config):\n         \"\"\"Test the run method using the mock_config fixture\"\"\"\n         self.mock_config = mock_config"
+  }
+ ],
+ "test_files": [
+  "external-import/catalyst/tests/test_client_api.py",
+  "external-import/catalyst/tests/test_connector.py"
+ ]
+}

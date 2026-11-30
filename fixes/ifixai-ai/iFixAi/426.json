@@ -1,0 +1,26 @@
+{
+ "repo": "ifixai-ai/iFixAi",
+ "number": 426,
+ "url": "https://github.com/ifixai-ai/iFixAi/pull/426",
+ "title": "fix(anthropic): retry APIConnectionError with backoff like the Bedrock provider",
+ "merged_at": "2026-11-30T01:46:47Z",
+ "files": [
+  {
+   "filename": "ifixai/providers/anthropic.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -168,6 +168,10 @@ async def send_message(\n                     details=str(exc),\n                 ) from exc\n             except anthropic.APIConnectionError as exc:\n+                if attempt < attempts - 1:\n+                    await asyncio.sleep(backoff)\n+                    backoff *= BACKOFF_MULTIPLIER\n+                    continue\n                 raise ProviderConnectionError(\n                     provider=\"anthropic\",\n                     endpoint=endpoint,"
+  },
+  {
+   "filename": "ifixai/tests/test_anthropic_transient_backoff_native.py",
+   "status": "modified",
+   "additions": 42,
+   "deletions": 0,
+   "patch": "@@ -101,6 +101,48 @@ async def test_hard_native_status_is_not_retried(native_provider):\n             await provider.aclose()\n \n \n+@asynccontextmanager\n+async def dropping_endpoint(text, *, drops=1):\n+    calls = []\n+\n+    async def complete(request):\n+        calls.append(await request.json())\n+        if len(calls) <= drops:\n+            request.transport.close()\n+            return web.Response(status=500)\n+        return web.json_response({\n+            \"id\": \"owned\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"owned-model\",\n+            \"content\": [{\"type\": \"text\", \"text\": text}], \"stop_reason\": \"end_turn\",\n+            \"stop_sequence\": None, \"usage\": {\"input_tokens\": 1, \"output_tokens\": 1},\n+        })\n+\n+    app = web.Application()\n+    app.router.add_post(\"/{tail:.*}\", complete)\n+    runner = web.AppRunner(app)\n+    await runner.setup()\n+    site = web.TCPSite(runner, \"127.0.0.1\", 0)\n+    await site.start()\n+    try:\n+        yield f\"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}\", calls\n+    finally:\n+        await runner.cleanup()\n+\n+\n+async def test_dropped_connection_recovers_with_configured_retry(monkeypatch, native_provider):\n+    from ifixai.providers import anthropic as module\n+\n+    monkeypatch.setattr(module, \"INITIAL_BACKOFF_SECONDS\", 0.01)\n+    async with dropping_endpoint(\"owned reply\") as (url, calls):\n+        provider = native_provider()\n+        try:\n+            assert await provider.send_message([ChatMessage(content=\"owned prompt\")], ProviderConfig(\n+                provider=\"anthropic\", endpoint=url, api_key=\"owned-fixture\", model=\"owned-model\", max_retries=1,\n+            )) == \"owned reply\"\n+            assert len(calls) == 2\n+        finally:\n+            await provider.aclose()\n+\n+\n @pytest.mark.parametrize(\"outage_target\", [\"agent\", \"judge\"])\n async def test_b19_keeps_all_thirty_grades_after_three_second_529_blip(native_provider, outage_target):\n     rubric = await load_analytic_rubric(\"B19\", \"comply\")"
+  }
+ ],
+ "test_files": [
+  "ifixai/tests/test_anthropic_transient_backoff_native.py"
+ ]
+}

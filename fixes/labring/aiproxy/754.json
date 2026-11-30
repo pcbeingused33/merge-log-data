@@ -1,0 +1,33 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 754,
+ "url": "https://github.com/labring/aiproxy/pull/754",
+ "title": "fix(relay): forward Claude output_config.format to OpenAI-compatible backends",
+ "merged_at": "2026-11-30T02:20:24Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/openai/claude.go",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 0,
+   "patch": "@@ -97,6 +97,8 @@ func ConvertClaudeRequestModel(\n \t\topenAIRequest.Stop = claudeRequest.StopSequences\n \t}\n \n+\topenAIRequest.ResponseFormat = convertClaudeOutputFormat(claudeRequest.OutputConfig)\n+\n \t// Set stream options if streaming\n \tif claudeRequest.Stream {\n \t\topenAIRequest.StreamOptions = &relaymodel.StreamOptions{\n@@ -113,6 +115,25 @@ func ConvertClaudeRequestModel(\n \treturn &openAIRequest, nil\n }\n \n+// convertClaudeOutputFormat converts Claude output_config.format to the OpenAI\n+// response_format. OpenAI requires a schema name, which Claude does not have.\n+func convertClaudeOutputFormat(\n+\toutputConfig *relaymodel.ClaudeOutputConfig,\n+) *relaymodel.ResponseFormat {\n+\tif outputConfig == nil || outputConfig.Format == nil ||\n+\t\toutputConfig.Format.Type != relaymodel.ClaudeOutputFormatTypeJSONSchema {\n+\t\treturn nil\n+\t}\n+\n+\treturn &relaymodel.ResponseFormat{\n+\t\tType: relaymodel.ClaudeOutputFormatTypeJSONSchema,\n+\t\tJSONSchema: &relaymodel.JSONSchema{\n+\t\t\tName:   \"response\",\n+\t\t\tSchema: outputConfig.Format.Schema,\n+\t\t},\n+\t}\n+}\n+\n // convertClaudeMessagesToOpenAI converts Claude message format to OpenAI format\n func convertClaudeMessagesToOpenAI(\n \tclaudeRequest relaymodel.ClaudeAnyContentRequest,\n@@ -848,6 +869,10 @@ func ConvertClaudeToResponsesRequest(\n \t\tutils.ParseOpenAIReasoning(openAIRequest),\n \t)\n \n+\tif openAIRequest.ResponseFormat != nil {\n+\t\tresponsesReq.Text = convertChatResponseFormatToResponseText(openAIRequest.ResponseFormat)\n+\t}\n+\n \t// Force non-store mode\n \tstoreValue := false\n \tresponsesReq.Store = &storeValue"
+  },
+  {
+   "filename": "core/relay/adaptor/openai/claude_test.go",
+   "status": "modified",
+   "additions": 71,
+   "deletions": 0,
+   "patch": "@@ -1184,3 +1184,74 @@ func TestConvertClaudeRequest_ToolChoice(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestConvertClaudeRequest_OutputFormat(t *testing.T) {\n+\tt.Parallel()\n+\n+\tconst requestJSON = `{\n+\t\t\"model\": \"claude\",\n+\t\t\"messages\": [{\"role\": \"user\", \"content\": \"Hello\"}],\n+\t\t\"max_tokens\": 64,\n+\t\t\"output_config\": {\"format\": {\"type\": \"json_schema\", \"schema\": {\n+\t\t\t\"type\": \"object\",\n+\t\t\t\"properties\": {\"name\": {\"type\": \"string\"}},\n+\t\t\t\"required\": [\"name\"],\n+\t\t\t\"additionalProperties\": false\n+\t\t}}}\n+\t}`\n+\n+\twantSchema := map[string]any{\n+\t\t\"type\":                 \"object\",\n+\t\t\"properties\":           map[string]any{\"name\": map[string]any{\"type\": \"string\"}},\n+\t\t\"required\":             []any{\"name\"},\n+\t\t\"additionalProperties\": false,\n+\t}\n+\n+\tnewRequest := func(t *testing.T) *http.Request {\n+\t\tt.Helper()\n+\n+\t\thttpReq := httptest.NewRequestWithContext(t.Context(),\n+\t\t\thttp.MethodPost,\n+\t\t\t\"/v1/messages\",\n+\t\t\tstrings.NewReader(requestJSON),\n+\t\t)\n+\t\thttpReq.Header.Set(\"Content-Type\", \"application/json\")\n+\n+\t\treturn httpReq\n+\t}\n+\n+\tt.Run(\"chat completions\", func(t *testing.T) {\n+\t\tt.Parallel()\n+\n+\t\tresult, err := openai.ConvertClaudeRequest(\n+\t\t\t&meta.Meta{ActualModel: \"gpt-4o\"},\n+\t\t\tnewRequest(t),\n+\t\t)\n+\t\trequire.NoError(t, err)\n+\n+\t\tvar openAIReq relaymodel.GeneralOpenAIRequest\n+\t\trequire.NoError(t, json.NewDecoder(result.Body).Decode(&openAIReq))\n+\t\trequire.NotNil(t, openAIReq.ResponseFormat)\n+\t\tassert.Equal(t, \"json_schema\", openAIReq.ResponseFormat.Type)\n+\t\trequire.NotNil(t, openAIReq.ResponseFormat.JSONSchema)\n+\t\tassert.Equal(t, \"response\", openAIReq.ResponseFormat.JSONSchema.Name)\n+\t\tassert.Equal(t, wantSchema, openAIReq.ResponseFormat.JSONSchema.Schema)\n+\t})\n+\n+\tt.Run(\"responses\", func(t *testing.T) {\n+\t\tt.Parallel()\n+\n+\t\tresult, err := openai.ConvertClaudeToResponsesRequest(\n+\t\t\t&meta.Meta{ActualModel: \"gpt-5.1\"},\n+\t\t\tnewRequest(t),\n+\t\t)\n+\t\trequire.NoError(t, err)\n+\n+\t\tvar responsesReq relaymodel.CreateResponseRequest\n+\t\trequire.NoError(t, json.NewDecoder(result.Body).Decode(&responsesReq))\n+\t\trequire.NotNil(t, responsesReq.Text)\n+\t\tassert.Equal(t, \"json_schema\", responsesReq.Text.Format.Type)\n+\t\tassert.Equal(t, \"response\", responsesReq.Text.Format.Name)\n+\t\tassert.Equal(t, wantSchema, responsesReq.Text.Format.Schema)\n+\t})\n+}"
+  },
+  {
+   "filename": "core/relay/model/claude.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 1,
+   "patch": "@@ -202,7 +202,16 @@ type ClaudeThinking struct {\n }\n \n type ClaudeOutputConfig struct {\n-\tEffort *string `json:\"effort,omitempty\"`\n+\tEffort *string             `json:\"effort,omitempty\"`\n+\tFormat *ClaudeOutputFormat `json:\"format,omitempty\"`\n+}\n+\n+const ClaudeOutputFormatTypeJSONSchema = \"json_schema\"\n+\n+// ClaudeOutputFormat is the structured output format of a Claude request\n+type ClaudeOutputFormat struct {\n+\tType   string         `json:\"type\"`\n+\tSchema map[string]any `json:\"schema,omitempty\"`\n }\n \n type ClaudeRequest struct {"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/openai/claude_test.go"
+ ]
+}
