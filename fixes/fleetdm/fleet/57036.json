@@ -1,0 +1,42 @@
+{
+ "repo": "fleetdm/fleet",
+ "number": 57036,
+ "url": "https://github.com/fleetdm/fleet/pull/57036",
+ "title": "fix(gitops): reject duplicate slugs in software.fleet_maintained_apps",
+ "merged_at": "2026-12-07T17:51:05Z",
+ "files": [
+  {
+   "filename": "changes/56507-gitops-duplicate-fleet-maintained-app",
+   "status": "added",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1 @@\n+- Fixed GitOps accepting the same Fleet-maintained app twice under `software.fleet_maintained_apps` and silently applying the last entry's settings; it now fails with an error naming the duplicate slug."
+  },
+  {
+   "filename": "cmd/fleetctl/integrationtest/gitops/gitops_enterprise_integration_test.go",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 8,
+   "patch": "@@ -5322,7 +5322,7 @@ reports:\n \n // TestGitOpsFleetMaintainedAppFileReferences applies Fleet-maintained apps through\n // path and paths references and asserts the applied state matches what an inline\n-// declaration produces, including that the later of two duplicate declarations wins.\n+// declaration produces, and that duplicate declarations of the same app are rejected.\n func (s *enterpriseIntegrationGitopsTestSuite) TestGitOpsFleetMaintainedAppFileReferences() {\n \tt := s.T()\n \tctx := context.Background()\n@@ -5386,7 +5386,7 @@ reports:\n \twriteLib(\"dup2.yml\", fmt.Sprintf(\"- slug: %s\\n  self_service: false\\n\", slugA))\n \n \tteamFile := filepath.Join(baseDir, \"team.yml\")\n-\tapply := func(softwareBody string) {\n+\twriteTeamFile := func(softwareBody string) {\n \t\tcfg := fmt.Sprintf(`\n controls:\n software:\n@@ -5400,10 +5400,20 @@ settings:\n reports:\n `, softwareBody, teamName)\n \t\trequire.NoError(t, os.WriteFile(teamFile, []byte(cfg), 0o644))\n+\t}\n+\tapply := func(softwareBody string) {\n+\t\twriteTeamFile(softwareBody)\n \t\ts.assertRealRunOutput(t, fleetctltest.RunAppForTest(t, []string{\n \t\t\t\"gitops\", \"--config\", fleetctlConfig.Name(), \"-f\", globalFile, \"-f\", teamFile,\n \t\t}))\n \t}\n+\tapplyWithError := func(softwareBody string) error {\n+\t\twriteTeamFile(softwareBody)\n+\t\t_, err := fleetctltest.RunAppNoChecks([]string{\n+\t\t\t\"gitops\", \"--config\", fleetctlConfig.Name(), \"-f\", globalFile, \"-f\", teamFile,\n+\t\t})\n+\t\treturn err\n+\t}\n \n \ttype applied struct {\n \t\tSlug        string `db:\"slug\"`\n@@ -5434,13 +5444,16 @@ reports:\n \trequire.Len(t, got, 2)\n \trequire.ElementsMatch(t, []applied{{Slug: slugA, SelfService: true}, {Slug: slugB}}, got)\n \n-\t// The same app declared in two referenced files applies without error, and the\n-\t// later file wins, matching what two inline declarations produce.\n-\tapply(\"    - path: lib/dup1.yml\\n    - path: lib/dup2.yml\")\n-\trequire.Equal(t, []applied{{Slug: slugA, SelfService: false}}, installers(team.ID))\n+\t// The same app declared in two referenced files is rejected, matching what two\n+\t// inline declarations produce, and the previously applied state is left untouched.\n+\twant := installers(team.ID)\n+\terr = applyWithError(\"    - path: lib/dup1.yml\\n    - path: lib/dup2.yml\")\n+\trequire.ErrorContains(t, err, \"duplicate fleet_maintained_apps slugs: [\"+slugA+\"]\")\n+\trequire.ElementsMatch(t, want, installers(team.ID))\n \n-\tapply(fmt.Sprintf(\"    - slug: %s\\n      self_service: true\\n    - slug: %s\\n      self_service: false\", slugA, slugA))\n-\trequire.Equal(t, []applied{{Slug: slugA, SelfService: false}}, installers(team.ID))\n+\terr = applyWithError(fmt.Sprintf(\"    - slug: %s\\n      self_service: true\\n    - slug: %s\\n      self_service: false\", slugA, slugA))\n+\trequire.ErrorContains(t, err, \"duplicate fleet_maintained_apps slugs: [\"+slugA+\"]\")\n+\trequire.ElementsMatch(t, want, installers(team.ID))\n }\n \n // TestGitOpsAppStoreAppFileReferences is the App Store counterpart to"
+  },
+  {
+   "filename": "pkg/spec/gitops.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -3137,6 +3137,13 @@ func parseSoftware(top map[string]json.RawMessage, result *GitOps, baseDir strin\n \t\t\tresult.Software.FleetMaintainedApps = append(result.Software.FleetMaintainedApps, &resolved)\n \t\t}\n \t}\n+\tif duplicates := getDuplicateNames(\n+\t\tresult.Software.FleetMaintainedApps, func(a *fleet.MaintainedAppSpec) string {\n+\t\t\treturn a.Slug\n+\t\t},\n+\t); len(duplicates) > 0 {\n+\t\tmultiError = multierror.Append(multiError, fmt.Errorf(\"duplicate fleet_maintained_apps slugs: %v\", duplicates))\n+\t}\n \tfor _, teamLevelPackage := range software.Packages {\n \t\t// A single item in Packages can result in multiple SoftwarePackageSpecs being generated\n \t\tvar softwarePackageSpecs []*fleet.SoftwarePackageSpec"
+  },
+  {
+   "filename": "pkg/spec/gitops_test.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -2832,6 +2832,21 @@ software:\n \t\tassert.ErrorContains(t, err, \"display_name is too long (max 255 characters)\")\n \t})\n \n+\tt.Run(\"fleet_maintained_app_duplicate_slug\", func(t *testing.T) {\n+\t\tconfig := getTeamConfig([]string{\"name\", \"software\"})\n+\t\tconfig += `name: Test Team\n+software:\n+  fleet_maintained_apps:\n+    - slug: maccy/darwin\n+      self_service: true\n+    - slug: maccy/darwin\n+      self_service: false\n+`\n+\t\tpath, basePath := createTempFile(t, \"\", config)\n+\t\t_, err := GitOpsFromFile(path, basePath, appConfig, nopLogf)\n+\t\tassert.ErrorContains(t, err, `duplicate fleet_maintained_apps slugs: [maccy/darwin]`)\n+\t})\n+\n \tt.Run(\"multibyte_display_name_at_rune_limit\", func(t *testing.T) {\n \t\t// 255 multibyte characters fit the utf8mb4 varchar(255) column, so they\n \t\t// must be accepted even though they take more than 255 bytes"
+  }
+ ],
+ "test_files": [
+  "cmd/fleetctl/integrationtest/gitops/gitops_enterprise_integration_test.go",
+  "pkg/spec/gitops.go",
+  "pkg/spec/gitops_test.go"
+ ]
+}

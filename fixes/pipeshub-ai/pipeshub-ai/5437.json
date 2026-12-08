@@ -1,0 +1,26 @@
+{
+ "repo": "pipeshub-ai/pipeshub-ai",
+ "number": 5437,
+ "url": "https://github.com/pipeshub-ai/pipeshub-ai/pull/5437",
+ "title": "fix(agent-loop): treat Anthropic model_context_window_exceeded as truncated output",
+ "merged_at": "2026-12-05T23:11:59Z",
+ "files": [
+  {
+   "filename": "backend/python/harness_core/models/transports/anthropic.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -57,6 +57,9 @@\n     \"end_turn\": StopReason.END_TURN,\n     \"tool_use\": StopReason.TOOL_USE,\n     \"max_tokens\": StopReason.MAX_TOKENS,\n+    # The response was cut off because the context window filled up; like\n+    # max_tokens, the output is incomplete and must not read as a clean end.\n+    \"model_context_window_exceeded\": StopReason.MAX_TOKENS,\n     \"stop_sequence\": StopReason.STOP_SEQUENCE,\n }\n \n@@ -391,7 +394,7 @@ def _parse_response(self, response: Any) -> AssistantMessage:\n         # block's input may be empty or partial (the API can't return\n         # half-generated JSON). Surface it so the turn loop can recover\n         # instead of executing a tool call with silently-missing arguments.\n-        truncated = getattr(response, \"stop_reason\", None) == \"max_tokens\"\n+        truncated = getattr(response, \"stop_reason\", None) in (\"max_tokens\", \"model_context_window_exceeded\")\n \n         message = AssistantMessage(\n             content=text,  # pyright: ignore[reportArgumentType]"
+  },
+  {
+   "filename": "backend/python/tests/unit/agents/agent_loop/transports/test_anthropic_context_window_stop.py",
+   "status": "added",
+   "additions": 32,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,32 @@\n+\"\"\"Anthropic ``model_context_window_exceeded`` stop reason is a truncation, not a clean end of turn.\"\"\"\n+\n+from __future__ import annotations\n+\n+from types import SimpleNamespace\n+from unittest.mock import AsyncMock\n+\n+from app.agent_loop_lib.core.responses import StopReason\n+from app.agent_loop_lib.transport.anthropic import AnthropicTransport\n+\n+\n+def _response(stop_reason: str) -> SimpleNamespace:\n+    return SimpleNamespace(\n+        id=\"msg_1\",\n+        content=[SimpleNamespace(type=\"text\", text=\"partial\")],\n+        stop_reason=stop_reason,\n+        usage=SimpleNamespace(\n+            input_tokens=1, output_tokens=1, cache_read_input_tokens=0, cache_creation_input_tokens=0,\n+        ),\n+    )\n+\n+\n+async def test_context_window_exceeded_is_reported_as_truncated() -> None:\n+    transport = AnthropicTransport(api_key=\"x\", model=\"claude-sonnet-4-5\")\n+    transport._client = SimpleNamespace(\n+        messages=SimpleNamespace(create=AsyncMock(return_value=_response(\"model_context_window_exceeded\"))),\n+    )\n+\n+    result = await transport.complete([])\n+\n+    assert result.stop_reason == StopReason.MAX_TOKENS\n+    assert result.message.truncated is True"
+  }
+ ],
+ "test_files": [
+  "backend/python/tests/unit/agents/agent_loop/transports/test_anthropic_context_window_stop.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "lancedb/lancedb",
+ "number": 4919,
+ "url": "https://github.com/lancedb/lancedb/pull/4919",
+ "title": "fix(python): skip empty or null texts in bedrock-text embeddings",
+ "merged_at": "2026-11-30T11:14:08Z",
+ "files": [
+  {
+   "filename": "python/python/lancedb/embeddings/bedrock.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 2,
+   "patch": "@@ -176,11 +176,15 @@ def generate_embeddings(\n \n         Returns\n         -------\n-        list[list[float]]\n-            The embeddings for the given texts\n+        list[list[float] | None]\n+            The embeddings for the given texts. Empty or null texts are not sent\n+            to Bedrock (which rejects empty ``inputText``); their entry is None.\n         \"\"\"\n         results = []\n         for text in texts:\n+            if text is None or (isinstance(text, str) and not text):\n+                results.append(None)\n+                continue\n             response = self._generate_embedding(text, *args, **kwargs)\n             results.append(response)\n         return results"
+  },
+  {
+   "filename": "python/python/tests/test_embeddings_bedrock.py",
+   "status": "modified",
+   "additions": 45,
+   "deletions": 0,
+   "patch": "@@ -328,3 +328,48 @@ def test_bedrock_text_cohere_v3(bedrock_runtime, mocker):\n         {\"texts\": [\"document\"], \"input_type\": \"search_document\"},\n         {\"texts\": [\"query\"], \"input_type\": \"search_query\"},\n     ]\n+\n+\n+class _EmptyRejectingBedrockClient:\n+    \"\"\"Mimics bedrock-runtime, which rejects an empty ``inputText``.\"\"\"\n+\n+    def __init__(self):\n+        self.calls = []\n+\n+    def invoke_model(self, body, modelId, accept, contentType):\n+        payload = json.loads(body)\n+        self.calls.append(payload)\n+        text = payload[\"inputText\"]\n+        if not isinstance(text, str):\n+            raise ValueError(\"inputText: expected a string\")\n+        if not text:\n+            raise ValueError(\"inputText: Minimum length is 1\")\n+        body = json.dumps({\"embedding\": [float(len(text))]}).encode()\n+        return {\"body\": io.BytesIO(body)}\n+\n+\n+@pytest.mark.parametrize(\"empty\", [None, \"\"])\n+def test_empty_or_null_texts_are_skipped(empty):\n+    func = get_registry().get(\"bedrock-text\").create()\n+    client = _EmptyRejectingBedrockClient()\n+    func.__dict__[\"client\"] = client\n+\n+    result = func.compute_source_embeddings([\"alpha\", empty, \"be\"])\n+\n+    assert result == [[5.0], None, [2.0]]\n+    assert [c[\"inputText\"] for c in client.calls] == [\"alpha\", \"be\"]\n+\n+\n+def test_add_surfaces_non_string_error_with_drop(tmp_path, monkeypatch):\n+    client = _EmptyRejectingBedrockClient()\n+    monkeypatch.setattr(boto3.Session, \"client\", lambda *args, **kwargs: client)\n+    model = get_registry().get(\"bedrock-text\").create(max_retries=0)\n+\n+    class Row(LanceModel):\n+        text: bool = model.SourceField()\n+        vector: Vector(model.ndims()) = model.VectorField()\n+\n+    table = lancedb.connect(tmp_path).create_table(\"texts\", schema=Row)\n+    with pytest.raises(RuntimeError, match=\"expected a string\"):\n+        table.add([{\"text\": False}], on_bad_vectors=\"drop\")\n+    assert table.count_rows() == 0"
+  }
+ ],
+ "test_files": [
+  "python/python/tests/test_embeddings_bedrock.py"
+ ]
+}

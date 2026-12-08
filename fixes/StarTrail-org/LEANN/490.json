@@ -1,0 +1,26 @@
+{
+ "repo": "StarTrail-org/LEANN",
+ "number": 490,
+ "url": "https://github.com/StarTrail-org/LEANN/pull/490",
+ "title": "fix(chat): let HFChat load outside the main thread",
+ "merged_at": "2026-12-07T22:47:32Z",
+ "files": [
+  {
+   "filename": "packages/leann-core/src/leann/chat.py",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 5,
+   "patch": "@@ -630,13 +630,17 @@ def __init__(\n         # Load tokenizer and model with timeout protection\n         try:\n             import signal\n+            import threading\n \n             def timeout_handler(signum, frame):\n                 raise TimeoutError(\"Model download/loading timed out\")\n \n-            # Set timeout for model loading (60 seconds)\n-            old_handler = signal.signal(signal.SIGALRM, timeout_handler)\n-            signal.alarm(60)\n+            # Set timeout for model loading (60 seconds). Signal handlers can only\n+            # be installed from the main thread, so other threads load without it.\n+            use_alarm = threading.current_thread() is threading.main_thread()\n+            if use_alarm:\n+                old_handler = signal.signal(signal.SIGALRM, timeout_handler)\n+                signal.alarm(60)\n \n             try:\n                 logger.info(f\"Loading tokenizer for {model_name}...\")\n@@ -663,8 +667,9 @@ def timeout_handler(signum, frame):\n                 )\n                 logger.info(f\"Successfully loaded {model_name}\")\n             finally:\n-                signal.alarm(0)  # Cancel the alarm\n-                signal.signal(signal.SIGALRM, old_handler)  # Restore old handler\n+                if use_alarm:\n+                    signal.alarm(0)  # Cancel the alarm\n+                    signal.signal(signal.SIGALRM, old_handler)  # Restore old handler\n \n         except TimeoutError:\n             logger.error(f\"Model loading timed out for {model_name}\")"
+  },
+  {
+   "filename": "tests/test_hf_chat_threading.py",
+   "status": "added",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,43 @@\n+\"\"\"HFChat must be constructible outside the main thread.\"\"\"\n+\n+import signal\n+import sys\n+from concurrent.futures import ThreadPoolExecutor\n+from unittest.mock import MagicMock\n+\n+import pytest\n+from leann import chat\n+\n+\n+@pytest.fixture\n+def fake_hf(monkeypatch):\n+    \"\"\"Stub torch and transformers so no model is downloaded.\"\"\"\n+    torch = MagicMock()\n+    torch.cuda.is_available.return_value = False\n+    torch.backends.mps.is_available.return_value = False\n+    transformers = MagicMock()\n+    monkeypatch.setitem(sys.modules, \"torch\", torch)\n+    monkeypatch.setitem(sys.modules, \"transformers\", transformers)\n+    monkeypatch.delenv(\"LEANN_LLM_DEVICE\", raising=False)\n+    monkeypatch.setattr(chat, \"validate_model_and_suggest\", lambda *args: None)\n+    return transformers\n+\n+\n+def test_hf_chat_loads_in_worker_thread(fake_hf):\n+    with ThreadPoolExecutor(max_workers=1) as pool:\n+        llm = pool.submit(chat.HFChat, \"some/model\").result()\n+\n+    assert llm.model is fake_hf.AutoModelForCausalLM.from_pretrained.return_value\n+    assert llm.tokenizer is fake_hf.AutoTokenizer.from_pretrained.return_value\n+\n+\n+@pytest.mark.skipif(not hasattr(signal, \"SIGALRM\"), reason=\"SIGALRM is not available\")\n+def test_hf_chat_keeps_load_timeout_in_main_thread(fake_hf, monkeypatch):\n+    alarms = []\n+    monkeypatch.setattr(signal, \"alarm\", alarms.append)\n+    previous = signal.getsignal(signal.SIGALRM)\n+\n+    chat.HFChat(\"some/model\")\n+\n+    assert alarms == [60, 0]\n+    assert signal.getsignal(signal.SIGALRM) == previous"
+  }
+ ],
+ "test_files": [
+  "tests/test_hf_chat_threading.py"
+ ]
+}

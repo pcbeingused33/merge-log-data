@@ -1,0 +1,26 @@
+{
+ "repo": "lmnr-ai/lmnr-python",
+ "number": 446,
+ "url": "https://github.com/lmnr-ai/lmnr-python/pull/446",
+ "title": "fix(litellm): end the span when a chat completion stream is closed early",
+ "merged_at": "2026-11-30T15:27:02Z",
+ "files": [
+  {
+   "filename": "src/lmnr/opentelemetry_lib/opentelemetry/instrumentation/litellm/wrappers/completions/streaming.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 2,
+   "patch": "@@ -239,16 +239,21 @@ def process_completion_streaming_response(\n     record_raw_response: bool = False,\n ) -> Generator[T, None, None]:\n     accumulated = _new_accumulated()\n+    errored = False\n     try:\n         for item in response:\n             _accumulate_chunk(accumulated, item)\n             yield item\n-        _set_accumulated_attributes(span, accumulated, record_raw_response)\n     except Exception as e:\n+        errored = True\n         span.record_exception(e)\n         span.set_status(Status(StatusCode.ERROR, str(e)))\n         span.end()\n         raise\n+    finally:\n+        # Also runs when the consumer stops early (GeneratorExit), so the span is always ended.\n+        if not errored:\n+            _set_accumulated_attributes(span, accumulated, record_raw_response)\n \n \n async def process_completion_async_streaming_response(\n@@ -257,13 +262,18 @@ async def process_completion_async_streaming_response(\n     record_raw_response: bool = False,\n ) -> AsyncGenerator[T, None]:\n     accumulated = _new_accumulated()\n+    errored = False\n     try:\n         async for item in response:\n             _accumulate_chunk(accumulated, item)\n             yield item\n-        _set_accumulated_attributes(span, accumulated, record_raw_response)\n     except Exception as e:\n+        errored = True\n         span.record_exception(e)\n         span.set_status(Status(StatusCode.ERROR, str(e)))\n         span.end()\n         raise\n+    finally:\n+        # Also runs when the consumer stops early (GeneratorExit), so the span is always ended.\n+        if not errored:\n+            _set_accumulated_attributes(span, accumulated, record_raw_response)"
+  },
+  {
+   "filename": "tests/test_instrumentations/test_litellm.py",
+   "status": "modified",
+   "additions": 60,
+   "deletions": 0,
+   "patch": "@@ -598,6 +598,66 @@ async def stream():\n     assert attributes[\"gen_ai.usage.cache_read.input_tokens\"] == 4000\n \n \n+def test_litellm_completion_streaming_closed_early_ends_span(\n+    span_exporter: InMemorySpanExporter,\n+):\n+    \"\"\"A consumer that stops reading mid-stream must not leak the span.\"\"\"\n+    span = Laminar.start_span(\"litellm.completion\", span_type=\"LLM\")\n+    chunks: list[dict[str, Any]] = [\n+        {\n+            \"id\": \"chatcmpl-test\",\n+            \"model\": \"kimi-k3\",\n+            \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"Hel\"}}],\n+        },\n+        {\n+            \"id\": \"chatcmpl-test\",\n+            \"model\": \"kimi-k3\",\n+            \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"lo\"}}],\n+        },\n+    ]\n+\n+    gen = process_completion_streaming_response(span, iter(chunks))\n+    assert next(gen) == chunks[0]\n+    gen.close()\n+\n+    spans = span_exporter.get_finished_spans()\n+    assert len(spans) == 1\n+    assert spans[0].attributes is not None\n+    assert \"Hel\" in cast(str, spans[0].attributes[\"gen_ai.output.messages\"])\n+\n+\n+@pytest.mark.asyncio\n+async def test_litellm_completion_async_streaming_closed_early_ends_span(\n+    span_exporter: InMemorySpanExporter,\n+):\n+    span = Laminar.start_span(\"litellm.completion\", span_type=\"LLM\")\n+    chunks: list[dict[str, Any]] = [\n+        {\n+            \"id\": \"chatcmpl-test\",\n+            \"model\": \"kimi-k3\",\n+            \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"Hel\"}}],\n+        },\n+        {\n+            \"id\": \"chatcmpl-test\",\n+            \"model\": \"kimi-k3\",\n+            \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"lo\"}}],\n+        },\n+    ]\n+\n+    async def stream():\n+        for chunk in chunks:\n+            yield chunk\n+\n+    gen = process_completion_async_streaming_response(span, stream())\n+    assert await gen.__anext__() == chunks[0]\n+    await gen.aclose()\n+\n+    spans = span_exporter.get_finished_spans()\n+    assert len(spans) == 1\n+    assert spans[0].attributes is not None\n+    assert \"Hel\" in cast(str, spans[0].attributes[\"gen_ai.output.messages\"])\n+\n+\n @pytest.mark.asyncio\n async def test_litellm_completion_async_streaming_preserves_reasoning_deltas(\n     span_exporter: InMemorySpanExporter,"
+  }
+ ],
+ "test_files": [
+  "tests/test_instrumentations/test_litellm.py"
+ ]
+}

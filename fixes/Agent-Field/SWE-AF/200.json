@@ -1,0 +1,26 @@
+{
+ "repo": "Agent-Field/SWE-AF",
+ "number": 200,
+ "url": "https://github.com/Agent-Field/SWE-AF/pull/200",
+ "title": "fix(furrowd): drain child output after exit",
+ "merged_at": "2026-12-07T17:52:00Z",
+ "files": [
+  {
+   "filename": "go/cmd/furrowd/main.go",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 5,
+   "patch": "@@ -317,19 +317,31 @@ func (s *server) runChild(conn net.Conn, input io.Reader, entry registryRow, nam\n \tcmd := exec.Command(s.cfg.furrowBin, \"__remote\", namespace)\n \tcmd.Env = append(os.Environ(), \"FURROW_REMOTE_DATA_DIR=\"+dataDir)\n \tcmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}\n+\t// Own the stdout pipe so Wait can reap the child without closing the\n+\t// reader while a slow client still has output to receive.\n+\tstdout, childOutput, err := os.Pipe()\n+\tif err != nil {\n+\t\treturn fmt.Errorf(\"create child stdout: %w\", err)\n+\t}\n+\tdefer stdout.Close()\n+\tcmd.Stdout = childOutput\n+\n \tstdin, err := cmd.StdinPipe()\n \tif err != nil {\n+\t\t_ = childOutput.Close()\n \t\treturn fmt.Errorf(\"create child stdin: %w\", err)\n \t}\n-\tstdout, err := cmd.StdoutPipe()\n+\terr = cmd.Start()\n+\t_ = childOutput.Close()\n \tif err != nil {\n-\t\treturn fmt.Errorf(\"create child stdout: %w\", err)\n-\t}\n-\tif err := cmd.Start(); err != nil {\n \t\treturn fmt.Errorf(\"start furrow: %w\", err)\n \t}\n \tdone := make(chan error, 1)\n-\tgo func() { _, err := io.Copy(conn, stdout); done <- err }()\n+\tgo func() {\n+\t\t_, err := io.Copy(conn, stdout)\n+\t\t_ = stdout.Close()\n+\t\tdone <- err\n+\t}()\n \t_, copyErr := io.Copy(stdin, input)\n \t_ = stdin.Close()\n \twait := make(chan error, 1)"
+  },
+  {
+   "filename": "go/cmd/furrowd/main_test.go",
+   "status": "modified",
+   "additions": 61,
+   "deletions": 0,
+   "patch": "@@ -104,6 +104,67 @@ func TestHappyPathRoundTripThroughDialer(t *testing.T) {\n \t}\n }\n \n+type firstWriteConn struct {\n+\tnet.Conn\n+\tstarted chan struct{}\n+}\n+\n+func (c *firstWriteConn) Write(p []byte) (int, error) {\n+\tselect {\n+\tcase <-c.started:\n+\tdefault:\n+\t\tclose(c.started)\n+\t}\n+\treturn c.Conn.Write(p)\n+}\n+\n+func TestRunChildDrainsOutputForSlowClient(t *testing.T) {\n+\thelper := filepath.Join(t.TempDir(), \"furrow-helper\")\n+\tif err := os.WriteFile(helper, []byte(\"#!/bin/sh\\nprintf 'MARKER:'; cat\\n\"), 0o700); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\ts := server{cfg: config{furrowBin: helper}}\n+\tclient, serverConn := net.Pipe()\n+\tdefer client.Close()\n+\tdefer serverConn.Close()\n+\tif err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tconn := &firstWriteConn{Conn: serverConn, started: make(chan struct{})}\n+\tinput, writer := io.Pipe()\n+\tdefer writer.Close()\n+\tdone := make(chan error, 1)\n+\tgo func() {\n+\t\tdefer input.Close()\n+\t\tdefer serverConn.Close()\n+\t\tdone <- s.runChild(conn, input, registryRow{}, \"workspace\")\n+\t}()\n+\n+\tselect {\n+\tcase <-conn.started:\n+\tcase <-time.After(5 * time.Second):\n+\t\tt.Fatal(\"child did not write the marker\")\n+\t}\n+\tif _, err := io.WriteString(writer, \"ciphertext\"); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tif err := writer.Close(); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\t// Give the child time to exit while the first output write is blocked.\n+\ttime.Sleep(200 * time.Millisecond)\n+\toutput, err := io.ReadAll(client)\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tif string(output) != \"MARKER:ciphertext\" {\n+\t\tt.Errorf(\"child output = %q, want %q\", output, \"MARKER:ciphertext\")\n+\t}\n+\tif err := <-done; err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+}\n+\n // furrow never puts the human workspace name on the wire: it sends a keyed\n // BLAKE3 digest of it, which the node has no way to predict or recompute. A\n // connection therefore has to be accepted on the strength of its token alone,"
+  }
+ ],
+ "test_files": [
+  "go/cmd/furrowd/main_test.go"
+ ]
+}

@@ -1,0 +1,34 @@
+{
+ "repo": "HKUDS/DeepTutor",
+ "number": 2797,
+ "url": "https://github.com/HKUDS/DeepTutor/pull/2797",
+ "title": "fix(llm): report token usage from the Codex OAuth provider",
+ "merged_at": "2026-11-30T16:26:24Z",
+ "files": [
+  {
+   "filename": "deeptutor/services/llm/provider_core/openai_codex_provider.py",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 1,
+   "patch": "@@ -100,13 +100,20 @@ async def _call_codex(\n                     session_id=prompt_cache_key,\n                     extra_headers={**self.extra_headers, **(extra_headers or {})},\n                 )\n+                usage: dict[str, int] = {}\n+\n+                def _collect_provider_event(kind: str, payload: dict[str, Any]) -> None:\n+                    if kind == \"usage\" and payload:\n+                        usage.update(payload)\n+\n                 try:\n                     content, tool_calls, finish_reason = await _request_codex(\n                         CODEX_RESPONSES_URL,\n                         headers,\n                         body,\n                         verify=not disable_ssl_verify_enabled(),\n                         on_content_delta=on_content_delta,\n+                        on_provider_event=_collect_provider_event,\n                     )\n                 except CodexHTTPError as exc:\n                     if exc.status_code == 401:\n@@ -130,6 +137,7 @@ async def _call_codex(\n                     content=content,\n                     tool_calls=tool_calls,\n                     finish_reason=finish_reason,\n+                    usage=usage,\n                 )\n             except CodexHTTPError as exc:\n                 return LLMResponse(\n@@ -299,6 +307,7 @@ async def _request_codex(\n     body: dict[str, Any],\n     verify: bool,\n     on_content_delta: Callable[[str], Awaitable[None]] | None = None,\n+    on_provider_event: Callable[[str, dict[str, Any]], None] | None = None,\n ) -> tuple[str, list[ToolCallRequest], str]:\n     async with httpx.AsyncClient(timeout=60.0, verify=verify) as client:\n         async with client.stream(\"POST\", url, headers=headers, json=body) as response:\n@@ -315,7 +324,7 @@ async def _request_codex(\n                     response.status_code,\n                     _friendly_error(response.status_code),\n                 )\n-            return await consume_sse(response, on_content_delta)\n+            return await consume_sse(response, on_content_delta, on_provider_event)\n \n \n def _pop_session_id(kwargs: dict[str, Any]) -> str | None:"
+  },
+  {
+   "filename": "tests/services/llm/test_codex_tool_choice_conversion.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -58,8 +58,9 @@ async def _fake_request(\n         *,\n         verify: bool,\n         on_content_delta: Callable[[str], Awaitable[None]] | None = None,\n+        on_provider_event: Callable[[str, dict[str, Any]], None] | None = None,\n     ) -> tuple[str, list[codex_provider.ToolCallRequest], str]:\n-        del url, headers, verify\n+        del url, headers, verify, on_provider_event\n         captured.append(body)\n         if on_content_delta is not None:\n             await on_content_delta(\"ok\")"
+  },
+  {
+   "filename": "tests/services/llm/test_openai_codex_oauth_provider.py",
+   "status": "modified",
+   "additions": 53,
+   "deletions": 0,
+   "patch": "@@ -716,3 +716,56 @@ async def forbidden_request(*_args: Any, **_kwargs: Any) -> None:\n \n     assert result.finish_reason == \"error\"\n     assert \"Refresh Codex models\" in result.content\n+\n+\n+@pytest.mark.asyncio\n+async def test_codex_response_carries_usage_from_stream(\n+    monkeypatch: pytest.MonkeyPatch,\n+) -> None:\n+    async def request(*_args: Any, **kwargs: Any) -> tuple[str, list[Any], str]:\n+        kwargs[\"on_provider_event\"](\n+            \"usage\", {\"prompt_tokens\": 12, \"completion_tokens\": 5, \"total_tokens\": 17}\n+        )\n+        return \"ok\", [], \"stop\"\n+\n+    monkeypatch.setattr(module, \"get_codex_oauth_service\", lambda: FakeCodexService())\n+    monkeypatch.setattr(module, \"_request_codex\", request)\n+\n+    result = await OpenAICodexProvider().chat([{\"role\": \"user\", \"content\": \"hi\"}])\n+\n+    assert result.usage == {\"prompt_tokens\": 12, \"completion_tokens\": 5, \"total_tokens\": 17}\n+\n+\n+@pytest.mark.asyncio\n+async def test_request_codex_forwards_usage_event_from_sse(\n+    monkeypatch: pytest.MonkeyPatch,\n+) -> None:\n+    sse = (\n+        'data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",'\n+        '\"usage\":{\"input_tokens\":7,\"output_tokens\":3,\"total_tokens\":10}}}\\n\\n'\n+    )\n+\n+    def handler(_request: httpx.Request) -> httpx.Response:\n+        return httpx.Response(\n+            200, content=sse.encode(), headers={\"content-type\": \"text/event-stream\"}\n+        )\n+\n+    real_client = httpx.AsyncClient\n+    monkeypatch.setattr(\n+        module.httpx,\n+        \"AsyncClient\",\n+        lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),\n+    )\n+    events: list[tuple[str, dict[str, Any]]] = []\n+\n+    await module._request_codex(\n+        CODEX_RESPONSES_URL,\n+        {},\n+        {},\n+        verify=True,\n+        on_provider_event=lambda kind, payload: events.append((kind, payload)),\n+    )\n+\n+    assert events and events[0][0] == \"usage\"\n+    assert events[0][1][\"prompt_tokens\"] == 7\n+    assert events[0][1][\"completion_tokens\"] == 3"
+  }
+ ],
+ "test_files": [
+  "tests/services/llm/test_codex_tool_choice_conversion.py",
+  "tests/services/llm/test_openai_codex_oauth_provider.py"
+ ]
+}

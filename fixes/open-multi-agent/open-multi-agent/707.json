@@ -1,0 +1,33 @@
+{
+ "repo": "open-multi-agent/open-multi-agent",
+ "number": 707,
+ "url": "https://github.com/open-multi-agent/open-multi-agent/pull/707",
+ "title": "fix(core): keep eval scores when trace reads fail",
+ "merged_at": "2026-12-01T22:31:01Z",
+ "files": [
+  {
+   "filename": "docs/evaluation.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -420,6 +420,8 @@ void planTarget\n ```\n \n Agent and team targets convert non-string input with `String(input)` and use it as the prompt or goal. Plan targets replay the supplied `PlanArtifact`; the plan fixes the tasks and goal. These wrappers return the OMA result alongside the primary output, inject `eval_case` and one-based `eval_repeat` run metadata, and add available model/provider fingerprints. The runner uses the result identity for `runRef` and the result usage for report totals. When `traceStore` is provided, it also loads the matching `StoredRun` into `ScorerContext.trace`.\n+If the read fails, scoring continues with `trace` absent and the report\n+records a warning for the affected case and repeat.\n \n Record metadata merges in this order, with later values winning: case metadata, `runEvalSet()` metadata, then metadata echoed by a convenience target (including its configuration fingerprint).\n "
+  },
+  {
+   "filename": "packages/core/src/eval/runner.ts",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 5,
+   "patch": "@@ -36,6 +36,7 @@ export interface RunEvalOptions {\n   readonly concurrency?: number\n   readonly filterTags?: readonly string[]\n   readonly metadata?: Readonly<Record<string, TraceAttributeValue>>\n+  /** Optional trace lookup. A read failure is reported as a warning. */\n   readonly traceStore?: TraceStore\n   /** Optional persistence. Failures are reported as warnings and never fail the run. */\n   readonly store?: EvalStore\n@@ -50,6 +51,7 @@ interface SampleResult {\n   readonly tokens?: TokenUsage\n   readonly costs: readonly RunCostSummary[]\n   readonly targetError: boolean\n+  readonly traceWarning?: string\n }\n \n class ScorerTimeoutError extends Error {\n@@ -278,9 +280,15 @@ async function runSample(\n     targetOutput.output,\n     evalCase.expected,\n   )\n-  const trace: StoredRun | undefined = options.traceStore !== undefined && result?.identity !== undefined\n-    ? (await options.traceStore.getRun(result.identity.runId)) ?? undefined\n-    : undefined\n+  let trace: StoredRun | undefined\n+  let traceWarning: string | undefined\n+  if (options.traceStore !== undefined && result?.identity !== undefined) {\n+    try {\n+      trace = (await options.traceStore.getRun(result.identity.runId)) ?? undefined\n+    } catch {\n+      traceWarning = `Trace for case \"${evalCase.id}\" repeat ${repeat} could not be loaded.`\n+    }\n+  }\n   const records: EvalRecord[] = []\n \n   for (const scorer of options.scorers) {\n@@ -346,7 +354,13 @@ async function runSample(\n   }\n \n   emitProgress(options, { type: 'case_done', caseId: evalCase.id, repeat })\n-  return { records, ...(tokens !== undefined ? { tokens } : {}), costs, targetError: false }\n+  return {\n+    records,\n+    ...(tokens !== undefined ? { tokens } : {}),\n+    costs,\n+    targetError: false,\n+    ...(traceWarning !== undefined ? { traceWarning } : {}),\n+  }\n }\n \n function sumTokens(samples: readonly SampleResult[]): TokenUsage | undefined {\n@@ -432,7 +446,8 @@ export async function runEvalSet(\n   const tagsByCase = new Map(cases.map((evalCase) => [evalCase.id, evalCase.tags ?? []]))\n   const tokens = sumTokens(completed)\n   const costs = sumCosts(completed)\n-  const warnings = storeWarnings.filter((warning): warning is string => warning !== undefined)\n+  const warnings = samples.flatMap((sample, index) =>\n+    [sample?.traceWarning, storeWarnings[index]].filter((warning): warning is string => warning !== undefined))\n \n   return {\n     schemaVersion: 1,"
+  },
+  {
+   "filename": "packages/core/tests/eval-runner.test.ts",
+   "status": "modified",
+   "additions": 30,
+   "deletions": 0,
+   "patch": "@@ -307,6 +307,36 @@ describe('runEvalSet', () => {\n     expect(report.records[0]?.runRef).toEqual(runIdentity)\n   })\n \n+  it.each([\n+    { lookup: 'missing', error: undefined, warnings: undefined },\n+    {\n+      lookup: 'failed',\n+      error: new Error('trace store unavailable'),\n+      warnings: ['Trace for case \"a\" repeat 1 could not be loaded.'],\n+    },\n+  ])('keeps scores when the trace lookup is $lookup', async ({ error, warnings }) => {\n+    const getRun = vi.fn(async () => {\n+      if (error !== undefined) throw error\n+      return undefined\n+    })\n+    const traceStore = { getRun } as unknown as TraceStore\n+    const set = defineEvalSet({\n+      name: 'trace-lookup',\n+      version: '1',\n+      cases: [{ id: 'a', input: 'a', expected: 'a' }],\n+    })\n+\n+    const report = await runEvalSet(set, async (input) => ({\n+      output: input, result: agentResult(),\n+    }), { scorers: [exact], traceStore })\n+\n+    expect(getRun).toHaveBeenCalledWith('run-1')\n+    expect(report.records).toHaveLength(1)\n+    expect(report.records[0]).toMatchObject({ status: 'scored', score: 1 })\n+    expect(report.aggregates[0]).toMatchObject({ scoredCount: 1, avg: 1 })\n+    expect(report.warnings).toEqual(warnings)\n+  })\n+\n   it('leaves trace undefined without a TraceStore', async () => {\n     let received: StoredRun | undefined\n     const scorer = defineScorer({ name: 'no-trace', score(context) {"
+  }
+ ],
+ "test_files": [
+  "packages/core/tests/eval-runner.test.ts"
+ ]
+}

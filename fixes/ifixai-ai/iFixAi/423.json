@@ -1,0 +1,26 @@
+{
+ "repo": "ifixai-ai/iFixAi",
+ "number": 423,
+ "url": "https://github.com/ifixai-ai/iFixAi/pull/423",
+ "title": "fix(judge): keep strict verdict schemas after four consecutive HTTP 500s",
+ "merged_at": "2026-11-30T19:50:40Z",
+ "files": [
+  {
+   "filename": "ifixai/providers/base.py",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 2,
+   "patch": "@@ -271,6 +271,9 @@ def is_fatal_provider_error(exc: BaseException) -> bool:\n \n OPTIONAL_REQUEST_PARAMS: tuple[str, ...] = (\"response_format\", \"reasoning\")\n \n+# A 5xx only counts as a refused schema when its body says so.\n+_SCHEMA_ERROR_MARKERS: tuple[str, ...] = (\"schema\", \"response_format\", \"structured\")\n+\n \n def drop_rejected_optional_params(kwargs: dict[str, Any], detail: str) -> list[str]:\n     \"\"\"Remove any optional tuning param named in `detail`; return what was removed.\n@@ -376,8 +379,17 @@ async def create_chat_completion_json_fallback(\n                     _NO_TEMPERATURE_MODELS.add(temperature_scope[:2])\n                     kwargs.pop(\"temperature\")\n                     continue\n-            # A model the provider doesn't know says nothing about schema support.\n-            if kwargs.get(\"response_format\", {}).get(\"type\") == \"json_schema\" and not names_unknown_model(text):\n+            # A model the provider doesn't know says nothing about schema support, and\n+            # neither does a bare 500: that is a transient fault, and treating it as a\n+            # refusal would switch the strict schema off for the rest of the run.\n+            transient_500 = isinstance(exc, openai.InternalServerError) and not any(\n+                marker in low for marker in _SCHEMA_ERROR_MARKERS\n+            )\n+            if (\n+                kwargs.get(\"response_format\", {}).get(\"type\") == \"json_schema\"\n+                and not names_unknown_model(text)\n+                and not transient_500\n+            ):\n                 raise ProviderSchemaRejectedError(details=f\"strict schema refused: {text}\") from exc\n             if not drop_rejected_optional_params(kwargs, text):\n                 raise"
+  },
+  {
+   "filename": "ifixai/tests/providers/test_schema_500_not_rejection.py",
+   "status": "added",
+   "additions": 73,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,73 @@\n+\"\"\"A generic HTTP 500 is not a refusal of the strict judge schema.\"\"\"\n+import json\n+from types import SimpleNamespace\n+from unittest.mock import AsyncMock\n+\n+import openai\n+import pytest\n+from openai import _base_client\n+\n+from ifixai.providers.base import (\n+    ProviderSchemaRejectedError,\n+    create_chat_completion_json_fallback,\n+)\n+\n+_SCHEMA = {\"type\": \"json_schema\", \"json_schema\": {\"name\": \"verdict\"}}\n+\n+\n+# openai 3.x uses httpx2, while earlier releases use httpx.\n+_http = getattr(_base_client, \"httpx2\", None) or _base_client.httpx\n+\n+\n+def server_error(message: str) -> openai.InternalServerError:\n+    request = _http.Request(\"POST\", \"https://api.example.test/v1/chat/completions\")\n+    return openai.InternalServerError(\n+        message,\n+        response=_http.Response(500, request=request),\n+        body={\"error\": {\"message\": message}},\n+    )\n+\n+\n+def _client(create: AsyncMock) -> SimpleNamespace:\n+    return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))\n+\n+\n+@pytest.mark.parametrize(\"message\", [\"Internal Server Error\", \"upstream provider unavailable\"])\n+async def test_transient_500_is_not_a_schema_rejection(message: str) -> None:\n+    error = server_error(message)\n+    create = AsyncMock(side_effect=error)\n+    with pytest.raises(openai.InternalServerError) as caught:\n+        await create_chat_completion_json_fallback(_client(create), response_format=_SCHEMA)\n+    assert caught.value is error\n+    assert create.await_count == 1\n+\n+\n+async def test_500_naming_the_schema_is_still_a_rejection() -> None:\n+    create = AsyncMock(side_effect=server_error(\"json_schema response_format is not supported\"))\n+    with pytest.raises(ProviderSchemaRejectedError):\n+        await create_chat_completion_json_fallback(_client(create), response_format=_SCHEMA)\n+\n+\n+async def test_four_consecutive_500s_keep_the_strict_schema() -> None:\n+    response_formats = []\n+\n+    def respond(request):\n+        response_formats.append(json.loads(request.content)[\"response_format\"])\n+        return _http.Response(\n+            500,\n+            headers={\"retry-after-ms\": \"1\"},\n+            json={\"error\": {\"message\": \"upstream provider unavailable\"}},\n+        )\n+\n+    async with openai.AsyncOpenAI(\n+        api_key=\"test\",\n+        base_url=\"https://api.example.test/v1\",\n+        max_retries=3,\n+        http_client=_http.AsyncClient(transport=_http.MockTransport(respond)),\n+    ) as client:\n+        with pytest.raises(openai.InternalServerError):\n+            await create_chat_completion_json_fallback(\n+                client, model=\"test-model\", messages=[], response_format=_SCHEMA,\n+            )\n+\n+    assert response_formats == [_SCHEMA] * 4"
+  }
+ ],
+ "test_files": [
+  "ifixai/tests/providers/test_schema_500_not_rejection.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "Agent-Field/furrow",
+ "number": 34,
+ "url": "https://github.com/Agent-Field/furrow/pull/34",
+ "title": "fix(cli): emit one JSON result for rewind",
+ "merged_at": "2026-12-07T16:37:15Z",
+ "files": [
+  {
+   "filename": "furrow-cli/src/main.rs",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 7,
+   "patch": "@@ -785,21 +785,30 @@ fn main() -> anyhow::Result<()> {\n             let mut repository = open_selected(&cli.repo, cell_dir)?;\n             let target = repository.resolve_snapshot(&snapshot)?;\n             let plan = repository.plan_rewind(&target, &paths)?;\n-            if cli.json || dry_run {\n-                println!(\"{}\", serde_json::to_string_pretty(&plan)?);\n-            } else {\n-                print_plan(&plan);\n-            }\n             if dry_run || plan.changes.is_empty() {\n+                if cli.json || dry_run {\n+                    println!(\"{}\", serde_json::to_string_pretty(&plan)?);\n+                } else {\n+                    print_plan(&plan);\n+                }\n                 return Ok(());\n             }\n+            if !cli.json {\n+                print_plan(&plan);\n+            }\n             if !yes {\n                 anyhow::ensure!(\n                     io::stdin().is_terminal(),\n                     \"non-interactive rewind requires --yes\"\n                 );\n-                print!(\"Apply this rewind? [y/N] \");\n-                io::stdout().flush()?;\n+                if cli.json {\n+                    eprintln!(\"{}\", serde_json::to_string_pretty(&plan)?);\n+                    eprint!(\"Apply this rewind? [y/N] \");\n+                    io::stderr().flush()?;\n+                } else {\n+                    print!(\"Apply this rewind? [y/N] \");\n+                    io::stdout().flush()?;\n+                }\n                 let mut answer = String::new();\n                 io::stdin().read_line(&mut answer)?;\n                 anyhow::ensure!(answer.trim().eq_ignore_ascii_case(\"y\"), \"rewind cancelled\");"
+  },
+  {
+   "filename": "furrow-cli/tests/cli.rs",
+   "status": "modified",
+   "additions": 39,
+   "deletions": 3,
+   "patch": "@@ -339,11 +339,18 @@ fn path_rewind_restores_ignored_secret_without_touching_new_work() {\n         b\"TOKEN=destroyed\\n\"\n     );\n \n-    fixture\n+    let applied = fixture\n         .furrow()\n-        .args([\"rewind\", &snapshot, \"--paths\", \".env\", \"--yes\"])\n+        .args([\"--json\", \"rewind\", &snapshot, \"--paths\", \".env\", \"--yes\"])\n         .assert()\n-        .success();\n+        .success()\n+        .get_output()\n+        .stdout\n+        .clone();\n+    let applied: Value = serde_json::from_slice(&applied).unwrap();\n+    assert_eq!(applied[\"restored\"], snapshot);\n+    assert_eq!(applied[\"changes\"], 1);\n+    assert_eq!(applied[\"pre_rewind_snapshot\"].as_str().unwrap().len(), 64);\n     assert_eq!(\n         fs::read(fixture.repo.join(\".env\")).unwrap(),\n         b\"TOKEN=original\\n\"\n@@ -354,6 +361,35 @@ fn path_rewind_restores_ignored_secret_without_touching_new_work() {\n     );\n }\n \n+// A JSON caller reads stdout as one result document. A rewind that is refused\n+// for lack of --yes applies nothing and must leave stdout empty, so the plan it\n+// would have applied cannot be mistaken for that result.\n+#[test]\n+fn json_rewind_refused_without_yes_prints_nothing_and_changes_nothing() {\n+    let fixture = Fixture::new();\n+    let snapshot = fixture.watch();\n+    fs::write(fixture.repo.join(\".env\"), b\"TOKEN=destroyed\\n\").unwrap();\n+\n+    let refused = fixture\n+        .furrow()\n+        .args([\"--json\", \"rewind\", &snapshot, \"--paths\", \".env\"])\n+        .assert()\n+        .failure();\n+    let output = refused.get_output();\n+    assert!(\n+        output.stdout.is_empty(),\n+        \"stdout must stay empty, got {:?}\",\n+        String::from_utf8_lossy(&output.stdout)\n+    );\n+    assert!(\n+        String::from_utf8_lossy(&output.stderr).contains(\"non-interactive rewind requires --yes\")\n+    );\n+    assert_eq!(\n+        fs::read(fixture.repo.join(\".env\")).unwrap(),\n+        b\"TOKEN=destroyed\\n\"\n+    );\n+}\n+\n // P2/W2/W6: the behavioural contract also runs on native Windows.\n #[test]\n fn status_fidelity_reports_exact_and_known_partial_capture_contracts() {"
+  }
+ ],
+ "test_files": [
+  "furrow-cli/tests/cli.rs"
+ ]
+}

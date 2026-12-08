@@ -1,0 +1,26 @@
+{
+ "repo": "buildkite/agent",
+ "number": 4689,
+ "url": "https://github.com/buildkite/agent/pull/4689",
+ "title": "fix(env): accept multiline JSON on stdin for env set",
+ "merged_at": "2026-12-03T00:47:44Z",
+ "files": [
+  {
+   "filename": "clicommand/env_set.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -5,6 +5,7 @@ import (\n \t\"context\"\n \t\"encoding/json\"\n \t\"fmt\"\n+\t\"io\"\n \t\"os\"\n \n \t\"github.com/buildkite/agent/v4/env\"\n@@ -107,6 +108,20 @@ func envSetAction(ctx context.Context, c *cli.Command) error {\n \tfor _, arg := range c.Args().Slice() {\n \t\tif arg == \"-\" {\n \t\t\t// TODO: replace with c.App.Reader (or something like that) when we upgrade to urfave/cli v3\n+\t\t\tif cfg.InputFormat == \"json\" {\n+\t\t\t\tdec := json.NewDecoder(os.Stdin)\n+\t\t\t\tfor {\n+\t\t\t\t\terr := dec.Decode(&req.Env)\n+\t\t\t\t\tif err == io.EOF {\n+\t\t\t\t\t\tbreak\n+\t\t\t\t\t}\n+\t\t\t\t\tif err != nil {\n+\t\t\t\t\t\treturn fmt.Errorf(\"couldn't parse input JSON: %w\", err)\n+\t\t\t\t\t}\n+\t\t\t\t}\n+\t\t\t\tcontinue\n+\t\t\t}\n+\n \t\t\tsc := bufio.NewScanner(os.Stdin)\n \t\t\tline := 1\n \t\t\tfor sc.Scan() {"
+  },
+  {
+   "filename": "clicommand/env_set_test.go",
+   "status": "added",
+   "additions": 78,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,78 @@\n+package clicommand\n+\n+import (\n+\t\"io\"\n+\t\"os\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/buildkite/agent/v4/env\"\n+\t\"github.com/buildkite/agent/v4/internal/redact\"\n+\t\"github.com/buildkite/agent/v4/internal/replacer\"\n+\t\"github.com/buildkite/agent/v4/internal/shell\"\n+\t\"github.com/buildkite/agent/v4/jobapi\"\n+)\n+\n+func TestEnvSetStdin(t *testing.T) {\n+\tfor _, tc := range []struct {\n+\t\tname   string\n+\t\tformat string\n+\t\tinput  string\n+\t}{\n+\t\t{\"multiline JSON\", \"json\", \"{\\n  \\\"ALPACA\\\": \\\"Geronimo\\\"\\n}\\n\"},\n+\t\t{\"one-line JSON\", \"json\", \"{\\\"ALPACA\\\":\\\"Geronimo\\\"}\\n\"},\n+\t\t{\"one JSON object per line\", \"json\", \"{\\\"ALPACA\\\":\\\"old\\\"}\\n{\\\"ALPACA\\\":\\\"Geronimo\\\"}\\n\"},\n+\t\t{\"plain\", \"plain\", \"LLAMA=Kuzco\\nALPACA=Geronimo\\n\"},\n+\t\t{\"malformed JSON\", \"json\", \"{\\\"ALPACA\\\":\\\"Geronimo\\\"}\\n{\"},\n+\t} {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tstdin, err := os.CreateTemp(t.TempDir(), \"stdin\")\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\t\t\tdefer stdin.Close()\n+\t\t\tif _, err := stdin.WriteString(tc.input); err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\t\t\tif _, err := stdin.Seek(0, io.SeekStart); err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\t\t\toriginalStdin := os.Stdin\n+\t\t\tos.Stdin = stdin\n+\t\t\tdefer func() { os.Stdin = originalStdin }()\n+\n+\t\t\tsocketPath, err := jobapi.NewSocketPath(os.TempDir())\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\t\t\tjobEnv := env.New()\n+\t\t\tredactors := replacer.NewMux(redact.New(io.Discard, nil))\n+\t\t\tserver, token, err := jobapi.NewServer(shell.TestingLogger{T: t}, socketPath, jobEnv, redactors)\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\t\t\tif err := server.Start(); err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\t\t\tt.Cleanup(func() { _ = server.Stop() })\n+\t\t\tt.Setenv(\"BUILDKITE_AGENT_JOB_API_SOCKET\", socketPath)\n+\t\t\tt.Setenv(\"BUILDKITE_AGENT_JOB_API_TOKEN\", token)\n+\n+\t\t\tcmd := *EnvSetCommand\n+\t\t\terr = cmd.Run(t.Context(), []string{\"set\", \"--input-format=\" + tc.format, \"--output-format=quiet\", \"-\"})\n+\t\t\tgot, exists := jobEnv.Get(\"ALPACA\")\n+\t\t\tif tc.name == \"malformed JSON\" {\n+\t\t\t\tif err == nil || !strings.Contains(err.Error(), \"couldn't parse input\") || exists {\n+\t\t\t\t\tt.Fatalf(\"env set error = %v, ALPACA present = %t; want parse error and no update\", err, exists)\n+\t\t\t\t}\n+\t\t\t\treturn\n+\t\t\t}\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\t\t\tif !exists || got != \"Geronimo\" {\n+\t\t\t\tt.Errorf(\"ALPACA = %q, present = %t; want Geronimo\", got, exists)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "clicommand/env_set_test.go"
+ ]
+}

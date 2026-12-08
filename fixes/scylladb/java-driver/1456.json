@@ -1,0 +1,26 @@
+{
+ "repo": "scylladb/java-driver",
+ "number": 1456,
+ "url": "https://github.com/scylladb/java-driver/pull/1456",
+ "title": "fix(core): don't shuffle an empty range when all replicas are in the local rack",
+ "merged_at": "2026-11-30T22:24:43Z",
+ "files": [
+  {
+   "filename": "core/src/main/java/com/datastax/oss/driver/internal/core/loadbalancing/DefaultLoadBalancingPolicy.java",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -201,7 +201,9 @@ private void shuffleLocalRackReplicasAndReplicas(\n       // Shuffle only replicas that are in the local rack\n       shuffleHead(currentNodes, localRackReplicaCount);\n       // Shuffles only replicas that are not in local rack\n-      shuffleInRange(currentNodes, localRackReplicaCount, replicaCount - 1);\n+      if (replicaCount - localRackReplicaCount > 1) {\n+        shuffleInRange(currentNodes, localRackReplicaCount, replicaCount - 1);\n+      }\n     } else {\n       shuffleHead(currentNodes, replicaCount);\n     }"
+  },
+  {
+   "filename": "core/src/test/java/com/datastax/oss/driver/internal/core/loadbalancing/DefaultLoadBalancingPolicyQueryPlanTest.java",
+   "status": "modified",
+   "additions": 48,
+   "deletions": 0,
+   "patch": "@@ -29,13 +29,15 @@\n import static org.mockito.ArgumentMatchers.anyInt;\n import static org.mockito.BDDMockito.given;\n import static org.mockito.BDDMockito.then;\n+import static org.mockito.BDDMockito.willAnswer;\n import static org.mockito.Mockito.never;\n import static org.mockito.Mockito.spy;\n import static org.mockito.Mockito.times;\n \n import com.datastax.oss.driver.api.core.RequestRoutingType;\n import com.datastax.oss.driver.api.core.metadata.Node;\n import com.datastax.oss.driver.internal.core.pool.ChannelPool;\n+import com.datastax.oss.driver.internal.core.util.ArrayUtils;\n import com.datastax.oss.driver.shaded.guava.common.collect.ImmutableList;\n import com.datastax.oss.driver.shaded.guava.common.collect.ImmutableMap;\n import com.datastax.oss.driver.shaded.guava.common.collect.ImmutableSet;\n@@ -507,6 +509,52 @@ public void should_respect_local_rack_prioritization_for_regular_requests() {\n     assertThat(plan2).containsExactly(node1, node3, node5, node4, node2);\n   }\n \n+  @Test\n+  public void should_not_fail_when_all_replicas_are_in_local_rack() {\n+    // Given\n+    givenReplicasWithRealRangeShuffle(ImmutableList.of(node1, node3));\n+    given(node1.getRack()).willReturn(\"rack1\");\n+    given(node3.getRack()).willReturn(\"rack1\");\n+\n+    // When\n+    Queue<Node> plan = defaultPolicy.newQueryPlan(request, session);\n+\n+    // Then\n+    assertThat(plan).containsExactly(node1, node3, node2, node4, node5);\n+    then(defaultPolicy).should(never()).shuffleInRange(any(), anyInt(), anyInt());\n+  }\n+\n+  @Test\n+  public void should_not_fail_when_a_single_replica_is_outside_local_rack() {\n+    // Given\n+    givenReplicasWithRealRangeShuffle(ImmutableList.of(node1, node3, node5));\n+    given(node1.getRack()).willReturn(\"rack1\");\n+    given(node3.getRack()).willReturn(\"rack1\");\n+    given(node5.getRack()).willReturn(\"rack2\");\n+\n+    // When\n+    Queue<Node> plan = defaultPolicy.newQueryPlan(request, session);\n+\n+    // Then\n+    assertThat(plan).containsExactly(node1, node3, node5, node2, node4);\n+  }\n+\n+  private void givenReplicasWithRealRangeShuffle(ImmutableList<Node> replicas) {\n+    given(request.getRoutingKeyspace()).willReturn(KEYSPACE);\n+    given(request.getRoutingKey()).willReturn(ROUTING_KEY);\n+    given(tokenMap.getReplicasList(KEYSPACE, null, ROUTING_KEY)).willReturn(replicas);\n+    given(defaultPolicy.getLocalRack()).willReturn(\"rack1\");\n+    // The spied policy stubs shuffles out, restore the range shuffle to check its bounds\n+    willAnswer(\n+            invocation -> {\n+              ArrayUtils.shuffleInRange(\n+                  invocation.getArgument(0), invocation.getArgument(1), invocation.getArgument(2));\n+              return null;\n+            })\n+        .given(defaultPolicy)\n+        .shuffleInRange(any(), anyInt(), anyInt());\n+  }\n+\n   @Override\n   protected DefaultLoadBalancingPolicy createAndInitPolicy() {\n     DefaultLoadBalancingPolicy defaultPolicy ="
+  }
+ ],
+ "test_files": [
+  "core/src/test/java/com/datastax/oss/driver/internal/core/loadbalancing/DefaultLoadBalancingPolicyQueryPlanTest.java"
+ ]
+}

@@ -1,0 +1,47 @@
+{
+ "repo": "hookdeck/hookdeck-cli",
+ "number": 503,
+ "url": "https://github.com/hookdeck/hookdeck-cli/pull/503",
+ "title": "fix(cli): keep cause and meta when listing a request's ignored events",
+ "merged_at": "2026-12-08T14:48:41Z",
+ "files": [
+  {
+   "filename": "pkg/cmd/request_ignored_events.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -84,7 +84,7 @@ func (rc *requestIgnoredEventsCmd) runRequestIgnoredEventsCmd(cmd *cobra.Command\n \n \tcolor := ansi.Color(os.Stdout)\n \tfor _, e := range resp.Models {\n-\t\tfmt.Printf(\"%s %s %s\\n\", color.Green(e.ID), e.Status, e.WebhookID)\n+\t\tfmt.Printf(\"%s %s %s\\n\", color.Green(e.ID), e.Cause, e.WebhookID)\n \t}\n \treturn nil\n }"
+  },
+  {
+   "filename": "pkg/gateway/mcp/tool_events.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 5,
+   "patch": "@@ -286,13 +286,18 @@ func eventsListing(ctx context.Context, client *hookdeck.Client, in mcpcore.Inpu\n \t\treturn mcpcore.ErrorResult(err.Error()), nil\n \t}\n \n+\tif ignored {\n+\t\tignoredResult, err := client.GetRequestIgnoredEvents(ctx, requestID, params)\n+\t\tif err != nil {\n+\t\t\treturn mcpcore.ErrorResult(mcpcore.TranslateAPIError(err)), nil\n+\t\t}\n+\t\treturn mcpcore.JSONResultEnvelopeForClient(ignoredResult, client)\n+\t}\n+\n \tvar result *hookdeck.EventListResponse\n-\tswitch {\n-\tcase ignored:\n-\t\tresult, err = client.GetRequestIgnoredEvents(ctx, requestID, params)\n-\tcase requestID != \"\":\n+\tif requestID != \"\" {\n \t\tresult, err = client.GetRequestEvents(ctx, requestID, params)\n-\tdefault:\n+\t} else {\n \t\tresult, err = client.ListEvents(ctx, params)\n \t}\n \tif err != nil {"
+  },
+  {
+   "filename": "pkg/hookdeck/events.go",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -32,6 +32,27 @@ type Event struct {\n \tTeamID         string     `json:\"team_id\"`\n }\n \n+// IgnoredEvent is a record from GET /requests/{id}/ignored_events: an event\n+// Hookdeck decided not to create. It is not an Event: it has no status, source\n+// or destination, and cause says why it was ignored.\n+type IgnoredEvent struct {\n+\tID        string `json:\"id\"`\n+\tTeamID    string `json:\"team_id\"`\n+\tWebhookID string `json:\"webhook_id\"`\n+\t// Cause is e.g. FILTERED, TRANSFORMATION_FAILED or CLI_DISCONNECTED.\n+\tCause     string `json:\"cause\"`\n+\tRequestID string `json:\"request_id\"`\n+\t// Meta depends on the cause: an array, an object or null.\n+\tMeta      interface{} `json:\"meta\"`\n+\tCreatedAt time.Time   `json:\"created_at\"`\n+}\n+\n+// IgnoredEventListResponse is the response from listing a request's ignored events\n+type IgnoredEventListResponse struct {\n+\tModels     []IgnoredEvent     `json:\"models\"`\n+\tPagination PaginationResponse `json:\"pagination\"`\n+}\n+\n // EventData is the payload on an event, returned by GET /events with\n // include=data and on a single event.\n //"
+  },
+  {
+   "filename": "pkg/hookdeck/ignored_events_test.go",
+   "status": "added",
+   "additions": 54,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,54 @@\n+package hookdeck\n+\n+import (\n+\t\"context\"\n+\t\"encoding/json\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"net/url\"\n+\t\"testing\"\n+\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+// GET /requests/{id}/ignored_events returns IgnoredEvent records: id, team_id,\n+// webhook_id, cause, request_id, meta, created_at. They have no status, source\n+// or destination, and the cause is the only field that says why the event was\n+// ignored. meta is an array, an object or null depending on the cause.\n+const ignoredEventsPage = `{\"models\":[\n+  {\"id\":\"ign_1\",\"team_id\":\"t\",\"webhook_id\":\"web_1\",\"cause\":\"FILTERED\",\"request_id\":\"req_1\",\"meta\":[\"body\"],\"created_at\":\"2026-11-01T10:00:00Z\"},\n+  {\"id\":\"ign_2\",\"team_id\":\"t\",\"webhook_id\":\"web_1\",\"cause\":\"TRANSFORMATION_FAILED\",\"request_id\":\"req_1\",\"meta\":{\"error\":\"boom\"},\"created_at\":\"2026-11-01T10:00:01Z\"},\n+  {\"id\":\"ign_3\",\"team_id\":\"t\",\"webhook_id\":\"web_2\",\"cause\":\"CLI_DISCONNECTED\",\"request_id\":\"req_1\",\"meta\":null,\"created_at\":\"2026-11-01T10:00:02Z\"}\n+],\"pagination\":{\"limit\":10}}`\n+\n+func TestGetRequestIgnoredEventsKeepsCauseAndMeta(t *testing.T) {\n+\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\t_, _ = w.Write([]byte(ignoredEventsPage))\n+\t}))\n+\tt.Cleanup(srv.Close)\n+\tbase, err := url.Parse(srv.URL)\n+\trequire.NoError(t, err)\n+\tc := &Client{BaseURL: base}\n+\n+\tresp, err := c.GetRequestIgnoredEvents(context.Background(), \"req_1\", nil)\n+\trequire.NoError(t, err)\n+\trequire.Len(t, resp.Models, 3)\n+\n+\tassert.Equal(t, \"FILTERED\", resp.Models[0].Cause)\n+\tassert.Equal(t, []any{\"body\"}, resp.Models[0].Meta)\n+\tassert.Equal(t, \"TRANSFORMATION_FAILED\", resp.Models[1].Cause)\n+\tassert.Equal(t, map[string]any{\"error\": \"boom\"}, resp.Models[1].Meta)\n+\tassert.Equal(t, \"CLI_DISCONNECTED\", resp.Models[2].Cause)\n+\tassert.Nil(t, resp.Models[2].Meta)\n+\n+\t// What the CLI and MCP print: cause and meta present, no phantom status.\n+\tout, err := json.Marshal(resp.Models[0])\n+\trequire.NoError(t, err)\n+\tvar fields map[string]any\n+\trequire.NoError(t, json.Unmarshal(out, &fields))\n+\tassert.Equal(t, \"FILTERED\", fields[\"cause\"])\n+\tassert.Contains(t, fields, \"meta\")\n+\tassert.NotContains(t, fields, \"status\")\n+}"
+  },
+  {
+   "filename": "pkg/hookdeck/requests.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -163,7 +163,7 @@ func (c *Client) GetRequestEvents(ctx context.Context, requestID string, params\n }\n \n // GetRequestIgnoredEvents returns the list of ignored events for a request (GET /requests/{id}/ignored_events)\n-func (c *Client) GetRequestIgnoredEvents(ctx context.Context, requestID string, params map[string]string) (*EventListResponse, error) {\n+func (c *Client) GetRequestIgnoredEvents(ctx context.Context, requestID string, params map[string]string) (*IgnoredEventListResponse, error) {\n \tpath, err := apiPath(\"requests\", requestID, \"ignored_events\")\n \tif err != nil {\n \t\treturn nil, err\n@@ -180,7 +180,7 @@ func (c *Client) GetRequestIgnoredEvents(ctx context.Context, requestID string,\n \tif err != nil {\n \t\treturn nil, err\n \t}\n-\tvar result EventListResponse\n+\tvar result IgnoredEventListResponse\n \t_, err = postprocessJsonResponse(resp, &result)\n \tif err != nil {\n \t\treturn nil, fmt.Errorf(\"failed to parse request ignored events response: %w\", err)"
+  }
+ ],
+ "test_files": [
+  "pkg/hookdeck/ignored_events_test.go"
+ ]
+}

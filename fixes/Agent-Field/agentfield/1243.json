@@ -1,0 +1,26 @@
+{
+ "repo": "Agent-Field/agentfield",
+ "number": 1243,
+ "url": "https://github.com/Agent-Field/agentfield/pull/1243",
+ "title": "fix(sdk-python): let AudioOutput save/get_bytes use url and data URLs",
+ "merged_at": "2026-12-07T16:32:27Z",
+ "files": [
+  {
+   "filename": "sdk/python/agentfield/multimodal_response.py",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 9,
+   "patch": "@@ -24,23 +24,38 @@ class AudioOutput(BaseModel):\n \n     def save(self, path: Union[str, Path]) -> None:\n         \"\"\"Save audio to file.\"\"\"\n-        if not self.data:\n-            raise ValueError(\"No audio data available to save\")\n+        # Resolve the bytes before touching the destination so a failed\n+        # decode or download cannot truncate an existing file at *path*.\n+        audio_bytes = self._resolve_bytes(\"No audio data or URL available to save\")\n \n         path = Path(path)\n         path.parent.mkdir(parents=True, exist_ok=True)\n-\n-        # Decode base64 audio data\n-        audio_bytes = base64.b64decode(self.data)\n-\n         with open(path, \"wb\") as f:\n             f.write(audio_bytes)\n \n     def get_bytes(self) -> bytes:\n         \"\"\"Get raw audio bytes.\"\"\"\n-        if not self.data:\n-            raise ValueError(\"No audio data available\")\n-        return base64.b64decode(self.data)\n+        return self._resolve_bytes(\"No audio data or URL available\")\n+\n+    def _resolve_bytes(self, missing_message: str) -> bytes:\n+        if self.data:\n+            return base64.b64decode(self.data)\n+        elif is_data_url(self.url):\n+            # Inline payload - decode locally, never hand a data: URL to requests\n+            return decode_data_url(self.url)\n+        elif self.url:\n+            try:\n+                import requests\n+            except ImportError:\n+                raise ImportError(\n+                    \"URL download requires requests: pip install requests\"\n+                )\n+\n+            response = requests.get(self.url, timeout=120)\n+            response.raise_for_status()\n+            return response.content\n+        else:\n+            raise ValueError(missing_message)\n \n     def play(self) -> None:\n         \"\"\"Play audio if possible (requires system audio support).\"\"\""
+  },
+  {
+   "filename": "sdk/python/tests/test_multimodal_response_additional.py",
+   "status": "modified",
+   "additions": 49,
+   "deletions": 2,
+   "patch": "@@ -49,10 +49,10 @@ def test_image_and_file_outputs_support_url_downloads(tmp_path, monkeypatch, fak\n \n \n def test_output_objects_raise_for_missing_data():\n-    with pytest.raises(ValueError, match=\"No audio data available to save\"):\n+    with pytest.raises(ValueError, match=\"No audio data or URL available to save\"):\n         AudioOutput().save(\"unused.wav\")\n \n-    with pytest.raises(ValueError, match=\"No audio data available\"):\n+    with pytest.raises(ValueError, match=\"No audio data or URL available\"):\n         AudioOutput().get_bytes()\n \n     with pytest.raises(ValueError, match=\"No image data or URL available to save\"):\n@@ -242,3 +242,50 @@ def __init__(self):\n \n     recursive_result = detect_multimodal_response(RecursiveOnly())\n     assert recursive_result.images[0].url == \"https://example.com/nested.png\"\n+\n+\n+def test_audio_output_url_only_save_and_get_bytes(tmp_path, monkeypatch):\n+    calls = []\n+\n+    class DummyResponse:\n+        content = b\"remote-audio\"\n+\n+        def raise_for_status(self):\n+            return None\n+\n+    def fake_get(url, timeout=None):\n+        calls.append((url, timeout))\n+        return DummyResponse()\n+\n+    monkeypatch.setitem(\n+        __import__(\"sys\").modules, \"requests\", SimpleNamespace(get=fake_get)\n+    )\n+    audio = AudioOutput(url=\"https://example.com/a.wav\")\n+    assert audio.get_bytes() == b\"remote-audio\"\n+    out = tmp_path / \"a.wav\"\n+    audio.save(out)\n+    assert out.read_bytes() == b\"remote-audio\"\n+    assert calls and all(c[0] == \"https://example.com/a.wav\" and c[1] for c in calls)\n+\n+\n+def test_audio_output_data_url_decodes_locally(tmp_path, monkeypatch):\n+    def boom(*args, **kwargs):\n+        raise AssertionError(\"requests must not be used for data: URLs\")\n+\n+    monkeypatch.setitem(\n+        __import__(\"sys\").modules, \"requests\", SimpleNamespace(get=boom)\n+    )\n+    payload = base64.b64encode(b\"inline-audio\").decode()\n+    audio = AudioOutput(url=f\"data:audio/wav;base64,{payload}\")\n+    assert audio.get_bytes() == b\"inline-audio\"\n+    out = tmp_path / \"a.wav\"\n+    audio.save(out)\n+    assert out.read_bytes() == b\"inline-audio\"\n+\n+\n+def test_audio_output_failed_save_keeps_existing_file(tmp_path):\n+    out = tmp_path / \"a.wav\"\n+    out.write_bytes(b\"keep\")\n+    with pytest.raises(ValueError):\n+        AudioOutput(url=\"data:audio/wav;base64,\").save(out)\n+    assert out.read_bytes() == b\"keep\""
+  }
+ ],
+ "test_files": [
+  "sdk/python/tests/test_multimodal_response_additional.py"
+ ]
+}

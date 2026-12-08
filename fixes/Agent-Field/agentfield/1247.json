@@ -1,0 +1,26 @@
+{
+ "repo": "Agent-Field/agentfield",
+ "number": 1247,
+ "url": "https://github.com/Agent-Field/agentfield/pull/1247",
+ "title": "fix(sdk-python): honor HTTP dates in Retry-After",
+ "merged_at": "2026-12-07T18:32:04Z",
+ "files": [
+  {
+   "filename": "sdk/python/agentfield/rate_limiter.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 1,
+   "patch": "@@ -4,6 +4,8 @@\n import os\n import random\n import time\n+from datetime import timezone\n+from email.utils import parsedate_to_datetime\n from typing import Any, Optional\n from agentfield.logger import log_debug\n \n@@ -118,7 +120,20 @@ def _extract_retry_after(self, error: Exception) -> Optional[float]:\n                 try:\n                     return float(retry_after)\n                 except ValueError:\n-                    pass\n+                    try:\n+                        retry_at = parsedate_to_datetime(retry_after)\n+                    except (TypeError, ValueError):\n+                        pass\n+                    else:\n+                        # Obsolete HTTP dates may omit the timezone, but use GMT.\n+                        if retry_at.tzinfo is None:\n+                            retry_at = retry_at.replace(tzinfo=timezone.utc)\n+                        wait = retry_at.timestamp() - time.time()\n+                        # An already-passed date is no hint at all: fall\n+                        # through so an ``error.retry_after`` attribute (or\n+                        # the normal backoff) still applies.\n+                        if wait > 0:\n+                            return wait\n \n         # Check for retry_after in error attributes\n         if hasattr(error, \"retry_after\"):"
+  },
+  {
+   "filename": "sdk/python/tests/test_rate_limiter_core.py",
+   "status": "modified",
+   "additions": 46,
+   "deletions": 2,
+   "patch": "@@ -10,7 +10,9 @@\n class DummyHTTPError(Exception):\n     status_code = 429\n \n-    def __init__(self, message: str = \"rate limited\", retry_after: float | None = None):\n+    def __init__(\n+        self, message: str = \"rate limited\", retry_after: float | str | None = None\n+    ):\n         super().__init__(message)\n         self.retry_after = retry_after\n         self.response = type(\n@@ -92,6 +94,33 @@ async def rate_limited_call():\n     assert attempts[1] >= retry_after\n \n \n+@pytest.mark.unit\n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\"retry_after\", [\"Wed, 01 Jan 2025 00:00:15 GMT\", \"15\"])\n+async def test_execute_with_retry_waits_for_server_window(monkeypatch, retry_after):\n+    limiter = StatelessRateLimiter(max_retries=2, base_delay=0.5, jitter_factor=0.0)\n+    elapsed = 0.0\n+    attempts = []\n+\n+    async def fake_sleep(delay):\n+        nonlocal elapsed\n+        elapsed += delay\n+\n+    async def rate_limited_call():\n+        attempts.append(elapsed)\n+        if elapsed < 15:\n+            raise DummyHTTPError(retry_after=retry_after)\n+        return \"ok\"\n+\n+    monkeypatch.setattr(\"agentfield.rate_limiter.asyncio.sleep\", fake_sleep)\n+    monkeypatch.setattr(\n+        \"agentfield.rate_limiter.time.time\", lambda: 1735689600 + elapsed\n+    )\n+\n+    assert await limiter.execute_with_retry(rate_limited_call) == \"ok\"\n+    assert attempts == [0, 15]\n+\n+\n @pytest.mark.unit\n @pytest.mark.asyncio\n @pytest.mark.parametrize(\n@@ -133,9 +162,24 @@ async def rate_limited_call():\n     assert sleeps == [pytest.approx(expected_wait)]\n \n \n+@pytest.mark.unit\n+def test_expired_retry_after_date_defers_to_exception_attribute(monkeypatch):\n+    \"\"\"A past HTTP date in the header is no hint; ``error.retry_after`` still counts.\"\"\"\n+    limiter = StatelessRateLimiter()\n+    monkeypatch.setattr(\"agentfield.rate_limiter.time.time\", lambda: 1735689600)\n+\n+    error = DummyHTTPError(retry_after=15.0)\n+    error.response.headers[\"Retry-After\"] = \"Wed, 01 Jan 2020 00:00:00 GMT\"\n+\n+    assert limiter._extract_retry_after(error) == 15.0\n+\n+\n @pytest.mark.unit\n @pytest.mark.asyncio\n-@pytest.mark.parametrize(\"retry_after\", [-1.0, float(\"nan\"), float(\"inf\")])\n+@pytest.mark.parametrize(\n+    \"retry_after\",\n+    [-1.0, float(\"nan\"), float(\"inf\"), \"soon\", \"Wed, 01 Jan 2020 00:00:00 GMT\"],\n+)\n async def test_execute_with_retry_ignores_invalid_server_wait(monkeypatch, retry_after):\n     limiter = StatelessRateLimiter(max_retries=1, base_delay=0.5, jitter_factor=0.0)\n     attempts = 0"
+  }
+ ],
+ "test_files": [
+  "sdk/python/tests/test_rate_limiter_core.py"
+ ]
+}

@@ -1,0 +1,52 @@
+{
+ "repo": "temporalio/sdk-rust",
+ "number": 1852,
+ "url": "https://github.com/temporalio/sdk-rust/pull/1852",
+ "title": "fix(sdk): include the WIT files in the published temporalio-sdk package",
+ "merged_at": "2026-12-01T17:25:17Z",
+ "files": [
+  {
+   "filename": "changelog/fixed/wandering-parcel.md",
+   "status": "added",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1 @@\n+Fixed building `temporalio-sdk` from crates.io with the `wasm-workflows` feature, which failed because the published package did not include the WIT files."
+  },
+  {
+   "filename": "crates/sdk/src/workflow_wasm.rs",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 1,
+   "patch": "@@ -24,8 +24,9 @@ use crate::workflow_registry::{\n     WorkflowDefinitions, WorkflowExecutionFactory, WorkflowExecutionInput,\n };\n \n+// A copy of `crates/workflow/wit`: the published package can only read files inside this crate.\n wasmtime::component::bindgen!({\n-    path: \"../workflow/wit\",\n+    path: \"wit\",\n     world: \"workflow-module\",\n });\n \n@@ -449,3 +450,26 @@ fn decode_proto<M: Message + prost::Name + Default>(bytes: Vec<u8>) -> M {\n         panic!(\"failed to decode {n} from WASM boundary bytes: {err}\")\n     })\n }\n+\n+#[cfg(test)]\n+mod tests {\n+    use std::{collections::BTreeMap, fs, path::Path};\n+\n+    fn wit_files(dir: &str) -> BTreeMap<String, String> {\n+        let dir = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(dir);\n+        fs::read_dir(&dir)\n+            .unwrap_or_else(|e| panic!(\"failed to read {}: {e}\", dir.display()))\n+            .map(|entry| entry.unwrap().path())\n+            .filter(|path| path.extension().is_some_and(|ext| ext == \"wit\"))\n+            .map(|path| {\n+                let name = path.file_name().unwrap().to_string_lossy().into_owned();\n+                (name, fs::read_to_string(path).unwrap())\n+            })\n+            .collect()\n+    }\n+\n+    #[test]\n+    fn packaged_wit_matches_workflow_wit() {\n+        assert_eq!(wit_files(\"wit\"), wit_files(\"../workflow/wit\"));\n+    }\n+}"
+  },
+  {
+   "filename": "crates/sdk/wit/guest.wit",
+   "status": "added",
+   "additions": 20,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,20 @@\n+package temporal:workflow-runtime@0.1.0;\n+\n+interface workflow-guest {\n+  use types.{activation-result, failure, routine-id, routine-poll-result, workflow-activation, workflow-definition, workflow-init};\n+\n+  list-workflows: func() -> list<workflow-definition>;\n+\n+  instantiate-workflow:\n+    func(init: workflow-init)\n+    -> result<workflow-instance, failure>;\n+\n+  resource workflow-instance {\n+    activate:\n+      func(activation: workflow-activation)\n+      -> result<activation-result, failure>;\n+    poll-routine:\n+      func(routine-id: routine-id)\n+      -> result<routine-poll-result, failure>;\n+  }\n+}"
+  },
+  {
+   "filename": "crates/sdk/wit/host.wit",
+   "status": "added",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,11 @@\n+package temporal:workflow-runtime@0.1.0;\n+\n+interface workflow-host {\n+  use types.{workflow-command};\n+\n+  set-current-details: func(details: string);\n+\n+  push-command: func(command: workflow-command);\n+\n+  patch-activation: func(patch-id: string) -> bool;\n+}"
+  },
+  {
+   "filename": "crates/sdk/wit/types.wit",
+   "status": "added",
+   "additions": 131,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,131 @@\n+package temporal:workflow-runtime@0.1.0;\n+\n+interface types {\n+type payload = list<u8>;\n+\n+type workflow-command = list<u8>;\n+\n+type failure = list<u8>;\n+\n+type workflow-task-failed-cause = u32;\n+\n+record workflow-init {\n+  namespace: string,\n+  task-queue: string,\n+  run-id: string,\n+  initialize-workflow: list<u8>,\n+}\n+\n+record workflow-definition {\n+  workflow-type: string,\n+  has-init: bool,\n+  init-takes-input: bool,\n+  signals: list<string>,\n+  queries: list<string>,\n+  updates: list<update-definition>,\n+}\n+\n+record update-definition {\n+  name: string,\n+  has-validator: bool,\n+}\n+\n+record query-response {\n+  response: result<payload, failure>,\n+}\n+\n+type routine-id = u64;\n+\n+type workflow-activation = list<u8>;\n+\n+variant routine-kind {\n+  main,\n+  signal(string),\n+  update(update-routine-kind),\n+}\n+\n+record update-routine-kind {\n+  name: string,\n+  update-id: string,\n+  protocol-instance-id: string,\n+}\n+\n+record started-routine {\n+  routine-id: routine-id,\n+  kind: routine-kind,\n+}\n+\n+variant activation-job-result {\n+  none,\n+  started-routine(started-routine),\n+  query-response(query-response),\n+  update-rejected(failure),\n+}\n+\n+record activation-result {\n+  job-results: list<activation-job-result>,\n+}\n+\n+type event-group-marker = list<u8>;\n+\n+record continue-as-new-request {\n+  attributes: list<u8>,\n+  event-group-markers: list<event-group-marker>,\n+}\n+\n+record task-failure {\n+  failure: failure,\n+  force-cause: option<workflow-task-failed-cause>,\n+}\n+\n+variant terminal-outcome {\n+  completed(payload),\n+  failed(failure),\n+  cancelled(option<list<u8>>),\n+  continue-as-new(continue-as-new-request),\n+}\n+\n+variant main-routine-completion {\n+  blocked,\n+  task-failed(task-failure),\n+  terminal(terminal-outcome),\n+}\n+\n+variant update-routine-completion {\n+  completed(update-routine-success),\n+  rejected(update-routine-rejection),\n+}\n+\n+record update-routine-success {\n+  protocol-instance-id: string,\n+  value: payload,\n+}\n+\n+record update-routine-rejection {\n+  protocol-instance-id: string,\n+  failure: failure,\n+}\n+\n+variant signal-routine-completion {\n+  succeeded,\n+  failed(failure),\n+}\n+\n+variant routine-completion {\n+  main(main-routine-completion),\n+  signal(signal-routine-completion),\n+  update(update-routine-completion),\n+}\n+\n+variant routine-pending-state {\n+  handler,\n+  interceptor,\n+  interceptor-with-activation,\n+}\n+\n+record routine-poll-result {\n+  completion: option<routine-completion>,\n+  made-progress: bool,\n+  pending-state: option<routine-pending-state>,\n+}\n+}"
+  },
+  {
+   "filename": "crates/sdk/wit/world.wit",
+   "status": "added",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,6 @@\n+package temporal:workflow-runtime@0.1.0;\n+\n+world workflow-module {\n+  import workflow-host;\n+  export workflow-guest;\n+}"
+  }
+ ],
+ "test_files": []
+}

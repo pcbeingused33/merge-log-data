@@ -1,0 +1,41 @@
+{
+ "repo": "pipeshub-ai/pipeshub-ai",
+ "number": 6042,
+ "url": "https://github.com/pipeshub-ai/pipeshub-ai/pull/6042",
+ "title": "fix(agent-loop): treat Gemini/Ollama/Bedrock stop reasons as truncated in the LangChain path",
+ "merged_at": "2026-11-30T15:54:53Z",
+ "files": [
+  {
+   "filename": "backend/python/app/agents/agent_loop/converters.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 24,
+   "patch": "@@ -42,6 +42,7 @@\n     as_sent,\n )\n from app.agent_loop_lib.core.responses import TokenUsage\n+from app.utils.is_truncated import is_truncated\n from harness_core.models.transports.tool_results import (\n     RELOCATED_IMAGES_PREFIX,\n     relocated_images,\n@@ -54,18 +55,6 @@\n     from app.agent_loop_lib.core.messages import Message, Part\n     from app.agent_loop_lib.core.tool_schema import ToolSchema\n \n-# response_metadata keys different LangChain chat model integrations use to\n-# signal the completion was cut off at the output-token cap.\n-_TRUNCATION_FINISH_REASONS = {\"length\", \"max_tokens\"}\n-\n-# OpenAI's Responses API (used for gpt-5.x reasoning models, see\n-# `aimodels._reasoning_effort_kwargs`) never populates `finish_reason` — it\n-# reports a cut-off answer as `status=\"incomplete\"` with the cause under\n-# `incomplete_details.reason`. Only the output-token cause counts as\n-# truncation; `content_filter` is a different stop the recovery path in\n-# `agent/__init__.py` must not treat as \"continue where you left off\".\n-_TRUNCATION_INCOMPLETE_REASONS = {\"max_output_tokens\", \"max_tokens\"}\n-\n # OpenAI/Azure enforce max 64 characters on `tool_calls[].id` and on the\n # matching `tool_call_id` in a ToolMessage. IDs originate from three\n # sources: (1) the model's own response (`call_abc123...`), (2) persisted\n@@ -415,17 +404,6 @@ def _recover_invalid_tool_call(call: dict[str, Any]) -> ToolCall:\n     )\n \n \n-def _is_truncated(ai_message: AIMessage) -> bool:\n-    metadata = ai_message.response_metadata or {}\n-    finish_reason = metadata.get(\"finish_reason\") or metadata.get(\"stop_reason\")\n-    if finish_reason in _TRUNCATION_FINISH_REASONS:\n-        return True\n-    incomplete_details = metadata.get(\"incomplete_details\")\n-    if not isinstance(incomplete_details, dict):\n-        return False\n-    return incomplete_details.get(\"reason\") in _TRUNCATION_INCOMPLETE_REASONS\n-\n-\n def convert_assistant_message_from_langchain(ai_message: AIMessage) -> AssistantMessage:\n     \"\"\"Convert a LangChain `AIMessage` response into an agent-loop\n     `AssistantMessage`, using LangChain's standardized `content_blocks`\n@@ -457,7 +435,7 @@ def convert_assistant_message_from_langchain(ai_message: AIMessage) -> Assistant\n     return AssistantMessage(\n         content=parts,\n         tool_calls=tool_calls or None,\n-        truncated=_is_truncated(ai_message),\n+        truncated=is_truncated(ai_message),\n     )\n \n "
+  },
+  {
+   "filename": "backend/python/app/agents/agent_loop/langchain_transport.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -83,6 +83,7 @@\n from app.agents.agent_loop.image_guard import cap_images\n from app.agents.agent_loop.langchain_output_limit import limited, output_limit_field\n from app.agents.agent_loop.prompt_cache import NoCacheStrategy, cache_target\n+from app.utils.is_truncated import is_truncated\n from app.utils.llm_api_mode_store import (\n     REASONING_MANDATORY_FALLBACK_EFFORT,\n     LLMApiMode,\n@@ -106,7 +107,6 @@\n logger = logging.getLogger(__name__)\n \n _STOP_REASON_TOOL_CALLS = {\"tool_calls\", \"tool_use\"}\n-_STOP_REASON_TRUNCATED = {\"length\", \"max_tokens\"}\n \n # No HTTP status code means the failure never reached the provider (DNS,\n # TCP reset, read timeout, ...) — these are transient by nature and should\n@@ -685,7 +685,7 @@ def _stop_reason_from(self, ai_message: AIMessage) -> StopReason:\n             return StopReason.TOOL_USE\n         metadata = ai_message.response_metadata or {}\n         finish_reason = metadata.get(\"finish_reason\") or metadata.get(\"stop_reason\")\n-        if finish_reason in _STOP_REASON_TRUNCATED:\n+        if is_truncated(ai_message):\n             return StopReason.MAX_TOKENS\n         if finish_reason in _STOP_REASON_TOOL_CALLS:\n             return StopReason.TOOL_USE"
+  },
+  {
+   "filename": "backend/python/tests/unit/agents/adapter/test_converters.py",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 0,
+   "patch": "@@ -303,6 +303,23 @@ def test_truncated_response(self) -> None:\n         result = convert_assistant_message_from_langchain(ai_message)\n         assert result.truncated is True\n \n+    @pytest.mark.parametrize(\n+        (\"metadata\", \"truncated\"),\n+        [\n+            ({\"finish_reason\": \"MAX_TOKENS\"}, True),\n+            ({\"finish_reason\": \"Length\"}, True),\n+            ({\"done_reason\": \"length\"}, True),\n+            ({\"stopReason\": \"max_tokens\"}, True),\n+            ({\"stopReason\": \"end_turn\"}, False),\n+        ],\n+        ids=[\"gemini\", \"mixed-case-length\", \"ollama\", \"bedrock-max-tokens\", \"bedrock-end-turn\"],\n+    )\n+    def test_truncated_response_for_provider_specific_fields(\n+        self, metadata: dict[str, str], truncated: bool,\n+    ) -> None:\n+        ai_message = AIMessage(content=\"answer\", response_metadata=metadata)\n+        assert convert_assistant_message_from_langchain(ai_message).truncated is truncated\n+\n     def test_truncated_response_from_responses_api_incomplete_details(self) -> None:\n         \"\"\"OpenAI's Responses API never sets `finish_reason` — it reports a\n         cut-off answer as `status=\"incomplete\"` plus `incomplete_details`.\"\"\""
+  },
+  {
+   "filename": "backend/python/tests/unit/agents/adapter/test_langchain_transport.py",
+   "status": "modified",
+   "additions": 37,
+   "deletions": 0,
+   "patch": "@@ -476,6 +476,43 @@ async def test_usage_extracted_from_raw_ai_message(self) -> None:\n         assert result.usage.output_tokens == 4\n \n \n+@pytest.mark.parametrize(\n+    (\"metadata\", \"expected\"),\n+    [\n+        ({\"finish_reason\": \"MAX_TOKENS\"}, StopReason.MAX_TOKENS),\n+        ({\"finish_reason\": \"Length\"}, StopReason.MAX_TOKENS),\n+        ({\"done_reason\": \"length\"}, StopReason.MAX_TOKENS),\n+        ({\"stopReason\": \"max_tokens\"}, StopReason.MAX_TOKENS),\n+        ({\"stopReason\": \"end_turn\"}, StopReason.END_TURN),\n+    ],\n+    ids=[\"gemini\", \"mixed-case-length\", \"ollama\", \"bedrock-max-tokens\", \"bedrock-end-turn\"],\n+)\n+class TestProviderStopReasons:\n+    async def test_complete(self, metadata: dict[str, str], expected: StopReason) -> None:\n+        message = AIMessage(content=\"answer\", response_metadata=metadata)\n+        transport = LangChainTransport(_FakeModel(message))\n+\n+        response = await transport.complete([UserMessage(content=\"hi\")])\n+\n+        assert response.stop_reason == expected\n+        assert response.message.truncated is (expected == StopReason.MAX_TOKENS)\n+\n+    async def test_stream(self, metadata: dict[str, str], expected: StopReason) -> None:\n+        chunks = [\n+            AIMessageChunk(content=\"answer\"),\n+            AIMessageChunk(content=\"\", response_metadata=metadata),\n+        ]\n+        transport = LangChainTransport(_FakeModel(stream_chunks=chunks))\n+\n+        events = [event async for event in transport.stream([UserMessage(content=\"hi\")])]\n+\n+        final = events[-1]\n+        assert isinstance(final, StreamCompleteEvent)\n+        assert final.response.message.text == \"answer\"\n+        assert final.response.stop_reason == expected\n+        assert final.response.message.truncated is (expected == StopReason.MAX_TOKENS)\n+\n+\n class TestStream:\n     async def test_yields_text_deltas_then_final_complete_event(self) -> None:\n         chunks = [AIMessageChunk(content=\"Hello \"), AIMessageChunk(content=\"world\")]"
+  }
+ ],
+ "test_files": [
+  "backend/python/tests/unit/agents/adapter/test_converters.py",
+  "backend/python/tests/unit/agents/adapter/test_langchain_transport.py"
+ ]
+}

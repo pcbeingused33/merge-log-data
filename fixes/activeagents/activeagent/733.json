@@ -1,0 +1,26 @@
+{
+ "repo": "activeagents/activeagent",
+ "number": 733,
+ "url": "https://github.com/activeagents/activeagent/pull/733",
+ "title": "fix(ruby-llm): preserve embedding token usage",
+ "merged_at": "2026-12-03T00:44:58Z",
+ "files": [
+  {
+   "filename": "lib/active_agent/providers/ruby_llm_provider.rb",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 1,
+   "patch": "@@ -109,10 +109,18 @@ def api_embed_execute(parameters)\n \n         input = parameters[:input]\n         inputs = input.is_a?(Array) ? input : [ input ]\n+        input_tokens = nil\n \n         data = inputs.map.with_index do |text, index|\n           embedding_model = ruby_llm_v2? ? @ruby_llm_model : model_id\n           embedding = @ruby_llm_provider.embed(text, model: embedding_model, dimensions: parameters[:dimensions])\n+          count = if ruby_llm_v2?\n+            embedding.tokens&.input\n+          else\n+            # RubyLLM 1.x also uses zero when the provider omitted usage.\n+            embedding.input_tokens if embedding.input_tokens&.positive?\n+          end\n+          input_tokens = (input_tokens || 0) + count if count\n \n           {\n             object: \"embedding\",\n@@ -121,11 +129,13 @@ def api_embed_execute(parameters)\n           }\n         end\n \n-        {\n+        response = {\n           object: :list,\n           data: data,\n           model: model_id\n         }\n+        response[:usage] = { input_tokens: input_tokens, total_tokens: input_tokens } if input_tokens\n+        response\n       end\n \n       # Processes streaming chunks from RubyLLM."
+  },
+  {
+   "filename": "test/providers/ruby_llm/wire_format_test.rb",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 0,
+   "patch": "@@ -307,6 +307,38 @@ def greet\n     assert_equal [ 0.1, 0.2, 0.3 ], response.data.first[:embedding]\n     assert_equal \"text-embedding-3-small\", bodies.last[\"model\"]\n     assert_equal 3, bodies.last[\"dimensions\"]\n+    assert_equal 2, response.usage&.input_tokens\n+    assert_equal 2, response.usage.total_tokens\n+  end\n+\n+  test \"sums reported embedding tokens across a batch\" do\n+    reply = { object: \"list\", model: \"text-embedding-3-small\",\n+      data: [ { object: \"embedding\", index: 0, embedding: [ 0.1, 0.2, 0.3 ] } ] }\n+    bodies = stub_responses(\"https://api.openai.com/v1/embeddings\",\n+      reply.merge(usage: { prompt_tokens: 2, total_tokens: 2 }),\n+      reply,\n+      reply.merge(usage: { prompt_tokens: 5, total_tokens: 5 }))\n+\n+    response = ActiveAgent::Providers::RubyLLMProvider.new(\n+      service: \"RubyLLM\", model: \"text-embedding-3-small\", input: [ \"hello\", \"hi\", \"good morning\" ]\n+    ).embed\n+\n+    assert_equal [ \"hello\", \"hi\", \"good morning\" ], bodies.map { |body| body[\"input\"] }\n+    assert_equal [ 0, 1, 2 ], response.data.map { |item| item[:index] }\n+    assert_equal 7, response.usage&.input_tokens\n+    assert_equal 7, response.usage.total_tokens\n+  end\n+\n+  test \"leaves embedding usage unset when no count is reported\" do\n+    stub_responses(\"https://api.openai.com/v1/embeddings\",\n+      { object: \"list\", model: \"text-embedding-3-small\",\n+        data: [ { object: \"embedding\", index: 0, embedding: [ 0.1, 0.2, 0.3 ] } ] })\n+\n+    response = ActiveAgent::Providers::RubyLLMProvider.new(\n+      service: \"RubyLLM\", model: \"text-embedding-3-small\", input: \"hello\"\n+    ).embed\n+\n+    assert_nil response.usage\n   end\n \n   test \"preserves token usage from the real RubyLLM response\" do"
+  }
+ ],
+ "test_files": [
+  "test/providers/ruby_llm/wire_format_test.rb"
+ ]
+}

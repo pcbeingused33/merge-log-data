@@ -1,0 +1,34 @@
+{
+ "repo": "pipeshub-ai/pipeshub-ai",
+ "number": 6052,
+ "url": "https://github.com/pipeshub-ai/pipeshub-ai/pull/6052",
+ "title": "fix(resource-governor): count cgroup v2 swap in memory working set",
+ "merged_at": "2026-12-05T23:01:16Z",
+ "files": [
+  {
+   "filename": "backend/python/app/services/resource_governor/probe.py",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 1,
+   "patch": "@@ -248,7 +248,24 @@ def _cgroup_v2_memory() -> tuple[int | None, int | None]:\n         _read_text(stat_path) if stat_path else None, \"file\"\n     )\n \n-    working_set = None if current is None else max(0, current - file_cache)\n+    # Anonymous memory the kernel has pushed out to swap is no longer in\n+    # ``memory.current`` but is still this container's demand: a container\n+    # that is swapping reads *lower* exactly when it is under the most\n+    # pressure, and the governor never brakes. Count it as used. Read where the\n+    # limit binds, like ``memory.current``: under an ancestor's cap the\n+    # siblings' swap shares that cap too. A page read back from swap can keep\n+    # its swap slot (swap cache) and so count in both ``memory.current`` and\n+    # here; the overcount is at most the swap size and errs toward braking.\n+    swap_path = (\n+        _resolve_cgroup_path(\"memory\", \"memory.swap.current\")\n+        if max_path == own_max\n+        else max_path.parent / \"memory.swap.current\"\n+    )\n+    swapped = _read_int(swap_path) if swap_path else None\n+\n+    working_set = (\n+        None if current is None else max(0, current - file_cache) + (swapped or 0)\n+    )\n     return limit, working_set\n \n "
+  },
+  {
+   "filename": "backend/python/tests/unit/services/resource_governor/test_probe.py",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 0,
+   "patch": "@@ -98,6 +98,31 @@ def test_hot_page_cache_does_not_read_as_pressure(self, tmp_path: Path) -> None:\n         # pinned at its floor.\n         assert (old_convention - working_set) / limit > 0.12\n \n+    def test_swapped_out_memory_counts_toward_working_set(self, tmp_path: Path) -> None:\n+        \"\"\"``memory.current`` excludes pages already swapped out, so a container\n+        that is thrashing swap would read as having plenty of headroom. The\n+        swapped bytes are still live memory and must count.\"\"\"\n+        gib = 1024 ** 3\n+        _write(tmp_path / \"memory.max\", str(4 * gib))\n+        _write(tmp_path / \"memory.current\", str(2 * gib))\n+        _write(tmp_path / \"memory.swap.current\", str(1 * gib))\n+        _write(tmp_path / \"memory.stat\", f\"file {int(0.5 * gib)}\\n\")\n+\n+        _, working_set, source = probe_mod._resolve_memory()\n+\n+        assert source == \"cgroup_v2\"\n+        assert working_set == 2 * gib - int(0.5 * gib) + 1 * gib\n+\n+    def test_missing_swap_file_adds_nothing(self, tmp_path: Path) -> None:\n+        gib = 1024 ** 3\n+        _write(tmp_path / \"memory.max\", str(4 * gib))\n+        _write(tmp_path / \"memory.current\", str(2 * gib))\n+        _write(tmp_path / \"memory.stat\", f\"file {int(0.5 * gib)}\\n\")\n+\n+        _, working_set, _ = probe_mod._resolve_memory()\n+\n+        assert working_set == 2 * gib - int(0.5 * gib)\n+\n     def test_max_sentinel_falls_through(self, tmp_path: Path) -> None:\n         _write(tmp_path / \"memory.max\", \"max\")\n         _write(tmp_path / \"memory.current\", \"1073741824\")"
+  },
+  {
+   "filename": "backend/python/tests/unit/services/resource_governor/test_probe_ancestor_limits.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 0,
+   "patch": "@@ -63,6 +63,18 @@ def test_v2_parent_cap_binds_an_unlimited_member(tmp_path: Path, monkeypatch: py\n     assert (cgroup.cpu_quota(), cgroup.memory_limit()) == ((2.0, \"v2\"), (4 * GIB, \"v2\"))\n \n \n+def test_v2_parent_cap_counts_the_siblings_swap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:\n+    \"\"\"Under the parent's cap the swap is read at the parent too: a sibling's swapped-out pages share the cap.\"\"\"\n+    root = _point(monkeypatch, tmp_path, \"0::/batch/service\\n\")\n+    _v2_tree(root, member_cpu=\"max 100000\", parent_cpu=\"200000 100000\", member_mem=\"max\", parent_mem=str(4 * GIB))\n+    _write(root / \"batch\" / \"service\" / \"memory.swap.current\", \"0\")  # the member itself has nothing swapped out\n+    _write(root / \"batch\" / \"sibling\" / \"memory.swap.current\", str(GIB))\n+    _write(root / \"batch\" / \"memory.swap.current\", str(GIB))  # the parent's counter includes the sibling's swap\n+    limit, working_set = probe._cgroup_v2_memory()\n+    assert limit == 4 * GIB\n+    assert working_set == 3 * GIB - GIB // 2 + GIB\n+\n+\n def test_v2_tightest_level_wins_whichever_holds_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:\n     root = _point(monkeypatch, tmp_path, \"0::/batch/service\\n\")\n     _v2_tree(root, member_cpu=\"100000 100000\", parent_cpu=\"800000 100000\", member_mem=str(2 * GIB), parent_mem=str(8 * GIB))"
+  }
+ ],
+ "test_files": [
+  "backend/python/tests/unit/services/resource_governor/test_probe.py",
+  "backend/python/tests/unit/services/resource_governor/test_probe_ancestor_limits.py"
+ ]
+}

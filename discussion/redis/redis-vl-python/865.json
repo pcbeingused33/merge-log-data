@@ -2,7 +2,7 @@
  "repo": "redis/redis-vl-python",
  "number": 865,
  "url": "https://github.com/redis/redis-vl-python/pull/865",
- "state": "open",
+ "state": "merged",
  "reviews": [
   {
    "role": "bot",
@@ -68,6 +68,48 @@
    "role": "author",
    "state": "COMMENTED",
    "submitted_at": "2026-11-27T19:05:09Z",
+   "body": ""
+  },
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-02T09:23:02Z",
+   "body": "This is really close to the finish line, but there's one regression in the latest code 😅 Thanks for sticking with this, I know it's a lot of rounds of feedback!"
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-02T10:32:09Z",
+   "body": ""
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-02T10:32:16Z",
+   "body": ""
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-02T10:32:22Z",
+   "body": ""
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-02T10:32:27Z",
+   "body": ""
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-02T10:32:33Z",
+   "body": ""
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-03T09:30:00Z",
    "body": ""
   }
  ],
@@ -155,6 +197,66 @@
    "path": "redisvl/utils/vectorize/bedrock.py",
    "created_at": "2026-11-27T19:05:09Z",
    "body": "Fixed in `5ed6bcb`. An empty string for the access key or secret, from `api_config` or the constructor arguments, now raises `ValueError` before `boto3.client` is called. Omitted keys still use the default chain, and the regression test covers both with synthetic environment credentials. Two cases are unchanged: `None` still counts as omitted, as it does in `boto3.client`, and an empty `aws_session_token` is still ignored.\n\nThis reply was drafted with Claude Code.\n"
+  },
+  {
+   "role": "collaborator",
+   "path": "redisvl/utils/vectorize/bedrock.py",
+   "created_at": "2026-12-02T09:23:01Z",
+   "body": "`boto3.client()` uses boto3's process-wide default session, which keeps the credentials it resolves. So a second vectorizer built after the environment keys change still signs with the old ones. With real botocore and no network, I set `AWS_ACCESS_KEY_ID=AKIAENV1`, built a vectorizer, changed the variable to `AKIAENV2` and built another: both signed with `AKIAENV1`. On `main`, each construction reads the environment again, so the second one uses `AKIAENV2`.\n\nA session per client avoids this and keeps botocore's refresh. With this change the second vectorizer signs with `AKIAENV2`, and an environment pair with `AWS_CREDENTIAL_EXPIRATION` still gives `RefreshableCredentials`:\n\n```suggestion\n        self._client = boto3.session.Session().client(\n            \"bedrock-runtime\", **client_kwargs\n        )\n```\n\nThe `boto3_mock` tests assert on `boto3.client`, so they'd need to read the call from `boto3.session.Session.return_value.client` instead."
+  },
+  {
+   "role": "collaborator",
+   "path": "redisvl/utils/vectorize/bedrock.py",
+   "created_at": "2026-12-02T09:23:02Z",
+   "body": "`CredentialRetrievalError` belongs in this list too. It's what botocore raises when a `credential_process` profile, or a container or assume-role provider, fails to fetch credentials. At the moment it is wrapped as `ValueError(\"Embedding text failed: Error when retrieving credentials from custom-process: ...\")` and retried six times, the same failure the PR already fixes for `PartialCredentialsError`."
+  },
+  {
+   "role": "collaborator",
+   "path": "redisvl/utils/vectorize/bedrock.py",
+   "created_at": "2026-12-02T09:23:02Z",
+   "body": "This `except ImportError` can't be reached in practice: `_embed` and `_embed_many` import `botocore.exceptions.ValidationError` before their `try` blocks, and the client can't exist without botocore. Its one reachable effect is in a test environment without botocore, where it turns that import's `ModuleNotFoundError` into six retried attempts. Could the predicate be just this?\n\n```python\ndef _is_retryable(exc: BaseException) -> bool:\n    \"\"\"Do not retry programming errors or credential and login failures.\"\"\"\n    return not isinstance(exc, (TypeError, *_credential_errors()))\n```"
+  },
+  {
+   "role": "collaborator",
+   "path": "redisvl/utils/vectorize/bedrock.py",
+   "created_at": "2026-12-02T09:23:02Z",
+   "body": "The class docstring, which the API reference renders, still says credentials come from `api_config` or environment variables. The default credential chain (shared profiles, SSO, IAM roles, container and instance credentials) is this PR's main change, so could it be described here? A short example of explicit temporary credentials would help too.\n\nThe `Raises:` sections of `__init__` and `_initialize_client` are also incomplete. They don't mention the `ValueError` for conflicting values or for a session token without keys, or that botocore's credential errors (for example `NoCredentialsError`) now propagate from the constructor. Callers who caught `ValueError` for missing credentials will now receive `NoCredentialsError`, so that is worth a line in the Release Notes as well."
+  },
+  {
+   "role": "collaborator",
+   "path": "tests/unit/test_bedrock_vectorizer.py",
+   "created_at": "2026-12-02T09:23:02Z",
+   "body": "These six tests are three copies of two shapes: one pair each for `NoCredentialsError`, `SSOTokenLoadError` and `PartialCredentialsError`. Two tests parametrised over the exception would cover the same cases in about half the lines, and adding `CredentialRetrievalError` (see the comment on `_credential_errors`) becomes one more entry:\n\n```python\n_CREDENTIAL_ERRORS = [\n    (\"NoCredentialsError\", {}),\n    (\"SSOTokenLoadError\", {\"error_msg\": \"no token\"}),\n    (\"PartialCredentialsError\", {\"provider\": \"env\", \"cred_var\": \"AWS_SECRET_ACCESS_KEY\"}),\n    (\"CredentialRetrievalError\", {\"provider\": \"custom-process\", \"error_msg\": \"failed\"}),\n]\n\n\n@pytest.fixture\ndef credential_error(request):\n    exceptions = pytest.importorskip(\"botocore.exceptions\")\n    name, kwargs = request.param\n    return getattr(exceptions, name)(**kwargs)\n\n\n@pytest.mark.parametrize(\n    \"credential_error\", _CREDENTIAL_ERRORS, indirect=True, ids=lambda p: p[0]\n)\ndef test_credential_errors_not_retried(boto3_mock, credential_error):\n    vec = _make()\n    vec._client.invoke_model.side_effect = credential_error\n    with pytest.raises(type(credential_error)):\n        vec._embed(\"hello\")\n    with pytest.raises(type(credential_error)):\n        vec._embed_many([\"hello\"])\n    assert vec._client.invoke_model.call_count == 2\n\n\n@pytest.mark.parametrize(\n    \"credential_error\", _CREDENTIAL_ERRORS, indirect=True, ids=lambda p: p[0]\n)\ndef test_credential_errors_surface_from_constructor(boto3_mock, credential_error):\n    invoke_model = boto3_mock.client.return_value.invoke_model\n    invoke_model.side_effect = credential_error\n    with pytest.raises(type(credential_error)):\n        BedrockVectorizer()\n    assert invoke_model.call_count == 1\n```\n\nSeparately, only the SSO test replaces tenacity's wait. If the retry exemption ever regresses, each of these tests sleeps through real backoff (up to 60 seconds per attempt) before failing. Setting the wait to `wait_none()` in the `boto3_mock` fixture would keep a regression fast."
+  },
+  {
+   "role": "author",
+   "path": "redisvl/utils/vectorize/bedrock.py",
+   "created_at": "2026-12-02T10:32:09Z",
+   "body": "Fixed in `1c8e430`. Each vectorizer now gets a fresh boto3 session. The regression case constructs two clients around a change to the environment key and checks both signer identities and the refreshable credential type.\n"
+  },
+  {
+   "role": "author",
+   "path": "redisvl/utils/vectorize/bedrock.py",
+   "created_at": "2026-12-02T10:32:16Z",
+   "body": "Fixed in `1c8e430`. `CredentialRetrievalError` now propagates directly from the constructor and both embedding paths, with a parametrized first-attempt assertion for each path.\n"
+  },
+  {
+   "role": "author",
+   "path": "redisvl/utils/vectorize/bedrock.py",
+   "created_at": "2026-12-02T10:32:22Z",
+   "body": "Fixed in `1c8e430`. The predicate now checks `TypeError` and the credential exception tuple directly.\n"
+  },
+  {
+   "role": "author",
+   "path": "redisvl/utils/vectorize/bedrock.py",
+   "created_at": "2026-12-02T10:32:27Z",
+   "body": "Updated in `1c8e430`. The API docstring describes the default chain and includes an explicit temporary credential example. The method docs cover invalid credential combinations and propagated SDK exceptions. The Release Notes call out the exception change for callers that previously caught `ValueError`.\n"
+  },
+  {
+   "role": "author",
+   "path": "tests/unit/test_bedrock_vectorizer.py",
+   "created_at": "2026-12-02T10:32:33Z",
+   "body": "Updated in `1c8e430`. Two parametrized tests cover the four exception types, and the mock fixture disables waits for both embedding methods. The existing SSO cases now patch the session factory. The file passes locally (21 tests, run with `--noconftest`).\n"
   }
  ],
  "comments": [
@@ -176,7 +278,12 @@
   {
    "role": "none",
    "created_at": "2026-11-27T14:14:16Z",
-   "body": "## [Codecov](https://app.codecov.io/gh/redis/redis-vl-python/pull/865?dropdown=coverage&src=pr&el=h1&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis) Report\n:x: Patch coverage is `88.88889%` with `4 lines` in your changes missing coverage. Please review.\n:white_check_mark: Project coverage is 81.06%. Comparing base ([`45a5df4`](https://app.codecov.io/gh/redis/redis-vl-python/commit/45a5df45c4942ab4415d1b88300435e2df512842?dropdown=coverage&el=desc&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis)) to head ([`5a9ec15`](https://app.codecov.io/gh/redis/redis-vl-python/commit/5a9ec15d5e472e7b394f46ade429ec641fdb1eda?dropdown=coverage&el=desc&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis)).\n:warning: Report is 10 commits behind head on main.\n\n<details><summary>Additional details and impacted files</summary>\n\n\n\n```diff\n@@            Coverage Diff             @@\n##             main     #865      +/-   ##\n==========================================\n+ Coverage   80.15%   81.06%   +0.91%     \n==========================================\n  Files         121      121              \n  Lines       14867    16402    +1535     \n  Branches     2602     3011     +409     \n==========================================\n+ Hits        11917    13297    +1380     \n- Misses       2228     2339     +111     \n- Partials      722      766      +44     \n```\n\n| [Flag](https://app.codecov.io/gh/redis/redis-vl-python/pull/865/flags?src=pr&el=flags&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis) | Coverage Δ | |\n|---|---|---|\n| [core](https://app.codecov.io/gh/redis/redis-vl-python/pull/865/flags?src=pr&el=flag&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis) | `79.50% <88.88%> (+0.37%)` | :arrow_up: |\n\nFlags with carried forward coverage won't be shown. [Click here](https://docs.codecov.io/docs/carryforward-flags?utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis#carryforward-flags-in-the-pull-request-comment) to find out more.\n</details>\n<details><summary> :rocket: New features to boost your workflow: </summary>\n\n- :snowflake: [Test Analytics](https://docs.codecov.com/docs/test-analytics): Detect flaky tests, report on failures, and find test suite problems.\n</details>"
+   "body": "## [Codecov](https://app.codecov.io/gh/redis/redis-vl-python/pull/865?dropdown=coverage&src=pr&el=h1&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis) Report\n:white_check_mark: All modified and coverable lines are covered by tests.\n:white_check_mark: Project coverage is 81.33%. Comparing base ([`45a5df4`](https://app.codecov.io/gh/redis/redis-vl-python/commit/45a5df45c4942ab4415d1b88300435e2df512842?dropdown=coverage&el=desc&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis)) to head ([`1c8e430`](https://app.codecov.io/gh/redis/redis-vl-python/commit/1c8e4305efdd7ace770d874ae4dcad7e16371dd4?dropdown=coverage&el=desc&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis)).\n:warning: Report is 13 commits behind head on main.\n\n<details><summary>Additional details and impacted files</summary>\n\n\n\n```diff\n@@            Coverage Diff             @@\n##             main     #865      +/-   ##\n==========================================\n+ Coverage   80.15%   81.33%   +1.17%     \n==========================================\n  Files         121      121              \n  Lines       14867    16616    +1749     \n  Branches     2602     3059     +457     \n==========================================\n+ Hits        11917    13514    +1597     \n- Misses       2228     2336     +108     \n- Partials      722      766      +44     \n```\n\n| [Flag](https://app.codecov.io/gh/redis/redis-vl-python/pull/865/flags?src=pr&el=flags&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis) | Coverage Δ | |\n|---|---|---|\n| [core](https://app.codecov.io/gh/redis/redis-vl-python/pull/865/flags?src=pr&el=flag&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis) | `79.56% <100.00%> (+0.43%)` | :arrow_up: |\n\nFlags with carried forward coverage won't be shown. [Click here](https://docs.codecov.io/docs/carryforward-flags?utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis#carryforward-flags-in-the-pull-request-comment) to find out more.\n</details>\n<details><summary> :rocket: New features to boost your workflow: </summary>\n\n- :snowflake: [Test Analytics](https://docs.codecov.com/docs/test-analytics): Detect flaky tests, report on failures, and find test suite problems.\n</details>"
+  },
+  {
+   "role": "bot",
+   "created_at": "2026-12-04T10:07:19Z",
+   "body": "<!-- GITHUB_RELEASE COMMENT: released -->\n:rocket: PR was released in [`v0.34.0`](https://github.com/redis/redis-vl-python/releases/tag/v0.34.0) :rocket:"
   }
  ]
 }

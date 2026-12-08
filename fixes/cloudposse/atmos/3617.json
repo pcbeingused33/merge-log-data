@@ -1,0 +1,34 @@
+{
+ "repo": "cloudposse/atmos",
+ "number": 3617,
+ "url": "https://github.com/cloudposse/atmos/pull/3617",
+ "title": "fix(list): quote CSV/TSV fields that contain the delimiter, quotes or newlines",
+ "merged_at": "2026-12-02T20:29:47Z",
+ "files": [
+  {
+   "filename": "pkg/list/format/delimited.go",
+   "status": "modified",
+   "additions": 44,
+   "deletions": 0,
+   "patch": "@@ -1,10 +1,13 @@\n package format\n \n import (\n+\t\"bytes\"\n+\t\"encoding/csv\"\n \t\"encoding/json\"\n \t\"fmt\"\n \t\"sort\"\n \t\"strings\"\n+\t\"unicode/utf8\"\n \n \t\"github.com/cloudposse/atmos/pkg/utils\"\n )\n@@ -172,7 +175,17 @@ func (f *DelimitedFormatter) generatePropertyKeyRows(keys []string, valueKeys []\n }\n \n // buildOutput builds the final delimited output string.\n+// When the delimiter is a single character that encoding/csv accepts, fields are written with\n+// encoding/csv so values that contain the delimiter, quotes or newlines are quoted.\n+// Any other delimiter (multi-character or reserved by encoding/csv) falls back to joining the fields as is.\n func (f *DelimitedFormatter) buildOutput(header []string, rows [][]string, delimiter string) string {\n+\tif comma, ok := csvDelimiter(delimiter); ok {\n+\t\trecords := append([][]string{header}, rows...)\n+\t\tif out, err := writeCSV(records, comma, utils.GetLineEnding() == \"\\r\\n\"); err == nil {\n+\t\t\treturn out\n+\t\t}\n+\t}\n+\n \tvar output strings.Builder\n \toutput.WriteString(strings.Join(header, delimiter) + utils.GetLineEnding())\n \tfor _, row := range rows {\n@@ -181,6 +194,37 @@ func (f *DelimitedFormatter) buildOutput(header []string, rows [][]string, delim\n \treturn output.String()\n }\n \n+// writeCSV encodes records with encoding/csv.\n+// The CSV writer silently drops a lone '\\r' inside a field when UseCRLF is set.\n+// Use LF record terminators when any field contains '\\r' so the value round-trips.\n+func writeCSV(records [][]string, comma rune, crlf bool) (string, error) {\n+\tfor _, record := range records {\n+\t\tfor _, field := range record {\n+\t\t\tif strings.Contains(field, \"\\r\") {\n+\t\t\t\tcrlf = false\n+\t\t\t}\n+\t\t}\n+\t}\n+\n+\tvar output bytes.Buffer\n+\twriter := csv.NewWriter(&output)\n+\twriter.Comma = comma\n+\twriter.UseCRLF = crlf\n+\tif err := writer.WriteAll(records); err != nil {\n+\t\treturn \"\", err\n+\t}\n+\treturn output.String(), nil\n+}\n+\n+// csvDelimiter returns the delimiter as a rune when encoding/csv can use it.\n+func csvDelimiter(delimiter string) (rune, bool) {\n+\tr, size := utf8.DecodeRuneInString(delimiter)\n+\tif size == 0 || size != len(delimiter) || r == utf8.RuneError || r == '\"' || r == '\\r' || r == '\\n' {\n+\t\treturn 0, false\n+\t}\n+\treturn r, true\n+}\n+\n // FormatValue converts a value to its string representation.\n func formatValue(value interface{}) string {\n \tswitch v := value.(type) {"
+  },
+  {
+   "filename": "pkg/list/format/delimited_csv_test.go",
+   "status": "added",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,29 @@\n+package format\n+\n+import (\n+\t\"encoding/csv\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+// A lone carriage return inside a field must survive the CRLF (Windows) writer path.\n+func TestWriteCSV_PreservesLoneCarriageReturnWithCRLF(t *testing.T) {\n+\trecords := [][]string{{\"Key\", \"dev\"}, {\"note\", \"a\\rb\"}, {\"multi\", \"x\\ny\"}}\n+\n+\tout, err := writeCSV(records, ',', true)\n+\trequire.NoError(t, err)\n+\n+\tgot, err := csv.NewReader(strings.NewReader(out)).ReadAll()\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, \"a\\rb\", got[1][1])\n+}\n+\n+// Without carriage returns in the data, CRLF record terminators are still used.\n+func TestWriteCSV_UsesCRLFWhenSafe(t *testing.T) {\n+\tout, err := writeCSV([][]string{{\"a\", \"b\"}, {\"1\", \"2\"}}, ',', true)\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, \"a,b\\r\\n1,2\\r\\n\", out)\n+}"
+  },
+  {
+   "filename": "pkg/list/format/formatter_test.go",
+   "status": "modified",
+   "additions": 53,
+   "deletions": 0,
+   "patch": "@@ -1,11 +1,13 @@\n package format\n \n import (\n+\t\"encoding/csv\"\n \t\"encoding/json\"\n \t\"strings\"\n \t\"testing\"\n \n \t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n \n \t\"github.com/cloudposse/atmos/pkg/utils\"\n )\n@@ -59,6 +61,57 @@ func TestYAMLFormatter(t *testing.T) {\n \tassert.Contains(t, output, \"value: test-value\")\n }\n \n+// TestDelimitedFormatter_EscapesDelimiters verifies that values containing the delimiter,\n+// quotes, or newlines (arrays, maps rendered as JSON, free text) do not corrupt the row structure.\n+func TestDelimitedFormatter_EscapesDelimiters(t *testing.T) {\n+\tdata := map[string]interface{}{\n+\t\t\"stack1\": []interface{}{\"a\", \"b\"},\n+\t\t\"stack2\": map[string]interface{}{ValueKey: map[string]interface{}{\"k\": \"v\", \"x\": \"y\"}},\n+\t\t\"stack3\": `say \"hi\"`,\n+\t}\n+\tfor name, delimiter := range map[string]string{\"CSV\": DefaultCSVDelimiter, \"TSV\": DefaultTSVDelimiter} {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\tformatter := &DelimitedFormatter{format: FormatCSV}\n+\t\t\toutput, err := formatter.Format(data, FormatOptions{Format: FormatCSV, Delimiter: delimiter})\n+\t\t\tassert.NoError(t, err)\n+\n+\t\t\treader := csv.NewReader(strings.NewReader(output))\n+\t\t\treader.Comma = rune(delimiter[0])\n+\t\t\trecords, err := reader.ReadAll()\n+\t\t\trequire.NoError(t, err)\n+\t\t\trequire.Len(t, records, 2)\n+\t\t\tassert.Equal(t, []string{\"Key\", \"stack1\", \"stack2\", \"stack3\"}, records[0])\n+\t\t\tassert.Equal(t, []string{ValueKey, \"a,b\", `{\"k\":\"v\",\"x\":\"y\"}`, `say \"hi\"`}, records[1])\n+\t\t})\n+\t}\n+}\n+\n+func TestDelimitedFormatter_UnsupportedCSVDelimitersFallBackToJoin(t *testing.T) {\n+\tdata := map[string]interface{}{\n+\t\t\"stack1\": \"a\",\n+\t\t\"stack2\": \"b\",\n+\t}\n+\ttests := []struct {\n+\t\tname      string\n+\t\tdelimiter string\n+\t\texpected  string\n+\t}{\n+\t\t{\"multi-character\", \" | \", \"Key | stack1 | stack2\"},\n+\t\t{\"double character\", \"||\", \"Key||stack1||stack2\"},\n+\t\t{\"double quote\", `\"`, `Key\"stack1\"stack2`},\n+\t}\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tformatter := &DelimitedFormatter{format: FormatCSV}\n+\t\t\toutput, err := formatter.Format(data, FormatOptions{Format: FormatCSV, Delimiter: tt.delimiter})\n+\t\t\trequire.NoError(t, err)\n+\t\t\trequire.NotEmpty(t, output)\n+\t\t\tlines := strings.Split(strings.TrimSpace(output), \"\\n\")\n+\t\t\tassert.Equal(t, tt.expected, strings.TrimSuffix(lines[0], \"\\r\"))\n+\t\t})\n+\t}\n+}\n+\n func TestDelimitedFormatter(t *testing.T) {\n \ttests := []struct {\n \t\tname     string"
+  }
+ ],
+ "test_files": [
+  "pkg/list/format/delimited_csv_test.go",
+  "pkg/list/format/formatter_test.go"
+ ]
+}

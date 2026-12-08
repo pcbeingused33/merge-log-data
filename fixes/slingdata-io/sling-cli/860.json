@@ -1,0 +1,26 @@
+{
+ "repo": "slingdata-io/sling-cli",
+ "number": 860,
+ "url": "https://github.com/slingdata-io/sling-cli/pull/860",
+ "title": "Preserve native histogram bucket boundary rules in chunked Prometheus queries",
+ "merged_at": "2026-12-06T10:24:20Z",
+ "files": [
+  {
+   "filename": "core/dbio/database/database_prometheus.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -924,15 +924,15 @@ func (r *promChunkReader) Read() (rows [][]any, err error) {\n \t\t\t}\n \n \t\t\tfor _, hist := range sample.Histograms {\n-\t\t\t\tfor i, bucket := range hist.Histogram.Buckets {\n+\t\t\t\tfor _, bucket := range hist.Histogram.Buckets {\n \t\t\t\t\trow := make([]any, len(r.columns))\n \t\t\t\t\tfor k, v := range metricMap {\n \t\t\t\t\t\trow[index(k)] = v\n \t\t\t\t\t}\n \t\t\t\t\trow[index(\"timestamp\")] = hist.Timestamp.Unix()\n \t\t\t\t\trow[index(\"count\")] = r.conn.toFloat(hist.Histogram.Count)\n \t\t\t\t\trow[index(\"sum\")] = r.conn.toFloat(hist.Histogram.Sum)\n-\t\t\t\t\trow[index(\"bucket_boundaries\")] = i\n+\t\t\t\t\trow[index(\"bucket_boundaries\")] = cast.ToInt(bucket.Boundaries)\n \t\t\t\t\trow[index(\"bucket_count\")] = r.conn.toFloat(bucket.Count)\n \t\t\t\t\trow[index(\"bucket_lower\")] = r.conn.toFloat(bucket.Lower)\n \t\t\t\t\trow[index(\"bucket_upper\")] = r.conn.toFloat(bucket.Upper)"
+  },
+  {
+   "filename": "core/dbio/database/database_prometheus_histogram_test.go",
+   "status": "added",
+   "additions": 44,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,44 @@\n+package database\n+\n+import (\n+\t\"context\"\n+\t\"testing\"\n+\t\"time\"\n+\n+\tv1 \"github.com/prometheus/client_golang/api/prometheus/v1\"\n+\t\"github.com/prometheus/common/model\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+type histogramPromAPI struct {\n+\tv1.API\n+}\n+\n+func (histogramPromAPI) QueryRange(_ context.Context, _ string, r v1.Range, _ ...v1.Option) (model.Value, v1.Warnings, error) {\n+\treturn model.Matrix{&model.SampleStream{\n+\t\tHistograms: []model.SampleHistogramPair{{\n+\t\t\tTimestamp: model.TimeFromUnixNano(r.Start.UnixNano()),\n+\t\t\tHistogram: &model.SampleHistogram{\n+\t\t\t\tCount: 3,\n+\t\t\t\tSum:   5,\n+\t\t\t\tBuckets: model.HistogramBuckets{\n+\t\t\t\t\t{Boundaries: 3, Lower: -1, Upper: 1, Count: 1},\n+\t\t\t\t\t{Boundaries: 0, Lower: 1, Upper: 3, Count: 2},\n+\t\t\t\t},\n+\t\t\t},\n+\t\t}},\n+\t}}, nil, nil\n+}\n+\n+func TestPromChunkReaderHistogramBoundaries(t *testing.T) {\n+\tstart := time.Unix(100, 0)\n+\tconn := &PrometheusConn{Client: histogramPromAPI{}}\n+\treader := newPromChunkReader(context.Background(), conn, \"test_histogram\", start, start, time.Minute)\n+\n+\trows, err := reader.Read()\n+\trequire.NoError(t, err)\n+\trequire.Len(t, rows, 2)\n+\tindex, ok := reader.columns.FieldMap(true)[\"bucket_boundaries\"]\n+\trequire.True(t, ok)\n+\trequire.Equal(t, []any{3, 0}, []any{rows[0][index], rows[1][index]})\n+}"
+  }
+ ],
+ "test_files": [
+  "core/dbio/database/database_prometheus_histogram_test.go"
+ ]
+}

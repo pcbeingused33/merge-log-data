@@ -1,0 +1,26 @@
+{
+ "repo": "Kiln-AI/Kiln",
+ "number": 1991,
+ "url": "https://github.com/Kiln-AI/Kiln/pull/1991",
+ "title": "fix(openrouter): skip the default provider order for ids with a :floor or :nitro suffix",
+ "merged_at": "2026-12-02T21:55:20Z",
+ "files": [
+  {
+   "filename": "libs/core/kiln_ai/adapters/model_adapters/litellm_adapter.py",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 11,
+   "patch": "@@ -76,6 +76,8 @@\n \n MAX_CALLS_PER_TURN = 10\n MAX_TOOL_CALLS_PER_TURN = 100\n+# OpenRouter model id suffixes that pick the provider by price or throughput\n+OPENROUTER_ROUTING_SUFFIXES = (\":floor\", \":nitro\")\n \n # Cerebras validates assistant messages strictly and rejects the reasoning fields\n # LiteLLM attaches to responses from reasoning models, so prior assistant turns are\n@@ -763,17 +765,24 @@ def build_extra_body(self, provider: KilnModelProvider) -> dict[str, Any]:\n             # OpenRouter will ignore providers that don't support the model.\n             # Special cases below (like R1) can override this order.\n             # allow_fallbacks is true by default, but we can override it here.\n-            provider_options[\"order\"] = [\n-                \"fireworks\",\n-                \"parasail\",\n-                \"together\",\n-                \"deepinfra\",\n-                \"novita\",\n-                \"groq\",\n-                \"amazon-bedrock\",\n-                \"azure\",\n-                \"nebius\",\n-            ]\n+            # Skipped for ids with an OpenRouter routing suffix (:floor, :nitro): an\n+            # explicit order would override the price/throughput sorting they ask for.\n+            model_id = provider.model_id\n+            has_routing_suffix = isinstance(model_id, str) and model_id.endswith(\n+                OPENROUTER_ROUTING_SUFFIXES\n+            )\n+            if not has_routing_suffix:\n+                provider_options[\"order\"] = [\n+                    \"fireworks\",\n+                    \"parasail\",\n+                    \"together\",\n+                    \"deepinfra\",\n+                    \"novita\",\n+                    \"groq\",\n+                    \"amazon-bedrock\",\n+                    \"azure\",\n+                    \"nebius\",\n+                ]\n \n         if provider.anthropic_extended_thinking and \"thinking\" not in extra_body:\n             extra_body[\"thinking\"] = {\"type\": \"enabled\", \"budget_tokens\": 4000}"
+  },
+  {
+   "filename": "libs/core/kiln_ai/adapters/model_adapters/test_litellm_adapter.py",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 0,
+   "patch": "@@ -712,6 +712,7 @@ def test_build_extra_body_openrouter_default_provider_order(config, mock_task):\n     # Create a mock OpenRouter provider with minimal attributes\n     mock_provider = Mock()\n     mock_provider.name = ModelProviderName.openrouter\n+    mock_provider.model_id = \"deepseek/deepseek-chat\"\n     mock_provider.default_thinking_level = None\n     mock_provider.require_openrouter_reasoning = False\n     mock_provider.gemini_reasoning_enabled = False\n@@ -740,6 +741,30 @@ def test_build_extra_body_openrouter_default_provider_order(config, mock_task):\n     assert extra_body[\"provider\"][\"order\"] == expected_order\n \n \n+@pytest.mark.parametrize(\"suffix\", [\":floor\", \":nitro\"])\n+def test_build_extra_body_openrouter_routing_suffix_skips_default_order(\n+    config, mock_task, suffix\n+):\n+    \"\"\"Ids with a routing suffix keep OpenRouter's own price/throughput sorting\"\"\"\n+    adapter = LiteLlmAdapter(config=config, kiln_task=mock_task)\n+\n+    mock_provider = Mock()\n+    mock_provider.name = ModelProviderName.openrouter\n+    mock_provider.model_id = f\"deepseek/deepseek-chat{suffix}\"\n+    mock_provider.default_thinking_level = None\n+    mock_provider.require_openrouter_reasoning = False\n+    mock_provider.gemini_reasoning_enabled = False\n+    mock_provider.anthropic_extended_thinking = False\n+    mock_provider.r1_openrouter_options = False\n+    mock_provider.logprobs_openrouter_options = False\n+    mock_provider.openrouter_skip_required_parameters = False\n+    mock_provider.siliconflow_enable_thinking = None\n+\n+    extra_body = adapter.build_extra_body(mock_provider)\n+\n+    assert \"order\" not in extra_body.get(\"provider\", {})\n+\n+\n def test_build_extra_body_r1_overrides_default_order(config, mock_task):\n     \"\"\"Test that R1 specific options override the default provider order\"\"\"\n     adapter = LiteLlmAdapter(config=config, kiln_task=mock_task)"
+  }
+ ],
+ "test_files": [
+  "libs/core/kiln_ai/adapters/model_adapters/test_litellm_adapter.py"
+ ]
+}

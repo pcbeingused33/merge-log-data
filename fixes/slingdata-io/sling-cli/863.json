@@ -1,0 +1,26 @@
+{
+ "repo": "slingdata-io/sling-cli",
+ "number": 863,
+ "url": "https://github.com/slingdata-io/sling-cli/pull/863",
+ "title": "Honor batch_limit in StarRocks INSERT mode",
+ "merged_at": "2026-12-06T10:25:34Z",
+ "files": [
+  {
+   "filename": "core/dbio/database/database_starrocks.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 2,
+   "patch": "@@ -242,7 +242,10 @@ See: https://docs.starrocks.io/docs/table_design/table_types/primary_key_table/`\n // InsertBatchStream inserts a stream into a table in batch\n func (conn *StarRocksConn) InsertBatchStream(tableFName string, ds *iop.Datastream) (count uint64, err error) {\n \tvar columns iop.Columns\n-\tbatchSize := cast.ToInt(conn.GetTemplateValue(\"variable.batch_values\")) / len(ds.Columns)\n+\tbatchSize := cast.ToInt64(conn.GetTemplateValue(\"variable.batch_values\")) / int64(len(ds.Columns))\n+\tif limit := ds.Sp.Config.BatchLimit; limit > 0 && (batchSize <= 0 || limit < batchSize) {\n+\t\tbatchSize = limit\n+\t}\n \tcontext := ds.Context\n \n \t// in case schema change is needed, cannot alter while inserting\n@@ -330,7 +333,7 @@ func (conn *StarRocksConn) InsertBatchStream(tableFName string, ds *iop.Datastre\n \t\tfor row := range batch.Rows() {\n \t\t\tbatchRows = append(batchRows, row)\n \t\t\tcount++\n-\t\t\tif len(batchRows) == batchSize {\n+\t\t\tif int64(len(batchRows)) == batchSize {\n \t\t\t\tcontext.Wg.Write.Add()\n \t\t\t\tselect {\n \t\t\t\tcase <-context.Ctx.Done():"
+  },
+  {
+   "filename": "core/dbio/database/starrocks_insert_test.go",
+   "status": "added",
+   "additions": 78,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,78 @@\n+package database\n+\n+import (\n+\t\"context\"\n+\t\"database/sql\"\n+\t\"strconv\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/slingdata-io/sling-cli/core/dbio/iop\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestStarRocksInsertBatchStreamBatchLimit(t *testing.T) {\n+\tcolumns := iop.NewColumnsFromFields(\"a\", \"b\", \"c\", \"d\", \"e\", \"f\")\n+\tconn, err := NewConn(\"starrocks://root:@localhost:9030/sys\")\n+\trequire.NoError(t, err)\n+\tbatchValues, err := strconv.Atoi(conn.GetTemplateValue(\"variable.batch_values\"))\n+\trequire.NoError(t, err)\n+\ttemplateCap := batchValues / len(columns)\n+\trequire.GreaterOrEqual(t, templateCap, 4)\n+\tfor _, test := range []struct {\n+\t\tname  string\n+\t\tlimit int64\n+\t\trows  int\n+\t\twant  []int\n+\t}{\n+\t\t{name: \"one row per insert\", limit: 1, rows: 4, want: []int{1, 1, 1, 1}},\n+\t\t{name: \"template cap\", limit: int64(templateCap + 1), rows: templateCap + 1, want: []int{templateCap, 1}},\n+\t\t{name: \"no limit\", rows: 4, want: []int{4}},\n+\t} {\n+\t\tt.Run(test.name, func(t *testing.T) {\n+\t\t\tconn, err := NewConn(\"starrocks://root:@localhost:9030/sys\")\n+\t\t\trequire.NoError(t, err)\n+\t\t\tsr := conn.(*StarRocksConn)\n+\t\t\tsr.SetProp(\"connected\", \"true\")\n+\t\t\tvar metadata Connection = starRocksInsertMetadata{Connection: sr, columns: columns}\n+\t\t\tsr.instance = &metadata\n+\t\t\ttx := &starRocksInsertRecorder{}\n+\t\t\tsr.setTx(tx)\n+\n+\t\t\tds := iop.NewDatastream(columns)\n+\t\t\tds.StartBwProcessor()\n+\t\t\tds.Sp.Config.BatchLimit = test.limit\n+\t\t\tfor range test.rows {\n+\t\t\t\tbatch := ds.NewBatch(columns)\n+\t\t\t\tbatch.Push([]any{\"a\", \"b\", \"c\", \"d\", \"e\", \"f\"})\n+\t\t\t\tbatch.Close()\n+\t\t\t}\n+\t\t\tds.Close()\n+\n+\t\t\tcount, err := sr.InsertBatchStream(\"test_table\", ds)\n+\t\t\trequire.NoError(t, err)\n+\t\t\tassert.EqualValues(t, test.rows, count)\n+\t\t\tassert.Equal(t, test.want, tx.insertSizes)\n+\t\t})\n+\t}\n+}\n+\n+type starRocksInsertMetadata struct {\n+\tConnection\n+\tcolumns iop.Columns\n+}\n+\n+func (m starRocksInsertMetadata) GetTableColumns(_ *Table, _ ...string) (iop.Columns, error) {\n+\treturn m.columns, nil\n+}\n+\n+type starRocksInsertRecorder struct {\n+\tTransaction\n+\tinsertSizes []int\n+}\n+\n+func (r *starRocksInsertRecorder) ExecContext(_ context.Context, query string, _ ...interface{}) (sql.Result, error) {\n+\tr.insertSizes = append(r.insertSizes, 1+strings.Count(query, \"),\\n(\"))\n+\treturn nil, nil\n+}"
+  }
+ ],
+ "test_files": [
+  "core/dbio/database/starrocks_insert_test.go"
+ ]
+}

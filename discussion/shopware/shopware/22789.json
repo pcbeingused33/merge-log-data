@@ -2,7 +2,7 @@
  "repo": "shopware/shopware",
  "number": 22789,
  "url": "https://github.com/shopware/shopware/pull/22789",
- "state": "open",
+ "state": "merged",
  "reviews": [
   {
    "role": "contributor",
@@ -20,6 +20,54 @@
    "role": "contributor",
    "state": "COMMENTED",
    "submitted_at": "2026-11-26T11:04:11Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-03T07:02:37Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-03T15:09:29Z",
+   "body": "This fixes the filtered attribute access case from the earlier review. I checked that `media.thumbnails|first.url` resolves to the cover and manufacturer paths separately with this change. All seven parser tests pass.\n\nThe suggestion below also needs `use Twig\\Node\\Expression\\FilterExpression;` after the `ConstantExpression` import. GitHub’s review API would not attach a suggestion to that unchanged line."
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-04T08:40:09Z",
+   "body": "Sorry for requesting changes after I approved. When I approved, I thought the filtered access case from my earlier comment was only a missing improvement that could wait for a follow-up. `7b8f71a47e6` fixed it for `|first`. Then I tested the other filters against trunk with the export's own `getAssociations()`. For `|last`, `|slice`, and `|sort`, the PR loads more data than trunk. That makes it a regression, so I think it needs a fix before merge.\r\n\r\nYou can see the details below.\r\n\r\n### Test results\r\n\r\n**Setup:** one product with a cover image and a manufacturer logo, 4 thumbnails each. Associations come from `ProductExportGenerator::getAssociations()`, and loaded entities are counted with the `media.loaded` and `media_thumbnail.loaded` events during the product search. Every template starts with `{% set media = product.cover.media ?? product.manufacturer.media %}`.\r\n\r\n| Access | trunk | current head | head + suggestion below |\r\n|---|---|---|---|\r\n| `media.thumbnails\\|first.url` | 2 / 4 | 2 / 8 | 2 / 8 |\r\n| `media.thumbnails\\|last.url` | 2 / 4 | 6 / 20 | 2 / 8 |\r\n| `media.thumbnails\\|slice(0, 1)\\|first.url` | 2 / 4 | 6 / 20 | 2 / 8 |\r\n| `media.thumbnails\\|sort((a, b) => a.width <=> b.width)\\|first.url` | 2 / 4 | 6 / 20 | 2 / 8 |\r\n\r\nThe values are `media` / `media_thumbnail` entities loaded for one product. 6 / 20 comes from the association `cover.media.thumbnails.media.thumbnails`: every thumbnail loads its media again, and that media loads all its thumbnails again. 2 / 8 is the expected result, the thumbnails of the cover and of the logo. The five shipped export templates give the same associations in all three columns.\r\n\r\n### Suggestion\r\n\r\nWalk through every filter:\r\n\r\n```diff\r\n-        while ($node instanceof GetAttrExpression\r\n-            || ($node instanceof FilterExpression && $node->getAttribute('name') === 'first')\r\n-        ) {\r\n+        while ($node instanceof GetAttrExpression || $node instanceof FilterExpression) {\r\n```\r\n\r\nFor a filter that changes the data, for example `|map`, the parser then adds the attribute to the input path. In the worst case this requests a field that does not exist, and `EntityDefinitionQueryHelper::getAssociationPath()` skips fields that do not exist. The `implode()` fallback is always worse, because it glues full paths into recursive associations.\r\n\r\nWith this change, the 9 tests in `TwigVariableParserTest` still pass. These two cases pass too, and on the current head they fail with `product.cover.media.thumbnails.product.manufacturer.media.thumbnails.url`:\r\n\r\n- `{% set media = product.cover.media ?? product.manufacturer.media %}{{ media.thumbnails|last.url }}`\r\n- `{% set media = product.cover.media ?? product.manufacturer.media %}{{ media.thumbnails|slice(0, 1)|first.url }}`\r\n\r\nBoth expect `product.cover.media`, `product.cover.media.thumbnails.url`, `product.manufacturer.media`, `product.manufacturer.media.thumbnails.url`. Please add them to the tests."
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-04T09:55:38Z",
+   "body": ""
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-04T10:13:10Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-04T10:23:41Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-04T11:30:00Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-04T13:21:03Z",
    "body": ""
   }
  ],
@@ -59,6 +107,24 @@
    "path": "RELEASE_INFO-6.7.md",
    "created_at": "2026-11-26T09:54:10Z",
    "body": "6.7.17.0 is released by now, so after merging trunk this entry needs to move under `# 6.7.18.0 (upcoming)`. That is also what the failing `release-info/section` check says."
+  },
+  {
+   "role": "contributor",
+   "path": "RELEASE_INFO-6.7.md",
+   "created_at": "2026-12-04T09:51:58Z",
+   "body": "A few facts in this entry are not accurate yet:\n\n- `product.cover.product.cover.media.url` is the parser output, not an association. The export requested `cover.product.cover.media`. These associations exist, which is why every exported product was loaded again.\n- Since `af131815c`, the condition of a ternary is no longer part of the variable, and loading the second side of a fallback is new, not \"still\".\n- The heading is not true yet for `|default` or a ternary inside the access. For example, `media.mediaFolder|default(null).name` still requests `cover.media.mediaFolder.media.mediaFolder`.\n\n```suggestion\n### Twig `set` values with a ternary or fallback resolve each path separately\n\nThe Twig variable parser for product export and SEO URL templates joined all paths of a `{% set %}` value into one path.\nA template such as `{% set url = product.cover ? product.cover.media.url : '' %}` therefore made the product export load the association `cover.product.cover.media`, so every exported product was loaded again through its cover, which made the export slow and memory hungry.\nA `{% set %}` variable now resolves to each possible value, for example both sides of `product.cover.media ?? product.manufacturer.media`.\nLater accesses, filters like `|first` or `|last`, and `{% for %}` loops load the nested associations of each value.\nTemplate authors don't need to change anything.\n```"
+  },
+  {
+   "role": "author",
+   "path": "RELEASE_INFO-6.7.md",
+   "created_at": "2026-12-04T10:13:10Z",
+   "body": "Thanks, applied your wording as is in 52968b77ed. The heading now only claims the ternary and fallback cases; `|default` and a ternary inside the access are left out of the entry.\n\nThis update was prepared with the help of an AI assistant.\n"
+  },
+  {
+   "role": "contributor",
+   "path": "src/Core/Framework/Adapter/Twig/TwigVariableParser.php",
+   "created_at": "2026-12-04T13:21:03Z",
+   "body": "we can add it to https://github.com/shopware/shopware/issues/23719"
   }
  ],
  "comments": [
@@ -90,7 +156,7 @@
   {
    "role": "bot",
    "created_at": "2026-11-20T09:53:58Z",
-   "body": "## [Codecov](https://app.codecov.io/gh/shopware/shopware/pull/22789?dropdown=coverage&src=pr&el=h1&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=shopware) Report\n:white_check_mark: All modified and coverable lines are covered by tests.\n:white_check_mark: Project coverage is 72.77%. Comparing base ([`78b5f84`](https://app.codecov.io/gh/shopware/shopware/commit/78b5f849ba2ab47a68a958c22edbc73b99a09895?dropdown=coverage&el=desc&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=shopware)) to head ([`1e83d60`](https://app.codecov.io/gh/shopware/shopware/commit/1e83d60fdc58cf5717f42f74b9a6c0ae7a424ac3?dropdown=coverage&el=desc&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=shopware)).\n:warning: Report is 202 commits behind head on trunk.\n\n<details><summary>Additional details and impacted files</summary>\n\n\n\n```diff\n@@            Coverage Diff             @@\n##            trunk   #22789      +/-   ##\n==========================================\n+ Coverage   72.65%   72.77%   +0.11%     \n==========================================\n  Files        6019     6026       +7     \n  Lines      221873   222530     +657     \n  Branches    12376    12443      +67     \n==========================================\n+ Hits       161195   161938     +743     \n+ Misses      56832    56728     -104     \n- Partials     3846     3864      +18     \n```\n\n| [Flag](https://app.codecov.io/gh/shopware/shopware/pull/22789/flags?src=pr&el=flags&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=shopware) | Coverage Δ | |\n|---|---|---|\n| [jest-admin](https://app.codecov.io/gh/shopware/shopware/pull/22789/flags?src=pr&el=flag&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=shopware) | `69.73% <ø> (+0.36%)` | :arrow_up: |\n| [jest-storefront](https://app.codecov.io/gh/shopware/shopware/pull/22789/flags?src=pr&el=flag&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=shopware) | `76.84% <ø> (ø)` | |\n| [vitest-storefront-components](https://app.codecov.io/gh/shopware/shopware/pull/22789/flags?src=pr&el=flag&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=shopware) | `62.47% <ø> (ø)` | |\n\nFlags with carried forward coverage won't be shown. [Click here](https://docs.codecov.io/docs/carryforward-flags?utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=shopware#carryforward-flags-in-the-pull-request-comment) to find out more.\n</details>\n\n[:umbrella: View full report in Codecov by Harness](https://app.codecov.io/gh/shopware/shopware/pull/22789?dropdown=coverage&src=pr&el=continue&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=shopware).   \n:loudspeaker: Have feedback on the report? [Share it here](https://about.codecov.io/codecov-pr-comment-feedback/?utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=shopware).\n<details><summary> :rocket: New features to boost your workflow: </summary>\n\n- :package: [JS Bundle Analysis](https://docs.codecov.com/docs/javascript-bundle-analysis): Save yourself from yourself by tracking and limiting bundle sizes in JS merges.\n</details>"
+   "body": "## [Codecov](https://app.codecov.io/gh/shopware/shopware/pull/22789?dropdown=coverage&src=pr&el=h1&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=shopware) Report\n:white_check_mark: All modified and coverable lines are covered by tests.\n:white_check_mark: Project coverage is 74.27%. Comparing base ([`b405f8d`](https://app.codecov.io/gh/shopware/shopware/commit/b405f8db5f3496c302cd93cf444daf8dc4da475d?dropdown=coverage&el=desc&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=shopware)) to head ([`256fe08`](https://app.codecov.io/gh/shopware/shopware/commit/256fe0831668f2f9611da246673d9cd8a29bfba9?dropdown=coverage&el=desc&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=shopware)).\n:warning: Report is 1 commits behind head on trunk.\n\n<details><summary>Additional details and impacted files</summary>\n\n\n\n```diff\n@@            Coverage Diff             @@\n##            trunk   #22789      +/-   ##\n==========================================\n- Coverage   74.29%   74.27%   -0.02%     \n==========================================\n  Files        6202     6195       -7     \n  Lines      228034   227917     -117     \n  Branches    12825    12822       -3     \n==========================================\n- Hits       169415   169286     -129     \n- Misses      54680    54693      +13     \n+ Partials     3939     3938       -1     \n```\n\n| [Flag](https://app.codecov.io/gh/shopware/shopware/pull/22789/flags?src=pr&el=flags&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=shopware) | Coverage Δ | |\n|---|---|---|\n| [jest-admin](https://app.codecov.io/gh/shopware/shopware/pull/22789/flags?src=pr&el=flag&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=shopware) | `70.82% <ø> (-0.01%)` | :arrow_down: |\n| [jest-storefront](https://app.codecov.io/gh/shopware/shopware/pull/22789/flags?src=pr&el=flag&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=shopware) | `77.37% <ø> (ø)` | |\n| [vitest-storefront-components](https://app.codecov.io/gh/shopware/shopware/pull/22789/flags?src=pr&el=flag&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=shopware) | `70.68% <ø> (ø)` | |\n\nFlags with carried forward coverage won't be shown. [Click here](https://docs.codecov.io/docs/carryforward-flags?utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=shopware#carryforward-flags-in-the-pull-request-comment) to find out more.\n</details>\n\n[:umbrella: View full report in Codecov by Harness](https://app.codecov.io/gh/shopware/shopware/pull/22789?dropdown=coverage&src=pr&el=continue&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=shopware).   \n:loudspeaker: Have feedback on the report? [Share it here](https://about.codecov.io/codecov-pr-comment-feedback/?utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=shopware).\n<details><summary> :rocket: New features to boost your workflow: </summary>\n\n- :package: [JS Bundle Analysis](https://docs.codecov.com/docs/javascript-bundle-analysis): Save yourself from yourself by tracking and limiting bundle sizes in JS merges.\n</details>"
   },
   {
    "role": "author",
@@ -111,6 +177,26 @@
    "role": "author",
    "created_at": "2026-11-29T12:41:28Z",
    "body": "Thanks, @umutdogan4291. I merged trunk and moved the release note under 6.7.18.0 as requested. I’ll leave the `media.thumbnails|first.url` case and the data provider refactor for a follow-up. Could you take another look when you have a chance?\n\n(Disclosure: This update was prepared with the help of an AI assistant.)\n\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-02T10:09:12Z",
+   "body": "Hi, this was approved a few days ago. Is anything else needed before it can be merged? Happy to rebase if that helps. Thanks!"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-04T06:01:28Z",
+   "body": "Thanks, @umutdogan4291. I kept the `media.thumbnails|first.url` fix here because it shares the same alias resolution as the fallback fix. For the ternary in #23719, the parser still tracks the condition as a dependency and gets thumbnail paths from the result branches. All nine parser tests pass, including the `??` case. If you’d prefer, I can move this follow-up to a separate PR.\n\nThis update was prepared with the help of an AI assistant.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-04T08:52:22Z",
+   "body": "Thanks for testing the other filters, @umutdogan4291, and for the measurements. I applied your suggestion: `getRootNode()` now walks through any filter, not only `first`. I added your two cases (`media.thumbnails|last.url` and `media.thumbnails|slice(0, 1)|first.url` after the fallback `set`) as unit tests. Both failed on the previous head with `product.cover.media.thumbnails.product.manufacturer.media.thumbnails.url` and now pass. All 11 tests in `TwigVariableParserTest` pass (parser tests only; the product export measurement was not re-run).\n\nThis update was prepared with the help of an AI assistant.\n"
+  },
+  {
+   "role": "contributor",
+   "created_at": "2026-12-04T14:14:59Z",
+   "body": "@pcbeingused33 Thank you for your contribution 🙏 "
   }
  ]
 }

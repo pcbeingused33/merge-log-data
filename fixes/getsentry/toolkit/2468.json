@@ -1,0 +1,41 @@
+{
+ "repo": "getsentry/toolkit",
+ "number": 2468,
+ "url": "https://github.com/getsentry/toolkit/pull/2468",
+ "title": "fix(mcp): Keep N+1 evidence for performance issues detected from spans",
+ "merged_at": "2026-12-01T17:09:30Z",
+ "files": [
+  {
+   "filename": "packages/mcp-core/src/internal/formatting.test.ts",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 1,
+   "patch": "@@ -1,5 +1,5 @@\n import { describe, expect, it } from \"vitest\";\n-import { getSeerActionabilityLabel } from \"./formatting\";\n+import { getSeerActionabilityLabel, selectN1EvidenceSpans } from \"./formatting\";\n \n describe(\"getSeerActionabilityLabel\", () => {\n   it(\"returns correct labels for threshold boundaries\", () => {\n@@ -41,3 +41,14 @@ describe(\"getSeerActionabilityLabel\", () => {\n     expect(getSeerActionabilityLabel(0)).toBe(\"super_low\");\n   });\n });\n+\n+describe(\"selectN1EvidenceSpans\", () => {\n+  it(\"falls back to the offending span IDs without a trace or spans entry\", () => {\n+    expect(\n+      selectN1EvidenceSpans(\n+        { offenderSpanIds: [\"aaaaaaaaaaaaaaaa\", \"bbbbbbbbbbbbbbbb\"] },\n+        undefined,\n+      ).map((span) => span.span_id),\n+    ).toEqual([\"aaaaaaaaaaaaaaaa\", \"bbbbbbbbbbbbbbbb\"]);\n+  });\n+});"
+  },
+  {
+   "filename": "packages/mcp-core/src/internal/formatting.ts",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 9,
+   "patch": "@@ -318,19 +318,22 @@ export function selectN1EvidenceSpans(\n         MAX_SPANS_IN_TREE,\n       )\n     : [];\n-  if (traceRoots.length > 0 || !isValidSpanArray(spansData)) {\n+  if (traceRoots.length > 0) {\n     return traceRoots;\n   }\n-  const spanTree = selectN1QuerySpans(\n-    spansData,\n-    evidenceData,\n-    MAX_SPANS_IN_TREE,\n-  );\n-  if (spanTree.length > 0) {\n-    return spanTree;\n+  const eventSpans = isValidSpanArray(spansData) ? spansData : [];\n+  if (eventSpans.length > 0) {\n+    const spanTree = selectN1QuerySpans(\n+      eventSpans,\n+      evidenceData,\n+      MAX_SPANS_IN_TREE,\n+    );\n+    if (spanTree.length > 0) {\n+      return spanTree;\n+    }\n   }\n   const spansById = new Map<string, RawSpan>();\n-  for (const span of spansData) {\n+  for (const span of eventSpans) {\n     const identifier = getSpanIdentifier(span);\n     if (identifier) {\n       spansById.set(identifier, span);"
+  },
+  {
+   "filename": "packages/mcp-core/src/tools/support/issue-event-payload.test.ts",
+   "status": "modified",
+   "additions": 48,
+   "deletions": 0,
+   "patch": "@@ -175,6 +175,54 @@ describe(\"buildIssueEventPayload\", () => {\n     expect(result.metricAlert).toBeNull();\n   });\n \n+  describe(\"performance issues detected from spans\", () => {\n+    function genericEvent(occurrenceType: number): Event {\n+      return {\n+        id: \"span-n1-event\",\n+        type: \"generic\",\n+        title: \"N+1 Query\",\n+        message: null,\n+        platform: \"python\",\n+        dateCreated: \"2026-11-23T01:30:00.000Z\",\n+        entries: [],\n+        occurrence: {\n+          id: \"occ-n1\",\n+          projectId: 1,\n+          eventId: \"span-n1-event\",\n+          fingerprint: [\"n1\"],\n+          issueTitle: \"N+1 Query\",\n+          type: occurrenceType,\n+          culprit: \"GET /items\",\n+          evidenceData: {\n+            transactionName: \"GET /items\",\n+            parentSpan: \"http.server - GET /items\",\n+            offenderSpanIds: [\"aaaaaaaaaaaaaaaa\", \"bbbbbbbbbbbbbbbb\"],\n+            numberRepeatingSpans: \"5\",\n+          },\n+        },\n+      } as unknown as Event;\n+    }\n+\n+    it(\"keeps N+1 detector evidence on a generic event\", () => {\n+      const { performance } = payload(genericEvent(1006));\n+\n+      expect(performance).toMatchObject({\n+        issueType: \"performance_n_plus_one_db_queries\",\n+        transactionName: \"GET /items\",\n+        parentOperation: \"http.server - GET /items\",\n+        repeatCount: 5,\n+      });\n+      expect(performance?.spans.map((span) => span.spanId)).toEqual([\n+        \"aaaaaaaaaaaaaaaa\",\n+        \"bbbbbbbbbbbbbbbb\",\n+      ]);\n+    });\n+\n+    it(\"does not fill performance for other generic occurrences\", () => {\n+      expect(payload(genericEvent(8001)).performance).toBeNull();\n+    });\n+  });\n+\n   describe(\"metric alert\", () => {\n     it(\"maps the monitor query from camelCased evidence\", () => {\n       expect("
+  },
+  {
+   "filename": "packages/mcp-core/src/tools/support/issue-event-payload.ts",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 1,
+   "patch": "@@ -354,14 +354,22 @@ function mapPerformance(\n   occurrence: Record<string, unknown> | undefined,\n   performanceTrace: Trace | undefined,\n ): IssueEventPayload[\"performance\"] {\n-  if (event.type !== \"transaction\" || !occurrence) {\n+  if (!occurrence) {\n     return null;\n   }\n   const issueType =\n     typeof occurrence[\"type\"] === \"number\"\n       ? (OCCURRENCE_TYPE_TO_ISSUE_TYPE[occurrence[\"type\"]] ?? null)\n       : (nonEmptyString(occurrence[\"issueType\"]) ??\n         nonEmptyString(occurrence[\"type\"]));\n+  // Span-detected performance issues are saved as `generic` events.\n+  const isPerformanceEvent =\n+    event.type === \"transaction\" ||\n+    (event.type === \"generic\" &&\n+      issueType?.startsWith(\"performance_\") === true);\n+  if (!isPerformanceEvent) {\n+    return null;\n+  }\n   const evidenceData: N1EvidenceData | undefined = record(\n     occurrence[\"evidenceData\"],\n   );"
+  }
+ ],
+ "test_files": [
+  "packages/mcp-core/src/internal/formatting.test.ts",
+  "packages/mcp-core/src/tools/support/issue-event-payload.test.ts"
+ ]
+}

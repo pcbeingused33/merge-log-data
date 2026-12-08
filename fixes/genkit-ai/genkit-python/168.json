@@ -1,0 +1,26 @@
+{
+ "repo": "genkit-ai/genkit-python",
+ "number": 168,
+ "url": "https://github.com/genkit-ai/genkit-python/pull/168",
+ "title": "fix(py/google-genai): report Gemini tool-use prompt tokens in usage.custom",
+ "merged_at": "2026-12-01T20:12:48Z",
+ "files": [
+  {
+   "filename": "packages/genkit-google-genai/src/genkit_google_genai/_models/_gemini.py",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 1,
+   "patch": "@@ -184,12 +184,15 @@ def _usage_from_metadata(usage_metadata: Any) -> GenerationUsage:  # noqa: ANN40\n     if usage_metadata is None:\n         return GenerationUsage()\n \n+    tool_use_tokens = _to_float(usage_metadata, 'tool_use_prompt_token_count')\n     return GenerationUsage(\n         input_tokens=_to_float(usage_metadata, 'prompt_token_count'),\n         output_tokens=_to_float(usage_metadata, 'candidates_token_count'),\n         total_tokens=_to_float(usage_metadata, 'total_token_count'),\n         thoughts_tokens=_to_float(usage_metadata, 'thoughts_token_count'),\n         cached_content_tokens=_to_float(usage_metadata, 'cached_content_token_count'),\n+        # Same key as the JS plugin; billed separately from the prompt, so not added to input_tokens.\n+        custom={'toolUseTokens': tool_use_tokens} if tool_use_tokens else None,\n     )\n \n \n@@ -2688,7 +2691,14 @@ def _create_usage_stats(self, request: ModelRequest, response: ModelResponse) ->\n \n         usage = GenerationUsage.from_messages(request.messages, response.message)\n         if response.usage:\n-            for field in ('input_tokens', 'output_tokens', 'total_tokens', 'thoughts_tokens', 'cached_content_tokens'):\n+            for field in (\n+                'input_tokens',\n+                'output_tokens',\n+                'total_tokens',\n+                'thoughts_tokens',\n+                'cached_content_tokens',\n+                'custom',\n+            ):\n                 val = getattr(response.usage, field, None)\n                 if val is not None:\n                     setattr(usage, field, val)"
+  },
+  {
+   "filename": "packages/genkit-google-genai/tests/models/gemini_tool_use_tokens_test.py",
+   "status": "added",
+   "additions": 48,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,48 @@\n+# Copyright 2026 Google LLC\n+# SPDX-License-Identifier: Apache-2.0\n+\n+\"\"\"Tokens Gemini bills for built-in tool results (``tool_use_prompt_token_count``) reach ``usage.custom``.\"\"\"\n+\n+import pytest\n+from genkit_google_genai._models._gemini import GeminiModel\n+from google.genai import types as genai_types\n+from pytest_mock import MockerFixture\n+\n+from genkit import Message, Part, Role\n+from genkit.model import ModelContext, ModelRequest\n+\n+\n+def _reply(**usage: int) -> genai_types.GenerateContentResponse:\n+    part = genai_types.Part(text='ok')\n+    return genai_types.GenerateContentResponse(\n+        candidates=[genai_types.Candidate(content=genai_types.Content(role='model', parts=[part]))],\n+        usage_metadata=genai_types.GenerateContentResponseUsageMetadata(**usage),\n+    )\n+\n+\n+async def _usage(mocker: MockerFixture, reply: genai_types.GenerateContentResponse):  # noqa: ANN202\n+    client = mocker.AsyncMock()\n+    client.aio.models.generate_content.return_value = reply\n+    request = ModelRequest(messages=[Message(role=Role.USER, content=[Part.from_text('hi')])])\n+    response = await GeminiModel('gemini-2.5-flash', client).generate(request, ModelContext())\n+    return response.usage\n+\n+\n+@pytest.mark.asyncio\n+async def test_tool_use_prompt_tokens_reported_in_custom(mocker: MockerFixture) -> None:\n+    \"\"\"Tool-use prompt tokens are reported as ``custom.toolUseTokens`` (as in the JS plugin), not added to input.\"\"\"\n+    usage = await _usage(\n+        mocker,\n+        _reply(prompt_token_count=10, candidates_token_count=5, total_token_count=22, tool_use_prompt_token_count=7),\n+    )\n+\n+    assert usage.custom == {'toolUseTokens': 7}\n+    assert usage.input_tokens == 10\n+\n+\n+@pytest.mark.asyncio\n+async def test_no_custom_without_tool_use_tokens(mocker: MockerFixture) -> None:\n+    \"\"\"Without tool-use tokens, ``usage.custom`` stays unset.\"\"\"\n+    usage = await _usage(mocker, _reply(prompt_token_count=10, candidates_token_count=5, total_token_count=15))\n+\n+    assert usage.custom is None"
+  }
+ ],
+ "test_files": [
+  "packages/genkit-google-genai/tests/models/gemini_tool_use_tokens_test.py"
+ ]
+}

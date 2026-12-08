@@ -2,9 +2,35 @@
  "repo": "FlowFuse/node-red-dashboard",
  "number": 2393,
  "url": "https://github.com/FlowFuse/node-red-dashboard/pull/2393",
- "state": "open",
- "reviews": [],
- "review_comments": [],
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-11-30T18:31:25Z",
+   "body": "Hey @pcbeingused33 thank you so much for implementing this! Tested it in the browser with all of Colin's flows and it looks good, just found a couple things below."
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-01T19:47:42Z",
+   "body": "Awesome, thank you for all the fixes on this @pcbeingused33! Tested it in the browser with Colin's flows and the array cases and it all looks good to me. I'll wait for @colinl to give it the thumbs up before we merge. Thanks for the great work!"
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "nodes/widgets/ui_chart.js",
+   "created_at": "2026-11-30T18:24:17Z",
+   "body": "A null here gets through, so with Y set to `msg.value`, a msg like `{payload: 5, value: null}` throws `Cannot read properties of null (reading 'y')` in `addToChart`. On main that msg goes through without erroring, so I wouldn't want to introduce a regression here. Could this be `!= null` instead so it just skips the point with a test for it?"
+  },
+  {
+   "role": "contributor",
+   "path": "nodes/widgets/ui_chart.js",
+   "created_at": "2026-11-30T18:30:25Z",
+   "body": "Arrays of numbers never read the Y property, so with Y set to `msg.value`, `{payload: [1, 2]}` gets dropped here when `msg.value` isn't set, where main plots both. \n\nI know @colinl asked about this earlier, but for arrays the payload is the data being plotted, so I think any array should get through here, empty or not. That covers the clear too. "
+  }
+ ],
  "comments": [
   {
    "role": "collaborator",
@@ -90,6 +116,41 @@
    "role": "collaborator",
    "created_at": "2026-11-26T14:26:22Z",
    "body": "Excellent, all of my test flows appear to work correctly now.\r\n\r\n@n-lark I think we need a decision as to what message should clear the chart.  Currently `msg.payload = []` clears the chart, independent of where the data come from.  There are four situations I think:\r\n1. Data in msg.payload\r\n2. Data in msg.payload.someProperty\r\n3. Data in msg.someOtherProperty\r\n4. Data in msg.someOtherProperty.yetAnother\r\n\r\nThe question is, in each of those cases, where one should send the empty array to clear the chart?"
+  },
+  {
+   "role": "contributor",
+   "created_at": "2026-11-30T18:33:26Z",
+   "body": "Hey @colinl been out of office and just catching up! I'd say `msg.payload = []` for all 4 cases, so it stays the same no matter where the data comes from. It's documented that way and a clear button shouldn't need to know where the chart reads Y from. I know you were leaning towards sending it to the configured property though, does that reasoning work for you?"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-11-30T23:39:44Z",
+   "body": "Thanks @n-lark. The chart now skips single points when the configured Y is null or missing, and plots and stores numeric payload arrays even when the configured Y is missing. The documented clear command remains `msg.payload = []` for all four Y configurations. The chart unit suite passed all 14 tests, including the two regression cases and the existing clear case.\n\nThis reply was drafted with AI assistance.\n"
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-01T09:06:45Z",
+   "body": "> I'd say `msg.payload = []` for all 4 cases,\r\n\r\nI'm ok with that."
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-01T09:39:36Z",
+   "body": "@n-lark I am confused about what is supposed to happen for a chart plotting msg.value,  if msg.payload is an array of numbers or an array of objects, with and without msg.value present.\r\n\r\nI don't think the current behaviour is correct. I would have expected it to plot msg.value when it is present, irrespective of msg.payload (except for an empty array), and to ignore the message when msg.value is not present (apart from msg.ui_update processing of course)."
+  },
+  {
+   "role": "contributor",
+   "created_at": "2026-12-01T16:01:08Z",
+   "body": "Good point @colinl agreed. Right now arrays skip the `msg.value` check and go down main's old path. With Y set to `msg.value`\r\n\r\n| `msg.payload` | `msg.value` | Now | With the change |\r\n|---|---|---|---|\r\n| `[1, 2]` | `5` | plots 1, 2 | plots 5 |\r\n| `[{y:7}, {y:8}]` | `5` | plots 5, 5 | plots 5 |\r\n| any array | missing or `null` | plots the array | ignored (`ui_update` still applied) |\r\n| `[]` | any | clears | clears |\r\n\r\nCharts with Y as `msg.payload` or under it are unchanged.\r\n\r\n@pcbeingused33 could you update it to something like this, with tests for an array with `msg.value` set, missing, and null? ty!\r\n\r\n```diff\r\n--- a/nodes/widgets/ui_chart.js\r\n+++ b/nodes/widgets/ui_chart.js\r\n         const yFromMsg = config.yAxisPropertyType === 'msg' && config.categoryType !== 'json' && config.chartType !== 'histogram'\r\n+        const yOutsidePayload = yFromMsg && !/^payload($|[.[])/.test(config.yAxisProperty)\r\n@@ isDataMsg\r\n-            if (Array.isArray(msg.payload)) {\r\n+            if (Array.isArray(msg.payload) && (!msg.payload.length || !yOutsidePayload)) {\r\n@@ beforeSend\r\n-                const single = yFromMsg && typeof p !== 'object' ? msgY : p\r\n+                const payloadPoints = Array.isArray(p) && (!p.length || !yOutsidePayload)\r\n+                const single = yFromMsg && (typeof p !== 'object' || Array.isArray(p)) ? msgY : p\r\n-                if (Array.isArray(p)) {\r\n+                if (payloadPoints) {\r\n@@ onInput\r\n-                        if (!Array.isArray(msg.payload)) {\r\n+                        if (yOutsidePayload || !Array.isArray(msg.payload)) {\r\n--- a/ui/src/widgets/ui-chart/UIChart.vue\r\n+++ b/ui/src/widgets/ui-chart/UIChart.vue\r\n-            } else if (Array.isArray(payload) && msg.payload.length > 0) {\r\n+            } else if (Array.isArray(payload) && msg.payload.length > 0 && Array.isArray(msg._datapoint)) {\r\n```\r\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-01T18:30:34Z",
+   "body": "Thanks @n-lark. With Y set to a message property outside `payload`, a non-empty payload array now plots that property when it is present (one point, for a numeric array and for an array of objects) and is ignored when the property is missing or null. `msg.payload = []` still clears the chart, including when the property is set. Y set to `payload` or nested under it is unchanged, and so are JSON series and histograms. Tests cover an array with the property set, missing, and null.\n\nThis reply was drafted with AI assistance.\n"
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-02T09:36:46Z",
+   "body": "All looks good to me."
   }
  ]
 }

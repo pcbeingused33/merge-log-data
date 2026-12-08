@@ -1,0 +1,26 @@
+{
+ "repo": "cloudposse/atmos",
+ "number": 3614,
+ "url": "https://github.com/cloudposse/atmos/pull/3614",
+ "title": "fix(ai): apply ai.timeout_seconds to Gemini requests",
+ "merged_at": "2026-12-02T20:20:21Z",
+ "files": [
+  {
+   "filename": "pkg/ai/agent/gemini/client.go",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 2,
+   "patch": "@@ -3,6 +3,7 @@ package gemini\n import (\n \t\"context\"\n \t\"math\"\n+\t\"time\"\n \n \t\"google.golang.org/genai\"\n \n@@ -56,8 +57,10 @@ func NewClient(ctx context.Context, atmosConfig *schema.AtmosConfiguration) (*Cl\n \t}\n \n \t// Create Gemini client.\n-\tclient, err := genai.NewClient(ctx, &genai.ClientConfig{\n-\t\tAPIKey: apiKey,\n+\ttimeout := requestTimeout(atmosConfig)\n+\tclient, err := newGenaiClient(ctx, &genai.ClientConfig{\n+\t\tAPIKey:      apiKey,\n+\t\tHTTPOptions: genai.HTTPOptions{Timeout: &timeout},\n \t})\n \tif err != nil {\n \t\treturn nil, errUtils.Build(errUtils.ErrAIClientCreation).\n@@ -72,6 +75,17 @@ func NewClient(ctx context.Context, atmosConfig *schema.AtmosConfiguration) (*Cl\n \t}, nil\n }\n \n+// newGenaiClient creates the SDK client. It is a variable so tests can capture the config passed to it.\n+var newGenaiClient = genai.NewClient\n+\n+// requestTimeout returns the HTTP request timeout, honoring ai.timeout_seconds.\n+func requestTimeout(atmosConfig *schema.AtmosConfiguration) time.Duration {\n+\tif atmosConfig != nil && atmosConfig.AI.TimeoutSeconds > 0 {\n+\t\treturn time.Duration(atmosConfig.AI.TimeoutSeconds) * time.Second\n+\t}\n+\treturn base.DefaultRequestTimeout\n+}\n+\n // generateContentConfig builds the request config shared by every send method.\n // It applies the configured max_tokens as the response limit; zero leaves the model default.\n func (c *Client) generateContentConfig(geminiTools []*genai.Tool) *genai.GenerateContentConfig {"
+  },
+  {
+   "filename": "pkg/ai/agent/gemini/client_test.go",
+   "status": "modified",
+   "additions": 44,
+   "deletions": 0,
+   "patch": "@@ -3,6 +3,7 @@ package gemini\n import (\n \t\"context\"\n \t\"testing\"\n+\t\"time\"\n \n \t\"github.com/stretchr/testify/assert\"\n \t\"github.com/stretchr/testify/require\"\n@@ -804,6 +805,49 @@ func TestGeminiMaxTokensVariations(t *testing.T) {\n \t}\n }\n \n+// Compile-time sentinels: a rename of any schema field used by the timeout tests fails the build.\n+var (\n+\t_ = schema.AtmosConfiguration{AI: schema.AISettings{\n+\t\tEnabled:        true,\n+\t\tTimeoutSeconds: 1,\n+\t\tProviders:      map[string]*schema.AIProviderConfig{\"gemini\": {ApiKey: \"k\"}},\n+\t}}\n+)\n+\n+func TestRequestTimeout(t *testing.T) {\n+\tassert.Equal(t, base.DefaultRequestTimeout, requestTimeout(nil))\n+\tassert.Equal(t, base.DefaultRequestTimeout, requestTimeout(&schema.AtmosConfiguration{}))\n+\tcfg := &schema.AtmosConfiguration{AI: schema.AISettings{TimeoutSeconds: 5}}\n+\tassert.Equal(t, 5*time.Second, requestTimeout(cfg))\n+}\n+\n+func TestNewClient_PassesConfiguredTimeoutToSDK(t *testing.T) {\n+\tvar got *genai.ClientConfig\n+\torig := newGenaiClient\n+\tnewGenaiClient = func(_ context.Context, cc *genai.ClientConfig) (*genai.Client, error) {\n+\t\tgot = cc\n+\t\treturn &genai.Client{}, nil\n+\t}\n+\tt.Cleanup(func() { newGenaiClient = orig })\n+\n+\tatmosConfig := &schema.AtmosConfiguration{\n+\t\tAI: schema.AISettings{\n+\t\t\tEnabled:        true,\n+\t\t\tTimeoutSeconds: 7,\n+\t\t\tProviders: map[string]*schema.AIProviderConfig{\n+\t\t\t\t\"gemini\": {ApiKey: \"test-key\"},\n+\t\t\t},\n+\t\t},\n+\t}\n+\n+\tclient, err := NewClient(context.Background(), atmosConfig)\n+\trequire.NoError(t, err)\n+\trequire.NotNil(t, client)\n+\trequire.NotNil(t, got)\n+\trequire.NotNil(t, got.HTTPOptions.Timeout)\n+\tassert.Equal(t, 7*time.Second, *got.HTTPOptions.Timeout)\n+}\n+\n func TestParseGeminiResponse_CountsThoughtsTokensAsOutput(t *testing.T) {\n \tresponse := &genai.GenerateContentResponse{\n \t\tCandidates: []*genai.Candidate{"
+  }
+ ],
+ "test_files": [
+  "pkg/ai/agent/gemini/client_test.go"
+ ]
+}

@@ -1,0 +1,17 @@
+{
+ "repo": "redis/redisctl",
+ "number": 1359,
+ "url": "https://github.com/redis/redisctl/pull/1359",
+ "title": "fix(mcp): reject ttl=0 in redis_seed instead of deleting every seeded key",
+ "merged_at": "2026-12-03T19:13:03Z",
+ "files": [
+  {
+   "filename": "crates/redisctl-mcp/src/tools/redis/bulk.rs",
+   "status": "modified",
+   "additions": 38,
+   "deletions": 1,
+   "patch": "@@ -234,7 +234,7 @@ database_tool!(write, seed, \"redis_seed\",\n         /// For sorted_set: maximum score (default: count)\n         #[serde(default)]\n         pub score_max: Option<f64>,\n-        /// Optional TTL in seconds (applied to string, hash, and json types)\n+        /// Optional TTL in seconds (applied to string, hash, and json types; must be positive)\n         #[serde(default, deserialize_with = \"serde_helpers::string_or_opt_u64::deserialize\")]\n         pub ttl: Option<u64>,\n         /// Pipeline batch size (default: 1000)\n@@ -292,6 +292,8 @@ database_tool!(write, seed, \"redis_seed\",\n             _ => unreachable!(),\n         }\n \n+        validate_ttl(&data_type, input.ttl).map_err(tower_mcp::Error::tool)?;\n+\n         let score_min = input.score_min.unwrap_or(0.0);\n         let score_max = input.score_max.unwrap_or(count as f64);\n \n@@ -416,10 +418,45 @@ database_tool!(write, seed, \"redis_seed\",\n     }\n );\n \n+/// Reject a zero TTL for the types that apply one.\n+///\n+/// `EXPIRE key 0` deletes the key immediately, so seeding with `ttl: 0` would\n+/// create every key and then remove it again while reporting success. Types\n+/// that ignore `ttl` (sorted_set, set, list) are left alone.\n+fn validate_ttl(data_type: &str, ttl: Option<u64>) -> Result<(), String> {\n+    match (data_type, ttl) {\n+        (\"string\" | \"hash\" | \"json\", Some(ttl)) => super::require_positive_ttl(\n+            i64::try_from(ttl).unwrap_or(i64::MAX),\n+            \"every seeded key\",\n+            \"Omit ttl to create keys without an expiry.\",\n+        )\n+        .map_err(|e| e.replace(\"seconds must be\", \"ttl must be\")),\n+        _ => Ok(()),\n+    }\n+}\n+\n #[cfg(test)]\n mod tests {\n     use super::*;\n \n+    #[test]\n+    fn test_validate_ttl_zero_rejected() {\n+        for t in [\"string\", \"hash\", \"json\"] {\n+            let msg = validate_ttl(t, Some(0)).unwrap_err();\n+            assert!(msg.contains(\"must be positive\"), \"{msg}\");\n+        }\n+    }\n+\n+    #[test]\n+    fn test_validate_ttl_accepts_valid() {\n+        assert_eq!(validate_ttl(\"string\", None), Ok(()));\n+        assert_eq!(validate_ttl(\"string\", Some(60)), Ok(()));\n+        // ttl is ignored for these types, so zero is harmless.\n+        for t in [\"sorted_set\", \"set\", \"list\"] {\n+            assert_eq!(validate_ttl(t, Some(0)), Ok(()));\n+        }\n+    }\n+\n     #[test]\n     fn test_substitute_simple() {\n         assert_eq!(substitute_pattern(\"user:{i}\", 42), \"user:42\");"
+  }
+ ],
+ "test_files": []
+}

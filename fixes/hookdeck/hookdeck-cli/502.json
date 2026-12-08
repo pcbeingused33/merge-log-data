@@ -1,0 +1,48 @@
+{
+ "repo": "hookdeck/hookdeck-cli",
+ "number": 502,
+ "url": "https://github.com/hookdeck/hookdeck-cli/pull/502",
+ "title": "fix(outpost): clarify and display included attempt responses",
+ "merged_at": "2026-12-08T14:49:12Z",
+ "files": [
+  {
+   "filename": "REFERENCE.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -2769,7 +2769,7 @@ hookdeck outpost attempt list --event-id evt_abc123 --include response_data --ou\n ```\n ### hookdeck outpost attempt get\n \n-Get a delivery attempt, including the destination's response.\n+Get a delivery attempt. Pass `--include` response_data to fetch the destination's response.\n \n **Usage:**\n "
+  },
+  {
+   "filename": "pkg/cmd/outpost_attempt.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 1,
+   "patch": "@@ -2,6 +2,7 @@ package cmd\n \n import (\n \t\"context\"\n+\t\"encoding/json\"\n \t\"fmt\"\n \t\"os\"\n \n@@ -58,6 +59,11 @@ func printOutpostAttempt(attempt *hookdeck.OutpostAttempt) {\n \t}\n \tfmt.Println()\n \tfmt.Printf(\"  Time: %s\\n\", attempt.Time.Format(\"2006-01-02 15:04:05\"))\n+\tif len(attempt.ResponseData) > 0 {\n+\t\tif response, err := json.MarshalIndent(attempt.ResponseData, \"  \", \"  \"); err == nil {\n+\t\t\tfmt.Printf(\"  Response: %s\\n\", string(response))\n+\t\t}\n+\t}\n }\n \n type outpostAttemptListCmd struct {\n@@ -200,7 +206,7 @@ func newOutpostAttemptGetCmd() *outpostAttemptGetCmd {\n \t\tUse:     \"get <attempt-id>\",\n \t\tArgs:    validators.ExactArgs(1),\n \t\tShort:   ShortGet(ResourceAttempt),\n-\t\tLong:    `Get a delivery attempt, including the destination's response.`,\n+\t\tLong:    `Get a delivery attempt. Pass --include response_data to fetch the destination's response.`,\n \t\tPreRunE: ac.validateFlags,\n \t\tRunE:    ac.run,\n \t\tExample: `  # Get an attempt with the response body"
+  },
+  {
+   "filename": "pkg/cmd/outpost_attempt_test.go",
+   "status": "added",
+   "additions": 48,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,48 @@\n+package cmd\n+\n+import (\n+\t\"io\"\n+\t\"os\"\n+\t\"testing\"\n+\n+\t\"github.com/hookdeck/hookdeck-cli/pkg/hookdeck\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestPrintOutpostAttemptResponse(t *testing.T) {\n+\tfor _, tc := range []struct {\n+\t\tname         string\n+\t\tresponse     map[string]interface{}\n+\t\twantResponse bool\n+\t}{\n+\t\t{name: \"included\", response: map[string]interface{}{\"body\": \"boom\", \"status\": 500}, wantResponse: true},\n+\t\t{name: \"not included\"},\n+\t\t{name: \"empty\", response: map[string]interface{}{}},\n+\t} {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\toriginal := os.Stdout\n+\t\t\tr, w, err := os.Pipe()\n+\t\t\trequire.NoError(t, err)\n+\t\t\tdefer r.Close()\n+\t\t\tdefer func() { os.Stdout = original }()\n+\t\t\tos.Stdout = w\n+\t\t\tprintOutpostAttempt(&hookdeck.OutpostAttempt{ID: \"att_test\", ResponseData: tc.response})\n+\t\t\trequire.NoError(t, w.Close())\n+\t\t\tos.Stdout = original\n+\t\t\toutput, err := io.ReadAll(r)\n+\t\t\trequire.NoError(t, err)\n+\t\t\tif tc.wantResponse {\n+\t\t\t\tassert.Contains(t, string(output), \"  Response: {\\n\")\n+\t\t\t\tassert.Contains(t, string(output), `\"body\": \"boom\"`)\n+\t\t\t\tassert.Contains(t, string(output), `\"status\": 500`)\n+\t\t\t} else {\n+\t\t\t\tassert.NotContains(t, string(output), \"Response:\")\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n+func TestOutpostAttemptGetHelpResponse(t *testing.T) {\n+\tassert.Contains(t, newOutpostAttemptGetCmd().cmd.Long, \"--include response_data\")\n+}"
+  },
+  {
+   "filename": "pkg/outpost/mcp/tool_attempts.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -11,7 +11,7 @@ import (\n \n var attemptsActions = mcpcore.ActionSet{\n \t{Name: \"list\", Desc: \"list delivery attempts\"},\n-\t{Name: \"get\", Desc: \"get one attempt, including the response data\"},\n+\t{Name: \"get\", Desc: \"get one attempt; add include response_data for the destination's response\"},\n }\n \n var attemptsSpec = mcpcore.ToolSpec{\n@@ -26,7 +26,7 @@ var attemptsSpec = mcpcore.ToolSpec{\n \t\t\"destination_type\": {Type: \"string\", Desc: \"Filter by destination type (list). \" + descListValue, Actions: []string{\"list\"}},\n \t\t\"topic\":            {Type: \"string\", Desc: \"Filter by topic(s) (list). \" + descListValue, Actions: []string{\"list\"}},\n \t\t\"status\":           {Type: \"string\", Desc: \"Filter by outcome: success or failed (list).\", Enum: []string{\"success\", \"failed\"}, Actions: []string{\"list\"}},\n-\t\t\"include\":          {Type: \"array\", Desc: `Embed related records in the response: \"event\", \"destination\".`, Items: &mcpcore.Prop{Type: \"string\"}, Actions: []string{\"list\", \"get\"}},\n+\t\t\"include\":          {Type: \"array\", Desc: `Embed related records in the response: \"event\", \"event.data\", \"response_data\", \"destination\".`, Items: &mcpcore.Prop{Type: \"string\"}, Actions: []string{\"list\", \"get\"}},\n \t\t\"time_after\":       {Type: \"string\", Desc: descTimeAfter + \" (list)\", Actions: []string{\"list\"}},\n \t\t\"time_before\":      {Type: \"string\", Desc: descTimeBefore + \" (list)\", Actions: []string{\"list\"}},\n \t\t\"limit\":            {Type: \"integer\", Desc: \"Max results (list)\", Actions: []string{\"list\"}},"
+  },
+  {
+   "filename": "pkg/outpost/mcp/tool_attempts_test.go",
+   "status": "added",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,27 @@\n+package mcp\n+\n+import (\n+\t\"encoding/json\"\n+\t\"testing\"\n+\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestAttemptsResponseDiscoverable(t *testing.T) {\n+\tsession := connect(t, ServerOptions{Client: newTestClient(t, \"https://example.com\")})\n+\ttool := listTools(t, session)[\"outpost_attempts_read\"]\n+\trequire.NotNil(t, tool)\n+\traw, err := json.Marshal(tool.InputSchema)\n+\trequire.NoError(t, err)\n+\tvar schema struct {\n+\t\tProperties map[string]struct {\n+\t\t\tDescription string `json:\"description\"`\n+\t\t} `json:\"properties\"`\n+\t}\n+\trequire.NoError(t, json.Unmarshal(raw, &schema))\n+\tfor _, value := range []string{\"event\", \"event.data\", \"response_data\", \"destination\"} {\n+\t\tassert.Contains(t, schema.Properties[\"include\"].Description, `\"`+value+`\"`)\n+\t}\n+\tassert.Contains(t, schema.Properties[\"action\"].Description, \"include response_data\")\n+}"
+  }
+ ],
+ "test_files": [
+  "pkg/cmd/outpost_attempt_test.go",
+  "pkg/outpost/mcp/tool_attempts_test.go"
+ ]
+}

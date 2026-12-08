@@ -1,0 +1,26 @@
+{
+ "repo": "lmnr-ai/lmnr-python",
+ "number": 435,
+ "url": "https://github.com/lmnr-ai/lmnr-python/pull/435",
+ "title": "fix(groq): end the span when a chat stream is closed early",
+ "merged_at": "2026-11-30T15:22:52Z",
+ "files": [
+  {
+   "filename": "src/lmnr/opentelemetry_lib/opentelemetry/instrumentation/groq/__init__.py",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 11,
+   "patch": "@@ -76,13 +76,8 @@ def _create_stream_processor(\n         # the body runs only when the caller iterates.\n         _record_error(span, e)\n         raise\n-\n-    _handle_response(span, accumulator.response())\n-\n-    if span.is_recording():\n-        span.set_status(Status(StatusCode.OK))\n-\n-    span.end()\n+    finally:\n+        _finish_stream(span, accumulator)\n \n \n async def _create_async_stream_processor(\n@@ -105,12 +100,17 @@ async def _create_async_stream_processor(\n     except Exception as e:\n         _record_error(span, e)\n         raise\n+    finally:\n+        _finish_stream(span, accumulator)\n \n-    _handle_response(span, accumulator.response())\n-\n-    if span.is_recording():\n-        span.set_status(Status(StatusCode.OK))\n \n+def _finish_stream(span: Span, accumulator: StreamAccumulator):\n+    # Runs on exhaustion and when the consumer stops early (GeneratorExit), so\n+    # the span always ends; a no-op if `_record_error` already ended it.\n+    if not span.is_recording():\n+        return\n+    _handle_response(span, accumulator.response())\n+    span.set_status(Status(StatusCode.OK))\n     span.end()\n \n "
+  },
+  {
+   "filename": "tests/test_instrumentations/test_groq/traces/test_chat_tracing.py",
+   "status": "modified",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -469,3 +469,43 @@ async def test_async_chat_stream_error_ends_span(\n     assert span.status.status_code == StatusCode.ERROR\n     assert _attrs(span)[\"error.type\"] == \"APIError\"\n     assert [event.name for event in span.events] == [\"exception\"]\n+\n+\n+def _two_chunk_handler(_request: httpx.Request) -> httpx.Response:\n+    chunks = [\n+        _chunk({\"role\": \"assistant\", \"content\": \"Hel\"}),\n+        _chunk({\"content\": \"lo\"}, finish_reason=\"stop\"),\n+    ]\n+    payload = \"\".join(f\"data: {json.dumps(c)}\\n\\n\" for c in chunks) + \"data: [DONE]\\n\\n\"\n+    return httpx.Response(\n+        200, content=payload.encode(), headers={\"content-type\": \"text/event-stream\"}\n+    )\n+\n+\n+def test_chat_stream_early_close_ends_span(\n+    instrument_legacy: MagicMock, span_exporter: InMemorySpanExporter\n+):\n+    stream = _client(_two_chunk_handler).chat.completions.create(\n+        model=MODEL, messages=TOOL_MESSAGES, stream=True\n+    )\n+    for _ in stream:\n+        break\n+    stream.close()  # type: ignore[attr-defined]\n+\n+    span = _only_span(span_exporter)\n+    assert span.status.status_code == StatusCode.OK\n+\n+\n+@pytest.mark.asyncio\n+async def test_async_chat_stream_early_close_ends_span(\n+    instrument_legacy: MagicMock, span_exporter: InMemorySpanExporter\n+):\n+    stream = await _async_client(_two_chunk_handler).chat.completions.create(\n+        model=MODEL, messages=TOOL_MESSAGES, stream=True\n+    )\n+    async for _ in stream:\n+        break\n+    await stream.aclose()  # pyright: ignore[reportAttributeAccessIssue]\n+\n+    span = _only_span(span_exporter)\n+    assert span.status.status_code == StatusCode.OK"
+  }
+ ],
+ "test_files": [
+  "tests/test_instrumentations/test_groq/traces/test_chat_tracing.py"
+ ]
+}

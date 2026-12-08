@@ -1,0 +1,41 @@
+{
+ "repo": "we-promise/sure",
+ "number": 4558,
+ "url": "https://github.com/we-promise/sure/pull/4558",
+ "title": "fix(import): read accounting parentheses as a negative CSV amount",
+ "merged_at": "2026-12-04T22:56:29Z",
+ "files": [
+  {
+   "filename": "app/models/import.rb",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 2,
+   "patch": "@@ -417,7 +417,7 @@ def generate_rows_from_csv\n         ticker: csv_value(row, ticker_col_label, \"ticker\").to_s,\n         exchange_operating_mic: csv_value(row, exchange_operating_mic_col_label, \"exchange_operating_mic\").to_s,\n         price: sanitize_number(csv_value(row, price_col_label, \"price\")).to_s,\n-        amount: sanitize_number(csv_value(row, amount_col_label, *csv_fallback_headers(:amount, \"amount\", \"balance\"))).to_s,\n+        amount: sanitize_number(csv_value(row, amount_col_label, *csv_fallback_headers(:amount, \"amount\", \"balance\")), parentheses_negative: amount_type_strategy != \"custom_column\").to_s,\n         currency: (csv_value(row, currency_col_label, \"currency\") || default_currency).to_s,\n         name: (csv_value(row, name_col_label, \"name\") || default_row_name).to_s,\n         category: csv_value(row, category_col_label, \"category\").to_s,\n@@ -743,7 +743,10 @@ def parsed_csv\n     #\n     # @param value [String, nil] the raw cell value from the CSV\n     # @return [String] a normalized number like \"1234.56\", or \"\" if invalid\n-    def sanitize_number(value)\n+    # parentheses_negative: read accounting notation, \"(1,234.56)\", as a negative\n+    # amount. Only pass it for a column that is itself the signed value; magnitude\n+    # columns (custom-column type strategy, YNAB Inflow/Outflow) stay unsigned.\n+    def sanitize_number(value, parentheses_negative: false)\n       return \"\" if value.nil?\n \n       format = NUMBER_FORMATS[number_format]\n@@ -752,6 +755,13 @@ def sanitize_number(value)\n       # First, normalize spaces and remove any characters that aren't numbers, delimiters, separators, or minus signs\n       sanitized = value.to_s.strip\n \n+      # Accounting notation, \"(1,234.56)\" or \"($1,234.56)\", means a negative amount\n+      negative = false\n+      if parentheses_negative && (wrapped = sanitized.match(/\\A[^\\d()\\-]*\\(([^()]*)\\)[^\\d()\\-]*\\z/))\n+        negative = true\n+        sanitized = wrapped[1].strip\n+      end\n+\n       # Handle French/Scandinavian format specially\n       if format[:delimiter] == \" \"\n         # The thousands \"space\" can be an ASCII space, a non-breaking space\n@@ -787,6 +797,8 @@ def sanitize_number(value)\n         return \"\"\n       end\n \n+      sanitized = \"-#{sanitized}\" if negative && !sanitized.start_with?(\"-\") && !sanitized.to_d.zero?\n+\n       sanitized\n     end\n "
+  },
+  {
+   "filename": "app/models/ynab_import.rb",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -97,7 +97,7 @@ def csv_template\n   # when present, takes precedence (some hand-built exports use one).\n   def signed_csv_amount(csv_row)\n     explicit = csv_value(csv_row, amount_col_label.presence || \"Amount\")\n-    return sanitize_number(explicit).to_d if explicit.present?\n+    return sanitize_number(explicit, parentheses_negative: true).to_d if explicit.present?\n \n     # If the file exposes no recognizable amount source (wrong file or renamed\n     # headers), leave the amount blank so the required-column validation blocks the"
+  },
+  {
+   "filename": "test/interfaces/import_interface_test.rb",
+   "status": "modified",
+   "additions": 57,
+   "deletions": 0,
+   "patch": "@@ -92,6 +92,63 @@ module ImportInterfaceTest\n     assert_equal \"1234.56\", row.amount\n   end\n \n+  test \"parses accounting notation with parentheses as a negative amount\" do\n+    {\n+      \"1,234.56\" => [ \"(1,234.56)\", \"($1,234.56)\", \"$(1,234.56)\", \" (1,234.56) \" ],\n+      \"1.234,56\" => [ \"(1.234,56)\", \"(€1.234,56)\", \"(1.234,56) €\" ],\n+      \"1 234,56\" => [ \"(1 234,56)\", \"(1 234,56 kr)\" ]\n+    }.each do |number_format, values|\n+      values.each do |value|\n+        import = Import.find(imports(:transaction).id)\n+        import.update!(\n+          number_format: number_format,\n+          amount_col_label: \"amount\",\n+          date_col_label: \"date\",\n+          name_col_label: \"name\",\n+          date_format: \"%m/%d/%Y\"\n+        )\n+        import.update!(raw_file_str: \"date,amount,name\\n01/01/2024,\\\"#{value}\\\",Test\")\n+        import.generate_rows_from_csv\n+\n+        assert_equal \"-1234.56\", import.reload.rows.first.amount, \"#{value.inspect} with #{number_format}\"\n+      end\n+    end\n+  end\n+\n+  test \"does not negate zero or an amount that is already negative in parentheses\" do\n+    { \"(0.00)\" => \"0.00\", \"(-5.00)\" => \"-5.00\" }.each do |value, expected|\n+      import = Import.find(imports(:transaction).id)\n+      import.update!(\n+        number_format: \"1,234.56\",\n+        amount_col_label: \"amount\",\n+        date_col_label: \"date\",\n+        name_col_label: \"name\",\n+        date_format: \"%m/%d/%Y\"\n+      )\n+      import.update!(raw_file_str: \"date,amount,name\\n01/01/2024,\\\"#{value}\\\",Test\")\n+      import.generate_rows_from_csv\n+\n+      assert_equal expected, import.reload.rows.first.amount, value.inspect\n+    end\n+  end\n+\n+  test \"keeps a parenthesized amount unsigned when a type column sets the direction\" do\n+    import = Import.find(imports(:transaction).id)\n+    import.update!(\n+      number_format: \"1,234.56\",\n+      amount_col_label: \"amount\",\n+      date_col_label: \"date\",\n+      name_col_label: \"name\",\n+      date_format: \"%m/%d/%Y\",\n+      amount_type_strategy: \"custom_column\",\n+      amount_type_inflow_value: \"credit\"\n+    )\n+    import.update!(raw_file_str: \"date,amount,name\\n01/01/2024,\\\"(1,234.56)\\\",Test\")\n+    import.generate_rows_from_csv\n+\n+    assert_equal \"1234.56\", import.reload.rows.first.amount\n+  end\n+\n   test \"parses French/Scandinavian number format correctly\" do\n     import = imports(:transaction)\n     import.update!("
+  },
+  {
+   "filename": "test/models/ynab_import_test.rb",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -77,6 +77,27 @@ class YnabImportTest < ActiveSupport::TestCase\n     assert_equal \"Everyday Expenses\", rows.second.category\n   end\n \n+  test \"treats a parenthesized inflow as a magnitude\" do\n+    import = ynab_import(<<~CSV)\n+      Account,Date,Payee,Category Group/Category,Memo,Outflow,Inflow\n+      Checking,05/02/2024,Employer,Income: Salary,Parens,,\"(25.00)\"\n+    CSV\n+    import.generate_rows_from_csv\n+\n+    # Still income (-25 in Sure's convention); the parentheses must not flip it to an expense\n+    assert_equal BigDecimal(\"-25\"), import.rows.first.signed_amount\n+  end\n+\n+  test \"reads accounting parentheses in a single signed Amount column as negative\" do\n+    import = ynab_import(<<~CSV)\n+      Account,Date,Payee,Category Group/Category,Memo,Amount\n+      Checking,04/02/2024,Store,Food: Groceries,Weekly,\"(50.00)\"\n+    CSV\n+    import.generate_rows_from_csv\n+\n+    assert_equal BigDecimal(\"50\"), import.rows.first.signed_amount\n+  end\n+\n   test \"a single signed Amount column takes precedence over outflow/inflow\" do\n     import = ynab_import(<<~CSV)\n       Account,Date,Payee,Category Group/Category,Memo,Amount"
+  }
+ ],
+ "test_files": [
+  "test/interfaces/import_interface_test.rb",
+  "test/models/ynab_import_test.rb"
+ ]
+}

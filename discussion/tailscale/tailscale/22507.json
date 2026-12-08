@@ -2,15 +2,46 @@
  "repo": "tailscale/tailscale",
  "number": 22507,
  "url": "https://github.com/tailscale/tailscale/pull/22507",
- "state": "open",
+ "state": "merged",
  "reviews": [
   {
    "role": "none",
    "state": "COMMENTED",
    "submitted_at": "2026-11-19T05:10:21Z",
    "body": "Read against `main`. A few things I checked that the change depends on, all of which hold:\n\n- **RBAC:** the new watch needs list and watch on Tailnets. The operator's ClusterRole in `deploy/chart/templates/operator-rbac.yaml` already grants `get`, `list`, `watch` and `update` on `tailnets`, so the cache can start the informer without a chart change.\n- **Name-only match:** both CRDs are `scope: Cluster` (`tailscale.com_tailnets.yaml`, `tailscale.com_recorders.yaml`), so comparing `spec.tailnet` with the Tailnet's name, with no namespace, is the whole key, and `client.ObjectKeyFromObject(&tsr)` gives the right request.\n- **Why it was stuck:** the `RecorderTailnetUnavailable` path ends in `setStatusReady(... ConditionFalse ...)`, which returns a nil error with no `RequeueAfter`, so nothing retried. For comparison, PeerRelay's `reportTailnetUnavailable` returns the client error itself, so controller-runtime retries it with backoff and it recovers by itself, just more slowly. The watch is the better fix here, since the Recorder reconciles as soon as the Tailnet changes.\n\nOne small thing: `recordersForTailnet` lists every Recorder on every Tailnet event. That's fine at the number of Recorders a cluster has. If it ever matters, a field index on `spec.tailnet` would let it list only the matching ones.\n\nRead only: I didn't build or run it.\n"
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-01T10:55:44Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-01T15:17:22Z",
+   "body": ""
   }
  ],
- "review_comments": [],
- "comments": []
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "k8s-operator/reconciler/recorder/recorder.go",
+   "created_at": "2026-12-01T10:55:20Z",
+   "body": "I think there's still a small window here. The Tailnet reconciler writes the `Ready` condition and adds its finalizer before it marks the client ready in the provider ([tailnet.go](https://github.com/tailscale/tailscale/blob/main/k8s-operator/reconciler/tailnet/tailnet.go#L228-L236)). Both of those writes trigger this watch, so if the Recorder reconciles in between, it still gets \"tailnet not ready\" and we're back to waiting with no requeue.\n\nCould you also have the `RecorderTailnetUnavailable` path return a `RequeueAfter`, so the watch makes it fast and the requeue is a backstop? A test that the Recorder provisions once its Tailnet goes ready would be nice too, if it's not too fiddly."
+  },
+  {
+   "role": "contributor",
+   "path": "k8s-operator/reconciler/recorder/internal_test.go",
+   "created_at": "2026-12-01T10:55:38Z",
+   "body": "There's no real need for this to be in a separate file, this can just go alongside the other recorder tests."
+  }
+ ],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-01T12:41:36Z",
+   "body": "The `RecorderTailnetUnavailable` path now returns the reconciler's existing 5s requeue after it sets the condition, so a reconcile that lands between the Tailnet's Ready and finalizer writes and the client being marked ready tries again. The watch is unchanged and is still the fast path.\n\n`TestRecordersForTailnet` moved from `watch_test.go` to `internal_test.go`, next to the other recorder tests. It cannot live in `recorder_test.go`: that file is `package recorder_test`, and the internal package already has `authSecretName` and `stateSecretName` with different signatures. `dnsrecords` and `proxyclass` keep the same kind of test in `internal_test.go`.\n\n`TestRecorderProvisionsWhenTailnetBecomesReady` covers the follow-up reconcile once the client resolves. It uses two reconcilers on the same fake client (a failing provider, then `NewFakeClientProvider`): the first pass requeues and creates no children, and the second creates them and sets `RecorderReady`.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
 }

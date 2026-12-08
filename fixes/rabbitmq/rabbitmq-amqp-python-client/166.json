@@ -1,0 +1,26 @@
+{
+ "repo": "rabbitmq/rabbitmq-amqp-python-client",
+ "number": 166,
+ "url": "https://github.com/rabbitmq/rabbitmq-amqp-python-client/pull/166",
+ "title": "fix: close AMQP transport after link close fails",
+ "merged_at": "2026-12-03T08:52:55Z",
+ "files": [
+  {
+   "filename": "rabbitmq_amqp_python_client/connection.py",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 8,
+   "patch": "@@ -348,17 +348,30 @@ def close(self) -> None:\n         Closes the underlying connection and removes it from the connection list.\n         \"\"\"\n         logger.debug(\"Closing connection\")\n+        link_close_failed = False\n         try:\n-            for publisher in self._publishers[:]:\n-                publisher.close()\n-            for consumer in self._consumers[:]:\n-                consumer.close()\n-            # _conn is only set once dial() has connected\n-            if hasattr(self, \"_conn\"):\n-                self._conn.close()\n+            try:\n+                for publisher in self._publishers[:]:\n+                    publisher.close()\n+                for consumer in self._consumers[:]:\n+                    consumer.close()\n+            except BaseException:\n+                link_close_failed = True\n+                raise\n+            finally:\n+                # _conn is only set once dial() has connected.\n+                if hasattr(self, \"_conn\"):\n+                    try:\n+                        self._conn.close()\n+                    except Exception:\n+                        if not link_close_failed:\n+                            raise\n+                        logger.exception(\n+                            \"Error closing transport after link close failed\"\n+                        )\n         except Exception as e:\n             logger.error(f\"Error closing connection: {e}\")\n-            raise e\n+            raise\n \n         finally:\n             if self in self._connections:"
+  },
+  {
+   "filename": "tests/test_environment_close.py",
+   "status": "modified",
+   "additions": 30,
+   "deletions": 0,
+   "patch": "@@ -1,6 +1,11 @@\n from unittest.mock import MagicMock\n \n+import pytest\n+\n from rabbitmq_amqp_python_client import Environment\n+from rabbitmq_amqp_python_client.qpid.proton._exceptions import (\n+    Timeout,\n+)\n \n \n def test_environment_close_closes_every_connection() -> None:\n@@ -13,3 +18,28 @@ def test_environment_close_closes_every_connection() -> None:\n \n     assert [c._conn.close.call_count for c in connections] == [1, 1, 1, 1]\n     assert environment.active_connections == 0\n+\n+\n+@pytest.mark.parametrize(\"transport_fails\", [False, True])\n+def test_environment_close_closes_transport_after_link_timeout(\n+    environment: Environment, transport_fails: bool\n+) -> None:\n+    connection = environment.connection()\n+    transport = MagicMock()\n+    connection._conn = transport\n+    if transport_fails:\n+        transport.close.side_effect = RuntimeError(\"transport close failed\")\n+    sender = transport.create_sender.return_value\n+    sender.link.state = 0\n+    sender.close.side_effect = Timeout(\"publisher close timed out\")\n+    connection.publisher()\n+\n+    with pytest.raises(RuntimeError) as error:\n+        environment.close()\n+\n+    transport.close.assert_called_once_with()\n+    assert str(error.value) == (\n+        \"Errors closing connections: Exception closing connection: \"\n+        \"publisher close timed out\"\n+    )\n+    assert environment.active_connections == 0"
+  }
+ ],
+ "test_files": [
+  "tests/test_environment_close.py"
+ ]
+}

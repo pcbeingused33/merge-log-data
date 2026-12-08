@@ -2,13 +2,37 @@
  "repo": "versity/versitygw",
  "number": 2710,
  "url": "https://github.com/versity/versitygw/pull/2710",
- "state": "open",
+ "state": "merged",
  "reviews": [
   {
    "role": "contributor",
    "state": "CHANGES_REQUESTED",
    "submitted_at": "2026-11-27T10:17:09Z",
    "body": "Please add integration tests. CopyObject has no destination-owner integration test today. In `tests/integration/CopyObject.go`, add:\n- `CopyObject_expected_bucket_owner`: `ExpectedBucketOwner: &s.awsID` → success\n- `CopyObject_incorrect_expected_bucket_owner`: `s.awsID + \"something\"` → AccessDenied\n\nMirror the `DeleteObject_*expected_bucket_owner` tests and register both in `group-tests.go`.\n\n\ns3proxy also forwards `x-amz-source-expected-bucket-owner` upstream for `CopyObject`  and `UploadPartCopy`. With the correct gateway owner of the source bucket, both return 403 through s3proxy, on main and on this branch.\n\nposix and azure check this header against the gateway ACL of the source bucket. s3proxy should do the same using the meta-bucket ACL and not forward it. Please also fix it here !"
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-11-30T13:49:14Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-03T11:36:06Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-03T13:33:15Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-03T23:44:21Z",
+   "body": ""
   }
  ],
  "review_comments": [
@@ -29,6 +53,48 @@
    "path": "s3api/controllers/object-put_test.go",
    "created_at": "2026-11-27T08:10:28Z",
    "body": "Nits: the sibling subtest asserts with `assert.Equal` inside the mock; please do the same, or use `t.Run` per case instead of the anonymous `{hdr, want}` loop with `t.Fatalf`. Also `got %v` on a `*string` prints a pointer address, not the value."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/s3proxy/s3.go",
+   "created_at": "2026-11-30T13:47:36Z",
+   "body": "When the ACL has no owner, this rejects the correct owner. That happens for every bucket when s3proxy runs without a meta bucket, and for buckets created directly on the upstream when it has one. `ParseAcl` and GetBucketAcl treat an empty owner as the root account, so the gateway itself reports these buckets as owned by root.\n\nRepro (no meta bucket, root `user`): `get-bucket-acl` reports owner `user`, and `copy-object --expected-bucket-owner user` succeeds, but `copy-object --expected-source-bucket-owner user` and `upload-part-copy --expected-source-bucket-owner user` get AccessDenied. So with this setup the source header can never pass.\n\nPlease apply the same default:\n\n```go\nif acl.Owner == \"\" {\n\tacl.Owner, _ = ctx.Value(\"root-access-key\").(string)\n}\n```\n\n(the same way `CreateBucket` reads `ctx.Value(\"account\")`). I tried this locally: the source check then agrees with the destination check, with and without a meta bucket. Also, the PR description's line \"As with the destination check, without a meta bucket ... rejected with AccessDenied\" isn't accurate: the destination check accepts the root account there."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/s3proxy/s3_test.go",
+   "created_at": "2026-11-30T13:47:55Z",
+   "body": "Please add the no-owner case: no meta bucket (`NewWithClient(..., \"\")`) or an empty ACL body, with `root-access-key` = `user` in the context. Expect `user` to pass and not be forwarded upstream, and `someone-else` to get AccessDenied."
+  },
+  {
+   "role": "contributor",
+   "path": "tests/integration/CopyObject.go",
+   "created_at": "2026-11-30T13:48:25Z",
+   "body": "Since this PR now implements the source-owner check, please also add the positive cases: `CopyObject_source_bucket_expected_owner` and `UploadPartCopy_source_bucket_expected_owner`, with `ExpectedSourceBucketOwner: &s.awsID` → success. Register both in `group-tests.go`. Only `incorrect-owner` tests exist today, and those passed even while the header was being forwarded upstream; the positive case is the one that catches it."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/s3proxy/s3.go",
+   "created_at": "2026-11-30T13:48:57Z",
+   "body": "Nit: move this after the normalization block (right before `s.client.UploadPartCopy`), as `CopyObject` does, so that block stays pure normalization.\n\nMinor: the check now runs before the upstream sees the request, so error precedence differs from posix. With a wrong source owner, a bogus upload id gets AccessDenied here and NoSuchUpload on posix, and a missing source bucket gets AccessDenied here and NoSuchBucket on posix. Not blocking, but please note it in the comment if it's intentional."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/s3proxy/s3_test.go",
+   "created_at": "2026-12-03T11:33:04Z",
+   "body": "This line fails the staticcheck CI job (`static.yml`, which runs on Linux): `SA1029: should not use built-in type string as key for value`. main is clean under `GOOS=linux staticcheck ./...`. The string key is needed here, because the backend reads fiber locals through fasthttp's string-keyed `UserValue`, so silence it the way `cumiddleware/cuobj.go:255` does:\n\n```go\n//lint:ignore SA1029 the backend reads fiber locals by their string key from the fasthttp RequestCtx\nctx := context.WithValue(context.Background(), \"root-access-key\", \"user\")\n```\n\nWhile here: if `NewWithClient` fails, `assert.NoError` (L690) lets the test continue with a nil proxy, which then panics. Use `t.Fatalf` there."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/s3proxy/s3.go",
+   "created_at": "2026-12-03T11:35:01Z",
+   "body": "Nit: use `string(httpctx.ContextKeyRootAccessKey)` instead of the literal, here and in the test (`internal/httpctx` has no versitygw deps, so there's no import cycle). If the key is ever renamed, this check would silently fall back to an empty owner and reject every source-owner header, and a test using the same literal wouldn't catch it."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/s3proxy/s3.go",
+   "created_at": "2026-12-03T11:35:21Z",
+   "body": "Nit: the precedence note at L940 applies to `CopyObject` too. A missing source bucket with a wrong owner returns AccessDenied there, where posix returns NoSuchBucket. Please move the note into this doc comment so it covers both callers."
   }
  ],
  "comments": [
@@ -41,6 +107,16 @@
    "role": "author",
    "created_at": "2026-11-27T10:47:52Z",
    "body": "\nDone in the latest push:\n\n- Added `CopyObject_expected_bucket_owner` and `CopyObject_incorrect_expected_bucket_owner` and registered both. They pass against posix and against s3proxy with a meta bucket.\n- s3proxy `CopyObject` no longer forwards `x-amz-expected-bucket-owner`. I reverted the controller change and its test, and moved the regression test to `s3_test.go`, asserting on the upstream headers.\n- `CopyObject` and `UploadPartCopy` now check `x-amz-source-expected-bucket-owner` against the source bucket's meta-bucket ACL and don't forward it. Without a meta bucket a non-empty value gets AccessDenied.\n\nI also merged `main` to resolve a conflict in `s3_test.go`.\n\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-11-30T14:49:16Z",
+   "body": "\nThe source-owner check now uses the gateway root account when the ACL has no owner, including without a meta bucket. I moved the multipart check after input normalization and documented the error precedence. The unit tests cover the root fallback and confirm the header stays local. The new positive integration cases and both existing mismatch cases passed against s3proxy without a meta bucket.\n\nThis response was drafted with AI assistance.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-03T12:26:42Z",
+   "body": "\nAddressed the latest review:\n\n- `checkSourceBucketOwner` and its test now use `string(httpctx.ContextKeyRootAccessKey)` instead of the literal.\n- The error precedence note moved into the `checkSourceBucketOwner` doc comment, so it covers both `CopyObject` and `UploadPartCopy`.\n- The test silences SA1029 the same way `cuobj.go` does, and calls `t.Fatalf` if `NewWithClient` fails. `staticcheck ./backend/s3proxy/` is clean on Linux.\n\nThis comment was drafted with Claude Code.\n"
   }
  ]
 }

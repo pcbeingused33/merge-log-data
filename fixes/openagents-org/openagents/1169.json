@@ -1,0 +1,41 @@
+{
+ "repo": "openagents-org/openagents",
+ "number": 1169,
+ "url": "https://github.com/openagents-org/openagents/pull/1169",
+ "title": "fix(connector): keep the server message and real status in workspace join failures",
+ "merged_at": "2026-12-02T08:06:22Z",
+ "files": [
+  {
+   "filename": "packages/agent-connector/src/adapters/base.js",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 2,
+   "patch": "@@ -448,8 +448,12 @@ class BaseAdapter {\n       this._reportStatus(null); // joined OK → clear any prior error\n       return true;\n     } catch (e) {\n-      const { reason, message } = classifyJoinError(e);\n-      this._log(`${message} (status: ${e && e.statusCode != null ? e.statusCode : 'n/a'})`);\n+      const { reason, message: classified } = classifyJoinError(e);\n+      // The detail can quote the server's message; mask this agent's own\n+      // token and credentials by value, which the shape rules can miss.\n+      const message = this._redact(classified);\n+      const status = httpStatusOf(e);\n+      this._log(`${message} (status: ${status != null ? status : 'n/a'})`);\n       this._reportStatus(reason, message);\n       return false;\n     }"
+  },
+  {
+   "filename": "packages/agent-connector/src/adapters/health-status.js",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 2,
+   "patch": "@@ -112,8 +112,12 @@ function classifyJoinError(err) {\n   let detail;\n   if (sc === 401 || sc === 403) detail = `authentication rejected (HTTP ${sc})`;\n   else if (sc === 404) detail = 'workspace not found (HTTP 404)';\n-  else if (typeof sc === 'number') detail = `HTTP ${sc}`;\n-  else detail = redactDiagnostic(err && err.message) || 'network error';\n+  else if (typeof sc === 'number') {\n+    // Keep the server's explanation (e.g. why a join was rejected with 400)\n+    // instead of reducing it to a bare status code.\n+    const msg = redactDiagnostic(err && err.message);\n+    detail = msg && msg !== `HTTP ${sc}` ? `HTTP ${sc}: ${msg}` : `HTTP ${sc}`;\n+  } else detail = redactDiagnostic(err && err.message) || 'network error';\n   return {\n     reason: REASON.WORKSPACE_JOIN_FAILED,\n     message: `Workspace join failed: ${detail}`,"
+  },
+  {
+   "filename": "packages/agent-connector/test/adapter-status-lifecycle.test.js",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 0,
+   "patch": "@@ -77,6 +77,29 @@ describe('_joinWorkspace', () => {\n     assert.doesNotMatch(calls.at(-1).message, /not installed/i);\n     assert.equal(a.getExitInfo(), null, 'a join failure is non-terminal — keeps retrying');\n   });\n+\n+  it('logs the real HTTP status, not \"n/a\"', async () => {\n+    const { a } = makeAdapter();\n+    const logs = [];\n+    a._log = (m) => logs.push(m);\n+    a.client.joinNetwork = async () => { throw Object.assign(new Error('agent_name is taken'), { status: 400 }); };\n+    await a._joinWorkspace();\n+    assert.match(logs.at(-1), /HTTP 400: agent_name is taken/);\n+    assert.match(logs.at(-1), /\\(status: 400\\)/);\n+    assert.doesNotMatch(logs.at(-1), /n\\/a/);\n+  });\n+\n+  it('masks the agent\\'s own token echoed in the server message (log and status)', async () => {\n+    const { a, calls } = makeAdapter();\n+    a.token = 'Zq81kPw2xT';\n+    const logs = [];\n+    a._log = (m) => logs.push(m);\n+    a.client.joinNetwork = async () => { throw Object.assign(new Error('unknown agent Zq81kPw2xT'), { status: 400 }); };\n+    await a._joinWorkspace();\n+    assert.doesNotMatch(logs.at(-1), /Zq81kPw2xT/);\n+    assert.doesNotMatch(calls.at(-1).message, /Zq81kPw2xT/);\n+    assert.match(calls.at(-1).message, /unknown agent \\[redacted\\]/i);\n+  });\n });\n \n describe('_heartbeat', () => {"
+  },
+  {
+   "filename": "packages/agent-connector/test/health-status.test.js",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -90,6 +90,19 @@ describe('classifyJoinError', () => {\n     const r = classifyJoinError({ statusCode: 404 });\n     assert.match(r.message, /not found/i);\n   });\n+  it('other HTTP status keeps the server message (redacted) in the detail', () => {\n+    const err = new Error('agent_name must match display name token=abc123');\n+    err.status = 400;\n+    const r = classifyJoinError(err);\n+    assert.match(r.message, /HTTP 400/);\n+    assert.match(r.message, /agent_name must match display name/);\n+    assert.doesNotMatch(r.message, /abc123/);\n+  });\n+  it('generic \"HTTP <n>\" message is not duplicated', () => {\n+    const err = new Error('HTTP 500');\n+    err.status = 500;\n+    assert.equal(classifyJoinError(err).message, 'Workspace join failed: HTTP 500');\n+  });\n   it('network error (no status) → workspace_join_failed, never \"not installed\"', () => {\n     const r = classifyJoinError(new Error('ECONNREFUSED 1.2.3.4:443'));\n     assert.equal(r.reason, REASON.WORKSPACE_JOIN_FAILED);"
+  }
+ ],
+ "test_files": [
+  "packages/agent-connector/test/adapter-status-lifecycle.test.js",
+  "packages/agent-connector/test/health-status.test.js"
+ ]
+}

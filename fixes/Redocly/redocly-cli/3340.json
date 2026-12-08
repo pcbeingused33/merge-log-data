@@ -1,0 +1,41 @@
+{
+ "repo": "Redocly/redocly-cli",
+ "number": 3340,
+ "url": "https://github.com/Redocly/redocly-cli/pull/3340",
+ "title": "fix(cli): keep the stack trace of unexpected build-docs errors",
+ "merged_at": "2026-12-01T08:09:16Z",
+ "files": [
+  {
+   "filename": "packages/cli/src/commands/build-docs/index.ts",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 32,
+   "patch": "@@ -22,6 +22,7 @@ import {\n   createParentDirectory,\n   getExecutionTime,\n   getFallbackApisOrExit,\n+  handleError,\n } from '../../utils/miscellaneous.js';\n import { redocVersion } from '../../utils/package.js';\n import { isTelemetryEnabled } from '../../utils/telemetry.js';\n@@ -56,42 +57,40 @@ export const handlerBuildCommand = async ({\n   }\n   const [{ path: pathToApi, alias }] = await getFallbackApisOrExit([api], config);\n \n-  try {\n-    const apiRef = isAbsoluteUrl(pathToApi) ? pathToApi : resolve(pathToApi);\n-    const aliasConfig = config.forAlias(alias);\n-    const { definition, specType } = await loadDefinition(apiRef, aliasConfig, collectSpecData);\n-    for (const optionsKey of ['openapi', 'asyncapi', 'graphql'] as const) {\n-      if (optionsKey !== specType && argv[optionsKey] !== undefined) {\n-        logger.warn(\n-          `Ignoring --${optionsKey} because this API description uses --${specType} options.\\n`\n-        );\n-      }\n+  const apiRef = isAbsoluteUrl(pathToApi) ? pathToApi : resolve(pathToApi);\n+  const aliasConfig = config.forAlias(alias);\n+  const { definition, specType } = await loadDefinition(apiRef, aliasConfig, collectSpecData).catch(\n+    (error) => handleError(error, apiRef)\n+  );\n+  for (const optionsKey of ['openapi', 'asyncapi', 'graphql'] as const) {\n+    if (optionsKey !== specType && argv[optionsKey] !== undefined) {\n+      logger.warn(\n+        `Ignoring --${optionsKey} because this API description uses --${specType} options.\\n`\n+      );\n     }\n-    const redocOptions = getRedocOptions(argv[specType], aliasConfig, specType);\n+  }\n+  const redocOptions = getRedocOptions(argv[specType], aliasConfig, specType);\n \n-    const options = {\n-      output: argv.o,\n-      title: argv.title,\n-      templateFileName: argv.template,\n-      templateOptions: argv.templateOptions || {},\n-      redocOptions,\n-      redocVersion,\n-      disableTelemetry: !isTelemetryEnabled(config),\n-      inlineBundle: argv.inlineBundle,\n-    };\n+  const options = {\n+    output: argv.o,\n+    title: argv.title,\n+    templateFileName: argv.template,\n+    templateOptions: argv.templateOptions || {},\n+    redocOptions,\n+    redocVersion,\n+    disableTelemetry: !isTelemetryEnabled(config),\n+    inlineBundle: argv.inlineBundle,\n+  };\n \n-    const pageHTML = await getPageHTML(definition, options, argv.config);\n+  const pageHTML = await getPageHTML(definition, options, argv.config);\n \n-    createParentDirectory(options.output);\n-    writeFileSync(options.output, pageHTML);\n-    const sizeInKiB = Math.ceil(Buffer.byteLength(pageHTML) / 1024);\n-    const elapsed = getExecutionTime(startedAt);\n-    logger.info(\n-      `\\n🎉 bundled successfully in: ${options.output} (${sizeInKiB} KiB) [⏱ ${elapsed}].\\n`\n-    );\n-  } catch (error) {\n-    throw new HandledError(error instanceof Error ? error.message : String(error));\n-  }\n+  createParentDirectory(options.output);\n+  writeFileSync(options.output, pageHTML);\n+  const sizeInKiB = Math.ceil(Buffer.byteLength(pageHTML) / 1024);\n+  const elapsed = getExecutionTime(startedAt);\n+  logger.info(\n+    `\\n🎉 bundled successfully in: ${options.output} (${sizeInKiB} KiB) [⏱ ${elapsed}].\\n`\n+  );\n };\n \n // FIXME: remove this function when the deprecation period ends, a week to a month after the release."
+  },
+  {
+   "filename": "packages/cli/src/commands/build-docs/utils.ts",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 3,
+   "patch": "@@ -109,9 +109,7 @@ export async function getPageHTML(\n       ? path.resolve(configPath ? path.dirname(configPath) : '', redocOptions.htmlTemplate)\n       : undefined);\n \n-  const templateSource = customTemplate\n-    ? readFileSync(customTemplate, 'utf-8')\n-    : DEFAULT_TEMPLATE_SOURCE;\n+  const templateSource = customTemplate ? readTemplate(customTemplate) : DEFAULT_TEMPLATE_SOURCE;\n   const template = handlebars.compile(templateSource);\n \n   const redocBundleUrl = `https://cdn.redocly.com/redoc/v${redocVersion}/bundles/redoc.standalone.js`;\n@@ -147,6 +145,15 @@ export async function getPageHTML(\n   });\n }\n \n+function readTemplate(templatePath: string): string {\n+  try {\n+    return readFileSync(templatePath, 'utf-8');\n+  } catch (error) {\n+    const reason = error instanceof Error ? error.message : String(error);\n+    throw new HandledError(`Cannot read the template file: ${reason}`);\n+  }\n+}\n+\n const redocStandalonePath = fileURLToPath(import.meta.resolve('#redoc.standalone.js'));\n \n function getRedocStandaloneSri(): string {"
+  },
+  {
+   "filename": "tests/e2e/build-docs/build-docs.test.ts",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 0,
+   "patch": "@@ -16,6 +16,15 @@ const indexEntryPoint = join(process.cwd(), 'packages/cli/lib/index.js');\n describe('build-docs', () => {\n   const folderPath = __dirname;\n \n+  test('build docs reports a missing template file without a stack trace', async () => {\n+    const testPath = join(folderPath, 'simple-build-docs');\n+    const args = getParams(indexEntryPoint, ['build-docs', 'pets.yaml', '--template=missing.hbs']);\n+    const result = getCommandOutput(args, { testPath });\n+    await expect(cleanupOutput(result)).toMatchFileSnapshot(\n+      join(testPath, 'missing-template-snapshot.txt')\n+    );\n+  });\n+\n   test('build docs for an AsyncAPI description', async () => {\n     const testPath = join(folderPath, 'asyncapi-build-docs');\n     const args = getParams(indexEntryPoint, ['build-docs', 'asyncapi.yaml']);"
+  },
+  {
+   "filename": "tests/e2e/build-docs/simple-build-docs/missing-template-snapshot.txt",
+   "status": "added",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,16 @@\n+\n+\n+    ╔════════════════════════════════════════════════════════════════════════════╗\n+    ║                                                                            ║\n+    ║  build-docs renders docs with Redoc 3.                                     ║\n+    ║  Theme options and custom templates may need updates.                      ║\n+    ║  To keep the Redoc 2 output: npx @redocly/cli@v1-archive build-docs <api>  ║\n+    ║  Learn more: https://redocly.com/redoc-ce                                  ║\n+    ║                                                                            ║\n+    ╚════════════════════════════════════════════════════════════════════════════╝\n+\n+Prerendering docs\n+Cannot read the template file: ENOENT: no such file or directory, open 'missing.hbs'\n+\n+\n+Exit code: 1\n\\ No newline at end of file"
+  }
+ ],
+ "test_files": [
+  "tests/e2e/build-docs/build-docs.test.ts",
+  "tests/e2e/build-docs/simple-build-docs/missing-template-snapshot.txt"
+ ]
+}

@@ -1,0 +1,47 @@
+{
+ "repo": "hookdeck/hookdeck-cli",
+ "number": 501,
+ "url": "https://github.com/hookdeck/hookdeck-cli/pull/501",
+ "title": "fix(cli): add --next/--prev to source, destination and connection list",
+ "merged_at": "2026-12-08T14:48:51Z",
+ "files": [
+  {
+   "filename": "REFERENCE.md",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -312,7 +312,9 @@ hookdeck gateway connection list [flags]\n | `--disabled` | `bool` | Include disabled connections |\n | `--limit` | `int` | Limit number of results (default \"100\") |\n | `--name` | `string` | Filter by connection name |\n+| `--next` | `string` | Pagination cursor for next page |\n | `--output` | `string` | Output format (json) |\n+| `--prev` | `string` | Pagination cursor for previous page |\n | `--source-id` | `string` | Filter by source ID |\n \n **Examples:**\n@@ -833,7 +835,9 @@ hookdeck gateway source list [flags]\n | `--disabled` | `bool` | Include disabled sources |\n | `--limit` | `int` | Limit number of results (default \"100\") |\n | `--name` | `string` | Filter by source name |\n+| `--next` | `string` | Pagination cursor for next page |\n | `--output` | `string` | Output format (json) |\n+| `--prev` | `string` | Pagination cursor for previous page |\n | `--type` | `string` | Filter by source type (e.g. WEBHOOK, STRIPE) |\n \n **Examples:**\n@@ -1091,7 +1095,9 @@ hookdeck gateway destination list [flags]\n | `--disabled` | `bool` | Include disabled destinations |\n | `--limit` | `int` | Limit number of results (default \"100\") |\n | `--name` | `string` | Filter by destination name |\n+| `--next` | `string` | Pagination cursor for next page |\n | `--output` | `string` | Output format (json) |\n+| `--prev` | `string` | Pagination cursor for previous page |\n | `--type` | `string` | Filter by destination type (HTTP, CLI, MOCK_API) |\n \n **Examples:**"
+  },
+  {
+   "filename": "pkg/cmd/connection_list.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -21,6 +21,8 @@ type connectionListCmd struct {\n \tdisabled      bool\n \tlimit         int\n \toutput        string\n+\tnext          string\n+\tprev          string\n }\n \n func newConnectionListCmd() *connectionListCmd {\n@@ -58,6 +60,8 @@ Examples:\n \tcc.cmd.Flags().StringVar(&cc.destinationID, \"destination-id\", \"\", \"Filter by destination ID\")\n \tcc.cmd.Flags().BoolVar(&cc.disabled, \"disabled\", false, \"Include disabled connections\")\n \tcc.cmd.Flags().IntVar(&cc.limit, \"limit\", 100, \"Limit number of results\")\n+\tcc.cmd.Flags().StringVar(&cc.next, \"next\", \"\", \"Pagination cursor for next page\")\n+\tcc.cmd.Flags().StringVar(&cc.prev, \"prev\", \"\", \"Pagination cursor for previous page\")\n \tcc.cmd.Flags().Var(newOutputFormatValue(&cc.output), \"output\", \"Output format (json)\")\n \n \treturn cc\n@@ -104,6 +108,12 @@ func (cc *connectionListCmd) runConnectionListCmd(cmd *cobra.Command, args []str\n \t}\n \n \tparams[\"limit\"] = strconv.Itoa(cc.limit)\n+\tif cc.next != \"\" {\n+\t\tparams[\"next\"] = cc.next\n+\t}\n+\tif cc.prev != \"\" {\n+\t\tparams[\"prev\"] = cc.prev\n+\t}\n \n \t// List connections\n \tresponse, err := client.ListConnections(context.Background(), params)"
+  },
+  {
+   "filename": "pkg/cmd/destination_list.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -20,6 +20,8 @@ type destinationListCmd struct {\n \tdisabled bool\n \tlimit    int\n \toutput   string\n+\tnext     string\n+\tprev     string\n }\n \n func newDestinationListCmd() *destinationListCmd {\n@@ -44,6 +46,8 @@ Examples:\n \tdc.cmd.Flags().StringVar(&dc.destType, \"type\", \"\", \"Filter by destination type (HTTP, CLI, MOCK_API)\")\n \tdc.cmd.Flags().BoolVar(&dc.disabled, \"disabled\", false, \"Include disabled destinations\")\n \tdc.cmd.Flags().IntVar(&dc.limit, \"limit\", 100, \"Limit number of results\")\n+\tdc.cmd.Flags().StringVar(&dc.next, \"next\", \"\", \"Pagination cursor for next page\")\n+\tdc.cmd.Flags().StringVar(&dc.prev, \"prev\", \"\", \"Pagination cursor for previous page\")\n \tdc.cmd.Flags().Var(newOutputFormatValue(&dc.output), \"output\", \"Output format (json)\")\n \n \treturn dc\n@@ -69,6 +73,12 @@ func (dc *destinationListCmd) runDestinationListCmd(cmd *cobra.Command, args []s\n \t\tparams[\"disabled\"] = \"false\"\n \t}\n \tparams[\"limit\"] = strconv.Itoa(dc.limit)\n+\tif dc.next != \"\" {\n+\t\tparams[\"next\"] = dc.next\n+\t}\n+\tif dc.prev != \"\" {\n+\t\tparams[\"prev\"] = dc.prev\n+\t}\n \n \tresp, err := client.ListDestinations(context.Background(), params)\n \tif err != nil {"
+  },
+  {
+   "filename": "pkg/cmd/gateway_list_pagination_test.go",
+   "status": "added",
+   "additions": 24,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,24 @@\n+package cmd\n+\n+import (\n+\t\"testing\"\n+\n+\t\"github.com/stretchr/testify/assert\"\n+)\n+\n+// The text output of these list commands tells the user to pass --next to get\n+// the next page, so each of them must accept --next/--prev and forward the\n+// cursor to the API.\n+func TestResourceListSendsPaginationCursors(t *testing.T) {\n+\tfor _, resource := range []string{\"source\", \"destination\", \"connection\"} {\n+\t\tt.Run(resource, func(t *testing.T) {\n+\t\t\tquery := captureListQuery(t,\n+\t\t\t\t\"gateway\", resource, \"list\",\n+\t\t\t\t\"--next\", \"cursor_next\",\n+\t\t\t\t\"--prev\", \"cursor_prev\",\n+\t\t\t)\n+\t\t\tassert.Equal(t, \"cursor_next\", query.Get(\"next\"))\n+\t\t\tassert.Equal(t, \"cursor_prev\", query.Get(\"prev\"))\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "pkg/cmd/source_list.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -20,6 +20,8 @@ type sourceListCmd struct {\n \tdisabled   bool\n \tlimit      int\n \toutput     string\n+\tnext       string\n+\tprev       string\n }\n \n func newSourceListCmd() *sourceListCmd {\n@@ -44,6 +46,8 @@ Examples:\n \tsc.cmd.Flags().StringVar(&sc.sourceType, \"type\", \"\", \"Filter by source type (e.g. WEBHOOK, STRIPE)\")\n \tsc.cmd.Flags().BoolVar(&sc.disabled, \"disabled\", false, \"Include disabled sources\")\n \tsc.cmd.Flags().IntVar(&sc.limit, \"limit\", 100, \"Limit number of results\")\n+\tsc.cmd.Flags().StringVar(&sc.next, \"next\", \"\", \"Pagination cursor for next page\")\n+\tsc.cmd.Flags().StringVar(&sc.prev, \"prev\", \"\", \"Pagination cursor for previous page\")\n \tsc.cmd.Flags().Var(newOutputFormatValue(&sc.output), \"output\", \"Output format (json)\")\n \n \treturn sc\n@@ -69,6 +73,12 @@ func (sc *sourceListCmd) runSourceListCmd(cmd *cobra.Command, args []string) err\n \t\tparams[\"disabled\"] = \"false\"\n \t}\n \tparams[\"limit\"] = strconv.Itoa(sc.limit)\n+\tif sc.next != \"\" {\n+\t\tparams[\"next\"] = sc.next\n+\t}\n+\tif sc.prev != \"\" {\n+\t\tparams[\"prev\"] = sc.prev\n+\t}\n \n \tresp, err := client.ListSources(context.Background(), params)\n \tif err != nil {"
+  }
+ ],
+ "test_files": [
+  "pkg/cmd/gateway_list_pagination_test.go"
+ ]
+}

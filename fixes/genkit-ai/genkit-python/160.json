@@ -1,0 +1,41 @@
+{
+ "repo": "genkit-ai/genkit-python",
+ "number": 160,
+ "url": "https://github.com/genkit-ai/genkit-python/pull/160",
+ "title": "fix(py/openai,anthropic): relax tool_choice='required' to 'auto' after a tool turn",
+ "merged_at": "2026-12-01T20:17:18Z",
+ "files": [
+  {
+   "filename": "packages/genkit-anthropic/src/genkit_anthropic/_models.py",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 1,
+   "patch": "@@ -239,6 +239,26 @@ def _to_anthropic_output_config(config: AnthropicConfig) -> dict[str, Any] | Non\n _TOOL_CHOICE_TYPES = {'auto': 'auto', 'required': 'any', 'none': 'none'}\n \n \n+def _effective_tool_choice(request: ModelRequest) -> str | None:\n+    \"\"\"The request's tool_choice, with 'required' relaxed to 'auto' once tools have answered.\n+\n+    'required' forces the first tool call of a user turn. Keeping it after the\n+    tool results forbids a text answer, so the run loops until max_turns. If any\n+    message after the most recent model turn carries a tool response, later\n+    turns may answer.\n+    \"\"\"\n+    choice = request.tool_choice\n+    if choice != 'required':\n+        return choice\n+    saw_tool_response = False\n+    for msg in reversed(request.messages):\n+        if msg.role == Role.MODEL:\n+            return 'auto' if saw_tool_response else choice\n+        if msg.role == Role.TOOL or any(p.tool_response is not None for p in msg.content):\n+            saw_tool_response = True\n+    return choice\n+\n+\n def _to_anthropic_tool_choice(tool_choice: str | None, disable_parallel_tool_use: bool) -> dict[str, Any] | None:\n     \"\"\"Translate Genkit's tool_choice into Anthropic's object; None sends nothing.\n \n@@ -587,7 +607,7 @@ def _build_params(\n                 }\n                 for t in request.tools\n             ]\n-            tool_choice = _to_anthropic_tool_choice(request.tool_choice, disable_parallel_tool_use)\n+            tool_choice = _to_anthropic_tool_choice(_effective_tool_choice(request), disable_parallel_tool_use)\n             if tool_choice is not None:\n                 params['tool_choice'] = tool_choice\n "
+  },
+  {
+   "filename": "packages/genkit-anthropic/tests/anthropic_generate_test.py",
+   "status": "modified",
+   "additions": 36,
+   "deletions": 0,
+   "patch": "@@ -30,6 +30,7 @@\n \n from genkit import FinishReason, Genkit, GenkitError, Message, Part, Role\n from genkit.middleware import Middleware\n+from genkit.model import ToolRequest, ToolResponse\n from genkit.plugin_api import ActionKind\n \n MODEL = 'anthropic/claude-sonnet-4-6'\n@@ -474,6 +475,41 @@ async def lookup_menu(dish: str) -> str:\n     assert api.body().get('tool_choice') == sent\n \n \n+@pytest.mark.asyncio\n+async def test_generate_claude_required_tool_choice_relaxes_to_auto_after_tool_result() -> None:\n+    \"\"\"'required' forces the first call; once a tool has answered, the follow-up sends {'type': 'auto'}.\"\"\"\n+    api = FakeClaudeApi()\n+    ai = _genkit(api)\n+\n+    @ai.tool(name='lookup_menu')\n+    async def lookup_menu(dish: str) -> str:\n+        return 'ramen'\n+\n+    history = [\n+        Message(role=Role.USER, content=[Part(text='Is ramen in stock?')]),\n+        Message(\n+            role=Role.MODEL,\n+            content=[Part(tool_request=ToolRequest(ref='t1', name='lookup_menu', input='ramen'))],\n+        ),\n+        Message(\n+            role=Role.TOOL,\n+            content=[Part(tool_response=ToolResponse(ref='t1', name='lookup_menu', output='ramen'))],\n+        ),\n+    ]\n+    await ai.generate(model=MODEL, messages=history, tools=['lookup_menu'], tool_choice='required')\n+    assert api.body().get('tool_choice') == {'type': 'auto'}\n+\n+    # A new user turn after the tool round is forced again.\n+    await ai.generate(\n+        model=MODEL,\n+        messages=[*history, Message(role=Role.MODEL, content=[Part(text='Yes.')])],\n+        prompt='And pho?',\n+        tools=['lookup_menu'],\n+        tool_choice='required',\n+    )\n+    assert api.body().get('tool_choice') == {'type': 'any'}\n+\n+\n @pytest.mark.asyncio\n async def test_generate_claude_tool_choice_dropped_without_tools() -> None:\n     \"\"\"The API rejects tool_choice on a request with no tools, so option, flag, and extra tool_choice are dropped.\"\"\""
+  },
+  {
+   "filename": "packages/genkit-openai/src/genkit_openai/_models/_model.py",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 2,
+   "patch": "@@ -347,6 +347,26 @@ def _unwrap_tool_inputs(message: Message, wrapped: frozenset[str]) -> Message:\n     return _map_tool_requests(message, wrapped, wrap=False)\n \n \n+def _effective_tool_choice(request: ModelRequest) -> str | None:\n+    \"\"\"The request's tool_choice, with 'required' relaxed to 'auto' once tools have answered.\n+\n+    'required' forces the first tool call of a user turn. Keeping it after the\n+    tool results forbids a text answer, so the run loops until max_turns. If any\n+    message after the most recent model turn carries a tool response, later\n+    turns may answer.\n+    \"\"\"\n+    choice = request.tool_choice\n+    if choice != 'required':\n+        return choice\n+    saw_tool_response = False\n+    for msg in reversed(request.messages):\n+        if msg.role == Role.MODEL:\n+            return 'auto' if saw_tool_response else choice\n+        if msg.role == Role.TOOL or any(p.tool_response is not None for p in msg.content):\n+            saw_tool_response = True\n+    return choice\n+\n+\n class OpenAIModel:\n     \"\"\"Handles OpenAI API interactions for the Genkit plugin.\"\"\"\n \n@@ -570,8 +590,9 @@ async def _get_openai_request_config(self, request: ModelRequest) -> dict:\n             # Genkit's auto/required/none are OpenAI's values. OpenAI rejects\n             # tool_choice without tools, so it rides only with them. Core's\n             # max_turns bounds a 'required' run that never answers.\n-            if request.tool_choice:\n-                openai_config['tool_choice'] = request.tool_choice\n+            tool_choice = _effective_tool_choice(request)\n+            if tool_choice:\n+                openai_config['tool_choice'] = tool_choice\n         if request.output_format:\n             response_format = self._get_response_format(request)\n             if response_format:"
+  },
+  {
+   "filename": "packages/genkit-openai/tests/openai_tool_choice_test.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -128,8 +128,8 @@ async def test_tool_choice_kept_after_a_tool_turn(tool_choice: Any) -> None:  #\n \n \n @pytest.mark.asyncio\n-async def test_required_tool_choice_persists_on_followup_turn() -> None:\n-    \"\"\"Under 'required', the follow-up request after a tool result still sends tool_choice='required'.\"\"\"\n+async def test_required_tool_choice_relaxes_to_auto_on_followup_turn() -> None:\n+    \"\"\"'required' forces the first tool call; after a tool result the follow-up request sends 'auto'.\"\"\"\n     server = _ScriptedServer([\n         _tool_call('call_1', 'lookup_menu', 'pho'),\n         _tool_call('call_2', 'check_allergens', 'pho'),\n@@ -147,7 +147,7 @@ async def test_required_tool_choice_persists_on_followup_turn() -> None:\n     assert len(server.bodies) == 2\n     assert server.bodies[0]['tool_choice'] == 'required'\n     assert any(m['role'] == 'tool' for m in server.bodies[1]['messages'])\n-    assert server.bodies[1]['tool_choice'] == 'required'\n+    assert server.bodies[1]['tool_choice'] == 'auto'\n \n \n @pytest.mark.asyncio"
+  }
+ ],
+ "test_files": [
+  "packages/genkit-anthropic/tests/anthropic_generate_test.py",
+  "packages/genkit-openai/tests/openai_tool_choice_test.py"
+ ]
+}

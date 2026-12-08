@@ -1,0 +1,26 @@
+{
+ "repo": "incident-io/inc",
+ "number": 137,
+ "url": "https://github.com/incident-io/inc/pull/137",
+ "title": "fix: follow pagination in schedules entries",
+ "merged_at": "2026-11-30T12:13:35Z",
+ "files": [
+  {
+   "filename": "cmd/schedules.go",
+   "status": "modified",
+   "additions": 37,
+   "deletions": 7,
+   "patch": "@@ -1,6 +1,7 @@\n package cmd\n \n import (\n+\t\"encoding/json\"\n \t\"strings\"\n \t\"time\"\n \n@@ -145,16 +146,45 @@ func runSchedulesEntries(cmd *cobra.Command, args []string) error {\n \t\tparams.EntryWindowEnd = &t\n \t}\n \n-\tresp, err := c.SchedulesV2ListScheduleEntriesWithResponse(cmd.Context(), params)\n-\tif err != nil {\n-\t\treturn err\n-\t}\n-\tif err := handleAPIResponse(resp.StatusCode(), resp.Body); err != nil {\n-\t\treturn err\n+\t// The response groups entries into several lists (final, overrides,\n+\t// scheduled), so paginate, which collects a single array, doesn't fit.\n+\tall := map[string][]json.RawMessage{}\n+\tfor {\n+\t\tresp, err := c.SchedulesV2ListScheduleEntriesWithResponse(cmd.Context(), params)\n+\t\tif err != nil {\n+\t\t\treturn err\n+\t\t}\n+\t\tif err := handleAPIResponse(resp.StatusCode(), resp.Body); err != nil {\n+\t\t\treturn err\n+\t\t}\n+\n+\t\tdata, err := output.UnwrapEnvelope(resp.Body, \"schedule_entries\")\n+\t\tif err != nil {\n+\t\t\treturn err\n+\t\t}\n+\t\tvar page map[string][]json.RawMessage\n+\t\tif err := json.Unmarshal(data, &page); err != nil {\n+\t\t\treturn err\n+\t\t}\n+\t\tfor key, entries := range page {\n+\t\t\tif all[key] == nil {\n+\t\t\t\tall[key] = entries\n+\t\t\t} else {\n+\t\t\t\tall[key] = append(all[key], entries...)\n+\t\t\t}\n+\t\t}\n+\n+\t\tcursor := extractAfterCursor(resp.Body)\n+\t\tif cursor == \"\" {\n+\t\t\tbreak\n+\t\t}\n+\t\t// The next page is requested by passing the cursor as the window\n+\t\t// start, with the window end left as it was.\n+\t\tparams.EntryWindowStart = &cursor\n \t}\n \n \tformat, jqExpr, fields := getOutputFlags(cmd)\n-\tdata, err := output.UnwrapEnvelope(resp.Body, \"schedule_entries\")\n+\tdata, err := json.Marshal(all)\n \tif err != nil {\n \t\treturn err\n \t}"
+  },
+  {
+   "filename": "cmd/schedules_cmd_test.go",
+   "status": "added",
+   "additions": 51,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,51 @@\n+package cmd\n+\n+import (\n+\t\"net/url\"\n+\t\"testing\"\n+)\n+\n+func TestSchedulesEntries_FollowsPagination(t *testing.T) {\n+\tsrv := newStubServer(t)\n+\tsrv.respond(\"GET /v2/schedule_entries\",\n+\t\t`{\"schedule_entries\":{\"final\":[{\"entry_id\":\"first\"}],\"overrides\":[],\"scheduled\":[{\"entry_id\":\"s1\"}]},\"pagination_meta\":{\"after\":\"opaque+cursor=\",\"page_size\":1}}`,\n+\t\t`{\"schedule_entries\":{\"final\":[{\"entry_id\":\"second\"}],\"overrides\":[{\"entry_id\":\"o2\"}],\"scheduled\":[]},\"pagination_meta\":{\"page_size\":1}}`,\n+\t)\n+\n+\tres := runCommand(t, srv.args(\"schedules\", \"entries\", \"sched-id\",\n+\t\t\"--from\", \"2026-01-01T00:00:00Z\", \"--until\", \"2026-02-01T00:00:00Z\", \"--output\", \"json\")...)\n+\tif res.exit != 0 {\n+\t\tt.Fatalf(\"exit = %d, stderr: %s\", res.exit, res.stderr)\n+\t}\n+\n+\tgot := mustJSON(t, res.stdout).(map[string]any)\n+\tfor key, want := range map[string][]string{\"final\": {\"first\", \"second\"}, \"overrides\": {\"o2\"}, \"scheduled\": {\"s1\"}} {\n+\t\tentries, _ := got[key].([]any)\n+\t\tif len(entries) != len(want) {\n+\t\t\tt.Fatalf(\"%s: got %v, want %v\", key, got[key], want)\n+\t\t}\n+\t\tfor i, id := range want {\n+\t\t\tif entries[i].(map[string]any)[\"entry_id\"] != id {\n+\t\t\t\tt.Fatalf(\"%s: got %v, want %v\", key, got[key], want)\n+\t\t\t}\n+\t\t}\n+\t}\n+\n+\tif len(srv.requests) != 2 {\n+\t\tt.Fatalf(\"requests = %d, want 2\", len(srv.requests))\n+\t}\n+\tfirst, err := url.ParseQuery(srv.requests[0].Query)\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tsecond, err := url.ParseQuery(srv.requests[1].Query)\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tif got := second.Get(\"entry_window_start\"); got != \"opaque+cursor=\" {\n+\t\tt.Fatalf(\"entry_window_start = %q, want the cursor unchanged\", got)\n+\t}\n+\tif got, want := second.Get(\"entry_window_end\"), first.Get(\"entry_window_end\"); got != want {\n+\t\tt.Fatalf(\"entry_window_end = %q, want %q\", got, want)\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "cmd/schedules_cmd_test.go"
+ ]
+}

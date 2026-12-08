@@ -1,0 +1,26 @@
+{
+ "repo": "genkit-ai/genkit-python",
+ "number": 180,
+ "url": "https://github.com/genkit-ai/genkit-python/pull/180",
+ "title": "fix(py/plugins/ollama): preserve chat finish reasons",
+ "merged_at": "2026-12-07T22:29:02Z",
+ "files": [
+  {
+   "filename": "packages/genkit-ollama/src/genkit_ollama/_models.py",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 1,
+   "patch": "@@ -97,14 +97,19 @@\n from pydantic import ValidationError\n from pydantic.alias_generators import to_snake\n \n-from genkit import GenkitError, Message, ModelResponse, ModelResponseChunk, Part, Role, get_logger\n+from genkit import FinishReason, GenkitError, Message, ModelResponse, ModelResponseChunk, Part, Role, get_logger\n from genkit.model import GenerationUsage, ModelConfig, ModelContext, ModelRequest, ToolRequest\n from genkit.plugin_api import loop_local_client, provider_error\n from genkit_ollama._constants import DEFAULT_OLLAMA_SERVER_URL\n from genkit_ollama._errors import wrap_connection_errors\n \n logger = get_logger(__name__)\n \n+_FINISH_REASONS = {\n+    'stop': FinishReason.STOP,\n+    'length': FinishReason.LENGTH,\n+}\n+\n \n # Some image hosts (Wikimedia, for one) answer 403 to requests without a real\n # User-Agent, so the image fetch client always sends one.\n@@ -404,6 +409,11 @@ async def _generate_classified(\n                 role=Role.MODEL,\n                 content=content,\n             ),\n+            finish_reason=(\n+                _FINISH_REASONS.get(api_response.done_reason or '', FinishReason.UNKNOWN)\n+                if api_response\n+                else FinishReason.UNKNOWN\n+            ),\n             usage=self.get_usage_info(\n                 basic_generation_usage=basic_generation_usage,\n                 api_response=api_response,"
+  },
+  {
+   "filename": "packages/genkit-ollama/tests/models/ollama_models_test.py",
+   "status": "modified",
+   "additions": 35,
+   "deletions": 1,
+   "patch": "@@ -27,10 +27,44 @@\n from genkit_ollama._models import OllamaConfig, OllamaModel, _convert_parameters, _ResolvedModel\n from pydantic import ConfigDict, ValidationError\n \n-from genkit import GenkitError, Message, ModelResponseChunk, Part, Role\n+from genkit import FinishReason, GenkitError, Message, ModelResponseChunk, Part, Role\n from genkit.model import GenerationUsage, ModelConfig, ModelContext, ModelRequest, ToolDefinition\n \n \n+@pytest.mark.parametrize('streaming', [False, True])\n+@pytest.mark.parametrize(\n+    ('done_reason', 'expected'),\n+    [\n+        ('stop', FinishReason.STOP),\n+        ('length', FinishReason.LENGTH),\n+        (None, FinishReason.UNKNOWN),\n+        ('unknown', FinishReason.UNKNOWN),\n+    ],\n+)\n+@pytest.mark.asyncio\n+async def test_generate_finish_reason(streaming: bool, done_reason: str | None, expected: FinishReason) -> None:\n+    \"\"\"Preserve the Ollama completion reason in the final model response.\"\"\"\n+    final = ollama_api.ChatResponse(\n+        done=True,\n+        done_reason=done_reason,\n+        message=ollama_api.Message(role='assistant', content='' if streaming else 'Hello'),\n+    )\n+\n+    async def chunks() -> AsyncIterator[ollama_api.ChatResponse]:\n+        yield ollama_api.ChatResponse(done=False, message=ollama_api.Message(role='assistant', content='Hello'))\n+        yield final\n+\n+    client = AsyncMock(spec=ollama_api.AsyncClient)\n+    client.chat.return_value = chunks() if streaming else final\n+    model = OllamaModel(client=MagicMock(return_value=client), model_definition=_ResolvedModel(name='chat-model'))\n+    request = ModelRequest(messages=[Message(role=Role.USER, content=[Part.from_text('Hi')])])\n+    ctx = ModelContext(streaming_callback=MagicMock()) if streaming else None\n+\n+    response = await model.generate(request, ctx)\n+\n+    assert response.finish_reason == expected\n+\n+\n class TestOllamaModelGenerate(unittest.IsolatedAsyncioTestCase):\n     \"\"\"Tests for Generate method of OllamaModel.\"\"\"\n "
+  }
+ ],
+ "test_files": [
+  "packages/genkit-ollama/tests/models/ollama_models_test.py"
+ ]
+}

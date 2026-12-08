@@ -1,0 +1,26 @@
+{
+ "repo": "genkit-ai/genkit-python",
+ "number": 141,
+ "url": "https://github.com/genkit-ai/genkit-python/pull/141",
+ "title": "fix(py/openai): split large embed batches into 2048-input requests",
+ "merged_at": "2026-12-01T21:05:21Z",
+ "files": [
+  {
+   "filename": "packages/genkit-openai/src/genkit_openai/_openai_plugin.py",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 2,
+   "patch": "@@ -92,6 +92,9 @@\n # tenant key runs under the tenant's own account, so these are not copied.\n _PLUGIN_ACCOUNT_HEADERS = frozenset({'openai-organization', 'openai-project'})\n \n+# The embeddings endpoint accepts at most 2048 inputs per request.\n+_MAX_EMBED_INPUTS = 2048\n+\n _CLIENT_OPTION_KEYS = frozenset(inspect.signature(AsyncOpenAI.__init__).parameters) - {'self'}\n \n \n@@ -718,13 +721,23 @@ async def embed_fn(request: EmbedRequest, ctx: EmbedContext) -> EmbedResponse:\n                     create_kwargs['dimensions'] = dimensions\n             if encoding_format is not None:\n                 create_kwargs['encoding_format'] = encoding_format\n+\n+            # The embeddings endpoint rejects requests with more than\n+            # _MAX_EMBED_INPUTS inputs, so large batches go out in chunks.\n+            data: list[Any] = []\n             try:\n-                response = await client.embeddings.create(model=name, input=texts, **create_kwargs)\n+                for start in range(0, len(texts), _MAX_EMBED_INPUTS):\n+                    response = await client.embeddings.create(\n+                        model=name,\n+                        input=texts[start : start + _MAX_EMBED_INPUTS],\n+                        **create_kwargs,\n+                    )\n+                    data.extend(response.data)\n             except APIError as e:\n                 reraise_openai_error(e)\n \n             # Convert OpenAI response to Genkit format\n-            embeddings = [Embedding(embedding=item.embedding) for item in response.data]\n+            embeddings = [Embedding(embedding=item.embedding) for item in data]\n             return EmbedResponse(embeddings=embeddings)\n \n         return Embedder("
+  },
+  {
+   "filename": "packages/genkit-openai/tests/openai_plugin_test.py",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 0,
+   "patch": "@@ -628,3 +628,25 @@ def resolve(context: dict[str, Any]) -> MagicMock:\n     await action._fn(EmbedRequest(input=[Document.from_text('hello')], options={}), EmbedContext(context=tenant))\n \n     assert seen == [tenant]\n+\n+\n+@pytest.mark.asyncio\n+async def test_embedder_splits_large_batches_into_chunks() -> None:\n+    \"\"\"More than 2048 documents are sent in several requests, order preserved.\"\"\"\n+    client = MagicMock()\n+\n+    async def create(*, model: str, input: list[str], **kwargs: Any) -> MagicMock:  # noqa: A002\n+        result = MagicMock()\n+        result.data = [MagicMock(embedding=[float(text)]) for text in input]\n+        return result\n+\n+    client.embeddings.create = AsyncMock(side_effect=create)\n+    action = _plugin_with(client)._create_embedder_action('text-embedding-3-small')\n+\n+    docs = [Document.from_text(str(i)) for i in range(5000)]\n+    response = await action._fn(EmbedRequest(input=docs, options={'dimensions': 256}), EmbedContext())\n+\n+    sizes = [len(call.kwargs['input']) for call in client.embeddings.create.await_args_list]\n+    assert sizes == [2048, 2048, 904]\n+    assert all(call.kwargs['dimensions'] == 256 for call in client.embeddings.create.await_args_list)\n+    assert [e.embedding for e in response.embeddings] == [[float(i)] for i in range(5000)]"
+  }
+ ],
+ "test_files": [
+  "packages/genkit-openai/tests/openai_plugin_test.py"
+ ]
+}

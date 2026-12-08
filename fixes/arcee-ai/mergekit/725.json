@@ -1,0 +1,26 @@
+{
+ "repo": "arcee-ai/mergekit",
+ "number": 725,
+ "url": "https://github.com/arcee-ai/mergekit/pull/725",
+ "title": "fix(layershuffle): fix crash on every model and honour --trust-remote-code",
+ "merged_at": "2026-12-03T19:08:53Z",
+ "files": [
+  {
+   "filename": "mergekit/scripts/layershuffle.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 4,
+   "patch": "@@ -63,16 +63,17 @@ def main(\n ):\n     models = [ModelReference.parse(m) for m in model]\n \n-    m0_cfg = models[0].config()\n+    m0_cfg = models[0].config(trust_remote_code=merge_options.trust_remote_code)\n     arch_info = arch_info_for_config(m0_cfg)\n-    total_num_layers = arch_info.num_layers(m0_cfg)\n+    module_arch = arch_info.modules[\"default\"].architecture\n+    total_num_layers = module_arch.num_layers(m0_cfg)\n \n     out_slices: List[OutputSliceDefinition] = []\n \n     if full_random:\n         for model, frac in zip(models, weight):\n-            cfg = model.config()\n-            num_layers = int(arch_info.num_layers(cfg) * frac)\n+            cfg = model.config(trust_remote_code=merge_options.trust_remote_code)\n+            num_layers = int(module_arch.num_layers(cfg) * frac)\n             for _ in range(num_layers):\n                 src_idx = random.randrange(0, num_layers)\n                 out_slices.append("
+  },
+  {
+   "filename": "tests/test_layershuffle.py",
+   "status": "added",
+   "additions": 54,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,54 @@\n+from unittest import mock\n+\n+import pytest\n+import yaml\n+from click.testing import CliRunner\n+from transformers import LlamaConfig\n+\n+from mergekit.common import ModelReference\n+from mergekit.scripts.layershuffle import main\n+\n+NUM_LAYERS = 4\n+\n+\n+def _cfg() -> LlamaConfig:\n+    return LlamaConfig(num_hidden_layers=NUM_LAYERS, architectures=[\"LlamaForCausalLM\"])\n+\n+\n+@pytest.mark.parametrize(\"full_random\", [False, True])\n+def test_layershuffle_generates_config(full_random, tmp_path):\n+    args = [\"-m\", \"org/a\", \"-m\", \"org/b\", \"-w\", \"0.5\", \"-w\", \"0.5\", \"--dry-run\"]\n+    args.append(\"--print-yaml\")\n+    if full_random:\n+        args.append(\"--full-random\")\n+\n+    with mock.patch.object(ModelReference, \"config\", return_value=_cfg()):\n+        result = CliRunner().invoke(main, [str(tmp_path / \"out\"), *args])\n+\n+    assert result.exit_code == 0, result.output\n+    data = yaml.safe_load(result.output)\n+    total = sum(\n+        s[\"sources\"][0][\"layer_range\"][1] - s[\"sources\"][0][\"layer_range\"][0]\n+        for s in data[\"slices\"]\n+    )\n+    if full_random:\n+        assert total >= 1\n+    else:\n+        assert total == NUM_LAYERS\n+\n+\n+@pytest.mark.parametrize(\"flags\", [[], [\"--trust-remote-code\"]])\n+@pytest.mark.parametrize(\"full_random\", [False, True])\n+def test_layershuffle_forwards_trust_remote_code(flags, full_random, tmp_path):\n+    trust = bool(flags)\n+    args = [\"-m\", \"org/a\", \"-m\", \"org/b\", \"-w\", \"0.5\", \"-w\", \"0.5\", \"--dry-run\"]\n+    if full_random:\n+        args.append(\"--full-random\")\n+\n+    with mock.patch.object(ModelReference, \"config\", return_value=_cfg()) as m:\n+        result = CliRunner().invoke(main, [str(tmp_path / \"out\"), *args, *flags])\n+\n+    assert result.exit_code == 0, result.output\n+    assert m.call_count >= 1\n+    for call in m.call_args_list:\n+        assert call.kwargs.get(\"trust_remote_code\", False) is trust"
+  }
+ ],
+ "test_files": [
+  "tests/test_layershuffle.py"
+ ]
+}

@@ -1,0 +1,40 @@
+{
+ "repo": "hookdeck/hookdeck-cli",
+ "number": 505,
+ "url": "https://github.com/hookdeck/hookdeck-cli/pull/505",
+ "title": "fix(mcp): scope gateway mcp projects list/use to Gateway projects",
+ "merged_at": "2026-12-08T14:49:23Z",
+ "files": [
+  {
+   "filename": "pkg/gateway/mcp/server_test.go",
+   "status": "modified",
+   "additions": 42,
+   "deletions": 0,
+   "patch": "@@ -1436,6 +1436,48 @@ func TestProjectsUse_Success(t *testing.T) {\n \tassert.Contains(t, text, `\"active_project_id\"`)\n }\n \n+// The Gateway server can only serve Gateway projects, so it must neither list\n+// nor switch to an Outpost project (the switch would leave every Gateway tool\n+// 404ing against a project it cannot serve).\n+func mixedTypeProjectsHandler() map[string]http.HandlerFunc {\n+\treturn map[string]http.HandlerFunc{\n+\t\thookdeck.APIPathPrefix + \"/projects\": func(w http.ResponseWriter, r *http.Request) {\n+\t\t\tjson.NewEncoder(w).Encode([]map[string]any{\n+\t\t\t\t{\"id\": \"proj_test123\", \"name\": \"Production\", \"type\": \"event_gateway\"},\n+\t\t\t\t{\"id\": \"proj_console\", \"name\": \"Console One\", \"type\": \"console\"},\n+\t\t\t\t{\"id\": \"proj_outpost\", \"name\": \"Outpost One\", \"type\": \"outpost\"},\n+\t\t\t})\n+\t\t},\n+\t}\n+}\n+\n+func TestProjectsList_OnlyGatewayProjects(t *testing.T) {\n+\tsession := mockAPIWithClient(t, mixedTypeProjectsHandler())\n+\n+\tresult := callTool(t, session, \"hookdeck_projects_read\", map[string]any{\"action\": \"list\"})\n+\tassert.False(t, result.IsError)\n+\ttext := textContent(t, result)\n+\tassert.Contains(t, text, \"Production\")\n+\tassert.Contains(t, text, \"Console One\")\n+\tassert.NotContains(t, text, \"Outpost One\")\n+\tassert.NotContains(t, text, \"proj_outpost\")\n+}\n+\n+func TestProjectsUse_RefusesOutpostProject(t *testing.T) {\n+\tapi := mockAPI(t, mixedTypeProjectsHandler())\n+\tclient := newTestClient(api.URL, \"test-key\")\n+\tclient.SuppressRateLimitErrors = true\n+\tsession := connectInMemory(t, client)\n+\n+\tresult := callTool(t, session, \"hookdeck_projects_use\", map[string]any{\"action\": \"use\", \"project_id\": \"proj_outpost\"})\n+\tassert.True(t, result.IsError)\n+\ttext := textContent(t, result)\n+\tassert.Contains(t, text, \"gateway projects\")\n+\tassert.Contains(t, text, \"hookdeck outpost mcp\")\n+\t// The session must stay on the project it was already on.\n+\tassert.Equal(t, \"proj_test123\", client.ProjectID)\n+}\n+\n func TestProjectsUse_MissingProjectID(t *testing.T) {\n \tclient := newTestClient(\"https://api.hookdeck.com\", \"test-key\")\n \tsession := connectInMemory(t, client)"
+  },
+  {
+   "filename": "pkg/gateway/mcp/tools.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -70,7 +70,11 @@ func NewServer(opts ServerOptions) *mcpcore.Server {\n \t\tWriteEnabled:      opts.WriteEnabled,\n \t\tDeprecationNotice: mcpcore.GatewayDeprecationNotice,\n \t\tStderr:            opts.Stderr,\n-\t\tToolDefs:          toolDefs,\n+\t\t// A Gateway server can only act on Gateway projects; without this\n+\t\t// filter `projects use` accepts an Outpost project and every later\n+\t\t// call 404s.\n+\t\tProjectFilter: config.ProjectTypeEventGateway,\n+\t\tToolDefs:      toolDefs,\n \t})\n }\n "
+  },
+  {
+   "filename": "pkg/mcpcore/tool_login.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -80,7 +80,7 @@ func loginProjectMismatch(filter string, response *hookdeck.PollAPIKeyResponse,\n \t\treturn nil\n \t}\n \tgot := config.NormalizeProjectType(response.ProjectType)\n-\tif got == filter {\n+\tif matchesProjectFilter(got, filter) {\n \t\treturn nil\n \t}\n \treturn fmt.Errorf("
+  },
+  {
+   "filename": "pkg/mcpcore/tool_projects.go",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 2,
+   "patch": "@@ -101,13 +101,23 @@ func listProjectItems(srv *Server, client *hookdeck.Client) ([]project.ProjectLi\n \n \tfiltered := make([]project.ProjectListItem, 0, len(items))\n \tfor _, it := range items {\n-\t\tif it.Type == filter {\n+\t\tif matchesProjectFilter(it.Type, filter) {\n \t\t\tfiltered = append(filtered, it)\n \t\t}\n \t}\n \treturn filtered, nil\n }\n \n+// matchesProjectFilter reports whether a project of projectType is served by a\n+// server whose filter is filter. Console projects are Event Gateway projects\n+// with a different entry point, so the Gateway filter accepts both.\n+func matchesProjectFilter(projectType, filter string) bool {\n+\tif filter == config.ProjectTypeEventGateway {\n+\t\treturn config.IsGatewayProject(projectType)\n+\t}\n+\treturn projectType == filter\n+}\n+\n func projectsList(srv *Server, client *hookdeck.Client) (*mcpsdk.CallToolResult, error) {\n \titems, err := listProjectItems(srv, client)\n \tif err != nil {\n@@ -152,7 +162,7 @@ func projectsUse(srv *Server, client *hookdeck.Client, in Input) (*mcpsdk.CallTo\n \t\t\t// The project may well exist — it is just not one this server can\n \t\t\t// serve, and switching to it would make every later call fail.\n \t\t\treturn ErrorResult(fmt.Sprintf(\n-\t\t\t\t\"project %q not found among the %s projects available to this server. Use action list to see them.\",\n+\t\t\t\t\"project %q not found among the %s projects available to this server. Use action list to see them; projects of other types are served by their own MCP server (hookdeck gateway mcp / hookdeck outpost mcp).\",\n \t\t\t\tid, config.ProjectTypeToJSON(filter),\n \t\t\t)), nil\n \t\t}"
+  }
+ ],
+ "test_files": [
+  "pkg/gateway/mcp/server_test.go"
+ ]
+}

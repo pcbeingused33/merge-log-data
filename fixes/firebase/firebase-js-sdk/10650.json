@@ -1,0 +1,33 @@
+{
+ "repo": "firebase/firebase-js-sdk",
+ "number": 10650,
+ "url": "https://github.com/firebase/firebase-js-sdk/pull/10650",
+ "title": "fix(data-connect): roll back query subscription when the transport subscribe throws",
+ "merged_at": "2026-12-01T21:10:10Z",
+ "files": [
+  {
+   "filename": ".changeset/dc-subscribe-rollback.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+'@firebase/data-connect': patch\n+---\n+\n+Fix a bug where a query subscription whose initial transport connection failed was left registered, causing later subscriptions to the same query to never reach the transport."
+  },
+  {
+   "filename": "packages/data-connect/src/core/query/QueryManager.ts",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 5,
+   "patch": "@@ -202,11 +202,19 @@ export class QueryManager {\n       ]);\n \n       // only invoke subscription if we don't already have an active subscription\n-      this.transport.invokeSubscribe<Data, Variables>(\n-        this.makeSubscribeObserver(queryRef),\n-        queryRef.name,\n-        queryRef.variables\n-      );\n+      try {\n+        this.transport.invokeSubscribe<Data, Variables>(\n+          this.makeSubscribeObserver(queryRef),\n+          queryRef.name,\n+          queryRef.variables\n+        );\n+      } catch (e) {\n+        // Don't keep a callback registered for a subscription that never\n+        // reached the transport; otherwise later subscribers would assume an\n+        // active subscription exists and never invoke the transport.\n+        this.callbacks.delete(key);\n+        throw e;\n+      }\n     }\n \n     return unsubscribe;"
+  },
+  {
+   "filename": "packages/data-connect/test/unit/QueryManager.test.ts",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 1,
+   "patch": "@@ -22,7 +22,8 @@ import {\n   executeQuery,\n   getDataConnect,\n   mutationRef,\n-  queryRef\n+  queryRef,\n+  subscribe\n } from '../../src';\n import { Code, DataConnectError } from '../../src/core/error';\n import { DataConnectTransportManager } from '../../src/network/manager';\n@@ -67,4 +68,30 @@ describe('Query Manager Tests', () => {\n     const result = await executeQuery(query);\n     expect(result.data).toBe('ok');\n   });\n+\n+  it('should retry the transport subscription after invokeSubscribe throws', () => {\n+    vi.spyOn(\n+      DataConnectTransportManager.prototype,\n+      'invokeQuery'\n+    ).mockResolvedValue({\n+      data: 'ok',\n+      errors: [],\n+      extensions: {}\n+    });\n+    const invokeSubscribe = vi\n+      .spyOn(DataConnectTransportManager.prototype, 'invokeSubscribe')\n+      .mockImplementationOnce(() => {\n+        throw new DataConnectError(Code.OTHER, 'unable to connect');\n+      })\n+      .mockImplementation(() => {});\n+    const query = queryRef<string>(dc, 'q');\n+\n+    expect(() => subscribe(query, () => {})).toThrow('unable to connect');\n+    expect(invokeSubscribe).toHaveBeenCalledTimes(1);\n+\n+    // Once the connection recovers, subscribing again must reach the transport.\n+    const unsubscribe = subscribe(query, () => {});\n+    expect(invokeSubscribe).toHaveBeenCalledTimes(2);\n+    unsubscribe();\n+  });\n });"
+  }
+ ],
+ "test_files": [
+  "packages/data-connect/test/unit/QueryManager.test.ts"
+ ]
+}

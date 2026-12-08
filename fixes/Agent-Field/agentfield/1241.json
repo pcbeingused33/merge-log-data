@@ -1,0 +1,48 @@
+{
+ "repo": "Agent-Field/agentfield",
+ "number": 1241,
+ "url": "https://github.com/Agent-Field/agentfield/pull/1241",
+ "title": "fix(sdk): honor Retry-After above maxDelay in TypeScript and Go rate limiters",
+ "merged_at": "2026-12-07T19:22:55Z",
+ "files": [
+  {
+   "filename": "sdk/go/ai/rate_limiter.go",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 6,
+   "patch": "@@ -56,7 +56,8 @@ type RateLimiterConfig struct {\n \tMaxRetries int\n \t// BaseDelay is the starting backoff delay, doubled each attempt.\n \tBaseDelay time.Duration\n-\t// MaxDelay caps the backoff delay.\n+\t// MaxDelay caps the exponential backoff base delay. A server Retry-After\n+\t// hint may raise the base up to max(MaxDelay, 300s) before jitter is applied.\n \tMaxDelay time.Duration\n \t// JitterFactor is the fraction (0..1) of random variation applied to each delay.\n \tJitterFactor float64\n@@ -76,6 +77,8 @@ const (\n \tdefaultCircuitBreakerThreshold = 5\n \tdefaultCircuitBreakerTimeout   = 30 * time.Second\n \trateLimiterMinDelay            = 100 * time.Millisecond\n+\t// maxRetryAfter caps the Retry-After base delay. Keep in sync with the Python and TypeScript SDKs.\n+\tmaxRetryAfter = 300 * time.Second\n )\n \n // RateLimiter provides adaptive exponential backoff with jitter and a circuit\n@@ -300,13 +303,20 @@ func (r *RateLimiter) releaseProbe(isProbe bool) {\n \tr.mu.Unlock()\n }\n \n-// backoffDelay computes the delay for a given 0-based attempt, honoring a\n-// server-suggested retryAfter when present and reasonable, and adding\n-// deterministic per-container jitter.\n+// backoffDelay computes the delay for a 0-based attempt, honoring Retry-After\n+// up to the base delay cap. Positive per-container jitter may extend the wait.\n func (r *RateLimiter) backoffDelay(attempt int, retryAfter time.Duration) time.Duration {\n-\tvar base time.Duration\n-\tif retryAfter > 0 && retryAfter <= r.maxDelay {\n+\tvar base, minimum time.Duration\n+\tif retryAfter > 0 {\n+\t\tceiling := r.maxDelay\n+\t\tif maxRetryAfter > ceiling {\n+\t\t\tceiling = maxRetryAfter\n+\t\t}\n \t\tbase = retryAfter\n+\t\tif base > ceiling {\n+\t\t\tbase = ceiling\n+\t\t}\n+\t\tminimum = base\n \t} else {\n \t\tscaled := float64(r.baseDelay) * math.Pow(2, float64(attempt))\n \t\tif scaled > float64(r.maxDelay) {\n@@ -323,6 +333,10 @@ func (r *RateLimiter) backoffDelay(attempt int, retryAfter time.Duration) time.D\n \tjitter := (rng.Float64()*2 - 1) * jitterRange\n \n \tdelay := time.Duration(float64(base) + jitter)\n+\t// Negative jitter must not end the server's cooldown early.\n+\tif delay < minimum {\n+\t\tdelay = minimum\n+\t}\n \tif delay < rateLimiterMinDelay {\n \t\tdelay = rateLimiterMinDelay\n \t}"
+  },
+  {
+   "filename": "sdk/go/ai/rate_limiter_test.go",
+   "status": "modified",
+   "additions": 42,
+   "deletions": 3,
+   "patch": "@@ -349,15 +349,54 @@ func TestBackoffDelayUsesRetryAfter(t *testing.T) {\n \tassert.InDelta(t, 3*time.Second, d, float64(50*time.Millisecond))\n }\n \n-func TestBackoffDelayIgnoresUnreasonableRetryAfter(t *testing.T) {\n+func TestBackoffDelayHonorsRetryAfterAboveMaxDelay(t *testing.T) {\n+\trl := NewRateLimiter(RateLimiterConfig{\n+\t\tBaseDelay:    time.Second,\n+\t\tMaxDelay:     5 * time.Second,\n+\t\tJitterFactor: 0.25,\n+\t})\n+\t// retryAfter exceeds maxDelay but is within the Retry-After ceiling: the\n+\t// server cooldown must not be cut short, even with negative jitter.\n+\tfor attempt := 0; attempt < 5; attempt++ {\n+\t\td := rl.backoffDelay(attempt, 20*time.Second)\n+\t\tassert.GreaterOrEqual(t, d, 20*time.Second)\n+\t}\n+}\n+\n+func TestBackoffDelayNegativeJitterNeverUndercutsRetryAfter(t *testing.T) {\n+\trl := NewRateLimiter(RateLimiterConfig{\n+\t\tBaseDelay:    time.Second,\n+\t\tMaxDelay:     5 * time.Second,\n+\t\tJitterFactor: 0.25,\n+\t})\n+\trl.containerSeed = 2 // The first draw is below 0.5 and produces negative jitter.\n+\n+\t// Unclamped, this would wait about 16.7s; the server asked for 20s.\n+\tassert.Equal(t, 20*time.Second, rl.backoffDelay(0, 20*time.Second))\n+}\n+\n+func TestBackoffDelayCapsRetryAfterAtCeiling(t *testing.T) {\n \trl := NewRateLimiter(RateLimiterConfig{\n \t\tBaseDelay:    time.Second,\n \t\tMaxDelay:     5 * time.Second,\n \t\tJitterFactor: 0.0001,\n \t})\n-\t// retryAfter exceeds maxDelay: fall back to exponential backoff.\n \td := rl.backoffDelay(0, time.Hour)\n-\tassert.InDelta(t, time.Second, d, float64(50*time.Millisecond))\n+\tassert.InDelta(t, 300*time.Second, d, float64(100*time.Millisecond))\n+}\n+\n+func TestBackoffDelayAllowsPositiveJitterAboveRetryAfterBaseCap(t *testing.T) {\n+\tconst jitterFactor = 0.25\n+\tconst baseDelayCap = 300 * time.Second\n+\trl := NewRateLimiter(RateLimiterConfig{\n+\t\tMaxDelay:     5 * time.Second,\n+\t\tJitterFactor: jitterFactor,\n+\t})\n+\trl.containerSeed = 1 // The first draw is above 0.5 and produces positive jitter.\n+\n+\tdelay := rl.backoffDelay(0, time.Hour)\n+\tassert.Greater(t, delay, baseDelayCap)\n+\tassert.LessOrEqual(t, delay, time.Duration(float64(baseDelayCap)*(1+jitterFactor)))\n }\n \n func TestBackoffDelayEnforcesMinimum(t *testing.T) {"
+  },
+  {
+   "filename": "sdk/python/agentfield/rate_limiter.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -8,6 +8,7 @@\n from agentfield.logger import log_debug\n \n \n+# Retry-After base delay cap in seconds. Keep in sync with the TypeScript and Go SDKs.\n _MAX_RETRY_AFTER_SECONDS = 300.0\n \n "
+  },
+  {
+   "filename": "sdk/typescript/src/ai/RateLimiter.ts",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 3,
+   "patch": "@@ -33,6 +33,9 @@ export class RateLimitError extends Error {\n   }\n }\n \n+/** Retry-After base delay cap in seconds. Keep in sync with the Python and Go SDKs. */\n+const MAX_RETRY_AFTER_SECONDS = 300;\n+\n export interface RateLimiterOptions {\n   maxRetries?: number;\n   baseDelay?: number;\n@@ -178,9 +181,13 @@ export class StatelessRateLimiter {\n   }\n \n   protected _calculateBackoffDelay(attempt: number, retryAfter?: number): number {\n+    // Honor valid Retry-After hints up to the base delay cap; positive jitter\n+    // may extend the wait. Invalid hints use the normal backoff.\n     let baseDelay: number;\n-    if (retryAfter && retryAfter <= this.maxDelay) {\n-      baseDelay = retryAfter;\n+    let minimumDelay = 0;\n+    if (retryAfter !== undefined && Number.isFinite(retryAfter) && retryAfter > 0) {\n+      baseDelay = Math.min(retryAfter, Math.max(this.maxDelay, MAX_RETRY_AFTER_SECONDS));\n+      minimumDelay = baseDelay;\n     } else {\n       baseDelay = Math.min(this.baseDelay * 2 ** attempt, this.maxDelay);\n     }\n@@ -189,7 +196,8 @@ export class StatelessRateLimiter {\n     const rng = this._createJitterRng(this._containerSeed + attempt);\n     const jitter = (rng() * 2 - 1) * jitterRange;\n \n-    const delay = Math.max(0.1, baseDelay + jitter);\n+    // Negative jitter must not end the server's cooldown early.\n+    const delay = Math.max(0.1, minimumDelay, baseDelay + jitter);\n     return delay;\n   }\n "
+  },
+  {
+   "filename": "sdk/typescript/tests/rate_limiter.test.ts",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -36,6 +36,39 @@ describe('StatelessRateLimiter', () => {\n     expect((limiter as any)._calculateBackoffDelay(1, undefined)).toBeCloseTo(2.0);\n   });\n \n+  it('honors retry-after above maxDelay and never undercuts it with jitter', () => {\n+    const limiter = new StatelessRateLimiter({ baseDelay: 1.0, jitterFactor: 0.25, maxDelay: 5.0 });\n+\n+    for (let attempt = 0; attempt < 5; attempt += 1) {\n+      expect((limiter as any)._calculateBackoffDelay(attempt, 20)).toBeGreaterThanOrEqual(20);\n+    }\n+  });\n+\n+  it('never lets negative jitter shorten a retry-after above maxDelay', () => {\n+    const limiter = new StatelessRateLimiter({ baseDelay: 1.0, jitterFactor: 0.25, maxDelay: 5.0 });\n+    // A draw of 0.25 gives -50% of the jitter range: 20s unclamped would be 17.5s.\n+    vi.spyOn(limiter as any, '_createJitterRng').mockReturnValue(() => 0.25);\n+\n+    expect((limiter as any)._calculateBackoffDelay(0, 20)).toBe(20);\n+  });\n+\n+  it('caps the retry-after base delay at 300 seconds', () => {\n+    const limiter = new StatelessRateLimiter({ baseDelay: 1.0, jitterFactor: 0.0, maxDelay: 5.0 });\n+\n+    expect((limiter as any)._calculateBackoffDelay(0, 3600)).toBeCloseTo(300);\n+  });\n+\n+  it('allows positive jitter above the retry-after base delay cap', () => {\n+    const jitterFactor = 0.25;\n+    const baseDelayCap = 300;\n+    const limiter = new StatelessRateLimiter({ maxDelay: 5, jitterFactor });\n+    vi.spyOn(limiter as any, '_createJitterRng').mockReturnValue(() => 0.75);\n+\n+    const delay = (limiter as any)._calculateBackoffDelay(0, 3600);\n+    expect(delay).toBeGreaterThan(baseDelayCap);\n+    expect(delay).toBeLessThanOrEqual(baseDelayCap * (1 + jitterFactor));\n+  });\n+\n   it('retries on rate limits until success', async () => {\n     const limiter = new StatelessRateLimiter({ maxRetries: 3, baseDelay: 0.01, jitterFactor: 0.0 });\n     const sleeps: number[] = [];"
+  }
+ ],
+ "test_files": [
+  "sdk/go/ai/rate_limiter_test.go",
+  "sdk/typescript/tests/rate_limiter.test.ts"
+ ]
+}

@@ -1,0 +1,55 @@
+{
+ "repo": "algolia/docsearch",
+ "number": 3081,
+ "url": "https://github.com/algolia/docsearch/pull/3081",
+ "title": "fix(askai): display guardrail fallback responses",
+ "merged_at": "2026-12-01T21:09:28Z",
+ "files": [
+  {
+   "filename": ".changeset/tidy-guardrail-fallback.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+'@docsearch/react': patch\n+---\n+\n+Display Agent Studio guardrail fallback responses instead of interrupted assistant text in the modal and sidepanel."
+  },
+  {
+   "filename": "packages/docsearch-react/src/__tests__/guardrailFallback.test.ts",
+   "status": "added",
+   "additions": 55,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,55 @@\n+import { describe, expect, it } from 'vitest';\n+\n+import type { AIMessage } from '../types/AskiAi';\n+import {\n+  resolveGuardrailFallback,\n+  sanitizeMessagesForRequest,\n+} from '../utils/ai';\n+\n+function message(fallbackResponse?: string): AIMessage {\n+  return {\n+    id: 'answer',\n+    role: 'assistant',\n+    parts: [\n+      { type: 'text', text: 'I' },\n+      {\n+        type: 'data-guardrail-violation',\n+        data: {\n+          category: 'off_topic_questions',\n+          guardrailType: 'input',\n+          fallbackResponse,\n+        },\n+      },\n+    ],\n+  };\n+}\n+\n+describe('guardrail fallback', () => {\n+  it('replaces interrupted text without mutating the SDK message', () => {\n+    const original = message('Please ask about the documentation.');\n+    const resolved = resolveGuardrailFallback(original);\n+    expect(resolved.parts.filter((part) => part.type === 'text')).toEqual([\n+      {\n+        type: 'text',\n+        text: 'Please ask about the documentation.',\n+        state: 'done',\n+      },\n+    ]);\n+    expect(original.parts[0]).toEqual({ type: 'text', text: 'I' });\n+    expect(resolveGuardrailFallback(resolved)).toEqual(resolved);\n+  });\n+\n+  it.each([undefined, ''])(\n+    'preserves text when the fallback is %j',\n+    (fallback) => {\n+      const original = message(fallback);\n+      expect(resolveGuardrailFallback(original)).toBe(original);\n+    }\n+  );\n+\n+  it('sends the fallback as conversation context without the data event', () => {\n+    expect(sanitizeMessagesForRequest([message('Fallback')])[0].parts).toEqual([\n+      { type: 'text', text: 'Fallback', state: 'done' },\n+    ]);\n+  });\n+});"
+  },
+  {
+   "filename": "packages/docsearch-react/src/__tests__/sidepanel.test.tsx",
+   "status": "modified",
+   "additions": 42,
+   "deletions": 0,
+   "patch": "@@ -75,6 +75,48 @@ describe('Sidepanel closed state', () => {\n     expect(screen.getByText('My conversation history')).toBeInTheDocument();\n   });\n \n+  it.each(['I', ''])(\n+    'shows the guardrail fallback instead of the truncated response %j',\n+    async (delta) => {\n+      const fallbackResponse =\n+        \"I'm sorry, I can only answer documentation questions.\";\n+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(\n+        new Response(\n+          [\n+            { type: 'start', messageId: 'guardrail-answer' },\n+            { type: 'start-step' },\n+            { type: 'text-start', id: 'answer' },\n+            { type: 'text-delta', id: 'answer', delta },\n+            { type: 'text-end', id: 'answer' },\n+            { type: 'finish-step' },\n+            {\n+              type: 'data-guardrail-violation',\n+              data: {\n+                category: 'off_topic_questions',\n+                guardrailType: 'input',\n+                fallbackResponse,\n+              },\n+            },\n+            { type: 'finish' },\n+          ]\n+            .map((event) => `data: ${JSON.stringify(event)}\\n\\n`)\n+            .join('') + 'data: [DONE]\\n\\n',\n+          { headers: { 'content-type': 'text/event-stream' } }\n+        )\n+      );\n+      const { rerender } = render(<Sidepanel {...props} isOpen={true} />);\n+      const prompt = screen.getByRole('textbox');\n+      fireEvent.change(prompt, { target: { value: 'An off-topic question' } });\n+      fireEvent.submit(prompt.closest('form')!);\n+\n+      await screen.findByText(fallbackResponse);\n+      expect(screen.queryByText('I', { exact: true })).not.toBeInTheDocument();\n+      rerender(<Sidepanel {...props} isOpen={false} />);\n+      rerender(<Sidepanel {...props} isOpen={true} />);\n+      expect(screen.getByText(fallbackResponse)).toBeInTheDocument();\n+    }\n+  );\n+\n   it('preserves conversation messages across close and reopen', async () => {\n     vi.spyOn(globalThis, 'fetch').mockResolvedValue(\n       new Response("
+  },
+  {
+   "filename": "packages/docsearch-react/src/types/AskiAi.ts",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -101,6 +101,11 @@ type CustomTools = {\n type Tools = AgentStudioMemoryTools & CustomTools & SearchTools;\n \n type DataParts = {\n+  'guardrail-violation': {\n+    category: string;\n+    guardrailType: string;\n+    fallbackResponse?: string;\n+  };\n   suggestions: {\n     suggestions: string[];\n   };"
+  },
+  {
+   "filename": "packages/docsearch-react/src/useAskAi.ts",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 4,
+   "patch": "@@ -16,6 +16,7 @@ import { type AIMessage, type ToolCalls } from './types/AskiAi';\n import type { OnAskAiFeedback } from './types/Feedback';\n import {\n   EMPTY_TOOLS,\n+  resolveGuardrailFallback,\n   sanitizeMessagesForRequest,\n   shouldSendAutomatically,\n } from './utils/ai';\n@@ -199,10 +200,18 @@ export const useAskAi: UseAskAi = ({\n   const chatInstanceRef = useRef<Chat<AIMessage>>(chatInstance);\n   chatInstanceRef.current = chatInstance;\n \n-  const { messages, status, setMessages, error, stop, addToolOutput } = useChat(\n-    {\n-      chat: chatInstance,\n-    }\n+  const {\n+    messages: rawMessages,\n+    status,\n+    setMessages,\n+    error,\n+    stop,\n+    addToolOutput,\n+  } = useChat({ chat: chatInstance });\n+\n+  const messages = useMemo(\n+    () => rawMessages.map(resolveGuardrailFallback),\n+    [rawMessages]\n   );\n \n   useEffect(() => {"
+  },
+  {
+   "filename": "packages/docsearch-react/src/utils/ai.ts",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 1,
+   "patch": "@@ -20,6 +20,36 @@ import {\n } from './askAiBlockingMatchers';\n import { sanitizeUrl, sanitizeUserInput } from './sanitize';\n \n+// Guardrails can interrupt a response after text has already been streamed.\n+// Use the complete fallback for rendering, feedback, and conversation storage.\n+export function resolveGuardrailFallback(message: AIMessage): AIMessage {\n+  if (message.role !== 'assistant') return message;\n+\n+  // No findLast: unsupported on older Safari (see shouldSendAutomatically)\n+  type Part = AIMessage['parts'][number];\n+  const violation = message.parts.reduce<Part | undefined>(\n+    (found, part) =>\n+      part.type === 'data-guardrail-violation' &&\n+      typeof part.data.fallbackResponse === 'string' &&\n+      part.data.fallbackResponse.length > 0\n+        ? part\n+        : found,\n+    undefined\n+  );\n+\n+  if (violation?.type !== 'data-guardrail-violation') return message;\n+  const fallbackResponse = violation.data.fallbackResponse;\n+  if (!fallbackResponse) return message;\n+\n+  return {\n+    ...message,\n+    parts: [\n+      ...message.parts.filter((part) => part.type !== 'text'),\n+      { type: 'text', text: fallbackResponse, state: 'done' },\n+    ],\n+  };\n+}\n+\n export interface ExtractedLink {\n   url: string;\n   title?: string;\n@@ -316,7 +346,8 @@ export function shouldSendAutomatically(\n export function sanitizeMessagesForRequest(messages: AIMessage[]): AIMessage[] {\n   let sanitizedMessages: AIMessage[] | undefined;\n \n-  messages.forEach((message, index) => {\n+  messages.forEach((originalMessage, index) => {\n+    const message = resolveGuardrailFallback(originalMessage);\n     // Remove parts that Agent Studio does not support during a request, including incomplete tool calls\n     const parts = message.parts.filter((part) => {\n       if (isDataUIPart(part)) {"
+  }
+ ],
+ "test_files": [
+  "packages/docsearch-react/src/__tests__/guardrailFallback.test.ts",
+  "packages/docsearch-react/src/__tests__/sidepanel.test.tsx"
+ ]
+}

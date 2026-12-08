@@ -1,0 +1,26 @@
+{
+ "repo": "lancedb/lancedb",
+ "number": 4833,
+ "url": "https://github.com/lancedb/lancedb/pull/4833",
+ "title": "fix(nodejs): batch OpenAI embedding requests to 2048 inputs",
+ "merged_at": "2026-11-30T11:14:00Z",
+ "files": [
+  {
+   "filename": "nodejs/__test__/embedding_openai.test.ts",
+   "status": "added",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,40 @@\n+// SPDX-License-Identifier: Apache-2.0\n+// SPDX-FileCopyrightText: Copyright The LanceDB Authors\n+\n+const create = jest.fn();\n+\n+jest.mock(\"openai\", () =>\n+  jest.fn().mockImplementation(() => ({ embeddings: { create } })),\n+);\n+\n+import { OpenAIEmbeddingFunction } from \"../lancedb/embedding/openai\";\n+import { getRegistry } from \"../lancedb/embedding/registry\";\n+\n+describe(\"OpenAIEmbeddingFunction\", () => {\n+  beforeEach(() => {\n+    create.mockReset();\n+    create.mockImplementation(async ({ input }: { input: string[] }) => {\n+      if (input.length > 2048) {\n+        throw new Error(\"400 max 2048 inputs per request\");\n+      }\n+      return { data: input.map((_, i) => ({ embedding: [i] })) };\n+    });\n+  });\n+\n+  it(\"splits source embeddings into batches of at most 2048 inputs\", async () => {\n+    const registry = getRegistry();\n+    registry.setVar(\"openai_api_key\", \"sk-test\");\n+    const func = new OpenAIEmbeddingFunction({\n+      apiKey: \"$var:openai_api_key\",\n+      model: \"text-embedding-3-small\",\n+    });\n+    const data = Array.from({ length: 5000 }, (_, i) => `row ${i}`);\n+\n+    const embeddings = await func.computeSourceEmbeddings(data);\n+\n+    expect(embeddings).toHaveLength(5000);\n+    expect(create.mock.calls.map(([args]) => args.input.length)).toEqual([\n+      2048, 2048, 904,\n+    ]);\n+  });\n+});"
+  },
+  {
+   "filename": "nodejs/lancedb/embedding/openai.ts",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 7,
+   "patch": "@@ -7,6 +7,9 @@ import { Float, Float32 } from \"../arrow\";\n import { EmbeddingFunction } from \"./embedding_function\";\n import { registerBuiltIn } from \"./registry\";\n \n+// Maximum number of inputs the OpenAI embeddings API accepts per request.\n+const MAX_INPUTS_PER_REQUEST = 2048;\n+\n export type OpenAIOptions = {\n   apiKey: string;\n   model: EmbeddingCreateParams[\"model\"];\n@@ -75,14 +78,16 @@ export class OpenAIEmbeddingFunction extends EmbeddingFunction<\n   }\n \n   async computeSourceEmbeddings(data: string[]): Promise<number[][]> {\n-    const response = await this.#openai.embeddings.create({\n-      model: this.#modelName,\n-      input: data,\n-    });\n-\n     const embeddings: number[][] = [];\n-    for (let i = 0; i < response.data.length; i++) {\n-      embeddings.push(response.data[i].embedding);\n+    // The OpenAI embeddings endpoint accepts at most 2048 inputs per request.\n+    for (let start = 0; start < data.length; start += MAX_INPUTS_PER_REQUEST) {\n+      const response = await this.#openai.embeddings.create({\n+        model: this.#modelName,\n+        input: data.slice(start, start + MAX_INPUTS_PER_REQUEST),\n+      });\n+      for (let i = 0; i < response.data.length; i++) {\n+        embeddings.push(response.data[i].embedding);\n+      }\n     }\n     return embeddings;\n   }"
+  }
+ ],
+ "test_files": [
+  "nodejs/__test__/embedding_openai.test.ts"
+ ]
+}

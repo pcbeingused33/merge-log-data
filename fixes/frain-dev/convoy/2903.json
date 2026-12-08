@@ -1,0 +1,26 @@
+{
+ "repo": "frain-dev/convoy",
+ "number": 2903,
+ "url": "https://github.com/frain-dev/convoy/pull/2903",
+ "title": "fix(dataplane): preserve response status before decoding gzip",
+ "merged_at": "2026-12-08T16:14:06Z",
+ "files": [
+  {
+   "filename": "net/dispatcher.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -881,6 +881,8 @@ func (d *Dispatcher) do(req *http.Request, res *Response, maxResponseSize int64,\n \t}\n \tdefer response.Body.Close()\n \n+\tupdateDispatchHeaders(res, response)\n+\n \t// io.LimitReader will attempt to read from response.Body until maxResponseSize is reached.\n \t// if response.Body's length is less than maxResponseSize. body.Read will return io.EOF,\n \t// if it is greater than maxResponseSize. body.Read will return io.EOF,\n@@ -904,8 +906,6 @@ func (d *Dispatcher) do(req *http.Request, res *Response, maxResponseSize int64,\n \tbuf, err := io.ReadAll(reader)\n \tres.Body = buf\n \n-\tupdateDispatchHeaders(res, response)\n-\n \tif err != nil {\n \t\td.logger.Error(\"couldn't parse response body\", \"error\", err)\n \t\treturn err"
+  },
+  {
+   "filename": "net/dispatcher_test.go",
+   "status": "modified",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -2,6 +2,7 @@ package net\n \n import (\n \t\"bytes\"\n+\t\"compress/gzip\"\n \t\"context\"\n \t\"crypto/rand\"\n \t\"crypto/tls\"\n@@ -1820,3 +1821,42 @@ func TestNotificationRoundTripper_BypassesGuardForProxyHopOnly(t *testing.T) {\n \trequire.NoError(t, err)\n \trequire.False(t, bypass)\n }\n+\n+func TestDispatcherDoPreservesHeadersOnInvalidGzip(t *testing.T) {\n+\tvar compressed bytes.Buffer\n+\twriter := gzip.NewWriter(&compressed)\n+\t_, err := writer.Write([]byte(\"accepted\"))\n+\trequire.NoError(t, err)\n+\trequire.NoError(t, writer.Close())\n+\n+\tfor _, tt := range []struct {\n+\t\tname  string\n+\t\tbody  []byte\n+\t\tlimit int64\n+\t}{\n+\t\t{name: \"truncated header\", body: compressed.Bytes(), limit: 1},\n+\t\t{name: \"invalid header\", body: []byte(\"not a gzip response\"), limit: 1024},\n+\t} {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\t\t\tw.Header().Set(\"Content-Encoding\", \"gzip\")\n+\t\t\t\tw.Header().Set(\"X-Delivery-Result\", \"accepted\")\n+\t\t\t\tw.WriteHeader(http.StatusOK)\n+\t\t\t\t_, writeErr := w.Write(tt.body)\n+\t\t\t\trequire.NoError(t, writeErr)\n+\t\t\t}))\n+\t\t\tdefer server.Close()\n+\t\t\treq, requestErr := http.NewRequest(http.MethodPost, server.URL, nil)\n+\t\t\trequire.NoError(t, requestErr)\n+\t\t\t// Explicit encoding keeps the transport from decompressing the response.\n+\t\t\treq.Header.Set(\"Accept-Encoding\", \"gzip\")\n+\t\t\tdispatcher := &Dispatcher{logger: log.New(\"convoy\", log.LevelInfo)}\n+\t\t\tresponse := &Response{}\n+\t\t\trequire.Error(t, dispatcher.do(req, response, tt.limit, server.Client()))\n+\t\t\trequire.Equal(t, http.StatusOK, response.StatusCode)\n+\t\t\trequire.Equal(t, \"200 OK\", response.Status)\n+\t\t\trequire.Equal(t, \"accepted\", response.ResponseHeader.Get(\"X-Delivery-Result\"))\n+\t\t\trequire.Equal(t, \"gzip\", response.ResponseHeader.Get(\"Content-Encoding\"))\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "net/dispatcher_test.go"
+ ]
+}

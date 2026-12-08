@@ -2,7 +2,7 @@
  "repo": "OpenCSGs/csghub-server",
  "number": 1648,
  "url": "https://github.com/OpenCSGs/csghub-server/pull/1648",
- "state": "open",
+ "state": "merged",
  "reviews": [
   {
    "role": "collaborator",
@@ -15,6 +15,24 @@
    "state": "COMMENTED",
    "submitted_at": "2026-11-27T15:29:11Z",
    "body": ""
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-01T01:26:47Z",
+   "body": "LGTM"
+  },
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-01T01:44:05Z",
+   "body": "在 `e419d222` 补齐 `strict` 子集判定与网关侧 schema 校验之后，整体方向正确，但仍有 3 处 **Blocking / High** 问题需要先修复（已直接在对应代码行补充 inline review comment）：\n\n1. **[Blocking][Correctness]** `strictCompatible` 存在误判（如 `$ref` 带同级关键字、缺少 `properties`/`required` 或 `required` 含多余字段的 object、`const`），会导致合法的 Anthropic schema 被强行开启 `strict: true` 后遭 OpenAI 上游返回 HTTP 400。\n2. **[Blocking][Behavior]** OpenAI Structured Outputs 的模型安全拒绝（`status: \"completed\"` + `content[].type == \"refusal\"`，或 Chat `finish_reason: \"stop\"` + `message.refusal`）当前映射为 `stop_reason: \"end_turn\"`，会被 `w.schema.accepts` 误判为 `502 api_error`。\n3. **[High][Validation]** `\"schema\": null` 或布尔 schema（`true`/`false`）可绕过校验并原样下发非法 `schema` 给上游；畸形 `output_config` 或缺失 `schema` 会被静默吞掉而非返回 400。\n\n### 非阻塞优化建议 (Medium)\n- **流式内存开销**：`to_chat_adapter.go:558` 和 `to_responses_adapter.go:503` 在 `w.schema == nil` 时也会把全部流式文本写入 `w.replyText`，建议加 `if w.schema != nil` 保护，避免所有普通流式请求多缓存一份完整响应。\n- **合入协调**：与 PR #1652 均修改了 `chatStopReason` 签名及 `handleChatStreamChunk` 文本写入逻辑，后合入方需注意 rebase。"
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-03T09:41:24Z",
+   "body": "LGTM"
   }
  ],
  "review_comments": [
@@ -29,7 +47,36 @@
    "path": "aigateway/handler/anthropic/common.go",
    "created_at": "2026-11-27T15:29:11Z",
    "body": "\nAddressed in e419d222.\n\n- Schemas within the strict subset (every object closed with `additionalProperties: false` and all properties required, only basic keywords) are now sent with `strict: true` to both Chat and Responses upstreams.\n- Other schemas keep `strict: false`, so optional properties are still accepted.\n- In every case the gateway validates a completed (`end_turn`) reply against the schema. On mismatch a non-streaming request gets a 502 `api_error`. A streaming request has already received the text deltas, so it ends with an `error` event instead of `message_delta`/`message_stop`.\n- Truncated, refused and tool-call turns are not validated; their stop reason is reported as before.\n- A schema that cannot be compiled (for example with a remote `$ref`) is rejected with a 400.\n\nRegression cases cover an upstream returning `{}` or non-JSON, for both adapters, streaming and non-streaming. `github.com/google/jsonschema-go` moves from an indirect to a direct dependency.\n\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "collaborator",
+   "path": "aigateway/handler/anthropic/output_schema.go",
+   "created_at": "2026-12-01T01:44:05Z",
+   "body": "**[Blocking][Correctness]** `strictCompatible` 对 OpenAI Structured Outputs strict 模式的判定过宽，会对合法的 Anthropic schema 误判为 `strict: true`，导致上游返回 HTTP 400：\n\n1. **`$ref` 带同级关键字**：第 56 行将 `$ref` 与 `description`/`title` 放在同一分支，未校验 `$ref` 节点不能有同级字段。Pydantic/Zod 生成的 schema 常见 `{\"$ref\":\"#/$defs/Item\",\"description\":\"...\"}`，OpenAI strict 模式会直接报 400（`'$ref' cannot have keywords`）。\n2. **object 缺少 `properties` / `required` 或 `required` 含未声明字段**：例如 `{\"type\":\"object\",\"additionalProperties\":false}`（无 `properties`/`required`）或 `required` 包含 `properties` 之外的字段时，第 100-115 行会返回 `true`，但 OpenAI strict 模式会报 400 拒绝。\n3. **`const` 关键字**：第 56 行放行了 `const`，但 OpenAI strict 模式仅支持 `enum` 而不支持 `const`。\n\n**建议**：收紧 `strictCompatible`，上述情况返回 `false`（安全回退到 `strict: false` + 网关侧校验）：\n- 含 `$ref` 时仅允许单键节点（`len(node) == 1`）且指向本地 `#/$defs/` 或 `#/definitions/`；\n- object 节点必须同时存在 `properties` map 与 `required` slice，且 `required` 与 `properties` 键集合完全一致；\n- 移除 `const` 的 strict 白名单，并补充对应边界单测。"
+  },
+  {
+   "role": "collaborator",
+   "path": "aigateway/handler/anthropic/to_responses_adapter.go",
+   "created_at": "2026-12-01T01:44:05Z",
+   "body": "**[Blocking][Behavior]** OpenAI Structured Outputs 的模型安全拒绝会被误判为 502 schema 不匹配错误。\n\nOpenAI 在开启 Structured Outputs 时如果模型拒绝回答，Responses API 返回的是 `status: \"completed\"` 且 `output[].content[]` 为 `{\"type\":\"refusal\",\"refusal\":\"...\"}`（并不是 `incomplete_details.reason == \"content_filter\"`）。当前 `responsesResponseToMessagesResponse` 会将其 `stop_reason` 设为 `\"end_turn\"` 并把 refusal 文本放进 `text` block，导致此处 `w.schema.accepts(\"end_turn\", refusalText)` 校验失败并改写为 `502 api_error`（`upstream response does not match output_config.format schema`）。\n\n同样，Chat 适配路径（在 `finish_reason: \"stop\"` + `message.refusal` 场景下，及 Responses 流式 `response.refusal.delta` 场景下）若未识别显式 refusal，也会把合法拒绝误判为 502 / 流式 error 事件，与说明中的 *\"Truncated, refused and tool-call turns are not validated\"* 不一致。\n\n**建议**：在 Responses 适配器的非流式与流式路径识别 `refusal` 内容块/事件并将 `stop_reason` 映射为 `\"refusal\"`（Chat 路径也确保兼容显式 refusal，参见 #1652），并补充 Structured Outputs 下 refusal 场景的回归测试。"
+  },
+  {
+   "role": "collaborator",
+   "path": "aigateway/handler/anthropic/output_schema.go",
+   "created_at": "2026-12-01T01:44:05Z",
+   "body": "**[High][Validation]** `output_config.format.schema` 缺少对 `null` / 非对象 schema 及畸形 `output_config` 的前置校验：\n\n1. 当请求传入 `\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":null}}` 时，`len(c.Format.Schema) == 4`（非空），`jsonSchema()` 会返回 `\"null\"`；`json.Unmarshal([]byte(\"null\"), &schema)` 会无错得到空 `jsonschema.Schema{}` 且 `Resolve(nil)` 通过，最终不仅把非法 `\"schema\": null` 转发给上游，还会让网关校验变成空 schema（放行任意 JSON）。\n2. 当 `schema` 为 JSON 布尔值（如 `true`）时，`jsonschema.Schema.UnmarshalJSON` 按 JSON Schema 规范会接受，但 OpenAI `response_format` / `text.format` 要求 `schema` 必须是 JSON object。\n3. `parseOutputConfig` 吞掉了 `json.Unmarshal` 错误，且 `type: \"json_schema\"` 缺 `schema` 字段时会被静默忽略而非返回 400。\n\n**建议**：在解析 `output_config` 时显式校验格式错误（畸形 JSON、缺少 `schema`、或 `schema` 非 JSON object 如 `null`/bool/array）并返回 400，避免非法配置透传到上游或绕过校验。"
   }
  ],
- "comments": []
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-01T03:01:50Z",
+   "body": "Addressed the three points in 3b7da494:\n\n- `strictCompatible`: a `$ref` must be local and have no sibling keywords, objects need `properties` and a `required` list matching them exactly, and `const` no longer counts as strict. These schemas fall back to `strict: false` plus the gateway check.\n- Refusals: Responses `refusal` parts and `response.refusal.delta` events now give `stop_reason: \"refusal\"` and skip schema validation. The streamed refusal text was previously dropped and is now forwarded. For the Chat path the branch merges the commit from #1652, so either PR can go in first.\n- Validation: a malformed `output_config`, a missing schema, or a `null`, boolean or array schema now returns a 400.\n\nAlso applied the memory suggestion: streamed text is only accumulated when a schema was requested.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-02T07:51:48Z",
+   "body": "Thanks for your contribution! There are currently some merge conflicts with the target branch. Could you please resolve them when you have a chance?"
+  }
+ ]
 }

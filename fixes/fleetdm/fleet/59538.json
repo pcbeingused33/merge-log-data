@@ -1,0 +1,33 @@
+{
+ "repo": "fleetdm/fleet",
+ "number": 59538,
+ "url": "https://github.com/fleetdm/fleet/pull/59538",
+ "title": "fix: include fleet name in role activity when creating a user with fleet roles",
+ "merged_at": "2026-12-04T00:14:51Z",
+ "files": [
+  {
+   "filename": "changes/59514-create-user-fleet-role-activity-name",
+   "status": "added",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,2 @@\n+* Fixed the `changed_user_fleet_role` activity logged when creating a user with fleet roles so it includes the fleet name.\n+* The `POST /api/v1/fleet/users/admin` response now includes the names of the user's fleets."
+  },
+  {
+   "filename": "server/service/integration_enterprise_teams_test.go",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 0,
+   "patch": "@@ -1448,6 +1448,25 @@ func (s *integrationEnterpriseTestSuite) TestTeamEndpoints() {\n \ttmResp.Team = nil\n \ts.DoJSON(\"DELETE\", fmt.Sprintf(\"/api/latest/fleet/fleets/%d/users\", tm1ID+1), modifyTeamUsersRequest{Users: []fleet.TeamUser{{ID: user.ID}}}, http.StatusNotFound, &tmResp)\n \n+\t// creating a user with a fleet role logs the role with the fleet's name\n+\ttm1, err := s.ds.TeamLite(t.Context(), tm1ID)\n+\trequire.NoError(t, err)\n+\tvar createResp createUserResponse\n+\ts.DoJSON(\"POST\", \"/api/latest/fleet/users/admin\", fleet.UserPayload{\n+\t\tName:     new(\"Created Fleet User\"),\n+\t\tEmail:    new(\"created-fleet-user@example.com\"),\n+\t\tPassword: new(test.GoodPassword),\n+\t\tTeams:    &[]fleet.UserTeam{{ID: tm1ID, Role: fleet.RoleObserver}},\n+\t}, http.StatusOK, &createResp)\n+\tcreatedUser := createResp.User\n+\trequire.NotNil(t, createdUser)\n+\trequire.Len(t, createdUser.Teams, 1)\n+\trequire.Equal(t, tm1.Name, createdUser.Teams[0].Name)\n+\ts.lastActivityMatches(fleet.ActivityTypeChangedUserTeamRole{}.ActivityName(),\n+\t\tfmt.Sprintf(`{\"user_id\": %d, \"user_name\": %q, \"user_email\": %q, \"role\": %q, \"fleet_id\": %d, \"fleet_name\": %q}`,\n+\t\t\tcreatedUser.ID, createdUser.Name, createdUser.Email, fleet.RoleObserver, tm1ID, tm1.Name), 0)\n+\ts.Do(\"DELETE\", fmt.Sprintf(\"/api/latest/fleet/users/%d\", createdUser.ID), nil, http.StatusOK)\n+\n \t// modify team agent options with invalid options\n \ttmResp.Team = nil\n \ts.DoJSON(\"POST\", fmt.Sprintf(\"/api/latest/fleet/fleets/%d/agent_options\", tm1ID), json.RawMessage(`{"
+  },
+  {
+   "filename": "server/service/users.go",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 5,
+   "patch": "@@ -162,17 +162,20 @@ func (svc *Service) CreateUser(ctx context.Context, p fleet.UserPayload) (*fleet\n \t\tif err != nil {\n \t\t\treturn nil, nil, ctxerr.Wrap(ctx, err, \"fetching teams in attempt to verify team exists\")\n \t\t}\n-\t\tteamIDs := map[uint]struct{}{}\n+\t\tteamNames := map[uint]string{}\n \t\tfor _, team := range teamsSummary {\n-\t\t\tteamIDs[team.ID] = struct{}{}\n+\t\t\tteamNames[team.ID] = team.Name\n \t\t}\n-\t\tfor _, userTeam := range teams {\n-\t\t\t_, ok := teamIDs[userTeam.Team.ID]\n+\t\t// teams shares its backing array with *p.Teams, so naming the fleets\n+\t\t// here also names them in the role-change activities.\n+\t\tfor i := range teams {\n+\t\t\tname, ok := teamNames[teams[i].Team.ID]\n \t\t\tif !ok {\n \t\t\t\treturn nil, nil, ctxerr.Wrap(\n-\t\t\t\t\tctx, fleet.NewInvalidArgumentError(\"fleets.id\", fmt.Sprintf(\"fleet with id %d does not exist\", userTeam.Team.ID)),\n+\t\t\t\t\tctx, fleet.NewInvalidArgumentError(\"fleets.id\", fmt.Sprintf(\"fleet with id %d does not exist\", teams[i].Team.ID)),\n \t\t\t\t)\n \t\t\t}\n+\t\t\tteams[i].Team.Name = name\n \t\t}\n \t}\n "
+  }
+ ],
+ "test_files": [
+  "server/service/integration_enterprise_teams_test.go"
+ ]
+}

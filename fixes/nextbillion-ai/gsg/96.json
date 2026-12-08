@@ -1,0 +1,26 @@
+{
+ "repo": "nextbillion-ai/gsg",
+ "number": 96,
+ "url": "https://github.com/nextbillion-ai/gsg/pull/96",
+ "title": "fix(s3): pin Download ranges to the looked-up ETag with If-Match",
+ "merged_at": "2026-12-08T01:37:42Z",
+ "files": [
+  {
+   "filename": "s3/download_etag_test.go",
+   "status": "added",
+   "additions": 55,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,55 @@\n+package s3\n+\n+import (\n+\t\"fmt\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"os\"\n+\t\"path/filepath\"\n+\t\"strconv\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/aws/aws-sdk-go-v2/service/s3\"\n+\t\"github.com/stretchr/testify/assert\"\n+)\n+\n+// An object overwritten between two chunks must fail the download, not leave\n+// a file made of bytes from both versions.\n+func TestDownloadPinsETagAcrossChunks(t *testing.T) {\n+\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tw.Header().Set(\"Last-Modified\", \"Sun, 05 Nov 2026 02:14:22 GMT\")\n+\t\tif r.URL.Query().Has(\"attributes\") {\n+\t\t\tfmt.Fprint(w, `<GetObjectAttributesResponse><ObjectSize>8</ObjectSize><ETag>\"old\"</ETag></GetObjectAttributesResponse>`)\n+\t\t\treturn\n+\t\t}\n+\t\tfields := strings.Split(strings.TrimPrefix(r.Header.Get(\"Range\"), \"bytes=\"), \"-\")\n+\t\tstart, _ := strconv.Atoi(fields[0])\n+\t\tend, _ := strconv.Atoi(fields[1])\n+\t\tif end > 7 {\n+\t\t\tend = 7\n+\t\t}\n+\t\t// The object is replaced after the first chunk has been served.\n+\t\tetag, data := `\"old\"`, \"AAAAAAAA\"\n+\t\tif start > 0 {\n+\t\t\tetag, data = `\"new\"`, \"BBBBBBBB\"\n+\t\t}\n+\t\tif pin := r.Header.Get(\"If-Match\"); pin != \"\" && pin != etag {\n+\t\t\tw.WriteHeader(http.StatusPreconditionFailed)\n+\t\t\treturn\n+\t\t}\n+\t\tw.Header().Set(\"ETag\", etag)\n+\t\tw.Header().Set(\"Content-Range\", fmt.Sprintf(\"bytes %d-%d/8\", start, end))\n+\t\tw.WriteHeader(http.StatusPartialContent)\n+\t\tfmt.Fprint(w, data[start:end+1])\n+\t}))\n+\tdefer srv.Close()\n+\n+\ts := &S3{clients: map[string]*s3.Client{\"b\": clientAt(srv)}}\n+\tdst := filepath.Join(t.TempDir(), \"mixed\")\n+\terr := download(t, s, 4, dst)\n+\n+\tassert.Error(t, err)\n+\t_, statErr := os.Stat(dst)\n+\tassert.True(t, os.IsNotExist(statErr), \"no final file should be left behind\")\n+}"
+  },
+  {
+   "filename": "s3/s3.go",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 8,
+   "patch": "@@ -852,6 +852,8 @@ func (s *S3) Download(\n \t\t\t\tgi := s3.GetObjectInput{\n \t\t\t\t\tBucket: aws.String(bucket),\n \t\t\t\t\tKey:    aws.String(prefix),\n+\t\t\t\t\t// A chunk of another version would be spliced into the file.\n+\t\t\t\t\tIfMatch: etagPin(attrs),\n \t\t\t\t}\n \t\t\t\t// An empty object has no byte 0, so S3 answers any range with 416.\n \t\t\t\tif size > 0 {\n@@ -1064,6 +1066,19 @@ func (s *S3) Move(srcBucket, srcPrefix, dstBucket, dstPrefix string) error {\n \treturn nil\n }\n \n+// etagPin is the If-Match value that ties every range of a read to the object\n+// version the lookup saw, or nil when the lookup returned no ETag.\n+func etagPin(attrs *S3Attributes) *string {\n+\tif e := attrs.S3Attrs.ETag; e != nil && *e != \"\" {\n+\t\tquoted := *e\n+\t\tif !strings.HasPrefix(quoted, `\"`) {\n+\t\t\tquoted = `\"` + quoted + `\"`\n+\t\t}\n+\t\treturn aws.String(quoted)\n+\t}\n+\treturn nil\n+}\n+\n // Cat writes an object to w as it arrives.\n //\n // Every range is pinned to the ETag the lookup saw with If-Match, so an\n@@ -1094,14 +1109,7 @@ func (s *S3) Cat(bucket, prefix string, w io.Writer, opts common.StreamOptions)\n \tif attrs.S3Attrs.ObjectSize != nil {\n \t\tsize = *attrs.S3Attrs.ObjectSize\n \t}\n-\tvar pin *string\n-\tif e := attrs.S3Attrs.ETag; e != nil && *e != \"\" {\n-\t\tquoted := *e\n-\t\tif !strings.HasPrefix(quoted, `\"`) {\n-\t\t\tquoted = `\"` + quoted + `\"`\n-\t\t}\n-\t\tpin = aws.String(quoted)\n-\t}\n+\tpin := etagPin(attrs)\n \tcrc, hasCRC := crc32cOf(attrs)\n \treturn common.Stream(context.Background(), w, common.StreamSource{\n \t\tName: fmt.Sprintf(\"s3://%s/%s\", bucket, prefix),"
+  }
+ ],
+ "test_files": [
+  "s3/download_etag_test.go"
+ ]
+}

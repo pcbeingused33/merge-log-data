@@ -1,0 +1,56 @@
+{
+ "repo": "TanStack/ai",
+ "number": 2152,
+ "url": "https://github.com/TanStack/ai/pull/2152",
+ "title": "fix(ai-vercel-gateway): surface delta.reasoning as reasoning events on chat completions",
+ "merged_at": "2026-11-30T10:12:46Z",
+ "files": [
+  {
+   "filename": ".changeset/vercel-gateway-stream-reasoning.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+'@tanstack/ai-vercel-gateway': patch\n+---\n+\n+Chat Completions streams now surface AI Gateway `delta.reasoning` as reasoning events. A `chat({ reasoning })` call with the summary on no longer drops the thinking text."
+  },
+  {
+   "filename": "docs/adapters/vercel-gateway.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -322,7 +322,7 @@ const stream = chat({\n \n What goes to the gateway:\n \n-- Chat Completions (`api: \"chat\"`): the gateway `reasoning` object. A level sends `{ effort }`. `budgetTokens` sends `{ enabled: true, max_tokens }`. `off` sends `{ enabled: false }`. `summary: false` adds `exclude: true`.\n+- Chat Completions (`api: \"chat\"`): the gateway `reasoning` object. A level sends `{ effort }`. `budgetTokens` sends `{ enabled: true, max_tokens }`. `off` sends `{ enabled: false }`. `summary: false` adds `exclude: true`. When the summary is on, the gateway streams the thinking text on `delta.reasoning`, and the adapter emits it as reasoning events.\n - Responses (the default): `reasoning.effort`. It takes no `budgetTokens`.\n \n See [Reasoning](../chat/reasoning)."
+  },
+  {
+   "filename": "packages/ai-vercel-gateway/src/adapters/text.ts",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 0,
+   "patch": "@@ -119,4 +119,21 @@ export class VercelGatewayTextAdapter<\n     if (resolved) Object.assign(rest, { reasoning: gatewayReasoning(resolved) })\n     return rest\n   }\n+\n+  /**\n+   * AI Gateway streams thinking on `delta.reasoning` when the request does\n+   * not set `exclude` (summary on). The Chat Completions base has no\n+   * reasoning field, so that text is dropped without this override.\n+   * https://vercel.com/docs/ai-gateway/sdks-and-apis/openai-chat-completions/reasoning\n+   */\n+  protected override extractReasoning(\n+    chunk: OpenAI.Chat.Completions.ChatCompletionChunk,\n+  ): { text: string } | undefined {\n+    const delta = chunk.choices?.[0]?.delta as\n+      | { reasoning?: unknown }\n+      | undefined\n+    const raw = delta?.reasoning\n+    if (typeof raw === 'string' && raw.length > 0) return { text: raw }\n+    return undefined\n+  }\n }"
+  },
+  {
+   "filename": "packages/ai-vercel-gateway/tests/text-adapter.test.ts",
+   "status": "modified",
+   "additions": 85,
+   "deletions": 0,
+   "patch": "@@ -129,6 +129,91 @@ describe('Vercel Gateway text adapter', () => {\n           chunk.delta === 'hi',\n       ),\n     ).toBe(true)\n+    expect(\n+      chunks.some(\n+        (chunk) => chunk.type === EventType.REASONING_MESSAGE_CONTENT,\n+      ),\n+    ).toBe(false)\n+  })\n+\n+  it('surfaces delta.reasoning as reasoning events', async () => {\n+    setupMockSdkClient([\n+      {\n+        id: 'chatcmpl-reasoning',\n+        model: 'openai/gpt-5.5',\n+        choices: [\n+          {\n+            index: 0,\n+            delta: { reasoning: 'Think first. ' },\n+            finish_reason: null,\n+          },\n+        ],\n+      },\n+      {\n+        id: 'chatcmpl-reasoning',\n+        model: 'openai/gpt-5.5',\n+        choices: [\n+          {\n+            index: 0,\n+            delta: { reasoning: 'Then answer.' },\n+            finish_reason: null,\n+          },\n+        ],\n+      },\n+      {\n+        id: 'chatcmpl-reasoning',\n+        model: 'openai/gpt-5.5',\n+        choices: [\n+          {\n+            index: 0,\n+            delta: { content: '4' },\n+            finish_reason: null,\n+          },\n+        ],\n+      },\n+      {\n+        id: 'chatcmpl-reasoning',\n+        model: 'openai/gpt-5.5',\n+        choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],\n+      },\n+    ])\n+    const adapter = createVercelGatewayText('openai/gpt-5.5', 'k')\n+    const chunks: Array<AdapterYieldChunk> = []\n+\n+    for await (const chunk of adapter.chatStream({\n+      threadId: 'thread-1',\n+      model: 'openai/gpt-5.5',\n+      messages: [{ role: 'user', content: 'What is 2+2?' }],\n+      logger: testLogger,\n+    })) {\n+      chunks.push(chunk)\n+    }\n+\n+    const reasoning = chunks.filter(\n+      (chunk) => chunk.type === EventType.REASONING_MESSAGE_CONTENT,\n+    )\n+    expect(\n+      reasoning.map((chunk) =>\n+        chunk.type === EventType.REASONING_MESSAGE_CONTENT ? chunk.delta : '',\n+      ),\n+    ).toEqual(['Think first. ', 'Then answer.'])\n+\n+    const reasoningEndIndex = chunks.findIndex(\n+      (chunk) => chunk.type === EventType.REASONING_MESSAGE_END,\n+    )\n+    const textStartIndex = chunks.findIndex(\n+      (chunk) => chunk.type === EventType.TEXT_MESSAGE_START,\n+    )\n+    expect(reasoningEndIndex).toBeGreaterThan(-1)\n+    expect(textStartIndex).toBeGreaterThan(reasoningEndIndex)\n+    expect(\n+      chunks.some(\n+        (chunk) =>\n+          chunk.type === EventType.TEXT_MESSAGE_CONTENT &&\n+          'delta' in chunk &&\n+          chunk.delta === '4',\n+      ),\n+    ).toBe(true)\n   })\n \n   it('sends gateway options under providerOptions.gateway', async () => {"
+  },
+  {
+   "filename": "testing/e2e/src/lib/feature-support.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -67,6 +67,9 @@ export const matrix: Record<Feature, Set<Provider>> = {\n   // pre-July-2025 `response.reasoning.delta` event name that OpenAI-compatible\n   // endpoints frozen on the older spec still emit (see providers.ts), pinning\n   // openai-base's legacy-event mapping end-to-end. Reasoning-only on purpose.\n+  // `vercel-gateway` (Chat Completions) streams thinking on `delta.reasoning`,\n+  // so its factory re-keys aimock's `delta.reasoning_content` to that field\n+  // (see providers.ts) and the adapter's `extractReasoning` runs end-to-end.\n   reasoning: new Set([\n     'openai',\n     'anthropic',\n@@ -77,6 +80,7 @@ export const matrix: Record<Feature, Set<Provider>> = {\n     'llmgateway',\n     'cloudflare',\n     'openai-compatible-legacy',\n+    'vercel-gateway',\n     'neon',\n     'neon-anthropic',\n   ]),"
+  },
+  {
+   "filename": "testing/e2e/src/lib/providers.ts",
+   "status": "modified",
+   "additions": 63,
+   "deletions": 43,
+   "patch": "@@ -34,54 +34,73 @@ export const LLMOCK_DEFAULT_BASE =\n   process.env.LLMOCK_URL || 'http://127.0.0.1:4010'\n const DUMMY_KEY = 'sk-e2e-test-dummy-key'\n \n+/**\n+ * Builds a `fetch` that passes every SSE frame of a streamed response through\n+ * `rewriteFrame`. Non-streaming responses are returned untouched. aimock\n+ * authors everything else about the stream.\n+ */\n+const sseRewriteFetch =\n+  (rewriteFrame: (frame: string) => string): typeof fetch =>\n+  async (input, init) => {\n+    const response = await fetch(input, init)\n+    if (\n+      !response.body ||\n+      !response.headers.get('content-type')?.includes('text/event-stream')\n+    ) {\n+      return response\n+    }\n+    const decoder = new TextDecoder()\n+    const encoder = new TextEncoder()\n+    let buffer = ''\n+    const rewritten = response.body.pipeThrough(\n+      new TransformStream<Uint8Array, Uint8Array>({\n+        transform(chunk, controller) {\n+          buffer += decoder.decode(chunk, { stream: true })\n+          const frames = buffer.split(/\\r?\\n\\r?\\n/)\n+          buffer = frames.pop() ?? ''\n+          for (const frame of frames) {\n+            controller.enqueue(encoder.encode(rewriteFrame(frame) + '\\n\\n'))\n+          }\n+        },\n+        flush(controller) {\n+          if (buffer) controller.enqueue(encoder.encode(rewriteFrame(buffer)))\n+        },\n+      }),\n+    )\n+    return new Response(rewritten, {\n+      status: response.status,\n+      statusText: response.statusText,\n+      headers: response.headers,\n+    })\n+  }\n+\n /**\n  * Re-keys aimock's reasoning frames to the pre-July-2025\n  * `response.reasoning.delta` event name that Mantle-served Bedrock models\n  * still emit, so openai-base's legacy-event mapping is exercised over a real\n- * wire. aimock authors everything else about the stream.\n+ * wire.\n  */\n-const legacyReasoningFetch: typeof fetch = async (input, init) => {\n-  const response = await fetch(input, init)\n-  if (\n-    !response.body ||\n-    !response.headers.get('content-type')?.includes('text/event-stream')\n-  ) {\n-    return response\n-  }\n-  const decoder = new TextDecoder()\n-  const encoder = new TextEncoder()\n-  const rewriteFrame = (frame: string) =>\n-    frame\n-      .replace(\n-        'event: response.reasoning_summary_text.delta',\n-        'event: response.reasoning.delta',\n-      )\n-      .replace(\n-        '\"type\":\"response.reasoning_summary_text.delta\"',\n-        '\"type\":\"response.reasoning.delta\"',\n-      )\n-  let buffer = ''\n-  const rewritten = response.body.pipeThrough(\n-    new TransformStream<Uint8Array, Uint8Array>({\n-      transform(chunk, controller) {\n-        buffer += decoder.decode(chunk, { stream: true })\n-        const frames = buffer.split(/\\r?\\n\\r?\\n/)\n-        buffer = frames.pop() ?? ''\n-        for (const frame of frames) {\n-          controller.enqueue(encoder.encode(rewriteFrame(frame) + '\\n\\n'))\n-        }\n-      },\n-      flush(controller) {\n-        if (buffer) controller.enqueue(encoder.encode(rewriteFrame(buffer)))\n-      },\n-    }),\n-  )\n-  return new Response(rewritten, {\n-    status: response.status,\n-    statusText: response.statusText,\n-    headers: response.headers,\n-  })\n-}\n+const legacyReasoningFetch = sseRewriteFetch((frame) =>\n+  frame\n+    .replace(\n+      'event: response.reasoning_summary_text.delta',\n+      'event: response.reasoning.delta',\n+    )\n+    .replace(\n+      '\"type\":\"response.reasoning_summary_text.delta\"',\n+      '\"type\":\"response.reasoning.delta\"',\n+    ),\n+)\n+\n+/**\n+ * Re-keys aimock's Chat Completions reasoning deltas from\n+ * `delta.reasoning_content` to `delta.reasoning`, the field Vercel AI Gateway\n+ * streams thinking text on, so the gateway chat adapter's `extractReasoning`\n+ * is exercised over a real wire.\n+ */\n+const gatewayReasoningFetch = sseRewriteFetch((frame) =>\n+  frame.replaceAll('\"reasoning_content\":', '\"reasoning\":'),\n+)\n \n const defaultModels: Record<Provider, string> = {\n   openai: 'gpt-4o',\n@@ -336,6 +355,7 @@ export function createTextAdapter(\n           api: 'chat',\n           baseURL: openaiUrl,\n           defaultHeaders: testHeaders,\n+          fetch: gatewayReasoningFetch,\n         }),\n       }),\n     'vercel-gateway-responses': () =>"
+  }
+ ],
+ "test_files": [
+  "packages/ai-vercel-gateway/tests/text-adapter.test.ts",
+  "testing/e2e/src/lib/feature-support.ts",
+  "testing/e2e/src/lib/providers.ts"
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "redis/redisctl",
+ "number": 1361,
+ "url": "https://github.com/redis/redisctl/pull/1361",
+ "title": "fix(mcp): reject redis_xadd calls that pass both maxlen and minid",
+ "merged_at": "2026-12-03T20:01:23Z",
+ "files": [
+  {
+   "filename": "crates/redisctl-mcp/Cargo.toml",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -101,6 +101,10 @@ required-features = [\"database\", \"test-support\"]\n name = \"tour_contract\"\n required-features = [\"test-support\"]\n \n+[[test]]\n+name = \"xadd_trim_conflict\"\n+required-features = [\"database\", \"test-support\"]\n+\n [dependencies]\n # MCP framework\n tower-mcp = { version = \"0.23.2\", features = [\"http\", \"dynamic-tools\"] }"
+  },
+  {
+   "filename": "crates/redisctl-mcp/src/tools/redis/structures.rs",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -1339,6 +1339,12 @@ database_tool!(write, xadd, \"redis_xadd\",\n         #[serde(default)]\n         pub approximate: bool,\n     } => |conn, input| {\n+        if input.maxlen.is_some() && input.minid.is_some() {\n+            return Err(tower_mcp::Error::tool(\n+                \"maxlen and minid are mutually exclusive: provide only one trimming strategy\",\n+            ));\n+        }\n+\n         let mut cmd = redis::cmd(\"XADD\");\n         cmd.arg(&input.key);\n "
+  },
+  {
+   "filename": "crates/redisctl-mcp/tests/xadd_trim_conflict.rs",
+   "status": "added",
+   "additions": 121,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,121 @@\n+#![cfg(feature = \"database\")]\n+//! XADD trimming-strategy validation against a disposable RESP2 loopback fixture.\n+\n+mod support;\n+\n+use std::time::Duration;\n+\n+use redisctl_mcp::tools::redis;\n+use serde_json::{Value, json};\n+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};\n+use tokio::net::{TcpListener, tcp::OwnedReadHalf};\n+use tower_mcp::CallToolResult;\n+\n+async fn read_command(reader: &mut BufReader<OwnedReadHalf>) -> Option<Vec<String>> {\n+    let mut line = String::new();\n+    if reader.read_line(&mut line).await.unwrap() == 0 {\n+        return None;\n+    }\n+    assert!(line.starts_with('*'), \"expected command array: {line:?}\");\n+    let count: usize = line[1..].trim_end().parse().unwrap();\n+    let mut command = Vec::with_capacity(count);\n+    for _ in 0..count {\n+        line.clear();\n+        reader.read_line(&mut line).await.unwrap();\n+        assert!(line.starts_with('$'), \"expected bulk argument: {line:?}\");\n+        let length: usize = line[1..].trim_end().parse().unwrap();\n+        let mut bytes = vec![0; length + 2];\n+        reader.read_exact(&mut bytes).await.unwrap();\n+        assert_eq!(&bytes[length..], b\"\\r\\n\");\n+        bytes.truncate(length);\n+        command.push(String::from_utf8(bytes).unwrap());\n+    }\n+    Some(command)\n+}\n+\n+async fn call_tool(input: Value, reply: &'static str) -> (CallToolResult, Option<Vec<String>>) {\n+    let listener = TcpListener::bind(\"127.0.0.1:0\").await.unwrap();\n+    let addr = listener.local_addr().unwrap();\n+    let server = tokio::spawn(async move {\n+        let (socket, _) = listener.accept().await.unwrap();\n+        let (read, mut write) = socket.into_split();\n+        let mut reader = BufReader::new(read);\n+        // Preserve the macro's connection acquisition: validation follows RESP2 setup.\n+        for field in [\"LIB-NAME\", \"LIB-VER\"] {\n+            let handshake = read_command(&mut reader).await.unwrap();\n+            assert_eq!(handshake.len(), 4);\n+            assert_eq!(&handshake[..3], &[\"CLIENT\", \"SETINFO\", field]);\n+            write.write_all(b\"+OK\\r\\n\").await.unwrap();\n+        }\n+        let command = read_command(&mut reader).await;\n+        if command.is_some() {\n+            // Answer whatever arrives, so a missing trim check shows up as a\n+            // false success rather than a timeout.\n+            write.write_all(reply.as_bytes()).await.unwrap();\n+            let mut byte = [0];\n+            match reader.read(&mut byte).await {\n+                Ok(0) => {}\n+                Err(error)\n+                    if matches!(\n+                        error.kind(),\n+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted\n+                    ) => {}\n+                other => panic!(\"unexpected extra command or close error: {other:?}\"),\n+            }\n+        }\n+        command\n+    });\n+\n+    let state = support::database_state_write(format!(\"redis://{addr}\"));\n+    let tool = redis::xadd(state.clone());\n+    let result = tokio::time::timeout(Duration::from_secs(5), tool.call(input))\n+        .await\n+        .expect(\"synthetic tool call must finish\");\n+    drop(tool);\n+    drop(state);\n+    let command = tokio::time::timeout(Duration::from_secs(5), server)\n+        .await\n+        .expect(\"connection must close without further queries\")\n+        .expect(\"synthetic server assertions must pass\");\n+    (result, command)\n+}\n+\n+#[tokio::test]\n+async fn maxlen_with_minid_is_a_tool_error_without_a_data_command() {\n+    for trim in [\n+        json!({\"maxlen\": 10, \"minid\": \"1-0\"}),\n+        json!({\"maxlen\": \"10\", \"minid\": \"1-0\", \"approximate\": true}),\n+    ] {\n+        let mut input = json!({\"key\": \"synthetic\", \"fields\": {\"f\": \"v\"}});\n+        input\n+            .as_object_mut()\n+            .unwrap()\n+            .extend(trim.as_object().unwrap().clone());\n+        let (result, command) = call_tool(input, \"$3\\r\\n1-0\\r\\n\").await;\n+        assert!(\n+            result.is_error,\n+            \"maxlen with minid must not succeed: {trim:?}: {result:?}\"\n+        );\n+        assert!(\n+            result.content[0]\n+                .as_text()\n+                .unwrap()\n+                .contains(\"maxlen and minid are mutually exclusive\")\n+        );\n+        assert_eq!(command, None, \"invalid trimming must not reach Redis\");\n+    }\n+}\n+\n+#[tokio::test]\n+async fn single_trim_strategy_still_reaches_redis() {\n+    let (result, command) = call_tool(\n+        json!({\"key\": \"synthetic\", \"fields\": {\"f\": \"v\"}, \"minid\": \"5-0\"}),\n+        \"$3\\r\\n6-0\\r\\n\",\n+    )\n+    .await;\n+    assert!(!result.is_error, \"{result:?}\");\n+    assert_eq!(\n+        command.unwrap(),\n+        [\"XADD\", \"synthetic\", \"MINID\", \"5-0\", \"*\", \"f\", \"v\"]\n+    );\n+}"
+  }
+ ],
+ "test_files": [
+  "crates/redisctl-mcp/tests/xadd_trim_conflict.rs"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "slingdata-io/sling-cli",
+ "number": 862,
+ "url": "https://github.com/slingdata-io/sling-cli/pull/862",
+ "title": "Clear stale Google Sheets columns on overwrite",
+ "merged_at": "2026-12-06T10:25:21Z",
+ "files": [
+  {
+   "filename": "core/dbio/iop/sheet_google.go",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 10,
+   "patch": "@@ -397,17 +397,15 @@ func (ggs *GoogleSheet) WriteSheet(shtName string, ds *Datastream, mode string)\n \t\toutRows = append([][]interface{}{header}, outRows...)\n \t}\n \n-\t// g.Debug(\"cellRange: %s, outRows: %d, rows: %d\", cellRange, len(outRows), len(rows))\n-\n-\t// for overwrite, blank out the remaining rows\n-\t// TODO: what about the remaining columns (on the right)\n-\tif mode == \"overwrite\" && len(outRows) < len(rows)+1 {\n-\t\tfor j := len(outRows); j <= len(rows); j++ {\n-\t\t\trow := make([]interface{}, len(ds.Columns))\n-\t\t\tfor i := range row {\n-\t\t\t\trow[i] = \"\"\n+\t// An empty string clears a cell when updating Sheets values.\n+\tif mode == \"overwrite\" {\n+\t\tfor i, oldRow := range rows {\n+\t\t\tif i == len(outRows) {\n+\t\t\t\toutRows = append(outRows, []interface{}{})\n+\t\t\t}\n+\t\t\tfor len(outRows[i]) < len(oldRow) {\n+\t\t\t\toutRows[i] = append(outRows[i], \"\")\n \t\t\t}\n-\t\t\toutRows = append(outRows, row)\n \t\t}\n \t}\n "
+  },
+  {
+   "filename": "core/dbio/iop/sheet_google_test.go",
+   "status": "added",
+   "additions": 79,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,79 @@\n+package iop\n+\n+import (\n+\t\"context\"\n+\t\"encoding/json\"\n+\t\"io\"\n+\t\"net/http\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/stretchr/testify/require\"\n+\t\"google.golang.org/api/option\"\n+\t\"google.golang.org/api/sheets/v4\"\n+)\n+\n+type sheetTestTransport func(*http.Request) (*http.Response, error)\n+\n+func (f sheetTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {\n+\treturn f(req)\n+}\n+\n+func TestGoogleSheetWriteSheet(t *testing.T) {\n+\tfor _, tc := range []struct {\n+\t\tmode string\n+\t\tcell string\n+\t\twant [][]any\n+\t}{\n+\t\t{\n+\t\t\tmode: \"overwrite\",\n+\t\t\tcell: \"A1\",\n+\t\t\twant: [][]any{{\"Name\", \"\"}, {\"New name\", \"\"}, {\"\", \"\", \"\"}},\n+\t\t},\n+\t\t{\n+\t\t\tmode: \"append\",\n+\t\t\tcell: \"A4\",\n+\t\t\twant: [][]any{{\"New name\"}},\n+\t\t},\n+\t} {\n+\t\tt.Run(tc.mode, func(t *testing.T) {\n+\t\t\tvar update sheets.ValueRange\n+\t\t\tclient := &http.Client{Transport: sheetTestTransport(func(req *http.Request) (*http.Response, error) {\n+\t\t\t\tbody := `{\"sheets\":[{\"properties\":{\"title\":\"People\"}}]}`\n+\t\t\t\tswitch req.Method {\n+\t\t\t\tcase http.MethodPut:\n+\t\t\t\t\trequire.Equal(t, \"/v4/spreadsheets/test/values/People!\"+tc.cell, req.URL.Path)\n+\t\t\t\t\trequire.NoError(t, json.NewDecoder(req.Body).Decode(&update))\n+\t\t\t\t\tbody = \"{}\"\n+\t\t\t\tcase http.MethodGet:\n+\t\t\t\t\trequire.Equal(t, \"/v4/spreadsheets/test\", req.URL.Path)\n+\t\t\t\tdefault:\n+\t\t\t\t\tt.Fatalf(\"unexpected request: %s %s\", req.Method, req.URL)\n+\t\t\t\t}\n+\t\t\t\treturn &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil\n+\t\t\t})}\n+\t\t\tservice, err := sheets.NewService(context.Background(), option.WithHTTPClient(client))\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tgrid := &sheets.GridData{}\n+\t\t\tfor _, values := range [][]string{{\"Name\", \"Old heading\"}, {\"Old name\", \"Old value\"}, {\"Other name\", \"\", \"Extra value\"}} {\n+\t\t\t\trow := &sheets.RowData{}\n+\t\t\t\tfor _, value := range values {\n+\t\t\t\t\trow.Values = append(row.Values, &sheets.CellData{FormattedValue: value})\n+\t\t\t\t}\n+\t\t\t\tgrid.RowData = append(grid.RowData, row)\n+\t\t\t}\n+\t\t\tsheet := &GoogleSheet{\n+\t\t\t\tsrv:           service,\n+\t\t\t\tSpreadsheetID: \"test\",\n+\t\t\t\tsheetObjects:  map[string]*sheets.Sheet{\"People\": {Data: []*sheets.GridData{grid}}},\n+\t\t\t}\n+\n+\t\t\tdata := NewDataset(Columns{{Name: \"Name\", Type: StringType}})\n+\t\t\tdata.Append([]any{\"New name\"})\n+\n+\t\t\trequire.NoError(t, sheet.WriteSheet(\"People\", data.Stream(), tc.mode))\n+\t\t\trequire.Equal(t, tc.want, update.Values)\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "core/dbio/iop/sheet_google_test.go"
+ ]
+}

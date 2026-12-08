@@ -1,0 +1,34 @@
+{
+ "repo": "genkit-ai/genkit-python",
+ "number": 159,
+ "url": "https://github.com/genkit-ai/genkit-python/pull/159",
+ "title": "fix(py/anthropic): keep cache_control on system prompt parts",
+ "merged_at": "2026-12-01T21:05:30Z",
+ "files": [
+  {
+   "filename": "packages/genkit-anthropic/src/genkit_anthropic/_models.py",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 4,
+   "patch": "@@ -558,7 +558,10 @@ def _build_params(\n                 if request.output_schema is not None:\n                     schema_str = json.dumps(request.output_schema, indent=2)\n                     instruction += f'\\n\\nFollow this JSON schema:\\n{schema_str}'\n-                system = (system or '') + instruction\n+                if isinstance(system, list):\n+                    system = [*system, {'type': 'text', 'text': instruction.lstrip()}]\n+                else:\n+                    system = (system or '') + instruction\n \n         if system:\n             params['system'] = system\n@@ -704,12 +707,27 @@ async def _generate_streaming(\n \n             return cast(AnthropicMessage, await stream.get_final_message())\n \n-    def _extract_system(self, messages: list[Message]) -> str | None:\n+    def _extract_system(self, messages: list[Message]) -> str | list[dict[str, Any]] | None:\n         \"\"\"Extract system prompt from messages.\n \n-        Text from every system message is kept, in order, joined by blank lines.\n-        System messages with no text are skipped.\n+        Text from every system message is kept, in order. System messages with\n+        no text are skipped. Without ``cache_control`` metadata the text is\n+        joined by blank lines into one string. If any text part carries\n+        ``cache_control``, a list of text blocks is returned instead, so the\n+        marker reaches the API.\n         \"\"\"\n+        parts = [part for msg in messages if msg.role == Role.SYSTEM for part in msg.content if part.text is not None]\n+        if any(get_cache_control(part) for part in parts):\n+            blocks: list[dict[str, Any]] = []\n+            for part in parts:\n+                if not part.text:\n+                    continue\n+                block: dict[str, Any] = {'type': 'text', 'text': part.text}\n+                cache_meta = get_cache_control(part)\n+                if cache_meta:\n+                    block['cache_control'] = cache_meta\n+                blocks.append(block)\n+            return blocks or None\n         system_texts = []\n         for msg in messages:\n             if msg.role == Role.SYSTEM:"
+  },
+  {
+   "filename": "packages/genkit-anthropic/tests/anthropic_generate_test.py",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -879,3 +879,24 @@ async def test_anthropic_client_options_reach_the_client() -> None:\n     await ai.generate(model=MODEL, prompt='hi')\n \n     assert api.requests[-1].headers['x-team'] == 'search'\n+\n+\n+@pytest.mark.asyncio\n+async def test_generate_claude_sends_system_cache_control() -> None:\n+    \"\"\"A cached system part is sent as a block with cache_control, not flattened.\"\"\"\n+    api = FakeClaudeApi()\n+    ai = _genkit(api)\n+    cache = {'type': 'ephemeral'}\n+\n+    await ai.generate(\n+        model=MODEL,\n+        messages=[\n+            Message(\n+                role=Role.SYSTEM,\n+                content=[Part.from_text('Long reference.', metadata={'cache_control': cache})],\n+            ),\n+        ],\n+        prompt='Hi',\n+    )\n+\n+    assert api.body()['system'] == [{'type': 'text', 'text': 'Long reference.', 'cache_control': cache}]"
+  },
+  {
+   "filename": "packages/genkit-anthropic/tests/anthropic_models_test.py",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 0,
+   "patch": "@@ -220,6 +220,26 @@ def test_extract_system() -> None:\n     assert system == 'You are helpful.'\n \n \n+def test_extract_system_keeps_cache_control_on_system_parts() -> None:\n+    \"\"\"cache_control on a system part reaches the API as a text block.\"\"\"\n+    mock_client = MagicMock()\n+    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)\n+    cache = {'type': 'ephemeral'}\n+\n+    messages = [\n+        Message(\n+            role=Role.SYSTEM,\n+            content=[Part.from_text('Long reference.', metadata={'cache_control': cache}), Part.from_text('Be brief.')],\n+        ),\n+        Message(role=Role.USER, content=[Part.from_text('Hello')]),\n+    ]\n+\n+    assert model._extract_system(messages) == [\n+        {'type': 'text', 'text': 'Long reference.', 'cache_control': cache},\n+        {'type': 'text', 'text': 'Be brief.'},\n+    ]\n+\n+\n def test_extract_system_keeps_all_system_messages() -> None:\n     \"\"\"Every system message is sent, not only the first.\"\"\"\n     mock_client = MagicMock()"
+  }
+ ],
+ "test_files": [
+  "packages/genkit-anthropic/tests/anthropic_generate_test.py",
+  "packages/genkit-anthropic/tests/anthropic_models_test.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1701,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1701",
+ "title": "fix(providers): do not retry an Ollama stream after output was emitted",
+ "merged_at": "2026-12-02T16:10:43Z",
+ "files": [
+  {
+   "filename": "internal/providers/ollama.go",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 4,
+   "patch": "@@ -170,21 +170,25 @@ func (p *OllamaProvider) Chat(ctx context.Context, req ChatRequest) (*ChatRespon\n // ChatStream sends a streaming chat request to Ollama, calling onChunk for each\n // content delta, and returns the accumulated final response.\n func (p *OllamaProvider) ChatStream(ctx context.Context, req ChatRequest, onChunk func(StreamChunk)) (*ChatResponse, error) {\n-\tresult := &ChatResponse{FinishReason: \"stop\"}\n+\t// Set when the stream fails after output already reached the caller.\n+\tvar partialErr error\n \n \tfn := func() (*ChatResponse, error) {\n \t\tacc := &ChatResponse{FinishReason: \"stop\"}\n+\t\temitted := false\n \n \t\tstreamFn := func(resp ollamaapi.ChatResponse) error {\n \t\t\tdelta := resp.Message.Content\n \t\t\tif delta != \"\" {\n \t\t\t\tacc.Content += delta\n+\t\t\t\temitted = true\n \t\t\t\tonChunk(StreamChunk{Content: delta})\n \t\t\t}\n \n \t\t\tthinking := resp.Message.Thinking\n \t\t\tif thinking != \"\" {\n \t\t\t\tacc.Thinking += thinking\n+\t\t\t\temitted = true\n \t\t\t\tonChunk(StreamChunk{Thinking: thinking})\n \t\t\t}\n \n@@ -220,13 +224,22 @@ func (p *OllamaProvider) ChatStream(ctx context.Context, req ChatRequest, onChun\n \t\t}\n \n \t\tif err := p.client.Chat(ctx, p.buildRequest(ctx, req, true), streamFn); err != nil {\n-\t\t\treturn nil, fmt.Errorf(\"%s: chat stream: %w\", p.name, err)\n+\t\t\terr = fmt.Errorf(\"%s: chat stream: %w\", p.name, err)\n+\t\t\t// Replaying would duplicate the chunks already delivered, so\n+\t\t\t// hide the error from RetryDo and surface it below.\n+\t\t\tif emitted {\n+\t\t\t\tpartialErr = err\n+\t\t\t\treturn nil, nil\n+\t\t\t}\n+\t\t\treturn nil, err\n \t\t}\n \t\treturn acc, nil\n \t}\n \n-\tvar chatErr error\n-\tresult, chatErr = RetryDo(ctx, p.retryConfig, fn)\n+\tresult, chatErr := RetryDo(ctx, p.retryConfig, fn)\n+\tif partialErr != nil {\n+\t\treturn nil, partialErr\n+\t}\n \treturn result, chatErr\n }\n "
+  },
+  {
+   "filename": "internal/providers/ollama_test.go",
+   "status": "modified",
+   "additions": 30,
+   "deletions": 0,
+   "patch": "@@ -5,7 +5,9 @@ import (\n \t\"io\"\n \t\"net/http\"\n \t\"net/http/httptest\"\n+\t\"sync/atomic\"\n \t\"testing\"\n+\t\"time\"\n \n \t\"github.com/stretchr/testify/assert\"\n \t\"github.com/stretchr/testify/require\"\n@@ -183,3 +185,31 @@ func TestOllamaBuildRequest_ToolSchemaPreserved(t *testing.T) {\n \tassert.True(t, ok)\n \tassert.Equal(t, []string{\"x\"}, opts.Required)\n }\n+\n+// A stream that breaks after output reached the caller must not be replayed,\n+// otherwise the already delivered text is emitted a second time.\n+func TestOllamaChatStream_NoRetryAfterChunkEmitted(t *testing.T) {\n+\tvar calls atomic.Int32\n+\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tcalls.Add(1)\n+\t\tw.Header().Set(\"Content-Type\", \"application/x-ndjson\")\n+\t\t_, _ = io.WriteString(w, `{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"done\":false}`+\"\\n\")\n+\t\tw.(http.Flusher).Flush()\n+\t\tpanic(http.ErrAbortHandler) // cut the connection mid-stream\n+\t}))\n+\tdefer srv.Close()\n+\n+\tnumCtx := 4096\n+\tp := NewOllamaProvider(\"ollama\", srv.URL, \"m\", &numCtx, nil)\n+\tp.retryConfig = RetryConfig{Attempts: 3, MinDelay: time.Millisecond, MaxDelay: time.Millisecond}\n+\n+\tvar got string\n+\t_, err := p.ChatStream(context.Background(), ChatRequest{\n+\t\tMessages: []Message{{Role: \"user\", Content: \"hi\"}},\n+\t\tOptions:  map[string]any{},\n+\t}, func(c StreamChunk) { got += c.Content })\n+\n+\trequire.Error(t, err)\n+\tassert.Equal(t, int32(1), calls.Load(), \"chat requests\")\n+\tassert.Equal(t, \"Hel\", got)\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/providers/ollama_test.go"
+ ]
+}
