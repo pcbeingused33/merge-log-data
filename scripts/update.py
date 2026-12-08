@@ -33,7 +33,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from statistics import median
 
-AUTHOR = "pcbeingused333"
+AUTHOR = "pcbeingused33"
 START = date(2021, 1, 1)
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
