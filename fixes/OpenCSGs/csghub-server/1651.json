@@ -1,0 +1,26 @@
+{
+ "repo": "OpenCSGs/csghub-server",
+ "number": 1651,
+ "url": "https://github.com/OpenCSGs/csghub-server/pull/1651",
+ "title": "fix(aigateway): moderate reasoning in non-stream Responses adapter replies",
+ "merged_at": "2026-12-03T09:57:36Z",
+ "files": [
+  {
+   "filename": "aigateway/handler/responses_adapter_non_stream_writer.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 2,
+   "patch": "@@ -101,7 +101,7 @@ func (w *responsesAdapterNonStreamWriter) checkNonStreamSensitive(ctx context.Co\n \tif len(chat.Choices) == 0 {\n \t\treturn false\n \t}\n-\tcontent := chatCompletionModerationText(chat)\n+\tcontent := chatCompletionModerationText(chat, chatResponseReasoning(chatBody))\n \tif strings.TrimSpace(content) == \"\" {\n \t\treturn false\n \t}\n@@ -140,8 +140,12 @@ func (w *responsesAdapterNonStreamWriter) checkNonStreamSensitive(ctx context.Co\n \treturn true\n }\n \n-func chatCompletionModerationText(chat types.ChatCompletion) string {\n+// chatCompletionModerationText collects the model output to audit. reasoning is\n+// passed in because the SDK message type has no field for it, while the adapter\n+// forwards it to the client as a reasoning output item.\n+func chatCompletionModerationText(chat types.ChatCompletion, reasoning string) string {\n \tvar b strings.Builder\n+\twriteModerationText(&b, reasoning)\n \tfor _, choice := range chat.Choices {\n \t\tmsg := choice.Message\n \t\twriteModerationText(&b, msg.Content)"
+  },
+  {
+   "filename": "aigateway/handler/responses_adapter_non_stream_writer_test.go",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 0,
+   "patch": "@@ -140,6 +140,37 @@ func TestResponsesAdapterNonStreamWriterModeratesRefusalAndToolCalls(t *testing.\n \trequire.NotContains(t, body, \"blocked refusal\")\n }\n \n+func TestResponsesAdapterNonStreamWriterModeratesReasoning(t *testing.T) {\n+\tgin.SetMode(gin.TestMode)\n+\n+\tfor _, field := range []string{\"reasoning_content\", \"reasoning\"} {\n+\t\tt.Run(field, func(t *testing.T) {\n+\t\t\trec := httptest.NewRecorder()\n+\t\t\tctx, _ := gin.CreateTestContext(rec)\n+\n+\t\t\tmoderation := mockcomp.NewMockModeration(t)\n+\t\t\tmoderation.EXPECT().CheckText(\n+\t\t\t\tmock.Anything,\n+\t\t\t\tmock.MatchedBy(func(req types.TextModerationRequest) bool {\n+\t\t\t\t\treturn strings.Contains(req.Content, \"blocked thought\")\n+\t\t\t\t}),\n+\t\t\t).Return(&rpc.CheckResult{IsSensitive: true, Reason: \"toxic\"}, nil).Once()\n+\n+\t\t\tw := newResponsesAdapterNonStreamWriter(ctx.Writer, \"public-model\", nil, moderation, \"session-1\")\n+\t\t\tchatBody := []byte(`{\"id\":\"chat-1\",\"object\":\"chat.completion\",\"model\":\"upstream-model\",` +\n+\t\t\t\t`\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hello\",\"` + field +\n+\t\t\t\t`\":\"blocked thought\"},\"finish_reason\":\"stop\"}]}`)\n+\t\t\t_, err := w.Write(chatBody)\n+\t\t\trequire.NoError(t, err)\n+\t\t\trequire.NoError(t, w.Finalize(http.StatusOK))\n+\n+\t\t\tbody := rec.Body.String()\n+\t\t\trequire.Contains(t, body, responsespkg.BlockedMessage)\n+\t\t\trequire.NotContains(t, body, \"blocked thought\")\n+\t\t})\n+\t}\n+}\n+\n func TestResponsesAdapterNonStreamWriterFinalizeSurfacesMalformedChatBody(t *testing.T) {\n \tgin.SetMode(gin.TestMode)\n \trec := httptest.NewRecorder()"
+  }
+ ],
+ "test_files": [
+  "aigateway/handler/responses_adapter_non_stream_writer_test.go"
+ ]
+}

@@ -1,0 +1,126 @@
+{
+ "repo": "Agent-Field/agentfield",
+ "number": 1252,
+ "url": "https://github.com/Agent-Field/agentfield/pull/1252",
+ "title": "fix(harness): pass system_prompt to codex, gemini and cursor providers",
+ "merged_at": "2026-12-07T18:18:13Z",
+ "files": [
+  {
+   "filename": "sdk/go/harness/cli.go",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -60,6 +60,17 @@ func StripANSI(text string) string {\n \treturn ansiRe.ReplaceAllString(text, \"\")\n }\n \n+// argvSafePrompt keeps a prompt passed as a CLI argument from being read as an\n+// option. gemini and cursor reject an argument that starts with \"-\" (a markdown\n+// bullet or \"---\" front matter in a system prompt, say); a leading newline keeps\n+// it a plain value and means nothing to the model.\n+func argvSafePrompt(prompt string) string {\n+\tif strings.HasPrefix(prompt, \"-\") {\n+\t\treturn \"\\n\" + prompt\n+\t}\n+\treturn prompt\n+}\n+\n // CLIResult holds the output from a CLI subprocess.\n type CLIResult struct {\n \tStdout     string"
+  },
+  {
+   "filename": "sdk/go/harness/codex.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -79,6 +79,9 @@ func withoutFlagValue(cmd []string, flag string) []string {\n }\n \n func (p *CodexProvider) Execute(ctx context.Context, prompt string, options Options) (*RawResult, error) {\n+\t// codex gets no system-prompt flag here, so prepend it to the task.\n+\tprompt = aforgeTaskInput(prompt, options.SystemPrompt)\n+\n \t// --skip-git-repo-check lets the harness run in arbitrary working dirs\n \t// (temp dirs, non-repo project roots); codex exec otherwise refuses to\n \t// start outside a git repo."
+  },
+  {
+   "filename": "sdk/go/harness/cursor.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -29,6 +29,9 @@ func NewCursorProvider(binPath string) *CursorProvider {\n }\n \n func (p *CursorProvider) Execute(ctx context.Context, prompt string, options Options) (*RawResult, error) {\n+\t// cursor gets no system-prompt flag here, so prepend it to the task.\n+\tprompt = aforgeTaskInput(prompt, options.SystemPrompt)\n+\n \t// -p runs headless; --force/--trust bypass interactive confirmations so the\n \t// agent can act non-interactively; --output-format json yields one JSON\n \t// object on completion instead of streamed text.\n@@ -61,7 +64,7 @@ func (p *CursorProvider) Execute(ctx context.Context, prompt string, options Opt\n \t}\n \n \t// Prompt is positional, last.\n-\tcmd = append(cmd, prompt)\n+\tcmd = append(cmd, argvSafePrompt(prompt))\n \n \tenv := make(map[string]string)\n \tfor k, v := range options.Env {"
+  },
+  {
+   "filename": "sdk/go/harness/gemini.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -23,6 +23,9 @@ func NewGeminiProvider(binPath string) *GeminiProvider {\n }\n \n func (p *GeminiProvider) Execute(ctx context.Context, prompt string, options Options) (*RawResult, error) {\n+\t// gemini gets no system-prompt flag here, so prepend it to the task.\n+\tprompt = aforgeTaskInput(prompt, options.SystemPrompt)\n+\n \tcmd := []string{p.BinPath}\n \n \tif options.PermissionMode == \"auto\" {\n@@ -39,7 +42,7 @@ func (p *GeminiProvider) Execute(ctx context.Context, prompt string, options Opt\n \t}\n \n \t// Prompt passed via -p flag.\n-\tcmd = append(cmd, \"-p\", prompt)\n+\tcmd = append(cmd, \"-p\", argvSafePrompt(prompt))\n \n \tenv := make(map[string]string)\n \tfor k, v := range options.Env {"
+  },
+  {
+   "filename": "sdk/go/harness/system_prompt_test.go",
+   "status": "added",
+   "additions": 93,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,93 @@\n+package harness\n+\n+import (\n+\t\"context\"\n+\t\"runtime\"\n+\t\"testing\"\n+\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestSystemPromptIsPrependedToPrompt(t *testing.T) {\n+\ttestSystemPrompt(t, Options{SystemPrompt: \"Be terse.\"}, \"Be terse.\\n\\nTask:\\nhello\")\n+}\n+\n+func TestEmptySystemPromptPreservesPrompt(t *testing.T) {\n+\ttestSystemPrompt(t, Options{SystemPrompt: \"\"}, \"hello\")\n+}\n+\n+func testSystemPrompt(t *testing.T, opts Options, want string) {\n+\tt.Helper()\n+\n+\tt.Run(\"codex\", func(t *testing.T) {\n+\t\tvar got string\n+\t\tp := NewCodexProvider(\"codex\")\n+\t\tp.runCLI = func(_ context.Context, _ []string, _ map[string]string, _ string, _ int, stdin []byte) (*CLIResult, error) {\n+\t\t\tgot = string(stdin)\n+\t\t\treturn &CLIResult{}, nil\n+\t\t}\n+\t\t_, err := p.Execute(context.Background(), \"hello\", opts)\n+\t\trequire.NoError(t, err)\n+\t\tassert.Equal(t, want, got)\n+\t})\n+\n+\tt.Run(\"cursor\", func(t *testing.T) {\n+\t\tvar got string\n+\t\tp := NewCursorProvider(\"agent\")\n+\t\tp.runCLI = func(_ context.Context, cmd []string, _ map[string]string, _ string, _ int) (*CLIResult, error) {\n+\t\t\tgot = cmd[len(cmd)-1]\n+\t\t\treturn &CLIResult{}, nil\n+\t\t}\n+\t\t_, err := p.Execute(context.Background(), \"hello\", opts)\n+\t\trequire.NoError(t, err)\n+\t\tassert.Equal(t, want, got)\n+\t})\n+\n+\tt.Run(\"gemini\", func(t *testing.T) {\n+\t\tif runtime.GOOS == \"windows\" {\n+\t\t\tt.Skip(\"shell fixture requires POSIX\")\n+\t\t}\n+\t\tscript := writeTestScript(t, t.TempDir(), \"gemini\", \"#!/bin/sh\\nprintf '%s' \\\"$2\\\"\\n\")\n+\t\traw, err := NewGeminiProvider(script).Execute(context.Background(), \"hello\", opts)\n+\t\trequire.NoError(t, err)\n+\t\tassert.Equal(t, want, raw.Result)\n+\t})\n+}\n+\n+// gemini and cursor take the prompt as a CLI argument and reject one that starts\n+// with \"-\" as an unknown option, so a markdown-bullet system prompt (or a task\n+// like \"- fix it\") must reach them as a plain value. codex reads stdin and is\n+// unaffected.\n+func TestDashLeadingPromptIsNotReadAsAnOption(t *testing.T) {\n+\tconst want = \"\\n- Be terse.\\n\\nTask:\\nhello\"\n+\topts := Options{SystemPrompt: \"- Be terse.\"}\n+\n+\tt.Run(\"cursor\", func(t *testing.T) {\n+\t\tvar got string\n+\t\tp := NewCursorProvider(\"agent\")\n+\t\tp.runCLI = func(_ context.Context, cmd []string, _ map[string]string, _ string, _ int) (*CLIResult, error) {\n+\t\t\tgot = cmd[len(cmd)-1]\n+\t\t\treturn &CLIResult{}, nil\n+\t\t}\n+\t\t_, err := p.Execute(context.Background(), \"hello\", opts)\n+\t\trequire.NoError(t, err)\n+\t\tassert.Equal(t, want, got)\n+\n+\t\t_, err = p.Execute(context.Background(), \"- fix it\", Options{})\n+\t\trequire.NoError(t, err)\n+\t\tassert.Equal(t, \"\\n- fix it\", got)\n+\t})\n+\n+\tt.Run(\"gemini\", func(t *testing.T) {\n+\t\tif runtime.GOOS == \"windows\" {\n+\t\t\tt.Skip(\"shell fixture requires POSIX\")\n+\t\t}\n+\t\t// Bracket the argument: the provider trims the CLI's stdout, which\n+\t\t// would hide a leading newline.\n+\t\tscript := writeTestScript(t, t.TempDir(), \"gemini\", \"#!/bin/sh\\nprintf '<%s>' \\\"$2\\\"\\n\")\n+\t\traw, err := NewGeminiProvider(script).Execute(context.Background(), \"hello\", opts)\n+\t\trequire.NoError(t, err)\n+\t\tassert.Equal(t, \"<\"+want+\">\", raw.Result)\n+\t})\n+}"
+  },
+  {
+   "filename": "sdk/python/agentfield/harness/providers/_base.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -9,3 +9,19 @@\n @runtime_checkable\n class HarnessProvider(Protocol):\n     async def execute(self, prompt: str, options: dict[str, object]) -> \"RawResult\": ...\n+\n+\n+def _argv_safe(text: str) -> str:\n+    \"\"\"Keep a prompt passed as a CLI argument from being read as an option.\n+\n+    codex, gemini and cursor all reject an argument that starts with ``-`` (a\n+    markdown bullet or ``---`` front matter in a system prompt, say). A leading\n+    newline keeps it a plain value and means nothing to the model.\n+    \"\"\"\n+    return f\"\\n{text}\" if text.startswith(\"-\") else text\n+\n+\n+def _task_input(prompt: str, system_prompt: object) -> str:\n+    if isinstance(system_prompt, str) and system_prompt.strip():\n+        return f\"{system_prompt.strip()}\\n\\nTask:\\n{prompt}\"\n+    return prompt"
+  },
+  {
+   "filename": "sdk/python/agentfield/harness/providers/aforge.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 6,
+   "patch": "@@ -17,6 +17,7 @@\n     strip_ansi,\n )\n from agentfield.harness._result import FailureType, Metrics, RawResult\n+from agentfield.harness.providers._base import _task_input\n \n logger = logging.getLogger(\"agentfield.harness.aforge\")\n \n@@ -70,12 +71,6 @@ def _numeric(value: object) -> int | float | None:\n     return None\n \n \n-def _task_input(prompt: str, system_prompt: object) -> str:\n-    if isinstance(system_prompt, str) and system_prompt.strip():\n-        return f\"{system_prompt.strip()}\\n\\nTask:\\n{prompt}\"\n-    return prompt\n-\n-\n def _crash_message(\n     returncode: int,\n     blocked_on: str,"
+  },
+  {
+   "filename": "sdk/python/agentfield/harness/providers/codeaf.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -24,11 +24,11 @@\n     truthy,\n )\n from agentfield.harness._result import FailureType, Metrics, RawResult\n+from agentfield.harness.providers._base import _task_input\n from agentfield.harness.providers.aforge import (\n     AforgeProvider,\n     _numeric,\n     _strip_openrouter_prefix,\n-    _task_input,\n )\n \n if TYPE_CHECKING:"
+  },
+  {
+   "filename": "sdk/python/agentfield/harness/providers/codex.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -16,6 +16,7 @@\n )\n from agentfield.harness._availability import ensure_cli_available, provider_unavailable\n from agentfield.harness._result import FailureType, Metrics, RawResult\n+from agentfield.harness.providers._base import _argv_safe, _task_input\n \n \n class CodexProvider:\n@@ -26,6 +27,8 @@ def __init__(self, bin_path: str = \"codex\"):\n \n     async def execute(self, prompt: str, options: dict[str, object]) -> RawResult:\n         ensure_cli_available(\"codex\", self._bin)\n+        # codex gets no system-prompt flag here, so prepend it to the task.\n+        prompt = _task_input(prompt, options.get(\"system_prompt\"))\n         # --skip-git-repo-check lets the harness run in arbitrary working dirs\n         # (temp dirs, non-repo project roots); codex exec otherwise refuses to\n         # start outside a git repo.\n@@ -56,7 +59,7 @@ async def execute(self, prompt: str, options: dict[str, object]) -> RawResult:\n         if variant_value:\n             cmd.extend([\"-c\", f\"model_reasoning_effort={variant_value}\"])\n \n-        cmd.append(prompt)\n+        cmd.append(_argv_safe(prompt))\n \n         env: Dict[str, str] = {}\n         env_value = options.get(\"env\")"
+  },
+  {
+   "filename": "sdk/python/agentfield/harness/providers/gemini.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -13,6 +13,7 @@\n )\n from agentfield.harness._availability import ensure_cli_available, provider_unavailable\n from agentfield.harness._result import FailureType, Metrics, RawResult\n+from agentfield.harness.providers._base import _argv_safe, _task_input\n \n \n class GeminiProvider:\n@@ -23,6 +24,8 @@ def __init__(self, bin_path: str = \"gemini\"):\n \n     async def execute(self, prompt: str, options: dict[str, object]) -> RawResult:\n         ensure_cli_available(\"gemini\", self._bin)\n+        # gemini gets no system-prompt flag here, so prepend it to the task.\n+        prompt = _task_input(prompt, options.get(\"system_prompt\"))\n         cmd = [self._bin]\n \n         # permission_mode → approval mode (agentfield#687). NOTE: gemini's\n@@ -40,7 +43,7 @@ async def execute(self, prompt: str, options: dict[str, object]) -> RawResult:\n         model_value, _variant_value = resolve_model_and_variant(options)\n         if model_value:\n             cmd.extend([\"-m\", model_value])\n-        cmd.extend([\"-p\", prompt])\n+        cmd.extend([\"-p\", _argv_safe(prompt)])\n \n         env: Dict[str, str] = {}\n         env_value = options.get(\"env\")"
+  },
+  {
+   "filename": "sdk/python/tests/test_harness_provider_system_prompt.py",
+   "status": "added",
+   "additions": 57,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,57 @@\n+from __future__ import annotations\n+\n+from typing import Any\n+\n+import pytest\n+\n+from agentfield.harness.providers.codex import CodexProvider\n+from agentfield.harness.providers.gemini import GeminiProvider\n+\n+PROVIDERS = [(\"codex\", CodexProvider), (\"gemini\", GeminiProvider)]\n+\n+\n+def _capture_cmd(monkeypatch: pytest.MonkeyPatch, module: str) -> list[str]:\n+    captured: list[str] = []\n+\n+    async def fake_run_cli(cmd, *, env=None, cwd=None, timeout=None):\n+        captured[:] = cmd\n+        return \"\", \"\", 0\n+\n+    monkeypatch.setattr(\n+        \"agentfield.harness._availability.shutil.which\", lambda path: path\n+    )\n+    monkeypatch.setattr(f\"agentfield.harness.providers.{module}.run_cli\", fake_run_cli)\n+    return captured\n+\n+\n+@pytest.mark.asyncio\n+@pytest.mark.parametrize((\"module\", \"provider_cls\"), PROVIDERS)\n+async def test_system_prompt_is_prepended_to_prompt(\n+    monkeypatch: pytest.MonkeyPatch, module: str, provider_cls: Any\n+):\n+    captured = _capture_cmd(monkeypatch, module)\n+\n+    await provider_cls().execute(\"hello\", {\"system_prompt\": \"Be terse.\"})\n+    assert captured[-1] == \"Be terse.\\n\\nTask:\\nhello\"\n+\n+    await provider_cls().execute(\"hello\", {\"system_prompt\": None})\n+    assert captured[-1] == \"hello\"\n+\n+\n+@pytest.mark.asyncio\n+@pytest.mark.parametrize((\"module\", \"provider_cls\"), PROVIDERS)\n+async def test_prompt_starting_with_dash_is_not_read_as_an_option(\n+    monkeypatch: pytest.MonkeyPatch, module: str, provider_cls: Any\n+):\n+    # codex and gemini reject an argument that starts with \"-\" (\"unexpected\n+    # argument\", \"Not enough arguments following: p\"), so a markdown-bullet\n+    # system prompt must still reach the CLI as a plain value.\n+    captured = _capture_cmd(monkeypatch, module)\n+\n+    await provider_cls().execute(\"hello\", {\"system_prompt\": \"- Be terse.\"})\n+    assert not captured[-1].startswith(\"-\")\n+    assert captured[-1].lstrip(\"\\n\") == \"- Be terse.\\n\\nTask:\\nhello\"\n+\n+    await provider_cls().execute(\"- fix the bug\", {})\n+    assert not captured[-1].startswith(\"-\")\n+    assert captured[-1].lstrip(\"\\n\") == \"- fix the bug\""
+  },
+  {
+   "filename": "sdk/typescript/src/harness/providers/aforge.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 7,
+   "patch": "@@ -1,6 +1,6 @@\n import { performance } from 'node:perf_hooks';\n import type { HarnessProvider } from './base.js';\n-import { resolveRoot } from './base.js';\n+import { resolveRoot, taskInput } from './base.js';\n import type { RawResult } from '../types.js';\n import { createMetrics, createRawResult } from '../types.js';\n import { markProviderCommand, runCli } from '../cli.js';\n@@ -102,12 +102,6 @@ function innerTimeout(outer: number): number {\n   return outer > LANDING_WINDOW_SECONDS ? outer - LANDING_WINDOW_SECONDS : 1;\n }\n \n-function taskInput(prompt: string, systemPrompt: unknown): string {\n-  return typeof systemPrompt === 'string' && systemPrompt.trim()\n-    ? `${systemPrompt.trim()}\\n\\nTask:\\n${prompt}`\n-    : prompt;\n-}\n-\n function crashMessage(exitCode: number, blockedOn: string, deliverable: string | undefined, stderr: string): string {\n   const cleanStderr = stderr.trim().replace(ANSI_PATTERN, '');\n   const exitContext = `aforge exit code ${exitCode}`;"
+  },
+  {
+   "filename": "sdk/typescript/src/harness/providers/base.ts",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -13,3 +13,16 @@ export function resolveRoot(options: Record<string, unknown>): string | undefine\n   }\n   return undefined;\n }\n+\n+// codex and gemini reject an argument that starts with `-` (a markdown bullet or\n+// `---` front matter in a system prompt, say). A leading newline keeps a prompt\n+// passed as an argument a plain value and means nothing to the model.\n+export function argvSafe(text: string): string {\n+  return text.startsWith('-') ? `\\n${text}` : text;\n+}\n+\n+export function taskInput(prompt: string, systemPrompt: unknown): string {\n+  return typeof systemPrompt === 'string' && systemPrompt.trim()\n+    ? `${systemPrompt.trim()}\\n\\nTask:\\n${prompt}`\n+    : prompt;\n+}"
+  },
+  {
+   "filename": "sdk/typescript/src/harness/providers/codex.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 2,
+   "patch": "@@ -1,5 +1,5 @@\n import type { HarnessProvider } from './base.js';\n-import { resolveRoot } from './base.js';\n+import { argvSafe, resolveRoot, taskInput } from './base.js';\n import type { RawResult } from '../types.js';\n import { createRawResult, createMetrics } from '../types.js';\n import { markProviderCommand, runCli, parseJsonl, extractFinalText } from '../cli.js';\n@@ -14,6 +14,8 @@ export class CodexProvider implements HarnessProvider {\n   }\n \n   async execute(prompt: string, options: Record<string, unknown>): Promise<RawResult> {\n+    // codex gets no system-prompt flag here, so prepend it to the task.\n+    const input = taskInput(prompt, options.systemPrompt ?? options.system_prompt);\n     const cmd = [this.bin, 'exec', '--json'];\n     const root = resolveRoot(options);\n \n@@ -36,7 +38,7 @@ export class CodexProvider implements HarnessProvider {\n       cmd.push('-c', `model_reasoning_effort=${variantValue}`);\n     }\n \n-    cmd.push(prompt);\n+    cmd.push(argvSafe(input));\n \n     const startApi = Date.now();\n     try {"
+  },
+  {
+   "filename": "sdk/typescript/src/harness/providers/gemini.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 2,
+   "patch": "@@ -1,5 +1,5 @@\n import type { HarnessProvider } from './base.js';\n-import { resolveRoot } from './base.js';\n+import { argvSafe, resolveRoot, taskInput } from './base.js';\n import type { RawResult } from '../types.js';\n import { createRawResult, createMetrics } from '../types.js';\n import { markProviderCommand, runCli } from '../cli.js';\n@@ -14,6 +14,8 @@ export class GeminiProvider implements HarnessProvider {\n   }\n \n   async execute(prompt: string, options: Record<string, unknown>): Promise<RawResult> {\n+    // gemini gets no system-prompt flag here, so prepend it to the task.\n+    const input = taskInput(prompt, options.systemPrompt ?? options.system_prompt);\n     const cmd = [this.bin];\n \n     if (options.permissionMode === 'auto') {\n@@ -27,7 +29,7 @@ export class GeminiProvider implements HarnessProvider {\n     if (modelValue) {\n       cmd.push('-m', modelValue);\n     }\n-    cmd.push('-p', prompt);\n+    cmd.push('-p', argvSafe(input));\n \n     const startApi = Date.now();\n     try {"
+  },
+  {
+   "filename": "sdk/typescript/tests/harness_provider_system_prompt.test.ts",
+   "status": "added",
+   "additions": 36,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,36 @@\n+import { describe, it, expect, vi, afterEach } from 'vitest';\n+\n+import { CodexProvider } from '../src/harness/providers/codex.js';\n+import { GeminiProvider } from '../src/harness/providers/gemini.js';\n+import * as cli from '../src/harness/cli.js';\n+\n+afterEach(() => {\n+  vi.restoreAllMocks();\n+});\n+\n+describe.each([\n+  ['codex', CodexProvider],\n+  ['gemini', GeminiProvider],\n+])('%s provider system prompt', (_name, Provider) => {\n+  it('prepends systemPrompt to the prompt', async () => {\n+    const run = vi.spyOn(cli, 'runCli').mockResolvedValue({ stdout: '', stderr: '', exitCode: 0 });\n+\n+    await new Provider().execute('hello', { systemPrompt: 'Be terse.' });\n+    expect(run.mock.calls[0]?.[0].at(-1)).toBe('Be terse.\\n\\nTask:\\nhello');\n+\n+    await new Provider().execute('hello', {});\n+    expect(run.mock.calls[1]?.[0].at(-1)).toBe('hello');\n+  });\n+\n+  it('never hands the CLI an argument that starts with a dash', async () => {\n+    // codex and gemini reject such an argument as an unknown option, so a\n+    // markdown-bullet system prompt must still arrive as a plain value.\n+    const run = vi.spyOn(cli, 'runCli').mockResolvedValue({ stdout: '', stderr: '', exitCode: 0 });\n+\n+    await new Provider().execute('hello', { systemPrompt: '- Be terse.' });\n+    expect(run.mock.calls[0]?.[0].at(-1)).toBe('\\n- Be terse.\\n\\nTask:\\nhello');\n+\n+    await new Provider().execute('- fix the bug', {});\n+    expect(run.mock.calls[1]?.[0].at(-1)).toBe('\\n- fix the bug');\n+  });\n+});"
+  }
+ ],
+ "test_files": [
+  "sdk/go/harness/system_prompt_test.go",
+  "sdk/python/tests/test_harness_provider_system_prompt.py",
+  "sdk/typescript/tests/harness_provider_system_prompt.test.ts"
+ ]
+}

@@ -2,14 +2,156 @@
  "repo": "versity/versitygw",
  "number": 2719,
  "url": "https://github.com/versity/versitygw/pull/2719",
- "state": "open",
- "reviews": [],
- "review_comments": [],
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-03T12:13:14Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-03T13:22:49Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-07T07:56:36Z",
+   "body": "Thanks for the rebase and the new description. But all 6 previous comments still apply. Please fix them too !"
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-07T17:51:08Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-08T14:23:17Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-08T19:01:53Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "backend/posix/posix.go",
+   "created_at": "2026-12-03T12:10:38Z",
+   "body": "This only covers the `ReadDir`. The same directory is read again right after, and those reads still accept only `ErrNotExist`: the null-version `os.Stat` (L2064–2065), `dEntry.Info()` (L2158) and the etag read (L2185). A version dir removed by another node right after the `ReadDir` still turns ListObjectVersions into a 500. The issue's own counts show these lines (e.g. `get fileinfo: lstat …: not a directory` 267/299, `stat …: not a directory` 82/108) happen about as often as `read version dir` (194/332), or more. Please handle them with the same check in this PR. Otherwise the listing fix makes little difference in practice."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/posix.go",
+   "created_at": "2026-12-03T12:11:36Z",
+   "body": "Turning this error into \"no versions\" is safe only if Storage Scale returns ENOTDIR solely for an `rmdir` that succeeds, meaning the directory really is empty or gone. `removeParents` tries to `rmdir` the version dir after every version delete, even when other versions remain and the call fails with ENOTEMPTY. If a lookup racing that failed `rmdir` also gets ENOTDIR, this path removes the object and never promotes the next version. The key then loses its current version while older versions stay on disk. Today that case is a retryable 500. Could you rerun the two-node probe against a non-empty directory, where the `rmdir` fails with ENOTEMPTY? If ENOTDIR shows up there too, these write paths need to `Lstat`/retry the `ReadDir` before treating the directory as gone. `deleteDirObjectLatestVersion` and `newestObjVersionId`, which would store a wrong null-version position, have the same exposure."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/posix.go",
+   "created_at": "2026-12-03T12:12:06Z",
+   "body": "Consistency: `IsEntryGone(err)` already covers `ErrNotExist || ENOTDIR || ESTALE` for this exact race (another client removing the dir). It's what the ListObjects walk uses, and `publishInDir`, called later in this same `createObjVersion`, treats ESTALE as gone too. On NFS, a version dir removed by another gateway surfaces as ESTALE from `getdents`, not ENOTDIR. Using `IsEntryGone(err)` at all four sites covers both and avoids adding more copies of the two-part check."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/posix.go",
+   "created_at": "2026-12-03T12:12:35Z",
+   "body": "Nit: unlike the other three sites, this one falls through and relies on `ents` being empty. `os.ReadDir` returns the entries it already read together with a `readdirent` error, so an ENOTDIR partway through the read would go into the restore with a partial list. Please make it explicit: `if <gone>(err) { ents = nil } else if err != nil { return … }`."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/versiondir_notdir_test.go",
+   "created_at": "2026-12-03T12:13:10Z",
+   "body": "Please move this into `versioning_test.go`, next to `TestLiveObjVersionIdObjectRemoved`, which already covers the ENOTDIR case for version id lookups. One extra file for one test isn't needed. Nit: use a slice table for the delete subtests instead of a map, so they run in a fixed order."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/posix.go",
+   "created_at": "2026-12-03T13:20:30Z",
+   "body": "This \"not gone\" branch isn't a safe retryable 500 (my earlier comment called it one; it isn't): `os.Remove(objpath)` at L5641 has already run. I tested two versions (v1, v2), made this `ReadDir` fail with an error that isn't \"gone\", and deleted v2 by version id. The call returned an error, but the object was already removed. A retry returns 204 through the `statLiveObject` ENOENT shortcut, `HeadObject` gives NoSuchKey, and ListObjectVersions no longer shows v1. The PR's own `obj` subtest shows the same thing: `DeleteObject` returns ENOTDIR and `bucket/obj` is gone. Please read the version dir before removing the object, as `deleteDirObjectLatestVersion` already does, so this error returns before anything has changed."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/posix.go",
+   "created_at": "2026-12-03T13:20:56Z",
+   "body": "`ErrSkipObj` makes `WalkVersions` drop the whole key, including the current version already collected above. With ENOTDIR injected on one noncurrent version's etag, ListObjectVersions on main returns an error. With this change it returns `versions=[]`, hiding a live object. Please `continue` here, as the `dEntry.Info()` check above does, so only the missing version is skipped."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/posix.go",
+   "created_at": "2026-12-03T13:21:30Z",
+   "body": "The same race still fails the listing through reads not covered here: `getNullVersionPos` (L2069), `isObjDeleteMarker` (L2074, L2196), whose NoSuchKey comes back as the walk error, the null-version etag (L2088, ErrNotExist only, and `ErrSkipObj` drops the key) and `retrieveChecksums` (L2100, L2210). Please handle these too."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/posix.go",
+   "created_at": "2026-12-03T13:22:14Z",
+   "body": "On Storage Scale, an `Lstat` right after the ENOTDIR will likely land in the same short window and get ENOTDIR again. Then all three write paths still return 500, including the DeleteObject 500 from `PutObject_race_with_sibling_version_deletes` in #2703. A short bounded retry, as `publishInDir` does, is more likely to get past it. Either way, a rerun of that test on Storage Scale by the issue reporter would show whether this fixes anything there. Nit: put this helper next to `newestObjVersionId`/`deleteDirObjectLatestVersion` instead of next to the listing helpers."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/versioning_test.go",
+   "created_at": "2026-12-03T13:22:25Z",
+   "body": "This loop asserts nothing when `res.Versions` is empty. I made the ENOTDIR branch return an empty result, which drops the live version, and the test still passed. Please `require.Len(t, res.Versions, 1)`, check `VersionId`/`IsLatest`, and assert `res.DeleteMarkers` is empty. The new handling at L2065/L2158/L2186 has no test, since a file in place of the dir fails the `ReadDir` first. A meta wrapper that returns ENOTDIR for one version's etag would cover it, and would also catch the `ErrSkipObj` issue."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/versioning_test.go",
+   "created_at": "2026-12-03T13:22:38Z",
+   "body": "The doc above says these paths \"fail without changing the versions\", but for `obj` the object is already removed when `DeleteObject` returns ENOTDIR (see the L5647 comment). `assert.FileExists(versionPath)` can't fail either: it's the regular file the test planted, and nothing here removes files at that path. Please assert `p.ObjectPath(\"bucket\", tc.key)` still exists after the error. That fails today and passes once the read is moved before the remove."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/versioning_test.go",
+   "created_at": "2026-12-07T17:49:50Z",
+   "body": "`New` doesn't check for xattr support, so this skips the test on any `New` error and would hide a real failure. Please use `require.NoError` as `TestVersionDirNotDir` does above. Also, `New` changes the working directory into a TempDir that's deleted after the subtest; the other tests in this file call `t.Chdir(t.TempDir())` first. Consider that and `createTestBucket` instead of the bare `os.Mkdir`, for consistency."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/posix.go",
+   "created_at": "2026-12-07T17:49:56Z",
+   "body": "`isObjDeleteMarker` maps only ENOENT/ENOTDIR to NoSuchKey; ESTALE comes back as \"get object delete-marker: …\". With ESTALE injected on an older version's delete-marker read, ListObjectVersions still fails, while ESTALE on the etag or checksum read is skipped correctly. Since the error is wrapped with %w, `if errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) || IsEntryGone(err)` here and at L2128 (null version) closes the gap. Please add an ESTALE case to `TestListObjectVersionsVersionRemoved` too."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/posix.go",
+   "created_at": "2026-12-07T17:50:16Z",
+   "body": "Nit: `maxDirRecreateRetries` is named for recreating a parent directory in `publishInDir`; a separate constant (e.g. `maxVersionDirReadRetries`) would make this use clear. Note also that a persistent ENOTDIR now costs about 0.55 s of backoff per call: the three subtests that hit it add about 1.6 s to the package's tests."
+  }
+ ],
  "comments": [
   {
    "role": "collaborator",
    "created_at": "2026-11-26T23:32:06Z",
    "body": "This won't automatically run in continuous integration without approval. A member of the Versity organization must allow it."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-03T12:55:02Z",
+   "body": "\nThanks for the detailed review, all five points are addressed in dc7a228:\n\n1. Listing: the null-version `os.Stat`, `dEntry.Info()` and the etag read now use the same check as the `ReadDir`, so a version dir removed right after the `ReadDir` skips the entry (or the object, for the etag) instead of failing the listing.\n2. Write paths: without a Storage Scale cluster at hand to rerun the two-node probe against a non-empty directory, the write paths no longer rely on that answer. `DeleteObject`, `deleteDirObjectLatestVersion` and `newestObjVersionId` now go through `versionDirGone`: ENOENT counts as gone as before, but ENOTDIR/ESTALE only count as gone when an `Lstat` of the version dir no longer finds it. If the dir is still there (e.g. a racing `rmdir` that fails with ENOTEMPTY), the error is returned as before, so it stays a retryable 500 and the next version is never skipped.\n3. All sites use `IsEntryGone`, so ESTALE on NFS is covered too.\n4. `deleteDirObjectLatestVersion` now sets `ents = nil` explicitly when the dir is confirmed gone, and returns the error otherwise.\n5. The test moved into `versioning_test.go` next to `TestLiveObjVersionIdObjectRemoved`, with a slice table. The delete subtests now check that a version dir that is still on disk is left alone (error, versions untouched), and a small table tests `versionDirGone` directly.\n\n`go test ./backend/posix/...` passes.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "contributor",
+   "created_at": "2026-12-03T13:23:26Z",
+   "body": "> Thanks for the detailed review, all five points are addressed in [dc7a228](https://github.com/versity/versitygw/commit/dc7a2285ba338339d7da4172ce693e9f247de018):\r\n> \r\n> 1. Listing: the null-version `os.Stat`, `dEntry.Info()` and the etag read now use the same check as the `ReadDir`, so a version dir removed right after the `ReadDir` skips the entry (or the object, for the etag) instead of failing the listing.\r\n> 2. Write paths: without a Storage Scale cluster at hand to rerun the two-node probe against a non-empty directory, the write paths no longer rely on that answer. `DeleteObject`, `deleteDirObjectLatestVersion` and `newestObjVersionId` now go through `versionDirGone`: ENOENT counts as gone as before, but ENOTDIR/ESTALE only count as gone when an `Lstat` of the version dir no longer finds it. If the dir is still there (e.g. a racing `rmdir` that fails with ENOTEMPTY), the error is returned as before, so it stays a retryable 500 and the next version is never skipped.\r\n> 3. All sites use `IsEntryGone`, so ESTALE on NFS is covered too.\r\n> 4. `deleteDirObjectLatestVersion` now sets `ents = nil` explicitly when the dir is confirmed gone, and returns the error otherwise.\r\n> 5. The test moved into `versioning_test.go` next to `TestLiveObjVersionIdObjectRemoved`, with a slice table. The delete subtests now check that a version dir that is still on disk is left alone (error, versions untouched), and a small table tests `versionDirGone` directly.\r\n> \r\n> `go test ./backend/posix/...` passes.\r\n> \r\n> This comment was drafted with Claude Code.\r\n\r\nTwo housekeeping items: the branch now conflicts with main in `backend/posix/versioning_test.go` (tests added by 1bfa3a8c), so please rebase. And the description is out of date: it still says ENOTDIR is treated as gone at all four sites and that the other `lstat`/xattr messages aren't touched. The write paths now go through `versionDirGone`, ESTALE is included, and the listing handles three more reads."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-07T08:53:00Z",
+   "body": "Sorry, the last push only merged main. The six comments are addressed now:\n\n1. `DeleteObject` reads the version dir before removing the object.\n2. A vanished noncurrent version is skipped with `continue`, so the rest of the key stays listed.\n3. The null version position, delete marker, ETag and checksum reads, and the per-version delete marker and checksum reads, are handled too.\n4. ENOTDIR/ESTALE on the write paths get a bounded retry like `publishInDir`, and the helpers sit next to `newestObjVersionId`.\n5. The listing test asserts the exact result, and a metadata wrapper covers the later reads.\n6. The delete subtests assert the object is still there.\n\nA rerun of `PutObject_race_with_sibling_version_deletes` on Storage Scale is still needed to know whether the retry is enough there; the issue reporter is best placed to do that.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-07T19:54:08Z",
+   "body": "Thanks for the review! All three points are addressed in `3eaea5cd`:\n\n1. `fileToObjVersions` now checks `IsEntryGone(err)` alongside `ErrNoSuchKey` after `isObjDeleteMarker` for both regular versions and the null version, and `TestListObjectVersionsVersionRemoved` now covers `ESTALE` on both delete-marker reads.\n2. `TestListObjectVersionsVersionRemoved` now calls `t.Chdir(t.TempDir())`, uses `require.NoError(t, err)` instead of `t.Skipf`, and uses `createTestBucket`.\n3. `readVersionDir` now uses its own `maxVersionDirReadRetries` constant instead of `maxDirRecreateRetries`.\n\n`go test ./backend/posix -run \"TestListObjectVersions|TestVersionDir|TestDeleteMarker|TestLiveObjVersionId\"` passes.\n\nThis comment was drafted with AI assistance.\n"
   }
  ]
 }

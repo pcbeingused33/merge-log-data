@@ -1,0 +1,26 @@
+{
+ "repo": "redis/redis-vl-python",
+ "number": 873,
+ "url": "https://github.com/redis/redis-vl-python/pull/873",
+ "title": "fix(rerank): keep dict docs without content in HFCrossEncoderReranker",
+ "merged_at": "2026-12-02T10:55:22Z",
+ "files": [
+  {
+   "filename": "redisvl/utils/rerank/hf_cross_encoder.py",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 11,
+   "patch": "@@ -1,4 +1,4 @@\n-from typing import Any\n+from typing import Any, cast\n \n from pydantic import PrivateAttr\n \n@@ -82,7 +82,11 @@ def rank(\n         Parameters:\n             query (str): The user's search query.\n             docs (Union[List[Dict[str, Any]], List[str]]): The list of documents to be ranked,\n-                either as dictionaries or strings.\n+                either as dictionaries or strings. Dictionaries are ranked on their\n+                \"content\" value.\n+\n+        Raises:\n+            ValueError: If a dictionary document has no \"content\" key.\n \n         Returns:\n             Union[Tuple[List[Dict[str, Any]], List[float]], List[Dict[str, Any]]]:\n@@ -104,14 +108,12 @@ def rank(\n             return [] if not return_score else ([], [])\n \n         if all(isinstance(doc, dict) for doc in docs):\n-            texts = [\n-                str(doc[\"content\"])\n-                for doc in docs\n-                if isinstance(doc, dict) and \"content\" in doc\n-            ]\n-            doc_subset = [\n-                doc for doc in docs if isinstance(doc, dict) and \"content\" in doc\n-            ]\n+            doc_subset = cast(list[dict[str, Any]], docs)\n+            if any(\"content\" not in doc for doc in doc_subset):\n+                raise ValueError(\n+                    'Every dictionary document must have a \"content\" key to rank on.'\n+                )\n+            texts = [str(doc[\"content\"]) for doc in doc_subset]\n         else:\n             texts = [str(doc) for doc in docs]\n             doc_subset = [{\"content\": doc} for doc in docs]\n@@ -139,7 +141,11 @@ async def arank(\n         Parameters:\n             query (str): The user's search query.\n             docs (Union[List[Dict[str, Any]], List[str]]): The list of documents to be ranked,\n-                either as dictionaries or strings.\n+                either as dictionaries or strings. Dictionaries are ranked on their\n+                \"content\" value.\n+\n+        Raises:\n+            ValueError: If a dictionary document has no \"content\" key.\n \n         Returns:\n             Union[Tuple[List[Dict[str, Any]], List[float]], List[Dict[str, Any]]]:"
+  },
+  {
+   "filename": "tests/unit/test_hf_cross_encoder_reranker.py",
+   "status": "added",
+   "additions": 35,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,35 @@\n+import sys\n+from unittest.mock import MagicMock, patch\n+\n+import pytest\n+\n+from redisvl.utils.rerank import HFCrossEncoderReranker\n+\n+\n+@pytest.fixture\n+def reranker():\n+    # Replace sentence_transformers so no model is downloaded.\n+    with patch.dict(sys.modules, {\"sentence_transformers\": MagicMock()}):\n+        reranker = HFCrossEncoderReranker()\n+    # Score each (query, text) pair by the length of the text.\n+    reranker._client.predict.side_effect = lambda pairs: [len(t) for _, t in pairs]\n+    return reranker\n+\n+\n+@pytest.mark.parametrize(\n+    \"docs\",\n+    [[{\"text\": \"a\"}, {\"text\": \"b\"}], [{\"content\": \"a\"}, {\"text\": \"b\"}]],\n+    ids=[\"no-content\", \"mixed\"],\n+)\n+def test_dict_docs_without_content_raise(reranker, docs):\n+    with pytest.raises(ValueError, match='\"content\"'):\n+        reranker.rank(\"query\", docs)\n+\n+\n+def test_dict_docs_are_scored_on_content(reranker):\n+    docs = [{\"content\": \"a\", \"id\": \"1\"}, {\"content\": \"a longer one\", \"id\": \"2\"}]\n+\n+    reranked, scores = reranker.rank(\"query\", docs)\n+\n+    assert reranked == [docs[1], docs[0]]\n+    assert scores == [12.0, 1.0]"
+  }
+ ],
+ "test_files": [
+  "tests/unit/test_hf_cross_encoder_reranker.py"
+ ]
+}

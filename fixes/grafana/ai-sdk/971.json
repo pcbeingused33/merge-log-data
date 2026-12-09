@@ -1,0 +1,40 @@
+{
+ "repo": "grafana/ai-sdk",
+ "number": 971,
+ "url": "https://github.com/grafana/ai-sdk/pull/971",
+ "title": "fix: stop signing approval requests of automatically denied tool calls",
+ "merged_at": "2026-12-08T15:49:08Z",
+ "files": [
+  {
+   "filename": "docs/guides/tool-approval.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -95,6 +95,9 @@ for provider-executed tools, such as OpenAI MCP calls, are unsigned and go to\n the provider without signature or policy checks, because the provider runs\n those tools.\n \n+Requests for calls that the approval policy denied automatically are not signed,\n+so an approved response to one is rejected before any tool runs.\n+\n Signing prevents message tampering; it does not replace authorization. Recheck\n the current user, tenant, resource permissions, and business invariants inside\n `Execute` immediately before the side effect."
+  },
+  {
+   "filename": "options.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 2,
+   "patch": "@@ -291,7 +291,8 @@ func WithToolApproval(policy ToolApprovalPolicyConfig) Option {\n // WithToolApprovalSecret sets the secret used to sign and verify tool approval requests.\n // Only approvals for locally executed tools are signed and verified; approvals\n // for provider-executed tools are unsigned and passed to the provider unchecked,\n-// as upstream does.\n+// as upstream does. Requests for automatically denied calls are not signed, so\n+// an approved response to one is rejected.\n func WithToolApprovalSecret(secret string) Option {\n \treturn sharedOption{fn: func(c *baseConfig) {\n \t\tif secret != \"\" {\n@@ -303,7 +304,8 @@ func WithToolApprovalSecret(secret string) Option {\n // WithToolApprovalSecretBytes sets the byte secret used to sign and verify tool approval requests.\n // Only approvals for locally executed tools are signed and verified; approvals\n // for provider-executed tools are unsigned and passed to the provider unchecked,\n-// as upstream does.\n+// as upstream does. Requests for automatically denied calls are not signed, so\n+// an approved response to one is rejected.\n func WithToolApprovalSecretBytes(secret []byte) Option {\n \treturn sharedOption{fn: func(c *baseConfig) {\n \t\tif len(secret) > 0 {"
+  },
+  {
+   "filename": "streamtext.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 3,
+   "patch": "@@ -1819,9 +1819,8 @@ func (r *StreamTextResult) executeTools(\n \t\tcase ToolApprovalDenied:\n \t\t\tapprovalID := generateConfigID(cfg)\n \t\t\treq := newToolApprovalRequest(approvalID, tc, true)\n-\t\t\tif err := maybeSignToolApproval(cfg.toolApprovalSecret, &req); err != nil {\n-\t\t\t\treturn err\n-\t\t\t}\n+\t\t\t// Left unsigned, as upstream does: the signature does not bind the\n+\t\t\t// decision, so a signed denial could be replayed as approved.\n \t\t\tresp := newToolApprovalResponse(approvalID, tc, false, decision.Reason)\n \t\t\tstep.ToolApprovalRequests = append(step.ToolApprovalRequests, req)\n \t\t\tstep.ToolApprovalResponses = append(step.ToolApprovalResponses, resp)"
+  },
+  {
+   "filename": "streamtext_test.go",
+   "status": "modified",
+   "additions": 81,
+   "deletions": 0,
+   "patch": "@@ -1343,6 +1343,87 @@ func TestStreamTextToolApproval_SecretSignsRequests(t *testing.T) {\n \tassert.Equal(t, approval.Signature, responseMessages[0].Content[1].Signature)\n }\n \n+func TestToolApproval_SecretDoesNotSignAutomaticDenial(t *testing.T) {\n+\tfor _, mode := range []string{\"stream\", \"generate\"} {\n+\t\tt.Run(mode, func(t *testing.T) {\n+\t\t\tvar calls, executed atomic.Int32\n+\t\t\tmodel := &mockModel{streamFunc: func(context.Context, provider.CallOptions) (*provider.StreamResult, error) {\n+\t\t\t\tif calls.Add(1) == 1 {\n+\t\t\t\t\treturn &provider.StreamResult{Stream: toolCallStreamParts(\"dangerous\", `{\"amount\":100}`)}, nil\n+\t\t\t\t}\n+\t\t\t\treturn &provider.StreamResult{Stream: finishStreamParts()}, nil\n+\t\t\t}}\n+\t\t\tstatus := ToolApprovalDenied\n+\t\t\topts := []Option{\n+\t\t\t\tWithGenerateID(func() string { return \"apr_1\" }),\n+\t\t\t\tWithToolApprovalSecret(\"secret\"),\n+\t\t\t\tWithToolApproval(ToolApprovalFunc(func(ToolApprovalOptions) (ToolApprovalDecision, error) {\n+\t\t\t\t\treturn ToolApprovalDecision{Status: status}, nil\n+\t\t\t\t})),\n+\t\t\t\tWithTools(ToolSet{\"dangerous\": Tool{\n+\t\t\t\t\tInputSchema: testMustSchema(t, `{\"type\":\"object\"}`),\n+\t\t\t\t\tExecute: func(context.Context, json.RawMessage, ToolExecutionOptions) (json.RawMessage, error) {\n+\t\t\t\t\t\texecuted.Add(1)\n+\t\t\t\t\t\treturn json.RawMessage(`{\"ok\":true}`), nil\n+\t\t\t\t\t},\n+\t\t\t\t}}),\n+\t\t\t}\n+\t\t\trun := func(msgs ...provider.Message) ([]StepResult, error) {\n+\t\t\t\tall := append([]Option{WithModelMessages(msgs...)}, opts...)\n+\t\t\t\tif mode == \"generate\" {\n+\t\t\t\t\tgenerateOpts := make([]GenerateOption, len(all))\n+\t\t\t\t\tfor i, opt := range all {\n+\t\t\t\t\t\tgenerateOpts[i] = opt\n+\t\t\t\t\t}\n+\t\t\t\t\tres, err := GenerateText(t.Context(), model, generateOpts...)\n+\t\t\t\t\tif err != nil {\n+\t\t\t\t\t\treturn nil, err\n+\t\t\t\t\t}\n+\t\t\t\t\treturn res.Steps, nil\n+\t\t\t\t}\n+\t\t\t\tstreamOpts := make([]StreamOption, len(all))\n+\t\t\t\tfor i, opt := range all {\n+\t\t\t\t\tstreamOpts[i] = opt\n+\t\t\t\t}\n+\t\t\t\tres := StreamText(t.Context(), model, streamOpts...)\n+\t\t\t\tfor part := range res.FullStream() {\n+\t\t\t\t\tif p, ok := part.(StreamToolApprovalRequest); ok {\n+\t\t\t\t\t\tassert.Empty(t, p.Signature)\n+\t\t\t\t\t}\n+\t\t\t\t}\n+\t\t\t\treturn res.Steps(), res.Err()\n+\t\t\t}\n+\n+\t\t\tprompt := provider.UserText(\"transfer money\")\n+\t\t\tsteps, err := run(prompt)\n+\t\t\trequire.NoError(t, err)\n+\t\t\trequire.Len(t, steps, 1)\n+\t\t\trequire.Len(t, steps[0].ToolApprovalRequests, 1)\n+\t\t\tassert.Empty(t, steps[0].ToolApprovalRequests[0].Signature)\n+\n+\t\t\t// An unchanged history that ends with the denial still continues.\n+\t\t\thistory := append([]provider.Message{prompt}, steps[0].Response.Messages...)\n+\t\t\t_, err = run(history...)\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\t// A client turns the denied request into an approved one, with a policy\n+\t\t\t// that now allows the call.\n+\t\t\tstatus = ToolApprovalApproved\n+\t\t\t_, err = run(\n+\t\t\t\tprompt,\n+\t\t\t\tprovider.NewAssistantMessage(\n+\t\t\t\t\tprovider.ToolCallPart(\"c1\", \"dangerous\", json.RawMessage(`{\"amount\":100}`)),\n+\t\t\t\t\tprovider.ContentPart{Type: provider.ContentPartTypeToolApprovalRequest, ApprovalID: \"apr_1\", ToolCallID: \"c1\", ToolName: \"dangerous\", Signature: steps[0].ToolApprovalRequests[0].Signature},\n+\t\t\t\t),\n+\t\t\t\tprovider.NewToolMessage(provider.ToolApprovalResponsePart(\"apr_1\", true, \"\")),\n+\t\t\t)\n+\t\t\tvar signatureErr *InvalidToolApprovalSignatureError\n+\t\t\trequire.ErrorAs(t, err, &signatureErr)\n+\t\t\tassert.Equal(t, int32(0), executed.Load())\n+\t\t})\n+\t}\n+}\n+\n func TestStreamTextToolApproval_SecretVerifiesReplay(t *testing.T) {\n \tsignature, err := signToolApproval([]byte(\"secret\"), \"apr_1\", \"c1\", \"dangerous\", json.RawMessage(`{\"amount\":100}`))\n \trequire.NoError(t, err)"
+  }
+ ],
+ "test_files": [
+  "streamtext_test.go"
+ ]
+}

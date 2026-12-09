@@ -1,0 +1,26 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 772,
+ "url": "https://github.com/labring/aiproxy/pull/772",
+ "title": "fix(baidu): preserve ranked results in rerank responses",
+ "merged_at": "2026-12-01T09:21:14Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/baidu/rerank.go",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 1,
+   "patch": "@@ -1,7 +1,9 @@\n package baidu\n \n import (\n+\t\"maps\"\n \t\"net/http\"\n+\t\"slices\"\n \t\"strconv\"\n \n \t\"github.com/bytedance/sonic\"\n@@ -74,7 +76,25 @@ func RerankHandler(\n \t\t},\n \t}\n \trespMap[\"result\"] = respMap[\"results\"]\n-\tdelete(respMap, \"results\")\n+\n+\tif results, ok := respMap[\"results\"].([]any); ok {\n+\t\tnormalized := slices.Clone(results)\n+\n+\t\tfor i, result := range results {\n+\t\t\tentry, ok := result.(map[string]any)\n+\t\t\tif !ok {\n+\t\t\t\tcontinue\n+\t\t\t}\n+\n+\t\t\tif document, ok := entry[\"document\"].(string); ok {\n+\t\t\t\titem := maps.Clone(entry)\n+\t\t\t\titem[\"document\"] = relaymodel.Document{Text: document}\n+\t\t\t\tnormalized[i] = item\n+\t\t\t}\n+\t\t}\n+\n+\t\trespMap[\"results\"] = normalized\n+\t}\n \n \tjsonData, err := sonic.Marshal(respMap)\n \tif err != nil {"
+  },
+  {
+   "filename": "core/relay/adaptor/baidu/rerank_test.go",
+   "status": "added",
+   "additions": 70,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,70 @@\n+//nolint:testpackage\n+package baidu\n+\n+import (\n+\t\"encoding/json\"\n+\t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/gin-gonic/gin\"\n+\trelaymodel \"github.com/labring/aiproxy/core/relay/model\"\n+)\n+\n+func TestRerankHandlerResults(t *testing.T) {\n+\tgin.SetMode(gin.TestMode)\n+\n+\trecorder := httptest.NewRecorder()\n+\tc, _ := gin.CreateTestContext(recorder)\n+\tc.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, \"/v1/rerank\", nil)\n+\n+\tconst body = `{\"id\":\"rerank-1\",\"results\":[{\"index\":1,\"relevance_score\":0.75,\"document\":\"second\"},{\"index\":0,\"relevance_score\":0.25}],\"usage\":{\"total_tokens\":12}}`\n+\n+\tresp := &http.Response{\n+\t\tStatusCode: http.StatusOK,\n+\t\tHeader:     http.Header{\"Content-Type\": {\"application/json\"}},\n+\t\tBody:       io.NopCloser(strings.NewReader(body)),\n+\t}\n+\n+\t_, handlerErr := RerankHandler(nil, c, resp)\n+\tif handlerErr != nil {\n+\t\tt.Fatalf(\"rerank failed: %v\", handlerErr)\n+\t}\n+\n+\tvar got struct {\n+\t\trelaymodel.RerankResponse\n+\n+\t\tLegacy []struct {\n+\t\t\tDocument string `json:\"document\"`\n+\t\t} `json:\"result\"`\n+\t}\n+\n+\tif err := json.Unmarshal(recorder.Body.Bytes(), &got); err != nil {\n+\t\tt.Fatalf(\"decode rerank response: %v\", err)\n+\t}\n+\n+\tif len(got.Results) != 2 {\n+\t\tt.Fatalf(\"got %d results, want 2\", len(got.Results))\n+\t}\n+\n+\tfirst := got.Results[0]\n+\tif first.Document == nil || first.Document.Text != \"second\" ||\n+\t\tfirst.Index != 1 || first.RelevanceScore != 0.75 {\n+\t\tt.Errorf(\"first result = %+v, document = %+v\", first, first.Document)\n+\t}\n+\n+\tsecond := got.Results[1]\n+\tif second.Document != nil || second.Index != 0 || second.RelevanceScore != 0.25 {\n+\t\tt.Errorf(\"second result = %+v, document = %+v\", second, second.Document)\n+\t}\n+\n+\tif len(got.Legacy) != 2 || got.Legacy[0].Document != \"second\" {\n+\t\tt.Errorf(\"legacy result = %+v\", got.Legacy)\n+\t}\n+\n+\tif got.ID != \"rerank-1\" || got.Meta.Tokens == nil || got.Meta.Tokens.InputTokens != 12 {\n+\t\tt.Errorf(\"id = %q, tokens = %+v\", got.ID, got.Meta.Tokens)\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/baidu/rerank_test.go"
+ ]
+}

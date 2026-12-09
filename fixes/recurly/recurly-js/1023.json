@@ -1,0 +1,26 @@
+{
+ "repo": "recurly/recurly-js",
+ "number": 1023,
+ "url": "https://github.com/recurly/recurly-js/pull/1023",
+ "title": "fix(3ds): settle Stripe 3DS when an already-processed intent has not succeeded",
+ "merged_at": "2026-12-02T22:24:10Z",
+ "files": [
+  {
+   "filename": "lib/recurly/risk/three-d-secure/strategy/stripe.js",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 3,
+   "patch": "@@ -8,7 +8,8 @@ const debug = _debug('recurly:risk:three-d-secure:stripe');\n export default class StripeStrategy extends ThreeDSecureStrategy {\n   static libUrl = 'https://js.stripe.com/v3/';\n   static strategyName = 'stripe';\n-  static PAYMENT_INTENT_STATUS_SUCCEEDED = 'succeeded';\n+  // Intent statuses which Stripe.js reports without error once any required action is complete\n+  static COMPLETED_INTENT_STATUSES = ['succeeded', 'processing', 'requires_capture'];\n \n   constructor (...args) {\n     super(...args);\n@@ -54,7 +55,7 @@ export default class StripeStrategy extends ThreeDSecureStrategy {\n       this.stripe.handleNextAction({ clientSecret: this.stripeClientSecret })\n         .then(handleResult)\n         .catch(err => {\n-          // Handle a Payment Intent which has already had its action handled and succeeded\n+          // Handle an intent which has already had its action handled\n           if (err.name === 'IntegrationError') {\n             return this.stripe[isPaymentIntent ? 'retrievePaymentIntent' : 'retrieveSetupIntent'](this.stripeClientSecret)\n               .then(result => {\n@@ -63,9 +64,11 @@ export default class StripeStrategy extends ThreeDSecureStrategy {\n                 }\n \n                 const { next_action: nextAction, status } = result.paymentIntent || result.setupIntent;\n-                if (!nextAction && status === StripeStrategy.PAYMENT_INTENT_STATUS_SUCCEEDED) {\n+                if (!nextAction && StripeStrategy.COMPLETED_INTENT_STATUSES.includes(status)) {\n                   return handleResult(result);\n                 }\n+\n+                throw err;\n               })\n               .catch(handleError);\n           }"
+  },
+  {
+   "filename": "test/unit/risk/three-d-secure/strategy/stripe.test.js",
+   "status": "modified",
+   "additions": 34,
+   "deletions": 0,
+   "patch": "@@ -96,6 +96,40 @@ describe('StripeStrategy', function () {\n           strategy.attach(target);\n         });\n       });\n+      describe('when the intent has already been processed', function () {\n+        beforeEach(function () {\n+          const integrationError = this.integrationError = new Error('already processed');\n+          integrationError.name = 'IntegrationError';\n+          this.strategy.stripe.handleNextAction = sinon.stub().rejects(integrationError);\n+        });\n+\n+        ['succeeded', 'processing', 'requires_capture'].forEach(status => {\n+          it(`emits done when the status is ${status}`, function (done) {\n+            const { strategy, target } = this;\n+            strategy.stripe.retrievePaymentIntent = sinon.stub().resolves({\n+              paymentIntent: { id: 'pi-test-id', status, next_action: null }\n+            });\n+            strategy.on('done', result => {\n+              assert.deepEqual(result, { id: 'pi-test-id' });\n+              done();\n+            });\n+            strategy.attach(target);\n+          });\n+        });\n+\n+        it('emits an error on threeDSecure when the intent was not authenticated', function (done) {\n+          const { threeDSecure, strategy, target, integrationError } = this;\n+          strategy.stripe.retrievePaymentIntent = sinon.stub().resolves({\n+            paymentIntent: { id: 'pi-test-id', status: 'requires_payment_method', next_action: null }\n+          });\n+          threeDSecure.on('error', error => {\n+            assert.strictEqual(error.code, '3ds-auth-error');\n+            assert.strictEqual(error.cause, integrationError);\n+            done();\n+          });\n+          strategy.attach(target);\n+        });\n+      });\n     });\n \n     describe('setup intents', function () {"
+  }
+ ],
+ "test_files": [
+  "test/unit/risk/three-d-secure/strategy/stripe.test.js"
+ ]
+}

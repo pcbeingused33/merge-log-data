@@ -1,0 +1,54 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1702,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1702",
+ "title": "fix(providers): surface errors sent mid-stream by OpenAI-compatible and Codex APIs",
+ "merged_at": "2026-12-02T10:10:33Z",
+ "files": [
+  {
+   "filename": "internal/providers/codex.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -388,6 +388,16 @@ func (p *CodexProvider) processSSEEvent(event *codexSSEEvent, result *ChatRespon\n \t\t\t}\n \t\t}\n \t\treturn errors.New(errMsg)\n+\n+\tcase \"error\":\n+\t\tmsg := streamErrorMessage(event.Error)\n+\t\tif msg == \"\" {\n+\t\t\tmsg = event.Message\n+\t\t}\n+\t\tif msg == \"\" {\n+\t\t\tmsg = string(event.Code)\n+\t\t}\n+\t\treturn fmt.Errorf(\"codex: stream error: %s\", msg)\n \t}\n \treturn nil\n }"
+  },
+  {
+   "filename": "internal/providers/codex_types.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -1,5 +1,7 @@\n package providers\n \n+import \"encoding/json\"\n+\n // Wire types for the OpenAI Responses API (Codex flow).\n \n type codexAPIResponse struct {\n@@ -73,6 +75,9 @@ type codexSSEEvent struct {\n \tOutputFormat      string            `json:\"output_format,omitempty\"`       // response.image_generation_call.partial_image\n \tPartialImageB64   string            `json:\"partial_image_b64,omitempty\"`   // response.image_generation_call.partial_image\n \tPartialImageIndex int               `json:\"partial_image_index,omitempty\"` // response.image_generation_call.partial_image\n+\tCode              json.RawMessage   `json:\"code,omitempty\"`                // error\n+\tMessage           string            `json:\"message,omitempty\"`             // error\n+\tError             json.RawMessage   `json:\"error,omitempty\"`               // error (nested form)\n }\n \n type codexToolCallAcc struct {"
+  },
+  {
+   "filename": "internal/providers/openai_chat.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -103,6 +103,12 @@ func (p *OpenAIProvider) ChatStream(ctx context.Context, req ChatRequest, onChun\n \t\t\tcontinue\n \t\t}\n \n+\t\t// The HTTP status is already 200 once streaming starts, so upstream\n+\t\t// failures arrive as an \"error\" payload in the stream itself.\n+\t\tif msg := streamErrorMessage(chunk.Error); msg != \"\" {\n+\t\t\treturn nil, fmt.Errorf(\"%s: stream error: %s\", p.name, msg)\n+\t\t}\n+\n \t\t// Usage chunk often has empty choices — extract usage before skipping.\n \t\t// When stream_options.include_usage is true, the final chunk contains\n \t\t// usage data but choices is typically an empty array."
+  },
+  {
+   "filename": "internal/providers/openai_stream_error_test.go",
+   "status": "added",
+   "additions": 68,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,68 @@\n+package providers\n+\n+import (\n+\t\"context\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+)\n+\n+func newSSEServer(body string) *httptest.Server {\n+\treturn httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {\n+\t\tw.Header().Set(\"Content-Type\", \"text/event-stream\")\n+\t\t_, _ = w.Write([]byte(body))\n+\t}))\n+}\n+\n+func TestChatStream_MidStreamErrorIsReturned(t *testing.T) {\n+\tconst partial = `data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}` + \"\\n\\n\"\n+\tcases := map[string]string{\n+\t\t\"error only\":   `{\"error\":{\"message\":\"upstream overloaded\",\"code\":502}}`,\n+\t\t\"with choices\": `{\"error\":{\"message\":\"upstream overloaded\",\"code\":\"server_error\"},\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\"}]}`,\n+\t\t\"string error\": `{\"error\":\"upstream overloaded\"}`,\n+\t}\n+\tfor name, event := range cases {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\tserver := newSSEServer(partial + \"data: \" + event + \"\\n\\ndata: [DONE]\\n\\n\")\n+\t\t\tdefer server.Close()\n+\n+\t\t\t_, err := newTestOpenAIProvider(server.URL).ChatStream(context.Background(),\n+\t\t\t\tChatRequest{Messages: []Message{{Role: \"user\", Content: \"hi\"}}}, nil)\n+\t\t\tif err == nil || !strings.Contains(err.Error(), \"upstream overloaded\") {\n+\t\t\t\tt.Fatalf(\"err = %v, want stream error\", err)\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n+func TestChatStream_NullErrorFieldIgnored(t *testing.T) {\n+\tserver := newSSEServer(`data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}` + \"\\n\\ndata: [DONE]\\n\\n\")\n+\tdefer server.Close()\n+\n+\tresp, err := newTestOpenAIProvider(server.URL).ChatStream(context.Background(),\n+\t\tChatRequest{Messages: []Message{{Role: \"user\", Content: \"hi\"}}}, nil)\n+\tif err != nil || resp.Content != \"ok\" {\n+\t\tt.Fatalf(\"resp = %+v, err = %v\", resp, err)\n+\t}\n+}\n+\n+func TestCodexChatStream_ErrorEventIsReturned(t *testing.T) {\n+\tcases := map[string]string{\n+\t\t\"flat\":   `{\"type\":\"error\",\"code\":\"server_error\",\"message\":\"upstream overloaded\"}`,\n+\t\t\"nested\": `{\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"message\":\"upstream overloaded\"}}`,\n+\t}\n+\tfor name, event := range cases {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\tserver := newSSEServer(`data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hel\"}` + \"\\n\\ndata: \" + event + \"\\n\\n\")\n+\t\t\tdefer server.Close()\n+\n+\t\t\tp := NewCodexProvider(\"test\", &staticTokenSource{token: \"test\"}, server.URL, \"gpt-4o\")\n+\t\t\t_, err := p.ChatStream(context.Background(),\n+\t\t\t\tChatRequest{Messages: []Message{{Role: \"user\", Content: \"hi\"}}}, nil)\n+\t\t\tif err == nil || !strings.Contains(err.Error(), \"upstream overloaded\") {\n+\t\t\t\tt.Fatalf(\"err = %v, want stream error\", err)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/providers/openai_types.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -1,5 +1,7 @@\n package providers\n \n+import \"encoding/json\"\n+\n // OpenAI API response types (internal)\n \n type openAIResponse struct {\n@@ -74,6 +76,7 @@ type openAIServerToolUse struct {\n type openAIStreamChunk struct {\n \tChoices []openAIStreamChoice `json:\"choices\"`\n \tUsage   *openAIUsage         `json:\"usage,omitempty\"`\n+\tError   json.RawMessage      `json:\"error,omitempty\"` // mid-stream failure; object or string\n }\n \n type openAIStreamChoice struct {"
+  },
+  {
+   "filename": "internal/providers/stream_error.go",
+   "status": "added",
+   "additions": 24,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,24 @@\n+package providers\n+\n+import \"encoding/json\"\n+\n+// streamErrorMessage describes an \"error\" value found in a streamed event.\n+// It returns \"\" when the value is absent or empty (some gateways send\n+// \"error\": null on every chunk).\n+func streamErrorMessage(raw json.RawMessage) string {\n+\tswitch string(raw) {\n+\tcase \"\", \"null\", \"false\", `\"\"`, \"{}\":\n+\t\treturn \"\"\n+\t}\n+\tvar text string\n+\tif json.Unmarshal(raw, &text) == nil {\n+\t\treturn text\n+\t}\n+\tvar obj struct {\n+\t\tMessage string `json:\"message\"`\n+\t}\n+\tif json.Unmarshal(raw, &obj) == nil && obj.Message != \"\" {\n+\t\treturn obj.Message\n+\t}\n+\treturn string(raw)\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/providers/openai_stream_error_test.go"
+ ]
+}

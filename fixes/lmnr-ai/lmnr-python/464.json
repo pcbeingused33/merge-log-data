@@ -1,0 +1,33 @@
+{
+ "repo": "lmnr-ai/lmnr-python",
+ "number": 464,
+ "url": "https://github.com/lmnr-ai/lmnr-python/pull/464",
+ "title": "fix(openai): record cache write tokens for chat completions and responses",
+ "merged_at": "2026-11-30T15:39:43Z",
+ "files": [
+  {
+   "filename": "src/lmnr/opentelemetry_lib/opentelemetry/instrumentation/openai/shared/__init__.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -263,6 +263,11 @@ def set_response_attributes(\n         \"gen_ai.usage.cache_read.input_tokens\",\n         prompt_tokens_details.get(\"cached_tokens\", 0),\n     )\n+    set_span_attribute(\n+        span,\n+        \"gen_ai.usage.cache_write.input_tokens\",\n+        prompt_tokens_details.get(\"cache_write_tokens\"),\n+    )\n \n     if completion_token_details := dict(\n         cast(dict[str, int], usage.get(\"completion_tokens_details\", {}))"
+  },
+  {
+   "filename": "src/lmnr/opentelemetry_lib/opentelemetry/instrumentation/openai/v1/responses_wrappers.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -301,6 +301,12 @@ def set_data_attributes(traced_response: TracedData, span: Span):\n                 \"gen_ai.usage.cache_read.input_tokens\",\n                 usage.input_tokens_details.cached_tokens,\n             )\n+            # Older openai versions don't declare the field.\n+            set_span_attribute(\n+                span,\n+                \"gen_ai.usage.cache_write.input_tokens\",\n+                getattr(usage.input_tokens_details, \"cache_write_tokens\", None),\n+            )\n \n         reasoning_tokens = None\n         if usage.output_tokens_details:"
+  },
+  {
+   "filename": "tests/test_instrumentations/test_openai/traces/test_cache_write_usage.py",
+   "status": "added",
+   "additions": 77,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,77 @@\n+import httpx2\n+from openai import OpenAI\n+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter\n+\n+from lmnr.opentelemetry_lib.opentelemetry.instrumentation.openai import (\n+    OpenAIInstrumentor,\n+)\n+\n+\n+def _client(body: dict[str, object]) -> OpenAI:\n+    transport = httpx2.MockTransport(lambda _: httpx2.Response(200, json=body))\n+    return OpenAI(api_key=\"test\", http_client=httpx2.Client(transport=transport))\n+\n+\n+def test_chat_records_cache_write_tokens(\n+    instrumentor: OpenAIInstrumentor,\n+    span_exporter: InMemorySpanExporter,\n+):\n+    client = _client(\n+        {\n+            \"id\": \"chatcmpl-1\",\n+            \"object\": \"chat.completion\",\n+            \"created\": 0,\n+            \"model\": \"gpt-5.6\",\n+            \"choices\": [\n+                {\n+                    \"index\": 0,\n+                    \"message\": {\"role\": \"assistant\", \"content\": \"hi\"},\n+                    \"finish_reason\": \"stop\",\n+                }\n+            ],\n+            \"usage\": {\n+                \"prompt_tokens\": 2000,\n+                \"completion_tokens\": 5,\n+                \"total_tokens\": 2005,\n+                \"prompt_tokens_details\": {\"cached_tokens\": 0, \"cache_write_tokens\": 1900},\n+            },\n+        }\n+    )\n+\n+    _ = client.chat.completions.create(\n+        model=\"gpt-5.6\", messages=[{\"role\": \"user\", \"content\": \"hi\"}]\n+    )\n+\n+    attributes = span_exporter.get_finished_spans()[0].attributes or {}\n+    assert attributes[\"gen_ai.usage.cache_write.input_tokens\"] == 1900\n+\n+\n+def test_responses_records_cache_write_tokens(\n+    instrumentor: OpenAIInstrumentor,\n+    span_exporter: InMemorySpanExporter,\n+):\n+    client = _client(\n+        {\n+            \"id\": \"resp_1\",\n+            \"object\": \"response\",\n+            \"created_at\": 0,\n+            \"status\": \"completed\",\n+            \"model\": \"gpt-5.6\",\n+            \"output\": [],\n+            \"parallel_tool_calls\": True,\n+            \"tool_choice\": \"auto\",\n+            \"tools\": [],\n+            \"usage\": {\n+                \"input_tokens\": 2000,\n+                \"input_tokens_details\": {\"cached_tokens\": 0, \"cache_write_tokens\": 1900},\n+                \"output_tokens\": 5,\n+                \"output_tokens_details\": {\"reasoning_tokens\": 0},\n+                \"total_tokens\": 2005,\n+            },\n+        }\n+    )\n+\n+    _ = client.responses.create(model=\"gpt-5.6\", input=\"hi\")\n+\n+    attributes = span_exporter.get_finished_spans()[0].attributes or {}\n+    assert attributes[\"gen_ai.usage.cache_write.input_tokens\"] == 1900"
+  }
+ ],
+ "test_files": [
+  "tests/test_instrumentations/test_openai/traces/test_cache_write_usage.py"
+ ]
+}

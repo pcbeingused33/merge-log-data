@@ -2,15 +2,46 @@
  "repo": "OpenCTI-Platform/connectors",
  "number": 8690,
  "url": "https://github.com/OpenCTI-Platform/connectors/pull/8690",
- "state": "open",
+ "state": "merged",
  "reviews": [
   {
    "role": "bot",
    "state": "COMMENTED",
    "submitted_at": "2026-11-28T08:34:29Z",
    "body": "<!-- ccr-overview-v2 -->\n\n### 🟢 Approval recommended\n\nNo active review issues are reported for the change that prevents indefinite CrowdSec API retries.\n\n**No open issues** 🎉\n\n<details>\n<summary><strong>What changed in this PR</strong></summary>\n\nFixes #8689 by preventing CrowdSec enrichment from retrying indefinitely when the API rejects a key or repeatedly returns an unexpected status.\n\n**Changes:**\n- Raises `CrowdSecApiException` immediately for HTTP 401/403, with guidance to check the API key.\n- Caps other unexpected-status responses at five attempts, with exponential backoff and no final sleep.\n- Adds mocked regression tests for rejected keys, retry exhaustion, and recovery after a transient error.\n\n| File | Description |\r\n| ---- | ----------- |\r\n| `internal-enrichment/​crowdsec/​tests/​tests_crowdsec/​test_client.py` | Tests authentication failures, retry limits, and transient-error recovery. |\r\n| `internal-enrichment/​crowdsec/​src/​crowdsec/​client.py` | Adds explicit API errors and bounded retries while preserving 200/404/429 handling. |\n</details>\n\n<sub>Review effort: Balanced</sub>"
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-04T16:36:38Z",
+   "body": ""
   }
  ],
- "review_comments": [],
+ "review_comments": [
+  {
+   "role": "member",
+   "path": "internal-enrichment/crowdsec/src/crowdsec/client.py",
+   "created_at": "2026-12-04T16:34:22Z",
+   "body": "**suggestion (non-blocking):** Have you considered letting `requests` handle the retries, with a `Session` and an urllib3 `Retry`, instead of a hand-written loop?\n\n```python\nfrom requests.adapters import HTTPAdapter\nfrom urllib3.util.retry import Retry\n\ndef __post_init__(self):\n    self.session = requests.Session()\n    self.session.mount(\n        \"https://\",\n        HTTPAdapter(\n            max_retries=Retry(\n                total=5,\n                backoff_factor=1,\n                status_forcelist=(500, 502, 503, 504),\n                allowed_methods={\"GET\"},\n                raise_on_status=False,  # return the last response, keep the 404/429/401 mapping below\n            )\n        ),\n    )\n\ndef get_crowdsec_cti_for_ip(self, ip):\n    resp = self.session.get(urljoin(self.url, f\"smoke/{ip}\"), headers=..., timeout=30)\n    # same if/elif on 404 / 429 / 401-403 / 200, then raise for anything else\n```\n\nWhat this gets us:\n- Connection errors and timeouts are retried too. Today a `ConnectionError` escapes on the first attempt, and without a `timeout` a hung request blocks the worker forever.\n- Only the listed 5xx codes are retried, so a 400 or 422 fails at once instead of spending ~30 s in backoff.\n- `Retry-After` is honoured, and the loop, `sleep` and counter go away.\n\nThings to watch:\n- Keep 429 out of `status_forcelist`: for CrowdSec it means the quota is exhausted, so `QuotaExceedException` should still fire at once.\n- `urllib3` is only a transitive dependency (through `requests`/pycti), so deptry may flag the import: add it to `requirements.txt` if it does.\n- The tests would mock the adapter (or use `responses`) and check the `Retry` config rather than the exact `sleep` calls."
+  },
+  {
+   "role": "member",
+   "path": "internal-enrichment/crowdsec/src/crowdsec/client.py",
+   "created_at": "2026-12-04T16:34:23Z",
+   "body": "**nitpick (non-blocking):** The connector already depends on `connectors-sdk`, and AGENTS.md asks to use the SDK exceptions for source failures. Could `CrowdSecApiException` subclass `DataRetrievalError` (or be replaced by it)?\n\n```python\nfrom connectors_sdk.exceptions.error import DataRetrievalError\n\n\nclass CrowdSecApiException(DataRetrievalError):\n    pass\n```"
+  },
+  {
+   "role": "member",
+   "path": "internal-enrichment/crowdsec/src/crowdsec/client.py",
+   "created_at": "2026-12-04T16:34:23Z",
+   "body": "**nitpick (non-blocking):** Our recommendations are to use a static message plus a `meta` dict rather than an f-string, through `helper.connector_logger` in legacy connectors:\n\n```suggestion\n                self.helper.connector_logger.warning(\n                    \"CrowdSec CTI returned an error status code\",\n                    meta={\"status_code\": resp.status_code, \"attempt\": i},\n                )\n```"
+  },
+  {
+   "role": "member",
+   "path": "internal-enrichment/crowdsec/tests/tests_crowdsec/test_client.py",
+   "created_at": "2026-12-04T16:34:23Z",
+   "body": "**nitpick (non-blocking):** `pytest.raises(Exception, ...)` would still pass if the client raised a different type (a `ValueError` with the same message, say). Naming the class makes the test check the contract callers rely on:\n\n```python\nfrom crowdsec.client import CrowdSecApiException, CrowdSecClient\n...\nwith pytest.raises(CrowdSecApiException, match=f\"{status_code}.*API key\"):\n```\n\nSame for the `500 after 5 attempts` test."
+  }
+ ],
  "comments": []
 }

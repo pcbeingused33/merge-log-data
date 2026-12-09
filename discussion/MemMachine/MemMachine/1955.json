@@ -2,8 +2,126 @@
  "repo": "MemMachine/MemMachine",
  "number": 1955,
  "url": "https://github.com/MemMachine/MemMachine/pull/1955",
- "state": "open",
- "reviews": [],
- "review_comments": [],
- "comments": []
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-04T22:36:54Z",
+   "body": "Hi @pcbeingused33, thanks for picking this up. #1954 was assigned to me, and before I noticed this PR I opened #2037 with a similar fix. I was asked that we build on your PR instead, so would you like to continue it? Here's what it still needs.\n\n**Not in this PR's diff:**\n\n1. **Update to current `main`.** On `main`, `get` is no longer in the vector store API, so the description can drop it (\"large get/delete requests\", and \"ordered get with vectors\" among the test cases, which are now four, not five).\n2. **`SQLiteVecVectorStore`**, which has the same bug:\n   - `_build_matches`, and `delete`'s lookup and record delete, bind one variable per id, so they need the same batching.\n   - The `vec0` delete builds `rowid IN (:r0, :r1, ...)`. Instead of batching it, delete one row per statement with `rowid = :rowid`, in rowid order, because `vec0` scans its whole table for `rowid IN (...)` (#1862, #1863).\n   - Remove duplicate UUIDs in `delete`, as you already do for `SQLiteVectorStore`.\n   - Add tests for it like yours: a delete and a query past the limit.\n\n\n#2037 has all of these, so feel free to take anything from it.\n\nIf I don't hear back in a couple of days, I'll add these as commits on your branch, keeping yours, and close #2037."
+  },
+  {
+   "role": "collaborator",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-05T01:01:35Z",
+   "body": "Thanks @pcbeingused33, this covers everything from my last review. I checked bd0bc27 against #1954's own repro at SQLite's default limit: on main, the restart after four 10,000-record upserts, the 40,000-record upsert, and the 40,000-record deletes all fail with `too many SQL variables`, and with this PR they all pass. Both store test files pass (208), CI is green, it merges cleanly into current main, and undoing any one batched statement makes at least one new test fail.\n\nA few changes before this can merge. \n\n**1. Batch the vec0 delete instead of deleting one row per statement.** This reverses my own earlier suggestion, sorry. I based it on #1862/#1863, which measured 64-dimensional vectors. At the sizes our docs configure (768 for nomic-embed-text, 1536 for text-embedding-3-small), deleting by `rowid = :rowid` costs more than the scan it avoids. Medians of 5 runs on a raw vec0 table, sqlite-vec 0.1.9:\n\n| rows in partition | dims | rows deleted | one `rowid IN (...)` (main) | `IN` in batches of 900 | per row (this PR) |\n|---|---|---|---|---|---|\n| 2,000 | 768 | 100 | 121 ms | | 222 ms |\n| 50,000 | 768 | 1,000 | 1.22 s | 1.35 s | 2.44 s |\n| 50,000 | 768 | 5,000 | 5.28 s | 6.44 s | 9.22 s |\n| 20,000 | 1536 | 1,000 | 2.34 s | | 4.63 s |\n| 100,000 | 64 | 10 | 37 ms | | 1.3 ms |\n\nPer row only wins when deleting a few rows from a large partition, or at 64 dimensions. Batching `rowid IN (...)` like the other statements fixes the limit at close to main's cost, and #1863 can take the per-row question further. cc @edwinyyyu in case you'd rather keep per-row here.\n\n\n**2. Reword the duplicates comment in the delete tests.** The tests still pass with the dedupe removed, so \"each record once\" isn't what they check.\n\n**3. Update the description:**\n- Drop \"even on SQLite builds with the historical 999-variable limit\". On such a build, the upsert's multi-row inserts still go over the limit, which is why the tests need that page size.\n- If (1) goes in, replace the vec0 bullet with something like: \"In `SQLiteVecVectorStorePartition.delete`, batch the `vec0` table's `rowid IN (...)` delete the same way. vec0 scans its table for each batch, but at common embedding sizes that is cheaper than one `rowid = :rowid` statement per row; #1863 covers the per-row form.\"\n\n🤖 Written by [Claude Code](https://claude.com/claude-code) (Claude Opus 5.5) on behalf of @SUDHANSHUKADAM."
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-07T17:46:38Z",
+   "body": "Thanks @pcbeingused33, 05a3551 covers all three points. I merged current `main` locally into it and re-ran both store test files (208 passed), `ruff` and `ty`. I also re-ran #1954's `sqlite-vec` case at SQLite's default limit: deleting 35,000 records fails on `main` and passes here.\n\nApproving. One note for whoever merges: the repo squash-merges with the PR title, so the PR may want retitling to match recent titles, e.g. \"Batch the SQLite vector stores' id lists, so startup, upsert, query and delete work past SQLite's variable limit\"."
+  },
+  {
+   "role": "contributor",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-07T18:54:28Z",
+   "body": "Two nits inline.\n\n---\n\n🤖 Written by [Claude Code](https://claude.com/claude-code) (Claude Opus 5.5) on behalf of @edwinyyyu."
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-08T01:09:32Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "collaborator",
+   "path": "packages/server/src/memmachine_server/common/vector_store/sqlite_vector_store.py",
+   "created_at": "2026-12-04T22:26:12Z",
+   "body": "From review of #2037: could this be named as a maximum and say what it limits? For example, `_MAX_IN_LIST_SIZE`, the most values one statement's `IN (...)` list binds. Keeping it here next to the statements is right, since only they know how many other parameters they bind (at most 3). `SQLiteVecVectorStore` needs its own for its batches."
+  },
+  {
+   "role": "collaborator",
+   "path": "packages/server/server_tests/memmachine_server/common/vector_store/test_sqlite_vector_store.py",
+   "created_at": "2026-12-04T22:27:35Z",
+   "body": "On current main, `startup()` no longer creates the store's tables; `prepare()` does (#1825). After updating to main, this fails with `no such table: vector_store_sqlite_pd_op`.\n\n```suggestion\n        await vector_store.prepare()\n        await vector_store.startup()"
+  },
+  {
+   "role": "collaborator",
+   "path": "packages/server/server_tests/memmachine_server/common/vector_store/test_sqlite_vector_store.py",
+   "created_at": "2026-12-04T22:29:49Z",
+   "body": "`_execute` and `_conn` are aiosqlite's private attributes. The limit is also per connection, and this lowers it only on the connection checked out here, so a statement that runs on another pooled connection would keep SQLite's default limit. Setting it whenever a connection is created covers both, with public APIs only:\n\n```python\ndef connect() -> sqlite3.Connection:\n    connection = sqlite3.connect(tmp_path / \"limited.db\")\n    connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)\n    return connection\n\nasync def create_connection() -> aiosqlite.Connection:\n    return await aiosqlite.Connection(connect, iter_chunk_size=64)\n\nengine = create_async_engine(\n    f\"sqlite+aiosqlite:///{tmp_path / 'limited.db'}\",\n    async_creator=create_connection,\n    insertmanyvalues_page_size=100,\n)\n```\n\nThen this block can go."
+  },
+  {
+   "role": "collaborator",
+   "path": "packages/server/server_tests/memmachine_server/common/vector_store/test_sqlite_vector_store.py",
+   "created_at": "2026-12-04T22:31:24Z",
+   "body": "Optional: the `if operation == ...` branches might read better as one test per call (upsert, restart, query, delete), each named after what it checks, like the rest of this file."
+  },
+  {
+   "role": "collaborator",
+   "path": "packages/server/server_tests/memmachine_server/common/vector_store/test_sqlite_vector_store.py",
+   "created_at": "2026-12-04T22:32:23Z",
+   "body": "Optional: this calls the private `_build_matches`. Going through `query()` with about twice the limit in records, and asserting that more matches come back than one statement can bind, tests the same lookup through the public API despite the approximate search."
+  },
+  {
+   "role": "collaborator",
+   "path": "packages/server/src/memmachine_server/common/vector_store/sqlite_vec_vector_store.py",
+   "created_at": "2026-12-05T00:46:26Z",
+   "body": "Change 1 from the summary: one `rowid IN (...)` per batch, like the other statements here. `delete`, `column` and `sql_table` are already imported. With this change, this file's 94 tests pass, and ruff and ty are clean.\n\n```suggestion\n            # vec0 scans its whole table for `rowid IN (...)`, but at common\n            # embedding sizes a scan per batch is cheaper than deleting row by row.\n            vector_table = sql_table(self._vector_table_name)\n            for batch in batched(record_rowids, _MAX_IN_LIST_SIZE):\n                await session.execute(\n                    delete(vector_table).where(column(\"rowid\").in_(batch))\n                )\n```"
+  },
+  {
+   "role": "collaborator",
+   "path": "packages/server/server_tests/memmachine_server/common/vector_store/test_sqlite_vector_store.py",
+   "created_at": "2026-12-05T00:49:59Z",
+   "body": "This test still passes with the `dict.fromkeys` dedupe removed, because deleting a row that's already gone does nothing, so \"each record once\" isn't checked. The dedupe is worth keeping; the comment just needs rewording:\n\n```suggestion\n        # Duplicate UUIDs, even across batches, are accepted.\n```"
+  },
+  {
+   "role": "collaborator",
+   "path": "packages/server/server_tests/memmachine_server/common/vector_store/test_sqlite_vec_vector_store.py",
+   "created_at": "2026-12-05T00:50:36Z",
+   "body": "Same as in `test_sqlite_vector_store.py`:\n\n```suggestion\n        # Duplicate UUIDs, even across batches, are accepted.\n```"
+  },
+  {
+   "role": "contributor",
+   "path": "packages/server/src/memmachine_server/common/vector_store/sqlite_vector_store.py",
+   "created_at": "2026-12-07T18:54:28Z",
+   "body": "**Nit:** consider raising this to something like 10,000, 30,000, or 32,000, and dropping the 999 history from the comment:\n\n- These stores already need SQLite 3.35 or later, because both use RETURNING (`sqlite_vector_store.py:325`, `sqlite_vec_vector_store.py:150`). SQLite's default limit has been 32,766 parameters per statement since 3.32.0.\n- A round size well below the limit leaves slack, so a statement that comes to bind a few more parameters doesn't need the size changed.\n- 900 slows large sqlite-vec deletes. Deleting 20,000 random records from a 50,000 × 768 partition through the store took 3.79 s in batches of 900 and 1.68 s in one batch (medians of 3).\n\nFor example:\n\n```python\n# Maximum number of values bound in a single `IN (...)` clause, leaving room\n# for the statement's other parameters below SQLite's default limit.\n```\n\nSame at `sqlite_vec_vector_store.py:71-74`. With the larger size, the variable-limit tests need either more records than the default limit or `_MAX_IN_LIST_SIZE` patched below their `setlimit(999)`.\n\n---\n\n🤖 Written by [Claude Code](https://claude.com/claude-code) (Claude Opus 5.5) on behalf of @edwinyyyu.\n\n\n"
+  },
+  {
+   "role": "contributor",
+   "path": "packages/server/src/memmachine_server/common/vector_store/sqlite_vec_vector_store.py",
+   "created_at": "2026-12-07T18:54:29Z",
+   "body": "**Nit:** `set(record_uuids)` would read more directly, since nothing here depends on the UUIDs' order. Same at `sqlite_vector_store.py:500`.\n\nThe order that does matter is the rowids' in the vec0 delete below (line 335). Sorting the whole `record_rowids` list after the lookup loop (`record_rowids.sort()`) makes a vec0 delete that spans several batches about as fast as one statement. Sorting each batch on its own doesn't help, so `ORDER BY rowid` on the lookups wouldn't do it. Deleting random rowids from a raw vec0 table of 100,000 × 768 (sqlite-vec 0.1.9, medians of 3):\n\n| rowids deleted | batch size | random order | each batch sorted | whole list sorted | one statement |\n|---|---|---|---|---|---|\n| 30,000 | 10,000 | 4.52 s | 4.52 s | 2.93 s | 2.92 s |\n| 40,000 | 32,000 | 4.19 s | 4.17 s | 3.13 s | over the limit |\n\n---\n\n🤖 Written by [Claude Code](https://claude.com/claude-code) (Claude Opus 5.5) on behalf of @edwinyyyu."
+  }
+ ],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-04T23:29:01Z",
+   "body": "Thanks for the detailed review, @SUDHANSHUKADAM! Pushed an update addressing all points:\n\n1. Merged current `main` and updated the PR description to drop `get` and cover `SQLiteVecVectorStore`.\n2. Renamed `_SQL_ID_BATCH_SIZE` to `_MAX_IN_LIST_SIZE` in `SQLiteVectorStore` and added the matching `_MAX_IN_LIST_SIZE` batching for `SQLiteVecVectorStore` (`_build_matches` and `delete` lookup/delete), deduplicating `record_uuids` in `delete` and deleting from `vec0` one row per statement with `rowid = :rowid` in rowid order.\n3. Updated the `SQLiteVectorStore` variable-limit tests to call `prepare()` before `startup()`, set `SQLITE_LIMIT_VARIABLE_NUMBER` via `async_creator`, split into one test per operation, and exercise `query()` through the public API.\n4. Added matching query and delete variable-limit tests for `SQLiteVecVectorStore` (including verifying the `vec0` table is empty after delete).\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-05T01:37:16Z",
+   "body": "Thanks for the benchmarks and review, @SUDHANSHUKADAM! Pushed an update addressing all three points:\n\n1. Batched the `vec0` `rowid IN (...)` delete in `SQLiteVecVectorStorePartition.delete` using `_MAX_IN_LIST_SIZE` instead of deleting one row per statement.\n2. Reworded the duplicate-UUID comment in both `test_sqlite_vector_store.py` and `test_sqlite_vec_vector_store.py`.\n3. Updated the PR description to drop the 999-variable-limit claim and document the batched `vec0` delete.\n\nThis comment was drafted with AI assistance.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-07T20:08:28Z",
+   "body": "Thanks @edwinyyyu, pushed both nits:\n\n- `_MAX_IN_LIST_SIZE` is now 10,000 in both stores, without the 999 history in the comment. The variable-limit tests patch it to 900, below their `setlimit(999)`.\n- Both `delete` methods use `set(record_uuids)`, and the sqlite-vec one sorts the whole `record_rowids` list before batching the vec0 delete.\n\nBoth store test files pass (208), as do `ruff` and `ty`.\n\nThis comment was drafted with AI assistance.\n\n"
+  },
+  {
+   "role": "contributor",
+   "created_at": "2026-12-08T01:22:58Z",
+   "body": "- I pushed fb8fa9ecf on top of your commits, rewording the comment above `record_rowids.sort()`. Each vec0 `rowid IN (...)` statement scans the whole table, so sorting doesn't narrow a batch's scan. A delete statement costs more for each vec0 chunk its rows are in, and sorted rowids can keep each batch in fewer chunks.\n- Merging needs a verified signature on every commit, and the merge commit 828bbd03a has none. Could you re-sign it and force-push? `git rebase --rebase-merges` redoes that merge and stops at the conflict you resolved there. Since the repo squash-merges, squashing the branch into one signed commit on top of current `main` also works.\n\n**Optional nits**, fine to skip; only if you're rewriting the branch anyway. In `test_restart_replays_more_pending_operations_than_one_statement_can_bind`:\n- If the second `startup()` raises, the `finally` calls `shutdown()` on a store that never started, which raises a `RuntimeError` on top of the SQLite error and skips `engine.dispose()`.\n- The comment \"Leave every operation unapplied so startup replays all of them\" doesn't match the store: startup replays every pending row, applied or not. The update is what makes the final `_unapplied_pending_count` check meaningful.\n- `_stored` reads the records table, which replay doesn't touch, so that assertion passes even if replay is broken. A `query` on the restarted partition, as the query test does, would check the replayed vectors.\n\n---\n\n🤖 Written by [Claude Code](https://claude.com/claude-code) (Claude Opus 5.5) on behalf of @edwinyyyu.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-08T11:24:27Z",
+   "body": "Thanks @edwinyyyu. I squashed the branch into one signed commit on top of current `main`, keeping your comment rewording, and took the three test nits: `finally` only shuts down a started store, the comment now says what the update is for, and the restart test checks the restarted partition with `query` (asserting more than half the records, since the search is approximate).\n\nBoth store test files pass (208), as do `ruff` and `ty` on the tests.\n\nThis comment was drafted with AI assistance.\n"
+  }
+ ]
 }

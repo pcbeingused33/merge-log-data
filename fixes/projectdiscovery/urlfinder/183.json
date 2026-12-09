@@ -1,0 +1,40 @@
+{
+ "repo": "projectdiscovery/urlfinder",
+ "number": 183,
+ "url": "https://github.com/projectdiscovery/urlfinder/pull/183",
+ "title": "fix(runner): reduce URL input to its hostname",
+ "merged_at": "2026-12-01T23:09:12Z",
+ "files": [
+  {
+   "filename": "internal/runner/enumerate.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -32,6 +32,7 @@ func (r *Runner) EnumerateSingleQuery(query string, writers []io.Writer) error {\n \n // EnumerateSingleQueryWithCtx performs url enumeration against a single query\n func (r *Runner) EnumerateSingleQueryWithCtx(ctx context.Context, query string, writers []io.Writer) error {\n+\tquery = normalizeQuery(query)\n \tgologger.Info().Msgf(\"Enumerating urls for %s\\n\", query)\n \n \t// Run the url enumeration"
+  },
+  {
+   "filename": "internal/runner/enumerate_test.go",
+   "status": "added",
+   "additions": 122,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,122 @@\n+package runner\n+\n+import (\n+\t\"bytes\"\n+\t\"context\"\n+\t\"io\"\n+\t\"os\"\n+\t\"path/filepath\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/projectdiscovery/urlfinder/pkg/agent\"\n+\t\"github.com/projectdiscovery/urlfinder/pkg/session\"\n+\t\"github.com/projectdiscovery/urlfinder/pkg/source\"\n+\t\"github.com/projectdiscovery/urlfinder/pkg/utils/scope\"\n+)\n+\n+type fakeSource struct {\n+\tsource.Source\n+\tquery        string\n+\trunCount     int\n+\tfirstRunOnly bool\n+}\n+\n+func (s *fakeSource) Name() string { return \"fake\" }\n+\n+func (s *fakeSource) Run(_ context.Context, query string, _ *session.Session) <-chan source.Result {\n+\ts.query = query\n+\tresults := make(chan source.Result, 1)\n+\ts.runCount++\n+\tif !s.firstRunOnly || s.runCount == 1 {\n+\t\tresults <- source.Result{Source: s.Name(), Type: source.Url, Value: \"https://www.example.com/login\"}\n+\t}\n+\tclose(results)\n+\treturn results\n+}\n+\n+func TestEnumerateMultipleUrlsNamesOutputFileAfterHost(t *testing.T) {\n+\tfake := &fakeSource{}\n+\tagent.AllSources[fake.Name()] = fake\n+\tt.Cleanup(func() { delete(agent.AllSources, fake.Name()) })\n+\n+\tdir := t.TempDir()\n+\trunner := &Runner{\n+\t\toptions: &Options{Timeout: 5, MaxEnumerationTime: 1, OutputDirectory: dir},\n+\t\tagent:   agent.New([]string{fake.Name()}, nil, false),\n+\t}\n+\tif err := runner.EnumerateMultipleUrls(strings.NewReader(\"https://example.com/\\n\"), nil); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tif _, err := os.Stat(filepath.Join(dir, \"example.com.txt\")); err != nil {\n+\t\tt.Error(err)\n+\t}\n+}\n+\n+func TestEnumerateMultipleUrlsPreservesOutputForRepeatedHost(t *testing.T) {\n+\tfor _, tt := range []struct {\n+\t\tname         string\n+\t\tfirstRunOnly bool\n+\t\twant         string\n+\t}{\n+\t\t{\"both queries return results\", false, \"https://www.example.com/login\\nhttps://www.example.com/login\\n\"},\n+\t\t{\"second query returns no results\", true, \"https://www.example.com/login\\n\"},\n+\t} {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tfake := &fakeSource{firstRunOnly: tt.firstRunOnly}\n+\t\t\tagent.AllSources[fake.Name()] = fake\n+\t\t\tt.Cleanup(func() { delete(agent.AllSources, fake.Name()) })\n+\n+\t\t\tdir := t.TempDir()\n+\t\t\toutputFile := filepath.Join(dir, \"example.com.txt\")\n+\t\t\tif err := os.WriteFile(outputFile, []byte(\"stale results\\n\"), 0600); err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\t\t\trunner := &Runner{\n+\t\t\t\toptions: &Options{Timeout: 5, MaxEnumerationTime: 1, OutputDirectory: dir},\n+\t\t\t\tagent:   agent.New([]string{fake.Name()}, nil, false),\n+\t\t\t}\n+\t\t\tinput := strings.NewReader(\"example.com\\nhttps://example.com\\n\")\n+\t\t\tif err := runner.EnumerateMultipleUrls(input, nil); err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\n+\t\t\tgot, err := os.ReadFile(outputFile)\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\t\t\tif string(got) != tt.want {\n+\t\t\t\tt.Errorf(\"output %q, want %q\", got, tt.want)\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n+func TestEnumerateSingleQueryAcceptsURLInput(t *testing.T) {\n+\tfake := &fakeSource{}\n+\tagent.AllSources[fake.Name()] = fake\n+\tt.Cleanup(func() { delete(agent.AllSources, fake.Name()) })\n+\n+\tscopeManager, err := scope.NewManager(nil, nil, \"rdn\", false)\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\n+\tfor _, input := range []string{\"example.com\", \"https://example.com\", \"http://example.com:8080/path?q=1\"} {\n+\t\trunner := &Runner{\n+\t\t\toptions:      &Options{Timeout: 5, MaxEnumerationTime: 1},\n+\t\t\tagent:        agent.New([]string{fake.Name()}, nil, false),\n+\t\t\tscopeManager: scopeManager,\n+\t\t}\n+\t\tvar output bytes.Buffer\n+\t\tif err := runner.EnumerateSingleQuery(input, []io.Writer{&output}); err != nil {\n+\t\t\tt.Fatal(err)\n+\t\t}\n+\t\tif fake.query != \"example.com\" {\n+\t\t\tt.Errorf(\"input %q: source got query %q\", input, fake.query)\n+\t\t}\n+\t\tif got, want := output.String(), \"https://www.example.com/login\\n\"; got != want {\n+\t\t\tt.Errorf(\"input %q: output %q, want %q\", input, got, want)\n+\t\t}\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/runner/runner.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -109,11 +109,14 @@ func (r *Runner) EnumerateMultipleUrls(reader io.Reader, writers []io.Writer) er\n // We keep enumerating urls for a given query until we reach an error\n func (r *Runner) EnumerateMultipleUrlsWithCtx(ctx context.Context, reader io.Reader, writers []io.Writer) error {\n \tscanner := bufio.NewScanner(reader)\n+\topenedOutputFiles := make(map[string]bool)\n \tfor scanner.Scan() {\n \t\turl, err := sanitize(scanner.Text())\n \t\tif errors.Is(err, ErrEmptyInput) {\n \t\t\tcontinue\n \t\t}\n+\t\t// also used to name the file under -output-dir\n+\t\turl = normalizeQuery(url)\n \n \t\tvar file *os.File\n \t\t// If the user has specified an output file, use that output file instead\n@@ -139,11 +142,13 @@ func (r *Runner) EnumerateMultipleUrlsWithCtx(ctx context.Context, reader io.Rea\n \t\t\t}\n \n \t\t\toutputWriter := NewOutputWriter(r.options.JSON)\n-\t\t\tfile, err = outputWriter.createFile(outputFile, false)\n+\t\t\t// Replace output from previous runs on the first open only.\n+\t\t\tfile, err = outputWriter.createFile(outputFile, openedOutputFiles[outputFile])\n \t\t\tif err != nil {\n \t\t\t\tgologger.Error().Msgf(\"Could not create file %s for %s: %s\\n\", r.options.OutputFile, r.options.URLs, err)\n \t\t\t\treturn err\n \t\t\t}\n+\t\t\topenedOutputFiles[outputFile] = true\n \n \t\t\terr = r.EnumerateSingleQueryWithCtx(ctx, url, append(writers, file))\n "
+  },
+  {
+   "filename": "internal/runner/util.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 1,
+   "patch": "@@ -1,6 +1,7 @@\n package runner\n \n import (\n+\t\"net/url\"\n \t\"strings\"\n \n \t\"github.com/pkg/errors\"\n@@ -16,4 +17,17 @@ func sanitize(data string) (string, error) {\n \t\treturn \"\", ErrEmptyInput\n \t}\n \treturn data, nil\n-}\n\\ No newline at end of file\n+}\n+\n+// normalizeQuery reduces URL input such as https://example.com/path to its\n+// hostname, which is what sources and scope validation expect.\n+func normalizeQuery(query string) string {\n+\tif !strings.Contains(query, \"://\") {\n+\t\treturn query\n+\t}\n+\tparsed, err := url.Parse(query)\n+\tif err != nil || parsed.Hostname() == \"\" {\n+\t\treturn query\n+\t}\n+\treturn parsed.Hostname()\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/runner/enumerate_test.go"
+ ]
+}

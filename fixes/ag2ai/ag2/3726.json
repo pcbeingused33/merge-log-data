@@ -1,0 +1,49 @@
+{
+ "repo": "ag2ai/ag2",
+ "number": 3726,
+ "url": "https://github.com/ag2ai/ag2/pull/3726",
+ "title": "fix(observers): name the subtask in LoopDetector alerts so each one is delivered",
+ "merged_at": "2026-12-01T16:56:16Z",
+ "files": [
+  {
+   "filename": "ag2/observers/loop_detector.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -65,14 +65,18 @@ async def process(self, events: list[BaseEvent], ctx: Context) -> ObserverAlert\n             tail = list(history)[-self._repeat_threshold :]\n             if all(k == key for k in tail) and (origin, *key) not in self._flagged:\n                 self._flagged.add((origin, *key))\n+                # Delivery dedups on the message and ignores ``data``, so name the subtask here.\n+                subtask_suffix = (\n+                    f\" in subtask {origin} (agent '{envelope.agent_name}')\" if isinstance(envelope, ChildEvent) else \"\"\n+                )\n                 return ObserverAlert(\n                     source=self.name,\n                     severity=Severity.WARNING,\n                     data={\"task_id\": origin, \"path\": envelope.path} if isinstance(envelope, ChildEvent) else {},\n                     message=(\n                         f\"Potential loop detected: tool '{event.name}' called \"\n                         f\"{self._repeat_threshold} times consecutively with \"\n-                        f\"identical arguments. Consider a different approach.\"\n+                        f\"identical arguments{subtask_suffix}. Consider a different approach.\"\n                     ),\n                 )\n "
+  },
+  {
+   "filename": "ag2/policies/alert.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -29,9 +29,9 @@ class AlertPolicy(AssemblyPolicy):\n     Deduplication keys on ``(source, severity, message)`` — the semantic\n     content of the alert, not the Python object identity — so dedup\n     survives history replay, compaction (which rewrites history into\n-    fresh event objects), and serialization round-trips. Observers that\n-    need to re-alert with identical wording can vary the ``data`` dict\n-    or the ``message`` string.\n+    fresh event objects), and serialization round-trips. ``data`` is not\n+    part of the key, so an observer that needs a separate delivery must\n+    vary the ``message`` string.\n \n     For FATAL alerts, emits a HaltEvent on the stream and adds a halt\n     note to the prompt."
+  },
+  {
+   "filename": "test/observer/test_builtin.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -439,9 +439,10 @@ async def test_signals_on_loop(self) -> None:\n         for _ in range(3):\n             await ctx.send(ToolCallEvent(name=\"search\", arguments=\"q\"))\n \n-        assert len(signals) == 1\n-        assert signals[0].severity is Severity.WARNING\n-        assert \"loop\" in signals[0].message.lower()\n+        [alert] = signals\n+        assert alert.severity is Severity.WARNING\n+        assert \"loop\" in alert.message.lower()\n+        assert \"subtask\" not in alert.message\n \n     async def test_different_calls_no_signal(self) -> None:\n         stream = MemoryStream()"
+  },
+  {
+   "filename": "test/observer/test_delegated_events.py",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 0,
+   "patch": "@@ -18,6 +18,7 @@\n     UsageEvent,\n )\n from ag2.observers import LoopDetector, TokenMonitor\n+from ag2.policies import AlertPolicy\n from ag2.testing import TestConfig\n from ag2.usage import UsageReport\n \n@@ -173,3 +174,27 @@ async def test_loop_detector_observes_descendants_without_combining_sibling_hist\n     journal = Journal()\n     await root.ask(\"start\", observers=[LoopDetector(), observer(callback=journal.record)])\n     assert len([event for event in journal.events if isinstance(event, ObserverAlert)]) == alerts\n+\n+\n+@pytest.mark.asyncio\n+async def test_alert_policy_delivers_loop_alerts_from_each_subtask(context: Context) -> None:\n+    detector, policy = LoopDetector(), AlertPolicy()\n+    alerts: list[BaseEvent] = []\n+    for task_id in (\"task-a\", \"task-b\"):\n+        calls = [ToolCallEvent(name=\"do_nothing\", arguments=\"{}\") for _ in range(3)]\n+        children: list[BaseEvent] = [\n+            ChildEvent(inner=call, task_id=task_id, path=(task_id,), agent_name=\"worker\", origin_event_id=call.id)\n+            for call in calls\n+        ]\n+        alert = await detector.process(children, context)\n+        assert alert is not None\n+        alerts.append(alert)\n+\n+    first_prompts, _ = await policy.apply([], alerts[:1], context)\n+    second_prompts, _ = await policy.apply([], alerts, context)\n+\n+    (first_prompt,) = first_prompts\n+    (second_prompt,) = second_prompts\n+    assert \"in subtask task-a (agent 'worker')\" in first_prompt\n+    assert \"in subtask task-b (agent 'worker')\" in second_prompt\n+    assert \"task-a\" not in second_prompt"
+  },
+  {
+   "filename": "test/test_alert_halt.py",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 9,
+   "patch": "@@ -47,10 +47,10 @@ def echo_tool(value: str) -> str:\n     return f\"echo: {value}\"\n \n \n+@pytest.mark.asyncio\n class TestAlertPolicyUnit:\n     \"\"\"AlertPolicy in isolation (no Agent, no middleware).\"\"\"\n \n-    @pytest.mark.asyncio\n     async def test_no_alerts_is_noop(self) -> None:\n         \"\"\"When no ObserverAlert events are present, policy is a no-op.\"\"\"\n         policy = AlertPolicy()\n@@ -65,7 +65,6 @@ async def test_no_alerts_is_noop(self) -> None:\n         assert result_events == events\n         ctx.send.assert_not_called()\n \n-    @pytest.mark.asyncio\n     async def test_single_warning_injected(self) -> None:\n         \"\"\"A single non-fatal alert is injected as prompt text.\"\"\"\n         policy = AlertPolicy()\n@@ -83,7 +82,6 @@ async def test_single_warning_injected(self) -> None:\n         assert \"WARNING\" in result_prompts[1]\n         ctx.send.assert_not_called()  # No HaltEvent for non-fatal\n \n-    @pytest.mark.asyncio\n     async def test_multiple_severities_formatted(self) -> None:\n         \"\"\"Multiple alerts with different severities are all included.\"\"\"\n         policy = AlertPolicy()\n@@ -104,7 +102,6 @@ async def test_multiple_severities_formatted(self) -> None:\n         assert \"Warn msg\" in alert_text\n         assert \"Critical msg\" in alert_text\n \n-    @pytest.mark.asyncio\n     async def test_fatal_emits_halt_event(self) -> None:\n         \"\"\"FATAL alert emits HaltEvent on the stream via context.send().\"\"\"\n         policy = AlertPolicy()\n@@ -131,7 +128,6 @@ async def mock_send(event: BaseEvent) -> None:\n         # Halt note should be in prompts\n         assert any(\"[FATAL ALERT]\" in p for p in result_prompts)\n \n-    @pytest.mark.asyncio\n     async def test_mixed_fatal_and_nonfatal(self) -> None:\n         \"\"\"Both fatal and non-fatal alerts are handled correctly together.\"\"\"\n         policy = AlertPolicy()\n@@ -159,7 +155,6 @@ async def mock_send(event: BaseEvent) -> None:\n         # Fatal note should be in prompts\n         assert any(\"[FATAL ALERT]\" in p for p in result_prompts)\n \n-    @pytest.mark.asyncio\n     async def test_dedup_across_calls(self) -> None:\n         \"\"\"Same alerts are not re-injected on subsequent apply() calls.\"\"\"\n         policy = AlertPolicy()\n@@ -177,7 +172,6 @@ async def test_dedup_across_calls(self) -> None:\n         result_prompts_2, _ = await policy.apply(prompts, events, ctx)\n         assert len(result_prompts_2) == 1  # Only original prompt, no alerts\n \n-    @pytest.mark.asyncio\n     async def test_new_alerts_delivered_after_dedup(self) -> None:\n         \"\"\"New alerts are delivered even after previous ones were deduped.\"\"\"\n         policy = AlertPolicy()\n@@ -196,7 +190,18 @@ async def test_new_alerts_delivered_after_dedup(self) -> None:\n         assert \"Second\" in prompts2[1]\n         assert \"First\" not in prompts2[1]\n \n-    @pytest.mark.asyncio\n+    async def test_dedup_ignores_alert_data(self, context: Context) -> None:\n+        policy = AlertPolicy()\n+        original = ObserverAlert(source=\"mon\", severity=Severity.WARNING, message=\"watch out\", data={\"task_id\": \"a\"})\n+        updated = ObserverAlert(source=\"mon\", severity=Severity.WARNING, message=\"watch out\", data={\"task_id\": \"b\"})\n+\n+        first_prompts, _ = await policy.apply([], [original], context)\n+        second_prompts, _ = await policy.apply([], [original, updated], context)\n+\n+        [first_prompt] = first_prompts\n+        assert \"watch out\" in first_prompt\n+        assert second_prompts == []\n+\n     async def test_dedup_survives_history_replacement(self) -> None:\n         \"\"\"A re-constructed alert with identical content is still treated as a duplicate.\n \n@@ -216,7 +221,6 @@ async def test_dedup_survives_history_replacement(self) -> None:\n         prompts, _ = await policy.apply([\"System\"], [replaced], ctx)\n         assert all(\"watch out\" not in p for p in prompts)\n \n-    @pytest.mark.asyncio\n     async def test_multiple_fatals_uses_first_for_halt(self) -> None:\n         \"\"\"When multiple FATAL alerts arrive, the first one drives the HaltEvent.\"\"\"\n         policy = AlertPolicy()"
+  }
+ ],
+ "test_files": [
+  "test/observer/test_builtin.py",
+  "test/observer/test_delegated_events.py",
+  "test/test_alert_halt.py"
+ ]
+}

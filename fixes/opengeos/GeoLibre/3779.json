@@ -1,0 +1,49 @@
+{
+ "repo": "opengeos/GeoLibre",
+ "number": 3779,
+ "url": "https://github.com/opengeos/GeoLibre/pull/3779",
+ "title": "fix: exclude blank values from numeric quick filters",
+ "merged_at": "2026-12-01T16:08:46Z",
+ "files": [
+  {
+   "filename": "packages/core/src/quick-filters.ts",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 6,
+   "patch": "@@ -74,15 +74,19 @@ function presenceGuard(field: string): unknown[] {\n   return [\"has\", field];\n }\n \n-function compileCategorical(filter: LayerQuickFilter): unknown[] | null {\n-  const values = filter.values ?? [];\n-  const includeBlank = filter.includeBlank === true;\n-  if (values.length === 0 && !includeBlank) return null;\n+function blankValue(field: string): unknown[] {\n   // A blank is what the profile leaves out of the value list and the Dashboard\n   // charts group as \"(blank)\": `get` reads a missing property as `null`, so\n   // the `null` test covers both a missing and a null value, and tile sources\n   // (which drop null properties) land there too.\n-  const blank = [\"any\", [\"==\", [\"get\", filter.field], null], [\"==\", [\"get\", filter.field], \"\"]];\n+  return [\"any\", [\"==\", [\"get\", field], null], [\"==\", [\"get\", field], \"\"]];\n+}\n+\n+function compileCategorical(filter: LayerQuickFilter): unknown[] | null {\n+  const values = filter.values ?? [];\n+  const includeBlank = filter.includeBlank === true;\n+  if (values.length === 0 && !includeBlank) return null;\n+  const blank = blankValue(filter.field);\n   if (values.length === 0) return blank;\n   // `in` keeps the values at their original type, so a numeric code and its\n   // string spelling never collapse into one another the way `match` labels do.\n@@ -103,7 +107,12 @@ function compileRange(filter: LayerQuickFilter): unknown[] | null {\n   const min = first !== null && second !== null ? Math.min(first, second) : first;\n   const max = first !== null && second !== null ? Math.max(first, second) : second;\n   const value = [\"to-number\", [\"get\", filter.field]];\n-  const clauses: unknown[] = [presenceGuard(filter.field)];\n+  // `to-number` reads a missing, null or empty-string value as 0, which a range\n+  // that includes 0 would keep. `to-string` turns all three into \"\", so this\n+  // one test drops every blank while keeping a real 0 (or \"0\"). ArcGIS's\n+  // `filterToSql` translates this exact shape to `IS NOT NULL`, since SQL has\n+  // no null-to-\"\" coercion and comparing a numeric column with '' is an error.\n+  const clauses: unknown[] = [[\"!=\", [\"to-string\", [\"get\", filter.field]], \"\"]];\n   if (min !== null) clauses.push([\">=\", value, min]);\n   if (max !== null) clauses.push([\"<=\", value, max]);\n   return [\"all\", ...clauses];"
+  },
+  {
+   "filename": "packages/map/src/arcgis-layers.ts",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -690,6 +690,13 @@ export function filterToSql(filter: unknown): string | null {\n       }\n       const field = sqlField(left);\n       if (!field) return null;\n+      // The numeric quick filter's blank guard (`quick-filters.ts`):\n+      // `to-string` turns null into \"\", which SQL does not, and `<> ''` on a\n+      // numeric column is a type error (PostgreSQL) or reads '' as 0 (SQL\n+      // Server). A numeric column cannot hold '', so IS NOT NULL is the guard.\n+      if (op === \"!=\" && right === \"\" && Array.isArray(left) && left[0] === \"to-string\") {\n+        return `${field} IS NOT NULL`;\n+      }\n       if (right === null) {\n         if (op === \"==\") return `${field} IS NULL`;\n         if (op === \"!=\") return `${field} IS NOT NULL`;"
+  },
+  {
+   "filename": "tests/arcgis-layers.test.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -894,7 +894,8 @@ describe(\"ArcGIS raster, service and media compilation\", () => {\n       ],\n     } as GeoLibreLayer);\n     if (filtered.kind !== \"feature-service\") throw new Error(\"expected feature-service\");\n-    // The range quick filter guards its comparison with `[\"has\", field]`.\n+    // The range quick filter's blank guard reaches SQL as IS NOT NULL, never as\n+    // a comparison with '' that a numeric column would reject.\n     assert.equal(\n       filtered.definitionExpression,\n       \"(STATE IN ('TN', 'GA')) AND ((POP IS NOT NULL) AND (POP >= 1000))\","
+  },
+  {
+   "filename": "tests/layer-filters.test.ts",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 1,
+   "patch": "@@ -41,7 +41,15 @@ describe(\"persistent layer filters\", () => {\n           quickFilters: [{ id: \"score\", field: \"score\", kind: \"range\", min: 10, max: null }],\n         }),\n       ),\n-      [\"all\", expression, [\"all\", [\"has\", \"score\"], [\">=\", [\"to-number\", [\"get\", \"score\"]], 10]]],\n+      [\n+        \"all\",\n+        expression,\n+        [\n+          \"all\",\n+          [\"!=\", [\"to-string\", [\"get\", \"score\"]], \"\"],\n+          [\">=\", [\"to-number\", [\"get\", \"score\"]], 10],\n+        ],\n+      ],\n     );\n   });\n "
+  },
+  {
+   "filename": "tests/quick-filters.test.ts",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -197,6 +197,17 @@ describe(\"compileQuickFilters\", () => {\n     );\n   });\n \n+  it(\"excludes blanks from numeric ranges that include zero\", () => {\n+    const rows = [{}, { pop: null }, { pop: \"\" }, { pop: 0 }, { pop: \"0\" }];\n+    const kept = keptRows([{ id: \"a\", field: \"pop\", kind: \"range\", min: 0, max: 0 }], rows);\n+    assert.deepEqual(kept, [{ pop: 0 }, { pop: \"0\" }]);\n+    // One-sided bounds carry the same guard.\n+    for (const bound of [{ min: 0 }, { max: 0 }]) {\n+      const oneSided = keptRows([{ id: \"a\", field: \"pop\", kind: \"range\", ...bound }], rows);\n+      assert.deepEqual(oneSided, [{ pop: 0 }, { pop: \"0\" }]);\n+    }\n+  });\n+\n   it(\"leaves an open side open\", () => {\n     const kept = keptRows([{ id: \"a\", field: \"pop\", kind: \"range\", min: 700_000 }], CITIES);\n     assert.deepEqual("
+  }
+ ],
+ "test_files": [
+  "tests/arcgis-layers.test.ts",
+  "tests/layer-filters.test.ts",
+  "tests/quick-filters.test.ts"
+ ]
+}

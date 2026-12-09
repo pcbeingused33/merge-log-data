@@ -1,0 +1,33 @@
+{
+ "repo": "rancher-sandbox/rancher-desktop",
+ "number": 11434,
+ "url": "https://github.com/rancher-sandbox/rancher-desktop/pull/11434",
+ "title": "fix(rdctl): wait for a running backend without settings changes",
+ "merged_at": "2026-12-03T01:17:35Z",
+ "files": [
+  {
+   "filename": "src/go/rdctl/cmd/set.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -19,6 +19,7 @@ package cmd\n import (\n \t\"bytes\"\n \t\"encoding/json\"\n+\t\"errors\"\n \t\"fmt\"\n \t\"net/http\"\n \n@@ -29,6 +30,8 @@ import (\n \toptions \"github.com/rancher-sandbox/rancher-desktop/src/go/rdctl/pkg/options/generated\"\n )\n \n+var errNoSettingsToChange = errors.New(\"no settings to change were given\")\n+\n // setCmd represents the set command\n var setCmd = &cobra.Command{\n \tUse:   \"set\",\n@@ -59,7 +62,7 @@ func doSetCommand(cmd *cobra.Command) error {\n \t\tcmd.SilenceUsage = true\n \t\treturn err\n \t} else if changedSettings == nil {\n-\t\treturn fmt.Errorf(\"%s command: no settings to change were given\", cmd.Name())\n+\t\treturn fmt.Errorf(\"%s command: %w\", cmd.Name(), errNoSettingsToChange)\n \t}\n \tcmd.SilenceUsage = true\n \tjsonBuffer, err := json.Marshal(changedSettings)"
+  },
+  {
+   "filename": "src/go/rdctl/cmd/start.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -40,6 +40,7 @@ var startCmd = &cobra.Command{\n \tShort: \"Start up Rancher Desktop, or update its settings.\",\n \tLong: `Starts up Rancher Desktop with the specified settings.\n If it's running, behaves the same as 'rdctl set ...'.\n+With --wait and no settings flags, waits for the running backend to be ready.\n `,\n \tRunE: func(cmd *cobra.Command, args []string) error {\n \t\tif err := cobra.NoArgs(cmd, args); err != nil {\n@@ -84,7 +85,7 @@ func doStartOrSetCommand(cmd *cobra.Command) error {\n \t\t\t// `--path | -p` is not a valid option for `rdctl set...`\n \t\t\treturn fmt.Errorf(\"--path %q specified but Rancher Desktop is already running\", applicationPath)\n \t\t}\n-\t\tif err := doSetCommand(cmd); err != nil {\n+\t\tif err := doSetCommand(cmd); err != nil && !(waitForStart && errors.Is(err, errNoSettingsToChange)) {\n \t\t\treturn err\n \t\t}\n \t} else {"
+  },
+  {
+   "filename": "src/go/rdctl/cmd/start_test.go",
+   "status": "added",
+   "additions": 76,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,76 @@\n+/*\n+Copyright © 2026 SUSE LLC\n+\n+Licensed under the Apache License, Version 2.0 (the \"License\");\n+you may not use this file except in compliance with the License.\n+You may obtain a copy of the License at\n+\n+\thttp://www.apache.org/licenses/LICENSE-2.0\n+\n+Unless required by applicable law or agreed to in writing, software\n+distributed under the License is distributed on an \"AS IS\" BASIS,\n+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n+See the License for the specific language governing permissions and\n+limitations under the License.\n+*/\n+\n+package cmd\n+\n+import (\n+\t\"context\"\n+\t\"fmt\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"os\"\n+\t\"path/filepath\"\n+\t\"strings\"\n+\t\"sync/atomic\"\n+\t\"testing\"\n+\t\"time\"\n+\n+\t\"github.com/spf13/cobra\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestStartWaitWithoutSettings(t *testing.T) {\n+\tvar polls atomic.Int32\n+\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tswitch {\n+\t\tcase r.Method == http.MethodGet && r.URL.Path == \"/v1/settings\":\n+\t\t\tfmt.Fprint(w, \"{}\")\n+\t\tcase r.Method == http.MethodGet && r.URL.Path == \"/v1/backend_state\":\n+\t\t\tif polls.Add(1) == 1 {\n+\t\t\t\tfmt.Fprint(w, `{\"vmState\":\"STARTING\"}`)\n+\t\t\t} else {\n+\t\t\t\tfmt.Fprint(w, `{\"vmState\":\"STARTED\"}`)\n+\t\t\t}\n+\t\tdefault:\n+\t\t\tt.Errorf(\"unexpected request: %s %s\", r.Method, r.URL.Path)\n+\t\t\thttp.Error(w, \"unexpected request\", http.StatusBadRequest)\n+\t\t}\n+\t}))\n+\tt.Cleanup(server.Close)\n+\n+\thost, port, _ := strings.Cut(strings.TrimPrefix(server.URL, \"http://\"), \":\")\n+\tconfigFile := filepath.Join(t.TempDir(), \"rd-engine.json\")\n+\trequire.NoError(t, os.WriteFile(configFile,\n+\t\t[]byte(fmt.Sprintf(`{\"user\":\"test\",\"password\":\"test\",\"host\":%q,\"port\":%s}`, host, port)), 0600))\n+\tconfigFlag := rootCmd.PersistentFlags().Lookup(\"config-path\")\n+\toldConfigPath := configFlag.Value.String()\n+\tt.Cleanup(func() { require.NoError(t, configFlag.Value.Set(oldConfigPath)) })\n+\trequire.NoError(t, configFlag.Value.Set(configFile))\n+\n+\tctx := context.Background()\n+\tset := &cobra.Command{Use: \"set\"}\n+\tset.SetContext(ctx)\n+\trequire.EqualError(t, doSetCommand(set), \"set command: no settings to change were given\")\n+\n+\tstart := &cobra.Command{Use: \"start\"}\n+\tstart.SetContext(ctx)\n+\toldWaitForStart, oldWaitTimeout := waitForStart, waitTimeout\n+\tt.Cleanup(func() { waitForStart, waitTimeout = oldWaitForStart, oldWaitTimeout })\n+\twaitForStart, waitTimeout = true, 10*time.Second\n+\n+\trequire.NoError(t, doStartOrSetCommand(start))\n+\trequire.EqualValues(t, 2, polls.Load())\n+}"
+  }
+ ],
+ "test_files": [
+  "src/go/rdctl/cmd/start_test.go"
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "redis/redisctl",
+ "number": 1364,
+ "url": "https://github.com/redis/redisctl/pull/1364",
+ "title": "fix(mcp): dedupe SCAN results in redis_hotkeys",
+ "merged_at": "2026-12-03T19:45:18Z",
+ "files": [
+  {
+   "filename": "crates/redisctl-mcp/src/tools/redis/diagnostics.rs",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 2,
+   "patch": "@@ -1,10 +1,11 @@\n //! Composed Redis diagnostic tools (health_check, key_summary, hotkeys, connection_summary)\n \n-use std::collections::HashMap;\n+use std::collections::{HashMap, HashSet};\n \n use tower_mcp::CallToolResult;\n \n use super::RedisResultExt;\n+use super::keys::extend_unique;\n \n use crate::serde_helpers;\n use crate::tools::macros::{database_tool, mcp_module};\n@@ -283,6 +284,7 @@ database_tool!(read_only, hotkeys, \"redis_hotkeys\",\n         // SCAN to collect keys\n         let mut cursor: u64 = 0;\n         let mut scanned_keys: Vec<String> = Vec::new();\n+        let mut seen: HashSet<String> = HashSet::new();\n \n         loop {\n             let (new_cursor, keys): (u64, Vec<String>) = redis::cmd(\"SCAN\")\n@@ -295,7 +297,7 @@ database_tool!(read_only, hotkeys, \"redis_hotkeys\",\n                 .await\n                 .tool_context(\"SCAN failed\")?;\n \n-            scanned_keys.extend(keys);\n+            extend_unique(&mut scanned_keys, &mut seen, keys);\n             cursor = new_cursor;\n \n             if cursor == 0 || scanned_keys.len() >= sample_size {"
+  },
+  {
+   "filename": "crates/redisctl-mcp/src/tools/redis/keys.rs",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -57,7 +57,11 @@ fn default_limit() -> usize {\n \n /// Append SCAN results to `all_keys`, skipping keys already seen. SCAN may return the\n /// same key more than once across iterations, so duplicates must not count toward `limit`.\n-fn extend_unique(all_keys: &mut Vec<String>, seen: &mut HashSet<String>, page: Vec<String>) {\n+pub(super) fn extend_unique(\n+    all_keys: &mut Vec<String>,\n+    seen: &mut HashSet<String>,\n+    page: Vec<String>,\n+) {\n     for key in page {\n         if seen.insert(key.clone()) {\n             all_keys.push(key);"
+  },
+  {
+   "filename": "crates/redisctl-mcp/tests/keys_limit_guard.rs",
+   "status": "modified",
+   "additions": 46,
+   "deletions": 7,
+   "patch": "@@ -55,15 +55,28 @@ async fn run(\n     make_tool: impl FnOnce(std::sync::Arc<redisctl_mcp::AppState>) -> Tool,\n     input: Value,\n     expected: Option<(&[&str], &str)>,\n+) -> tower_mcp::CallToolResult {\n+    let script: Vec<_> = expected.into_iter().collect();\n+    run_script(make_tool, input, &script).await\n+}\n+\n+/// Like [`run`], but the server expects each command in `script`, in order.\n+async fn run_script(\n+    make_tool: impl FnOnce(std::sync::Arc<redisctl_mcp::AppState>) -> Tool,\n+    input: Value,\n+    script: &[(&[&str], &str)],\n ) -> tower_mcp::CallToolResult {\n     let listener = TcpListener::bind(\"127.0.0.1:0\").await.unwrap();\n     let addr = listener.local_addr().unwrap();\n-    let expected: Option<(Vec<String>, String)> = expected.map(|(command, reply)| {\n-        (\n-            command.iter().map(|arg| (*arg).to_string()).collect(),\n-            reply.to_string(),\n-        )\n-    });\n+    let script: Vec<(Vec<String>, String)> = script\n+        .iter()\n+        .map(|(command, reply)| {\n+            (\n+                command.iter().map(|arg| (*arg).to_string()).collect(),\n+                (*reply).to_string(),\n+            )\n+        })\n+        .collect();\n     let server = tokio::spawn(async move {\n         let (socket, _) = listener.accept().await.unwrap();\n         let (read, mut write) = socket.into_split();\n@@ -75,7 +88,7 @@ async fn run(\n             assert_eq!(&handshake[..3], &[\"CLIENT\", \"SETINFO\", field]);\n             write.write_all(b\"+OK\\r\\n\").await.unwrap();\n         }\n-        if let Some((command, reply)) = expected {\n+        for (command, reply) in script {\n             assert_eq!(read_command(&mut reader).await, command);\n             write.write_all(reply.as_bytes()).await.unwrap();\n         }\n@@ -228,6 +241,32 @@ async fn keys_and_scan_dedupe_repeated_keys() {\n     }\n }\n \n+#[tokio::test]\n+async fn hotkeys_dedupe_repeated_keys() {\n+    let result = run_script(\n+        redis::hotkeys,\n+        json!({\"pattern\": \"k*\"}),\n+        &[\n+            (\n+                &SCAN_KEYS,\n+                \"*2\\r\\n$1\\r\\n0\\r\\n*2\\r\\n$2\\r\\nk1\\r\\n$2\\r\\nk1\\r\\n\",\n+            ),\n+            (&[\"TYPE\", \"k1\"], \"+string\\r\\n\"),\n+            (&[\"MEMORY\", \"USAGE\", \"k1\"], \":100\\r\\n\"),\n+        ],\n+    )\n+    .await;\n+    assert!(!result.is_error, \"unexpected tool error: {result:?}\");\n+    let output = text(&result);\n+    assert!(output.contains(\"Keys scanned: 1\\n\"), \"{output}\");\n+    assert!(\n+        output.contains(\"Total memory sampled: 100 bytes\\n\"),\n+        \"{output}\"\n+    );\n+    assert!(output.contains(\"  string: 1\\n\"), \"{output}\");\n+    assert!(output.contains(\"Top 1 Keys by Memory:\"), \"{output}\");\n+}\n+\n #[tokio::test]\n async fn xrange_and_slowlog_refuse_zero_count_without_querying() {\n     for (make_tool, name, input) in ["
+  }
+ ],
+ "test_files": [
+  "crates/redisctl-mcp/tests/keys_limit_guard.rs"
+ ]
+}

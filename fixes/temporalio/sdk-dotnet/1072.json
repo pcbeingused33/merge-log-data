@@ -1,0 +1,55 @@
+{
+ "repo": "temporalio/sdk-dotnet",
+ "number": 1072,
+ "url": "https://github.com/temporalio/sdk-dotnet/pull/1072",
+ "title": "Preserve workflow versioning overrides in schedules",
+ "merged_at": "2026-12-01T20:42:02Z",
+ "files": [
+  {
+   "filename": "changelog/fixed/punctual-puffin.md",
+   "status": "added",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1 @@\n+Preserve workflow versioning overrides when creating, describing, and updating schedules."
+  },
+  {
+   "filename": "src/Temporalio/Client/Schedules/ScheduleActionStartWorkflow.cs",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -128,6 +128,7 @@ await dataConverter.FromUserMetadataAsync(\n                     StaticSummary = staticSummary,\n                     StaticDetails = staticDetails,\n                     Priority = proto.Priority == null ? null : new(proto.Priority),\n+                    VersioningOverride = Common.VersioningOverride.FromProto(proto.VersioningOverride),\n                 },\n                 Headers: headers)\n             {\n@@ -220,6 +221,7 @@ await dataConverter.FromUserMetadataAsync(\n                 UserMetadata = summary == null && details == null ? null :\n                     new() { Summary = summary, Details = details },\n                 Priority = Options.Priority?.ToProto(),\n+                VersioningOverride = Options.VersioningOverride?.ToProto(),\n             };\n             if (Options.Memo != null && Options.Memo.Count > 0)\n             {"
+  },
+  {
+   "filename": "src/Temporalio/Common/VersioningOverride.cs",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 0,
+   "patch": "@@ -24,6 +24,32 @@ public enum PinnedOverrideBehavior\n             Pinned = Temporalio.Api.Workflow.V1.VersioningOverride.Types.PinnedOverrideBehavior.Pinned,\n         }\n \n+        /// <summary>\n+        /// Converts a protobuf message to a versioning override.\n+        /// </summary>\n+        /// <param name=\"versioningOverride\">The proto representation.</param>\n+        /// <returns>The versioning override, if present.</returns>\n+        internal static VersioningOverride? FromProto(\n+            Api.Workflow.V1.VersioningOverride? versioningOverride)\n+        {\n+            if (versioningOverride?.AutoUpgrade == true)\n+            {\n+                return new VersioningOverride.AutoUpgrade();\n+            }\n+            if (versioningOverride?.Pinned is { } pinned)\n+            {\n+                return new VersioningOverride.Pinned(\n+                    WorkerDeploymentVersion.FromProto(pinned.Version),\n+                    (VersioningOverride.PinnedOverrideBehavior)pinned.Behavior);\n+            }\n+            if (versioningOverride?.OneTime is { } oneTime)\n+            {\n+                return new VersioningOverride.OneTime(\n+                    WorkerDeploymentVersion.FromProto(oneTime.TargetDeploymentVersion));\n+            }\n+            return null;\n+        }\n+\n         /// <summary>\n         /// Converts this override to a protobuf message.\n         /// </summary>"
+  },
+  {
+   "filename": "src/Temporalio/Nexus/SystemNexus/ProtoExtensions.cs",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 19,
+   "patch": "@@ -106,25 +106,8 @@ internal static Temporalio.Common.SearchAttributeCollection FromSearchAttributes\n             Temporalio.Common.SearchAttributeCollection.FromProto(value);\n \n         internal static Temporalio.Common.VersioningOverride? FromVersioningOverrideProto(\n-            ApiWorkflow.VersioningOverride versioningOverride)\n-        {\n-            if (versioningOverride.AutoUpgrade)\n-            {\n-                return new Temporalio.Common.VersioningOverride.AutoUpgrade();\n-            }\n-            if (versioningOverride.Pinned is { } pinned)\n-            {\n-                return new Temporalio.Common.VersioningOverride.Pinned(\n-                    Temporalio.Common.WorkerDeploymentVersion.FromProto(pinned.Version),\n-                    (Temporalio.Common.VersioningOverride.PinnedOverrideBehavior)pinned.Behavior);\n-            }\n-            if (versioningOverride.OneTime is { } oneTime)\n-            {\n-                return new Temporalio.Common.VersioningOverride.OneTime(\n-                    Temporalio.Common.WorkerDeploymentVersion.FromProto(oneTime.TargetDeploymentVersion));\n-            }\n-            return null;\n-        }\n+            ApiWorkflow.VersioningOverride versioningOverride) =>\n+            Temporalio.Common.VersioningOverride.FromProto(versioningOverride);\n \n         private static ApiCommon.RetryPolicy ToRetryPolicy(Temporalio.Common.RetryPolicy policy)\n         {"
+  },
+  {
+   "filename": "tests/Temporalio.Tests/Client/ScheduleActionStartWorkflowTests.cs",
+   "status": "added",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,40 @@\n+namespace Temporalio.Tests.Client;\n+\n+using Temporalio.Client.Schedules;\n+using Temporalio.Common;\n+using Temporalio.Converters;\n+using Xunit;\n+\n+public class ScheduleActionStartWorkflowTests\n+{\n+    public static IEnumerable<object[]> VersioningOverrides() =>\n+        new List<object[]>\n+        {\n+            new object[] { new VersioningOverride.Pinned(new(\"deployment\", \"build\")) },\n+            new object[] { new VersioningOverride.AutoUpgrade() },\n+            new object[] { new VersioningOverride.OneTime(new(\"deployment\", \"build\")) },\n+        };\n+\n+    [Theory]\n+    [MemberData(nameof(VersioningOverrides))]\n+    public async Task VersioningOverride_RoundTripsAcrossScheduleUpdate(\n+        VersioningOverride versioningOverride)\n+    {\n+        var action = ScheduleActionStartWorkflow.Create(\n+            \"SomeWorkflow\",\n+            Array.Empty<object?>(),\n+            new(id: \"workflow\", taskQueue: \"queue\") { VersioningOverride = versioningOverride });\n+\n+        var proto = (await action.ToProtoAsync(\"default\", DataConverter.Default)).StartWorkflow;\n+        Assert.Equal(versioningOverride.ToProto(), proto.VersioningOverride);\n+\n+        var described = await ScheduleActionStartWorkflow.FromProtoAsync(\n+            proto, \"default\", DataConverter.Default);\n+        Assert.Equal(versioningOverride, described.Options.VersioningOverride);\n+\n+        described.Options.TaskTimeout = TimeSpan.FromMinutes(7);\n+        var updated = (await described.ToProtoAsync(\"default\", DataConverter.Default)).StartWorkflow;\n+        Assert.Equal(versioningOverride.ToProto(), updated.VersioningOverride);\n+        Assert.Equal(described.Options.TaskTimeout, updated.WorkflowTaskTimeout.ToTimeSpan());\n+    }\n+}"
+  },
+  {
+   "filename": "tests/Temporalio.Tests/Client/TemporalClientScheduleTests.cs",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 0,
+   "patch": "@@ -364,6 +364,28 @@ await handle.UpdateAsync(input =>\n             Assert.IsType<ScheduleActionStartWorkflow>(desc.Schedule.Action).Options.Priority);\n     }\n \n+    [Fact]\n+    public async Task CreateScheduleAsync_VersioningOverride_RoundTrips()\n+    {\n+        var handle = await CreateScheduleAsync(\n+            $\"schedule-{Guid.NewGuid()}\",\n+            new(\n+                Action: ScheduleActionStartWorkflow.Create(\n+                    \"SomeWorkflow\",\n+                    Array.Empty<object?>(),\n+                    new(id: $\"workflow-{Guid.NewGuid()}\", taskQueue: $\"tq-{Guid.NewGuid()}\")\n+                    {\n+                        VersioningOverride = new VersioningOverride.AutoUpgrade(),\n+                    }),\n+                Spec: new())\n+            {\n+                State = new() { Paused = true },\n+            });\n+        var desc = await handle.DescribeAsync();\n+        var descAction = Assert.IsType<ScheduleActionStartWorkflow>(desc.Schedule.Action);\n+        Assert.Equal(new VersioningOverride.AutoUpgrade(), descAction.Options.VersioningOverride);\n+    }\n+\n     [Fact]\n     public async Task CreateScheduleAsync_CalendarSpecDefaults_AreProper()\n     {"
+  }
+ ],
+ "test_files": [
+  "tests/Temporalio.Tests/Client/ScheduleActionStartWorkflowTests.cs",
+  "tests/Temporalio.Tests/Client/TemporalClientScheduleTests.cs"
+ ]
+}

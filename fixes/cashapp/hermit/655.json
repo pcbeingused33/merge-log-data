@@ -1,0 +1,33 @@
+{
+ "repo": "cashapp/hermit",
+ "number": 655,
+ "url": "https://github.com/cashapp/hermit/pull/655",
+ "title": "fix(envars): keep literal dollars in existing environment values",
+ "merged_at": "2026-12-02T03:20:17Z",
+ "files": [
+  {
+   "filename": "envars/ops.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 10,
+   "patch": "@@ -197,14 +197,14 @@ func (e *Append) Apply(transform *Transform) {\n \tappended := transform.expand(e.Value)\n \tout := splitAndDrop(value, appended)\n \tout = append(out, appended)\n-\ttransform.set(e.Name, strings.Join(out, \":\"))\n+\ttransform.setLiteral(e.Name, strings.Join(out, \":\"))\n }\n \n func (e *Append) Revert(transform *Transform) {\n \tvalue, _ := transform.get(e.Name)\n \tappended := transform.expand(e.Value)\n \tout := splitAndDrop(value, appended)\n-\ttransform.set(e.Name, strings.Join(out, \":\"))\n+\ttransform.setLiteral(e.Name, strings.Join(out, \":\"))\n }\n \n // Prepend ensures an element exists at the beginning of a colon separated list.\n@@ -223,13 +223,13 @@ func (e *Prepend) Apply(transform *Transform) {\n \tprepend := transform.expand(e.Value)\n \tout := splitAndDrop(value, prepend)\n \tout = append([]string{prepend}, out...)\n-\ttransform.set(e.Name, strings.Join(out, \":\"))\n+\ttransform.setLiteral(e.Name, strings.Join(out, \":\"))\n }\n func (e *Prepend) Revert(transform *Transform) {\n \tvalue, _ := transform.get(e.Name)\n \tprepend := transform.expand(e.Value)\n \tout := splitAndDrop(value, prepend)\n-\ttransform.set(e.Name, strings.Join(out, \":\"))\n+\ttransform.setLiteral(e.Name, strings.Join(out, \":\"))\n }\n \n // Prefix ensures the environment variable has the given prefix.\n@@ -246,13 +246,13 @@ func (p *Prefix) Envar() string { return p.Name }\n func (p *Prefix) Apply(transform *Transform) {\n \tprefix := transform.expand(p.Prefix)\n \tif value, ok := transform.get(p.Name); ok && !strings.HasPrefix(value, prefix) {\n-\t\ttransform.set(p.Name, prefix+value)\n+\t\ttransform.setLiteral(p.Name, prefix+value)\n \t}\n }\n func (p *Prefix) Revert(transform *Transform) {\n \tprefix := transform.expand(p.Prefix)\n \tif value, ok := transform.get(p.Name); ok && strings.HasPrefix(value, prefix) {\n-\t\ttransform.set(p.Name, strings.TrimPrefix(value, prefix))\n+\t\ttransform.setLiteral(p.Name, strings.TrimPrefix(value, prefix))\n \t}\n }\n \n@@ -269,7 +269,7 @@ func (e *Set) Apply(transform *Transform) {\n \tif value, ok := transform.get(e.Name); ok {\n \t\told := makeRevertKey(transform, e)\n \t\tif _, keep := transform.get(old); !keep {\n-\t\t\ttransform.set(old, value)\n+\t\t\ttransform.setLiteral(old, value)\n \t\t}\n \t}\n \ttransform.set(e.Name, e.Value)\n@@ -283,7 +283,7 @@ func (e *Set) Revert(transform *Transform) {\n \t}\n \ttransform.unset(e.Name)\n \tif value, ok := transform.get(old); ok {\n-\t\ttransform.set(e.Name, value)\n+\t\ttransform.setLiteral(e.Name, value)\n \t\ttransform.unset(old)\n \t}\n }\n@@ -299,7 +299,7 @@ func (e *Unset) Envar() string  { return e.Name }\n func (e *Unset) Apply(transform *Transform) {\n \tif value, ok := transform.get(e.Name); ok {\n \t\told := makeRevertKey(transform, e)\n-\t\ttransform.set(old, value)\n+\t\ttransform.setLiteral(old, value)\n \t}\n \ttransform.unset(e.Name)\n }\n@@ -312,7 +312,7 @@ func (e *Unset) Revert(transform *Transform) {\n \t}\n \ttransform.unset(e.Name)\n \tif value, ok := transform.get(old); ok {\n-\t\ttransform.set(e.Name, value)\n+\t\ttransform.setLiteral(e.Name, value)\n \t\ttransform.unset(old)\n \t}\n }"
+  },
+  {
+   "filename": "envars/ops_test.go",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 0,
+   "patch": "@@ -91,6 +91,32 @@ func TestOpsApplyRevert(t *testing.T) {\n \tassert.Equal(t, original, actual)\n }\n \n+func TestOpsPreserveLiteralDollarsInExistingValues(t *testing.T) {\n+\tops := map[string]Op{\n+\t\t\"Append\":  &Append{Name: \"LIST\", Value: \"/extra\"},\n+\t\t\"Prepend\": &Prepend{Name: \"LIST\", Value: \"/extra\"},\n+\t\t\"Prefix\":  &Prefix{Name: \"LIST\", Prefix: \"/extra:\"},\n+\t\t\"Set\":     &Set{Name: \"LIST\", Value: \"/extra\"},\n+\t\t\"Unset\":   &Unset{Name: \"LIST\"},\n+\t}\n+\texpected := map[string]string{\n+\t\t\"Append\":  \"/home/me/cost$USD:/extra\",\n+\t\t\"Prepend\": \"/extra:/home/me/cost$USD\",\n+\t\t\"Prefix\":  \"/extra:/home/me/cost$USD\",\n+\t\t\"Set\":     \"/extra\",\n+\t\t\"Unset\":   \"\",\n+\t}\n+\tfor name, op := range ops {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\toriginal := Envars{\"LIST\": \"/home/me/cost$USD\", \"USD\": \"changed\"}\n+\t\t\tapplied := original.Apply(\"\", Ops{op}).Combined()\n+\t\t\tassert.Equal(t, expected[name], applied[\"LIST\"])\n+\t\t\treverted := applied.Revert(\"\", Ops{op}).Combined()\n+\t\t\tassert.Equal(t, original, reverted)\n+\t\t})\n+\t}\n+}\n+\n func TestTransform(t *testing.T) {\n \ttr := transform(\"\", Envars{\n \t\t\"PATH\": \"/bin\","
+  },
+  {
+   "filename": "envars/transform.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -70,6 +70,13 @@ func (t *Transform) set(key, value string) {\n \tt.dest[key] = t.expand(value)\n }\n \n+// Set a key to an already expanded value, such as one read from the environment.\n+//\n+// Any \"$\" in the value is preserved.\n+func (t *Transform) setLiteral(key, value string) {\n+\tt.dest[key] = value\n+}\n+\n // Unset a key.\n func (t *Transform) unset(key string) {\n \tt.dest[key] = \"\""
+  }
+ ],
+ "test_files": [
+  "envars/ops_test.go"
+ ]
+}

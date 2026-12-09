@@ -1,0 +1,26 @@
+{
+ "repo": "Adyen/kubectl-rexec",
+ "number": 258,
+ "url": "https://github.com/Adyen/kubectl-rexec/pull/258",
+ "title": "fix(cp): keep forward slashes in remote paths on Windows clients",
+ "merged_at": "2026-12-02T09:39:33Z",
+ "files": [
+  {
+   "filename": "plugin/cp.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 2,
+   "patch": "@@ -317,8 +317,10 @@ func (o *CopyOptions) copyFromPod(ctx context.Context, src, dest *fileSpec) erro\n \t\treturn err\n \t}\n \n-\tsrcDir := filepath.Dir(src.File)\n-\tsrcBase := filepath.Base(src.File)\n+\t// src.File is a path inside the container: use \"path\", not \"filepath\", which\n+\t// would rewrite it with the client OS separator (backslashes on Windows).\n+\tsrcDir := path.Dir(src.File)\n+\tsrcBase := path.Base(src.File)\n \tcommand := []string{\"tar\", \"cf\", \"-\", \"-C\", srcDir, \"--\", srcBase}\n \n \t// The pod controls both streams: cap stdout hard (it becomes local files"
+  },
+  {
+   "filename": "plugin/cp_test.go",
+   "status": "modified",
+   "additions": 42,
+   "deletions": 0,
+   "patch": "@@ -5,12 +5,19 @@ import (\n \t\"bytes\"\n \t\"context\"\n \t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n \t\"os\"\n \t\"path/filepath\"\n \t\"strings\"\n \t\"testing\"\n \n+\tcorev1 \"k8s.io/api/core/v1\"\n+\tmetav1 \"k8s.io/apimachinery/pkg/apis/meta/v1\"\n \t\"k8s.io/cli-runtime/pkg/genericiooptions\"\n+\t\"k8s.io/client-go/kubernetes/fake\"\n+\trestclient \"k8s.io/client-go/rest\"\n+\t\"k8s.io/kubectl/pkg/scheme\"\n )\n \n const (\n@@ -602,3 +609,38 @@ func validateTarResult(t *testing.T, header *tar.Header, targetPath string, want\n \t\t}\n \t}\n }\n+\n+// The remote path belongs to the container, so the tar command must keep\n+// forward slashes whatever OS the client runs on.\n+func TestCopyFromPodRemotePathSeparators(t *testing.T) {\n+\tvar command []string\n+\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tcommand = r.URL.Query()[\"command\"]\n+\t\tw.WriteHeader(http.StatusBadRequest)\n+\t}))\n+\tdefer server.Close()\n+\n+\to := newDefaultCopyOptions()\n+\to.Clientset = fake.NewSimpleClientset(&corev1.Pod{\n+\t\tObjectMeta: metav1.ObjectMeta{Name: \"my-pod\", Namespace: \"default\"},\n+\t\tSpec:       corev1.PodSpec{Containers: []corev1.Container{{Name: \"app\"}}},\n+\t})\n+\to.ClientConfig = &restclient.Config{\n+\t\tHost: server.URL,\n+\t\tContentConfig: restclient.ContentConfig{\n+\t\t\tGroupVersion:         &corev1.SchemeGroupVersion,\n+\t\t\tNegotiatedSerializer: scheme.Codecs,\n+\t\t},\n+\t}\n+\n+\tsrc := &fileSpec{PodName: \"my-pod\", PodNamespace: \"default\", File: \"/var/log/app.log\"}\n+\t// The server rejects the exec request; only the requested command matters.\n+\tif err := o.copyFromPod(context.Background(), src, &fileSpec{File: t.TempDir()}); err == nil {\n+\t\tt.Fatal(\"expected the rejected exec request to return an error\")\n+\t}\n+\n+\twant := \"tar cf - -C /var/log -- app.log\"\n+\tif got := strings.Join(command, \" \"); got != want {\n+\t\tt.Errorf(\"remote command = %q, want %q\", got, want)\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "plugin/cp_test.go"
+ ]
+}

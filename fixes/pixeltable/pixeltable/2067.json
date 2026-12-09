@@ -1,0 +1,34 @@
+{
+ "repo": "pixeltable/pixeltable",
+ "number": 2067,
+ "url": "https://github.com/pixeltable/pixeltable/pull/2067",
+ "title": "fix: follow tools/list pagination in the MCP client",
+ "merged_at": "2026-12-03T22:00:08Z",
+ "files": [
+  {
+   "filename": "pixeltable/func/mcp.py",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 3,
+   "patch": "@@ -42,9 +42,21 @@ def mcp_udfs(url: str) -> list['pxt.func.Function']:\n \n async def mcp_udfs_async(url: str) -> list['pxt.func.Function']:\n     async with mcp_session(url) as session:\n-        list_tools_result = await session.list_tools()\n+        tools = await _list_all_tools(session)\n \n-    return [mcp_tool_to_udf(url, tool) for tool in list_tools_result.tools]\n+    return [mcp_tool_to_udf(url, tool) for tool in tools]\n+\n+\n+async def _list_all_tools(session: 'mcp.ClientSession') -> list['mcp.types.Tool']:\n+    \"\"\"All of the server's tools: `tools/list` is paginated, so follow `next_cursor` until the last page.\"\"\"\n+    import mcp\n+\n+    result = await session.list_tools()\n+    tools = list(result.tools)\n+    while result.next_cursor is not None:\n+        result = await session.list_tools(params=mcp.types.PaginatedRequestParams(cursor=result.next_cursor))\n+        tools.extend(result.tools)\n+    return tools\n \n \n def mcp_tool_to_udf(url: str, mcp_tool: 'mcp.types.Tool') -> 'pxt.func.Function':\n@@ -125,7 +137,7 @@ async def aexec(self, *args: Any, **kwargs: Any) -> str:\n         async with mcp_session(self.url) as session:\n             if not self._is_verified:\n                 current_tool = next(\n-                    (tool for tool in (await session.list_tools()).tools if tool.name == self.tool_name), None\n+                    (tool for tool in await _list_all_tools(session) if tool.name == self.tool_name), None\n                 )\n                 if current_tool is None:\n                     error_msg = ("
+  },
+  {
+   "filename": "tests/example_mcp_server.py",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -1,11 +1,14 @@\n import os\n from typing import Any\n \n+from mcp.server import ServerRequestContext\n from mcp.server.mcpserver import MCPServer\n+from mcp.types import ListToolsResult, PaginatedRequestParams\n \n # Variant and port come from the environment so alternate servers can run:\n # - 'changed' changes 'pixelmultiple's signature\n # - 'gone' omits it entirely\n+# - 'paged' lists one tool per tools/list page, with 'pixelmultiple' on the last one\n # - the port lets several run at once.\n _VARIANT = os.environ.get('PIXELTABLE_MCP_VARIANT', 'full')\n _PORT = int(os.environ.get('PIXELTABLE_MCP_PORT', '8000'))\n@@ -39,5 +42,17 @@ def pixeldict(d: dict[str, Any] | None) -> dict[str, Any]:\n     return d\n \n \n+if _VARIANT == 'paged':\n+\n+    async def list_tools_page(ctx: ServerRequestContext, params: PaginatedRequestParams | None) -> ListToolsResult:\n+        tools = sorted(await mcp.list_tools(), key=lambda tool: tool.name)\n+        page = 0 if params is None or params.cursor is None else int(params.cursor)\n+        next_cursor = str(page + 1) if page + 1 < len(tools) else None\n+        return ListToolsResult(tools=tools[page : page + 1], next_cursor=next_cursor)\n+\n+    # MCPServer has no pagination option, so replace its tools/list handler\n+    mcp._lowlevel_server.add_request_handler('tools/list', PaginatedRequestParams, list_tools_page)\n+\n+\n if __name__ == '__main__':\n     mcp.run(transport='streamable-http', stateless_http=True, port=_PORT)"
+  },
+  {
+   "filename": "tests/test_mcp.py",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 0,
+   "patch": "@@ -86,6 +86,20 @@ def test_mcp_tool_changed(self, db_root: DatabaseRoot, worker_id: str) -> None:\n             assert t.insert([{'a': 7, 'b': 8}], on_error='ignore').num_excs > 0\n             assert 'no longer available' in t.where(t.a == 7).select(m=t.pixelmultiple.errormsg).collect()[0]['m']\n \n+    def test_mcp_paginated_tool_list(self, db_root: DatabaseRoot, worker_id: str) -> None:\n+        # a server may split tools/list into pages: tools past the first page are registered and can be evaluated\n+        skip_test_if_not_installed('mcp')\n+\n+        port = _worker_base_port(worker_id) + 2\n+        with _mcp_server_variant('paged', port):\n+            udfs = pxt.mcp_udfs(f'http://localhost:{port}/mcp')\n+            assert [udf.name for udf in udfs] == ['pixeldict', 'pixelmultiple']\n+\n+            t = pxt.create_table(db_root.make_catalog_path('test_mcp'), {'a': pxt.Int | None, 'b': pxt.Int | None})\n+            t.add_computed_column(pixelmultiple=udfs[1](a=t.a, b=t.b))\n+            t.insert([{'a': 3, 'b': 4}])\n+            assert t.collect()[0]['pixelmultiple'] == str((3 + 22) * 4)\n+\n     def test_mcp_as_tools(self, db_root: DatabaseRoot, init_mcp_server: str) -> None:\n         skip_test_if_not_installed('mcp', 'openai')\n         skip_test_if_no_client('openai')"
+  }
+ ],
+ "test_files": [
+  "tests/example_mcp_server.py",
+  "tests/test_mcp.py"
+ ]
+}

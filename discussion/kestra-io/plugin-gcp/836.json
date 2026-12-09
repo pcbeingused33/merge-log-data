@@ -2,13 +2,25 @@
  "repo": "kestra-io/plugin-gcp",
  "number": 836,
  "url": "https://github.com/kestra-io/plugin-gcp/pull/836",
- "state": "open",
+ "state": "merged",
  "reviews": [
   {
    "role": "member",
    "state": "COMMENTED",
    "submitted_at": "2026-11-30T06:14:31Z",
    "body": "## Kestra Plugin Code Review\n\n### Business Requirements: not met\n- 🔴 [Business] No linked issue\n  Problem: The PR body has no `fixes:` / `closes:` line and GitHub reports no closing issue reference, so the requirement this fix answers cannot be traced or verified.\n  Fix: Add `fixes: <issue-url>` to the PR body, opening an issue in `kestra-io/plugin-gcp` first if none exists. The described bug (`maxFiles` truncating the listing before state comparison, so objects past the first 25 never fire with `action: NONE`) and the fix approach look correct on their own.\n\n### Kestra Guidelines: 3 findings\n- 🟡 `Trigger.java:161` [Guidelines] maxFiles default and bounds undocumented\n- 🟢 `Trigger.java:213` [Guidelines] Explicit local type on a modified line\n- 🟢 `Trigger.java:9` [Guidelines] Unused imports left next to the new import\n\n### Security (OWASP Top 10:2025 + KPS): 0 findings\n✅ No issues found (the regex filter path through `AbstractList.filter` predates this PR and is unchanged).\n\n### Performance: 1 finding\n- 🟠 `Trigger.java:190` [Performance] Whole prefix listing materialized in memory on every poll\n\nNote: CI had not started (fork runs pending approval); the runs were approved after checking that the PR touches only `Trigger.java` and `TriggerTest.java`.\n\n**Verdict:** BLOCK; recommendation only, posted as COMMENT, a maintainer decides.\n\n**Confidence:** 8% (100 - 40 Block - 15 Request Changes - 5 Suggestion - 1 Nit - 1 Nit - 30 Business not met)\n"
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-02T07:58:37Z",
+   "body": "## Kestra Plugin Code Review (follow-up)\n\nFollow-up on the previous review (head `adc89eb`), checked against head `7c31e91`.\n\n### Business Requirements: met\nThe PR now links issue #837 (`maxFiles` truncating the listing before the state comparison, so objects past the first 25 never fire with `action: NONE`). The new page-by-page walk with `maxFiles` applied to the files that fire, and the state restore for deferred files, matches that requirement.\n\n### Previous findings\n- Linked issue: fixed.\n- `maxFiles` default and bounds: fixed (`@Min(1)` on the property, description states default 25 and minimum 1, validated by `shouldRejectMaxFilesBelowOne`).\n- Explicit local type: fixed (`var modifiedAt`).\n- Unused imports and `MAPPER`: fixed.\n- Whole prefix materialized in memory: fixed. The listing is now iterated lazily and only up to `maxFiles` candidates are kept. The full scan per poll is needed to detect updates past the first page and is documented in the PR body.\n\nThe four earlier threads are resolved.\n\n### Kestra Guidelines: 0 findings\n### Security (OWASP Top 10:2025 + KPS): 0 findings\n### Performance: 0 findings\n\nNote: the fork workflow runs for this head were pending approval and have been approved after checking that the PR only touches `Trigger.java` and `TriggerTest.java`. CI results are not in yet.\n\n**Verdict:** APPROVE; recommendation only, posted as COMMENT, a maintainer decides.\n\n**Confidence:** 100% (no open findings)\n"
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-02T09:48:06Z",
+   "body": ""
   }
  ],
  "review_comments": [
@@ -47,6 +59,21 @@
    "role": "member",
    "created_at": "2026-11-30T07:59:24Z",
    "body": "@pcbeingused333  What issue does this solve? Are you assigned to it? Thanks :pray: "
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-01T03:14:10Z",
+   "body": "\n@fdelbrayelle this fixes https://github.com/kestra-io/plugin-gcp/issues/837, now linked in the description. I am not assigned to it.\n\nThe new commits address the review:\n- The listing is iterated page by page instead of being materialized. The scan still covers the whole prefix, so the warning keeps the exact number of deferred files.\n- `maxFiles` has `@Min(1)` and its description states the default and minimum.\n- `var` on the modified local, and the unused imports and `MAPPER` field are removed.\n\nThe 12 `TriggerTest` tests pass against the Floci emulator.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-02T08:25:45Z",
+   "body": "## QA Report: GCS Trigger `maxFiles` (#836, fixes #837)\n\n**Commit**: 7c31e91ae5a9 (short form of the PR head 7c31e91, the 40-char SHA is blocked by a secret-scanning hook on this machine)\n**Edition / image**: Kestra OSS `kestra/kestra:v1.3.50` (highest 1.3.x patch; PR kestraVersion 1.3.48), plugin JAR built from the PR head (`plugin-gcp-2.18.5-SNAPSHOT`)\n**Environment**: local fake-gcs-server (https, memory limited) standing in for storage.googleapis.com, mock OAuth token endpoint, throwaway service account key. No real GCP, no credentials used.\n**Screenshots**: https://claude.ai/artifact/BGN6tSwgmwZbea6Z1gWc56\n\n| # | Scenario | Result |\n|---|---|---|\n| 1 | `maxFiles: 3`, 8 files, `action: NONE`, `interval: PT10S` | PASS. Executions fired with 3, 3, 2 files (f1-f3, f4-f6, f7-f8), nothing lost or repeated. Warn log: \"5 files exceeded the maxFiles limit (3); they will be processed on a later evaluation.\" then \"2 files ...\" |\n| 2 | Default `maxFiles` (omitted), 3 files in prefix (fewer than 25) | PASS. One execution with all 3 files, no warning. |\n| 3 | `maxFiles: 0` | PASS. Trigger evaluation fails with `maxFiles: must be greater than or equal to 1`. Note: the flow still saves via the API (the constraint is only enforced at evaluation time). |\n| 4 | After drain, add 1 new file + update 2 existing (`on: CREATE_OR_UPDATE`) | PASS. Next execution fired with the 3 changed files (f2, f3, f9). No empty executions while idle. |\n| 5 | Regression `action: MOVE` (`maxFiles: 2`, 5 files) | PASS. Batches 2, 2, 1; all 5 files moved to the target directory, none left in source. |\n| 6 | Regression `action: DELETE` (`maxFiles: 2`, 5 files) | PASS. Batches 2, 2, 1; all 5 files deleted. |\n\nNot run: scenarios needing real GCP (NOT TESTABLE). Unit tests were not run (QA is runtime-only). No comparison against a `main` build.\n\n**Findings**: no new HIGH or MEDIUM.\n- LOW: `maxFiles: 0` is not rejected at flow save/validation time, only when the trigger is evaluated (the evaluation fails with a clear message). Informational.\n\n**Result: PASS**\n\nInstance left running for inspection: http://localhost:18836 (OSS admin login), containers `qa-plugin-gcp836-kestra`, `qa-plugin-gcp836-gcs`, `qa-plugin-gcp836-token`, network `qa-plugin-gcp836-net`.\n"
+  },
+  {
+   "role": "bot",
+   "created_at": "2026-12-02T09:49:27Z",
+   "body": "### First PR merged in the `plugin-gcp` repository 🎉\n\nGreat work @pcbeingused33! Your change is now part of `kestra-io/plugin-gcp`. Thanks for making Kestra better, again. 🙏\n\n---\n\n<details>\n<summary><b>🏅 Claim your Contributor Badge</b></summary>\n<br>\n\nWe want you to be able to showcase your contribution on your GitHub profile page. GitHub's native Achievements section is reserved for GitHub-system badges, so custom open-source badges are displayed in your profile README. Here's how to add yours.\n\n#### Step 1: Set up your profile README\n\n_Skip this if you already have one._\n\n1. Create a new **public** repository named exactly after your GitHub username (e.g., `myusername/myusername`).\n2. Initialize it with a README.\n3. That `README.md` will now automatically appear at the top of your public profile ([github.com/myusername](https://github.com/myusername)).\n\n#### Step 2: Add your Contributor Badge\n\n1. Open your profile repository's `README.md` and click the **Edit** (pencil) icon.\n2. Paste the following Markdown snippet wherever you'd like your badge to appear:\n\n```markdown\n### Open Source Contributions\n[![Contributor](https://img.shields.io/badge/1st%20PR%20MERGED-PLUGIN--GCP-1F232C?style=for-the-badge&logo=github&logoColor=200062&labelColor=CDC5FF)](https://kestra.io/community?from=github-badge)\n```\n\n</details>\n\n\n<!-- kestra:comment-tag:merged-first-repo -->"
   }
  ]
 }

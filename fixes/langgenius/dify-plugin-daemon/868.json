@@ -1,0 +1,26 @@
+{
+ "repo": "langgenius/dify-plugin-daemon",
+ "number": 868,
+ "url": "https://github.com/langgenius/dify-plugin-daemon/pull/868",
+ "title": "fix(cache): stabilize model installation pagination",
+ "merged_at": "2026-12-09T02:51:46Z",
+ "files": [
+  {
+   "filename": "pkg/utils/cache/helper/model_installations.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -48,6 +48,7 @@ type AIModelInstallationWithDeclaration struct {\n func modelInstallationsCacheField(page int, pageSize int) string {\n \treturn strings.Join(\n \t\t[]string{\n+\t\t\t\"v2\", // Pages written before deterministic ordering may overlap.\n \t\t\tstrconv.Itoa(page),\n \t\t\tstrconv.Itoa(pageSize),\n \t\t},\n@@ -102,6 +103,8 @@ func listModelInstallations(\n ) ([]AIModelInstallationWithDeclaration, error) {\n \tinstallations, err := db.GetAll[models.AIModelInstallation](\n \t\tdb.Equal(\"tenant_id\", tenantId),\n+\t\tdb.OrderBy(\"created_at\", true),\n+\t\tdb.OrderBy(\"id\", true),\n \t\tdb.Page(page, pageSize),\n \t)\n \tif err != nil {"
+  },
+  {
+   "filename": "pkg/utils/cache/helper/model_installations_test.go",
+   "status": "modified",
+   "additions": 39,
+   "deletions": 7,
+   "patch": "@@ -132,18 +132,50 @@ func TestCombinedListModelInstallationsBypassesCacheWhenDisabled(t *testing.T) {\n func TestCombinedListModelInstallationsCachesEachPageSeparately(t *testing.T) {\n \tsetupModelInstallationsTest(t)\n \n-\tfirstPage, err := CombinedListModelInstallations(TEST_TENANT_ID, 1, 256)\n+\tgormDB := db.DifyPluginDB\n+\tsqlDB, err := gormDB.DB()\n+\trequire.NoError(t, err)\n+\tsqlDB.SetMaxOpenConns(1) // SQLite's reverse_unordered_selects setting is connection-local.\n+\n+\tvar existing models.AIModelInstallation\n+\trequire.NoError(t, gormDB.Where(\"tenant_id = ?\", TEST_TENANT_ID).Take(&existing).Error)\n+\tsecond := models.AIModelInstallation{\n+\t\tModel: models.Model{\n+\t\t\tID:        \"ffffffff-ffff-7fff-bfff-ffffffffffff\",\n+\t\t\tCreatedAt: existing.CreatedAt,\n+\t\t},\n+\t\tPluginID:               TEST_PLUGIN_ID,\n+\t\tPluginUniqueIdentifier: TEST_PLUGIN_UNIQUE_IDENTIFIER,\n+\t\tTenantID:               TEST_TENANT_ID,\n+\t\tProvider:               \"second-provider\",\n+\t}\n+\trequire.NoError(t, gormDB.Session(&gorm.Session{SkipHooks: true}).Create(&second).Error)\n+\n+\tfirstPage, err := CombinedListModelInstallations(TEST_TENANT_ID, 1, 1)\n \trequire.NoError(t, err)\n \trequire.Len(t, firstPage, 1)\n \n-\tsecondPage, err := CombinedListModelInstallations(TEST_TENANT_ID, 2, 256)\n+\t// Simulate a different scan order between requests when the query has no ORDER BY.\n+\trequire.NoError(t, gormDB.Exec(\"PRAGMA reverse_unordered_selects = ON\").Error)\n+\tsecondPage, err := CombinedListModelInstallations(TEST_TENANT_ID, 2, 1)\n \trequire.NoError(t, err)\n-\tassert.Empty(t, secondPage, \"page 2 must not be served the page 1 entry\")\n+\trequire.Len(t, secondPage, 1)\n+\trequire.NotEqual(t, firstPage[0].ID, secondPage[0].ID)\n+\tassert.Equal(t, second.ID, firstPage[0].ID)\n+\tassert.Equal(t, existing.ID, secondPage[0].ID)\n \n-\tDeleteModelInstallationsCache(TEST_TENANT_ID)\n \tdeleteInstallationRows(t)\n+\tfor page, want := range [][]AIModelInstallationWithDeclaration{firstPage, secondPage} {\n+\t\tcached, err := CombinedListModelInstallations(TEST_TENANT_ID, page+1, 1)\n+\t\trequire.NoError(t, err)\n+\t\trequire.Len(t, cached, 1)\n+\t\tassert.Equal(t, want[0].ID, cached[0].ID)\n+\t}\n \n-\tafterInvalidation, err := CombinedListModelInstallations(TEST_TENANT_ID, 1, 256)\n-\trequire.NoError(t, err)\n-\tassert.Empty(t, afterInvalidation, \"one delete must drop every cached page\")\n+\tDeleteModelInstallationsCache(TEST_TENANT_ID)\n+\tfor page := 1; page <= 2; page++ {\n+\t\tafterInvalidation, err := CombinedListModelInstallations(TEST_TENANT_ID, page, 1)\n+\t\trequire.NoError(t, err)\n+\t\tassert.Empty(t, afterInvalidation, \"one delete must drop every cached page\")\n+\t}\n }"
+  }
+ ],
+ "test_files": [
+  "pkg/utils/cache/helper/model_installations_test.go"
+ ]
+}

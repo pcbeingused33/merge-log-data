@@ -1,0 +1,33 @@
+{
+ "repo": "TanStack/ai",
+ "number": 2270,
+ "url": "https://github.com/TanStack/ai/pull/2270",
+ "title": "fix(ai-harness): give a log back with a wake after a failed write",
+ "merged_at": "2026-11-30T10:05:03Z",
+ "files": [
+  {
+   "filename": ".changeset/harness-failed-write-wake.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+'@tanstack/ai-harness': patch\n+---\n+\n+A log that stops after a failed write, or after a failed read before the first write, now goes back with a wake of 30 seconds. Before, it was released with no wake, so no later `resumePending` or worker sweep listed it again."
+  },
+  {
+   "filename": "packages/ai-harness/src/log.ts",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 5,
+   "patch": "@@ -7,7 +7,7 @@ import {\n   NO_OWNER_EPOCH,\n } from '@tanstack/ai-persistence'\n import { gapEvent } from './feed'\n-import { LogOwnedElsewhereError } from './ownership'\n+import { LogOwnedElsewhereError, OPEN_RETRY_MS } from './ownership'\n import { EventRing } from './ring'\n import {\n   THREAD_RECORD_TYPES,\n@@ -2491,8 +2491,11 @@ export class SharedLog<TState = unknown> {\n     try {\n       await this.catchUp()\n     } catch (error) {\n-      // Not caught up, so it does not write: the log goes back.\n-      await this.ownership.release(this.logId, epoch).catch(() => {})\n+      // Not caught up, so it does not write: the log goes back, with a\n+      // wake, so a sweep after the wait tries again.\n+      await this.ownership\n+        .release(this.logId, epoch, OPEN_RETRY_MS)\n+        .catch(() => {})\n       throw error\n     }\n     this.epoch = epoch\n@@ -2696,11 +2699,12 @@ export class SharedLog<TState = unknown> {\n     for (const view of [...this.views.values()]) view.hooks.onFailure(error)\n     // The readers end: their log stopped.\n     this.wake()\n-    // The host drops this log, so it gives the ownership back.\n+    // The host drops this log, so it gives the ownership back, with a wake:\n+    // with no wake, no sweep lists the log again.\n     const { epoch } = this\n     this.epoch = undefined\n     if (epoch !== undefined) {\n-      this.ownership.release(this.logId, epoch).catch(() => {})\n+      this.ownership.release(this.logId, epoch, OPEN_RETRY_MS).catch(() => {})\n     }\n     this.onIdle()\n   }"
+  },
+  {
+   "filename": "packages/ai-harness/tests/resume-pending.test.ts",
+   "status": "modified",
+   "additions": 64,
+   "deletions": 0,
+   "patch": "@@ -413,6 +413,70 @@ describe('host.resumePending', () => {\n     await host.close()\n   })\n \n+  it('gives the log of a thread whose write fails back with a wake', async () => {\n+    let skew = 0\n+    const log = memoryLogStore({\n+      state: memoryLogState({ now: () => Date.now() + skew }),\n+    })\n+    await seedStoppedTurn(log)\n+    await expired()\n+    const host = hostOn(\n+      wrapLogStore(log, {\n+        append: () => Promise.reject(new Error('connection reset')),\n+      }),\n+    )\n+    const { adapter } = mockAdapter([])\n+\n+    await expect(\n+      host.resumePending({\n+        harnesses: [defineHarness({ name: NAME, adapter })],\n+      }),\n+    ).rejects.toThrow()\n+    await host.close()\n+\n+    skew = OPEN_RETRY_MS\n+    expect(\n+      await log.listLogsWithoutOwner({ limit: 10, harnesses: [NAME] }),\n+    ).toMatchObject([{ logId: LOG }])\n+  })\n+\n+  it('gives the log of a thread whose catch-up read fails back with a wake', async () => {\n+    let skew = 0\n+    const log = memoryLogStore({\n+      state: memoryLogState({ now: () => Date.now() + skew }),\n+    })\n+    await seedStoppedTurn(log)\n+    await expired()\n+    let acquires = 0\n+    const host = hostOn(\n+      wrapLogStore(log, {\n+        acquireOwnership: (args) => {\n+          acquires += 1\n+          return log.acquireOwnership(args)\n+        },\n+        // The sweep acquires the log, then the first write acquires it\n+        // again and reads the records it did not fold yet. That read fails.\n+        read: (args) =>\n+          acquires >= 2\n+            ? Promise.reject(new Error('connection reset'))\n+            : log.read(args),\n+      }),\n+    )\n+    const { adapter } = mockAdapter([])\n+\n+    await expect(\n+      host.resumePending({\n+        harnesses: [defineHarness({ name: NAME, adapter })],\n+      }),\n+    ).rejects.toThrow()\n+    await host.close()\n+\n+    skew = OPEN_RETRY_MS\n+    expect(\n+      await log.listLogsWithoutOwner({ limit: 10, harnesses: [NAME] }),\n+    ).toMatchObject([{ logId: LOG }])\n+  })\n+\n   it('opens at most limit threads per call, and the next call opens the rest', async () => {\n     const log = memoryLogStore()\n     // Three logs whose host stopped, the oldest first."
+  }
+ ],
+ "test_files": [
+  "packages/ai-harness/tests/resume-pending.test.ts"
+ ]
+}

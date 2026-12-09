@@ -1,0 +1,41 @@
+{
+ "repo": "launchdarkly/cpp-sdks",
+ "number": 664,
+ "url": "https://github.com/launchdarkly/cpp-sdks/pull/664",
+ "title": "fix: Drop Track calls with a NaN or infinite metric value",
+ "merged_at": "2026-12-07T21:01:34Z",
+ "files": [
+  {
+   "filename": "libs/client-sdk/src/client_impl.cpp",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -12,6 +12,7 @@\n #include <launchdarkly/logging/null_logger.hpp>\n \n #include <chrono>\n+#include <cmath>\n #include <optional>\n #include <utility>\n \n@@ -220,6 +221,12 @@ std::unordered_map<Client::FlagKey, Value> ClientImpl::AllFlags() const {\n void ClientImpl::TrackInternal(std::string event_name,\n                                std::optional<Value> data,\n                                std::optional<double> metric_value) {\n+    if (metric_value && !std::isfinite(*metric_value)) {\n+        LD_LOG(logger_, LogLevel::kWarn)\n+            << \"Track method called with a non-finite metric value for event \\\"\"\n+            << event_name << \"\\\"; event was not recorded\";\n+        return;\n+    }\n     event_processor_->SendAsync(events::TrackEventParams{\n         std::chrono::system_clock::now(), std::move(event_name), context_,\n         std::move(data), metric_value});"
+  },
+  {
+   "filename": "libs/client-sdk/tests/client_test.cpp",
+   "status": "modified",
+   "additions": 47,
+   "deletions": 0,
+   "patch": "@@ -1,7 +1,11 @@\n #include <gtest/gtest.h>\n #include <launchdarkly/client_side/client.hpp>\n #include <launchdarkly/context_builder.hpp>\n+#include <launchdarkly/logging/log_backend.hpp>\n+#include <limits>\n #include <map>\n+#include <memory>\n+#include <mutex>\n \n using namespace launchdarkly;\n using namespace launchdarkly::client_side;\n@@ -110,3 +114,46 @@ TEST(ClientTest, DataSourceStatus) {\n \n     ASSERT_NE(date, client_side::data_sources::DataSourceStatus::DateTime{});\n }\n+\n+class WarningRecorder : public ILogBackend {\n+   public:\n+    bool Enabled(LogLevel level) noexcept override { return true; }\n+\n+    void Write(LogLevel level, std::string message) noexcept override {\n+        std::lock_guard<std::mutex> lock(mutex_);\n+        if (level == LogLevel::kWarn &&\n+            message.find(\"non-finite metric value\") != std::string::npos) {\n+            count_++;\n+        }\n+    }\n+\n+    int Count() {\n+        std::lock_guard<std::mutex> lock(mutex_);\n+        return count_;\n+    }\n+\n+   private:\n+    std::mutex mutex_;\n+    int count_ = 0;\n+};\n+\n+TEST(ClientTest, TrackWithNonFiniteMetricValueLogsWarning) {\n+    auto backend = std::make_shared<WarningRecorder>();\n+    auto builder = ConfigBuilder(\"sdk-123\");\n+    builder.Logging().Logging(\n+        config::shared::builders::LoggingBuilder::CustomLogging().Backend(\n+            backend));\n+    Client client(builder.Build().value(),\n+                  ContextBuilder().Kind(\"cat\", \"shadow\").Build());\n+\n+    client.Track(\"finite\", Value::Null(), 1.0);\n+    ASSERT_EQ(backend->Count(), 0);\n+\n+    client.Track(\"nan\", Value::Null(),\n+                 std::numeric_limits<double>::quiet_NaN());\n+    client.Track(\"inf\", Value::Null(),\n+                 std::numeric_limits<double>::infinity());\n+    client.Track(\"negative-inf\", Value::Null(),\n+                 -std::numeric_limits<double>::infinity());\n+    ASSERT_EQ(backend->Count(), 3);\n+}"
+  },
+  {
+   "filename": "libs/server-sdk/src/client_impl.cpp",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -24,6 +24,7 @@\n #include <launchdarkly/server_side/config/built/all_built.hpp>\n \n #include <chrono>\n+#include <cmath>\n #include <optional>\n #include <utility>\n \n@@ -370,6 +371,12 @@ void ClientImpl::TrackInternal(Context const& ctx,\n             << \"Track method called with an invalid context\";\n         return;\n     }\n+    if (metric_value && !std::isfinite(*metric_value)) {\n+        LD_LOG(logger_, LogLevel::kWarn)\n+            << \"Track method called with a non-finite metric value for event \\\"\"\n+            << event_name << \"\\\"; event was not recorded\";\n+        return;\n+    }\n     // Execute afterTrack hooks before moving the data\n     // Typically we would execute this after the data has been enqueued.\n     // In this SDK doing so would introduce a performance penalty because we"
+  },
+  {
+   "filename": "libs/server-sdk/tests/hooks_test.cpp",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 0,
+   "patch": "@@ -10,6 +10,7 @@\n #include <launchdarkly/server_side/config/config_builder.hpp>\n #include <launchdarkly/server_side/hooks/hook.hpp>\n \n+#include <limits>\n #include <memory>\n #include <string>\n #include <vector>\n@@ -1019,3 +1020,22 @@ TEST_F(HooksTest, HookContextChaining) {\n     ASSERT_TRUE(retrieved2.has_value());\n     EXPECT_EQ(std::any_cast<int>(*(*retrieved2)), 2);\n }\n+\n+TEST_F(HooksTest, TrackWithNonFiniteMetricValueIsNotRecorded) {\n+    auto hook = std::make_shared<RecordingHook>(\"test-hook\");\n+\n+    auto config = ConfigBuilder(\"sdk-key\").Offline(true).Hooks(hook).Build();\n+    ASSERT_TRUE(config);\n+\n+    Client client(std::move(*config));\n+\n+    auto context = ContextBuilder().Kind(\"user\", \"user-key\").Build();\n+\n+    for (double metric : {std::numeric_limits<double>::quiet_NaN(),\n+                          std::numeric_limits<double>::infinity(),\n+                          -std::numeric_limits<double>::infinity()}) {\n+        client.Track(context, \"test-event\", Value::Null(), metric);\n+    }\n+\n+    EXPECT_TRUE(hook->GetTrackCalls().empty());\n+}"
+  }
+ ],
+ "test_files": [
+  "libs/client-sdk/tests/client_test.cpp",
+  "libs/server-sdk/tests/hooks_test.cpp"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "Agent-Field/agentfield",
+ "number": 1251,
+ "url": "https://github.com/Agent-Field/agentfield/pull/1251",
+ "title": "fix(sdk-python): accept SSE data fields without a space in OpenRouter audio",
+ "merged_at": "2026-12-07T18:32:04Z",
+ "files": [
+  {
+   "filename": "sdk/python/agentfield/media_providers.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 3,
+   "patch": "@@ -2912,20 +2912,25 @@ async def _stream_openrouter_audio(\n                     while b\"\\n\" in buf:\n                         raw_line, buf = buf.split(b\"\\n\", 1)\n                         decoded = raw_line.decode(\"utf-8\", errors=\"replace\").strip()\n-                        if not decoded.startswith(\"data: \"):\n+                        # The space after ``data:`` is optional in SSE.\n+                        if not decoded.startswith(\"data:\"):\n                             continue\n-                        data_str = decoded[len(\"data: \") :]\n+                        data_str = decoded[len(\"data:\") :].lstrip()\n                         if data_str == \"[DONE]\":\n                             done = True\n                             break\n                         try:\n                             event = json_mod.loads(data_str)\n                         except json_mod.JSONDecodeError:\n                             continue\n+                        if not isinstance(event, dict):\n+                            # Valid JSON that is not an event object (``null``,\n+                            # a number, ...) carries no audio; skip it.\n+                            continue\n \n                         # OpenRouter reports mid-stream failures as an\n                         # in-band ``{\"error\": {...}}`` event on an HTTP 200.\n-                        if isinstance(event, dict) and event.get(\"error\"):\n+                        if event.get(\"error\"):\n                             err = event[\"error\"]\n                             msg = (\n                                 err.get(\"message\")"
+  },
+  {
+   "filename": "sdk/python/tests/test_media_integration.py",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 2,
+   "patch": "@@ -392,9 +392,19 @@ async def test_video_generation_failed_status(self):\n \n \n class TestOpenRouterAudioE2E:\n+    @pytest.mark.parametrize(\n+        \"junk\",\n+        [\n+            [],\n+            # Valid JSON that is not an event object carries no audio and\n+            # must not abort an otherwise good stream.\n+            [b\"data: null\\n\", b\"data: 5\\n\", b\"data: [1]\\n\", b\"data:\\n\"],\n+        ],\n+    )\n+    @pytest.mark.parametrize(\"prefix\", [b\"data: \", b\"data:\"])\n     @pytest.mark.asyncio\n-    async def test_audio_sse_stream_to_audio_output(self):\n-        \"\"\"Mock SSE stream -> AudioOutput with transcript.\"\"\"\n+    async def test_audio_sse_stream_to_audio_output(self, prefix, junk):\n+        \"\"\"Mock SSE stream -> AudioOutput; the space after ``data:`` is optional.\"\"\"\n         provider = OpenRouterProvider(api_key=\"test-key\")\n \n         # Simulate SSE lines\n@@ -404,6 +414,8 @@ async def test_audio_sse_stream_to_audio_output(self):\n             b'data: {\"choices\":[{\"delta\":{\"audio\":{\"data\":\"BBBB\",\"transcript\":\"Hi\"}}}]}\\n',\n             b\"data: [DONE]\\n\",\n         ]\n+        sse_lines = [line.replace(b\"data: \", prefix, 1) for line in sse_lines]\n+        sse_lines[1:1] = [line.replace(b\"data: \", prefix, 1) for line in junk]\n \n         mock_resp = AsyncMock()\n         mock_resp.status = 200"
+  }
+ ],
+ "test_files": [
+  "sdk/python/tests/test_media_integration.py"
+ ]
+}

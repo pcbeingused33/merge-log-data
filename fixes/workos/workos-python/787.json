@@ -1,0 +1,26 @@
+{
+ "repo": "workos/workos-python",
+ "number": 787,
+ "url": "https://github.com/workos/workos-python/pull/787",
+ "title": "fix(feature-flags): preserve async readiness errors with a zero timeout",
+ "merged_at": "2026-11-30T22:51:06Z",
+ "files": [
+  {
+   "filename": "src/workos/feature_flags/runtime/_async.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 5,
+   "patch": "@@ -166,11 +166,13 @@ async def wait_until_ready(self, timeout: Optional[float] = None) -> None:\n             return\n         # Nothing can make the client ready in a forked child that cannot poll.\n         self._raise_if_fork_blocked()\n-        try:\n-            await asyncio.wait_for(self._ready.wait(), timeout)\n-        except asyncio.TimeoutError:\n-            # The readiness timeout names the last refresh error as its cause.\n-            raise self._readiness_timeout(timeout)\n+        # A zero timeout cancels Event.wait() before it can observe a set event.\n+        if not self._ready.is_set():\n+            try:\n+                await asyncio.wait_for(self._ready.wait(), timeout)\n+            except asyncio.TimeoutError:\n+                # The readiness timeout names the last refresh error as its cause.\n+                raise self._readiness_timeout(timeout)\n         if not self._status.ready:\n             raise self._readiness_failure()\n "
+  },
+  {
+   "filename": "tests/feature_flags_runtime/test_async_client.py",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 3,
+   "patch": "@@ -89,7 +89,14 @@ async def test_bootstrap_is_ready_without_a_request(\n \n async def test_wait_times_out_without_a_configuration(make_async_runtime: Make) -> None:\n     with pytest.raises(TimeoutError):\n-        await make_async_runtime().wait_until_ready(timeout=0.01)\n+        await make_async_runtime().wait_until_ready(timeout=0)\n+\n+\n+async def test_wait_with_zero_timeout_after_close(make_async_runtime: Make) -> None:\n+    runtime = make_async_runtime()\n+    await runtime.close()\n+    with pytest.raises(RuntimeError, match=\"closed before it became ready\"):\n+        await runtime.wait_until_ready(timeout=0)\n \n \n async def test_a_wait_timeout_names_the_last_refresh_error(\n@@ -106,8 +113,9 @@ async def test_a_wait_timeout_names_the_last_refresh_error(\n     assert raised.value.__cause__ is runtime.status.last_error\n \n \n+@pytest.mark.parametrize(\"timeout\", [0, 1])\n async def test_each_wait_after_a_401_raises_a_fresh_error(\n-    server: FlagServer, make_async_runtime: Make\n+    server: FlagServer, make_async_runtime: Make, timeout: float\n ) -> None:\n     server.respond(401, {\"message\": \"Unauthorized\"})\n     runtime = make_async_runtime()\n@@ -116,7 +124,7 @@ async def test_each_wait_after_a_401_raises_a_fresh_error(\n     errors: List[BaseException] = []\n     for _ in range(4):\n         try:\n-            await runtime.wait_until_ready(timeout=1)\n+            await runtime.wait_until_ready(timeout=timeout)\n         except AuthenticationError as error:\n             errors.append(error)\n     assert len({id(error) for error in errors}) == 4"
+  }
+ ],
+ "test_files": [
+  "tests/feature_flags_runtime/test_async_client.py"
+ ]
+}

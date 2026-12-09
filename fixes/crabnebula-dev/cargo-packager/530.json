@@ -1,0 +1,24 @@
+{
+ "repo": "crabnebula-dev/cargo-packager",
+ "number": 530,
+ "url": "https://github.com/crabnebula-dev/cargo-packager/pull/530",
+ "title": "fix(updater): try next endpoint when response is not JSON",
+ "merged_at": "2026-12-02T12:29:30Z",
+ "files": [
+  {
+   "filename": ".changes/updater-non-json-fallback.md",
+   "status": "added",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,6 @@\n+---\n+\"cargo-packager-updater\": patch\n+\"@crabnebula/updater\": patch\n+---\n+\n+Try the next update endpoint when one responds successfully with a body that is not valid JSON, instead of failing the update check immediately."
+  },
+  {
+   "filename": "crates/updater/src/lib.rs",
+   "status": "modified",
+   "additions": 47,
+   "deletions": 6,
+   "patch": "@@ -651,12 +651,16 @@ impl Updater {\n                             return Ok(None);\n                         };\n \n-                        let update_response: serde_json::Value = res.json()?;\n-                        log::debug!(\"update response: {update_response:?}\");\n-\n-                        match serde_json::from_value::<RemoteRelease>(update_response)\n-                            .map_err(Into::into)\n-                        {\n+                        let parsed_release = res\n+                            .json::<serde_json::Value>()\n+                            .map_err(Error::from)\n+                            .and_then(|update_response| {\n+                                log::debug!(\"update response: {update_response:?}\");\n+                                serde_json::from_value::<RemoteRelease>(update_response)\n+                                    .map_err(Into::into)\n+                            });\n+\n+                        match parsed_release {\n                             Ok(release) => {\n                                 log::debug!(\"parsed release response {release:?}\");\n                                 last_error = None;\n@@ -1551,4 +1555,41 @@ mod tests {\n             .unwrap_err();\n         assert!(matches!(err, Error::MissingSignedMetadata));\n     }\n+\n+    #[test]\n+    fn check_falls_back_when_endpoint_returns_non_json_body() {\n+        fn serve(body: &'static str) -> Url {\n+            let server = tiny_http::Server::http(\"127.0.0.1:0\").unwrap();\n+            let endpoint = url(&format!(\"http://{}\", server.server_addr()));\n+            std::thread::spawn(move || {\n+                for request in server.incoming_requests() {\n+                    let _ = request.respond(tiny_http::Response::from_string(body));\n+                }\n+            });\n+            endpoint\n+        }\n+\n+        let portal = serve(\"<html>Sign in to continue</html>\");\n+        let release = serve(\n+            r#\"{\"version\":\"1.0.0\",\"url\":\"https://example.com/app\",\"signature\":\"sig\",\"format\":\"appimage\"}\"#,\n+        );\n+\n+        let update = UpdaterBuilder::new(\n+            \"0.1.0\".parse().unwrap(),\n+            Config {\n+                endpoints: vec![portal, release],\n+                dangerous_insecure_transport_protocol: true,\n+                ..Default::default()\n+            },\n+        )\n+        .build()\n+        .unwrap()\n+        .check()\n+        .unwrap();\n+\n+        assert_eq!(\n+            update.expect(\"update from second endpoint\").version,\n+            \"1.0.0\"\n+        );\n+    }\n }"
+  }
+ ],
+ "test_files": []
+}

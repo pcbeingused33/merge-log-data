@@ -1,0 +1,26 @@
+{
+ "repo": "OpenCSGs/csghub-server",
+ "number": 1650,
+ "url": "https://github.com/OpenCSGs/csghub-server/pull/1650",
+ "title": "fix(aigateway): clear annotations and audio from blocked non-stream choices",
+ "merged_at": "2026-12-02T07:54:52Z",
+ "files": [
+  {
+   "filename": "aigateway/handler/response_writer_wrapper_non_stream.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 4,
+   "patch": "@@ -129,11 +129,14 @@ func (nsw *nonStreamResponseWriter) nonStreamWrite(originData []byte) (int, erro\n \t\t\t// Every audited named field must go: Refusal is a named SDK\n \t\t\t// field and would otherwise survive re-encoding with the\n \t\t\t// rejected text still in it.\n-\t\t\tcompletion.Choices[i].Message.Content = blockMessage\n-\t\t\tcompletion.Choices[i].Message.Refusal = \"\"\n-\t\t\tcompletion.Choices[i].Message.ToolCalls = nil\n+\t\t\tmessage := &completion.Choices[i].Message\n+\t\t\tmessage.Content = blockMessage\n+\t\t\tmessage.Refusal = \"\"\n+\t\t\tmessage.Annotations = nil\n+\t\t\tmessage.Audio = openai.ChatCompletionAudio{}\n+\t\t\tmessage.ToolCalls = nil\n \t\t\t//nolint:staticcheck // legacy field still emitted by some upstreams and must stay cleared\n-\t\t\tcompletion.Choices[i].Message.FunctionCall = openai.ChatCompletionMessageFunctionCall{}\n+\t\t\tmessage.FunctionCall = openai.ChatCompletionMessageFunctionCall{}\n \t\t}\n \n \t\t// Re-encode modified completion"
+  },
+  {
+   "filename": "aigateway/handler/response_writer_wrapper_non_stream_test.go",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -470,6 +470,35 @@ func TestNonStreamResponseWriter_BlockedResponseDropsReasoning(t *testing.T) {\n \t}\n }\n \n+func TestNonStreamResponseWriter_BlockedResponseRedactsAllChoices(t *testing.T) {\n+\tw := httptest.NewRecorder()\n+\tw.Header().Set(\"Content-Encoding\", \"\")\n+\tctx, _ := gin.CreateTestContext(w)\n+\tmockMod := component.NewMockModeration(t)\n+\tnsw := newNonStreamResponseWriter(ChatWriterParams{InternalWriter: ctx.Writer, ModerationComponent: mockMod, RequestCtx: context.Background()})\n+\n+\tmockMod.EXPECT().CheckChatNonStreamResponse(mock.Anything, mock.Anything).\n+\t\tReturn(&rpc.CheckResult{IsSensitive: true, Reason: \"toxic\"}, nil).Once()\n+\n+\tbody := `{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"first answer\",\"annotations\":[{\"type\":\"url_citation\",\"url_citation\":{\"title\":\"Example\",\"url\":\"https://example.com\",\"start_index\":0,\"end_index\":5}}]}},{\"index\":1,\"message\":{\"role\":\"assistant\",\"content\":\"second answer\",\"refusal\":\"sample refusal\",\"audio\":{\"id\":\"audio-1\",\"data\":\"c2FtcGxl\",\"expires_at\":123,\"transcript\":\"sample transcript\"},\"tool_calls\":[{\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"run_shell\",\"arguments\":\"{}\"}}]}}]}`\n+\t_, err := nsw.Write([]byte(body))\n+\trequire.NoError(t, err)\n+\n+\tvar out types.ChatCompletion\n+\trequire.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))\n+\trequire.Len(t, out.Choices, 2)\n+\tfor _, choice := range out.Choices {\n+\t\tassert.Contains(t, choice.Message.Content, \"has been blocked\")\n+\t\tassert.Empty(t, choice.Message.ToolCalls)\n+\t\tassert.Empty(t, choice.Message.Refusal)\n+\t\tassert.Empty(t, choice.Message.Annotations)\n+\t\tassert.Empty(t, choice.Message.Audio.ID)\n+\t\tassert.Empty(t, choice.Message.Audio.Data)\n+\t\tassert.Zero(t, choice.Message.Audio.ExpiresAt)\n+\t\tassert.Empty(t, choice.Message.Audio.Transcript)\n+\t}\n+}\n+\n func TestNonStreamResponseWriter_NoModerationPreservesReasoning(t *testing.T) {\n \tw := httptest.NewRecorder()\n \tw.Header().Set(\"Content-Encoding\", \"\")"
+  }
+ ],
+ "test_files": [
+  "aigateway/handler/response_writer_wrapper_non_stream_test.go"
+ ]
+}

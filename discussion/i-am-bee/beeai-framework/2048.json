@@ -2,8 +2,38 @@
  "repo": "i-am-bee/beeai-framework",
  "number": 2048,
  "url": "https://github.com/i-am-bee/beeai-framework/pull/2048",
- "state": "open",
- "reviews": [],
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-03T17:29:37Z",
+   "body": "Thanks. Streaming chunk by chunk is the right idea, but the new path breaks with real providers, and the fake-model tests don't catch it:\n\n1. **It crashes with `ChatOpenAI`.** Streaming `ChatOpenAI(stream_usage=True)` against a mocked SSE transport raises `TypeError: Additional kwargs key createdAt already exists in left dict and value has unsupported type datetime`. The cause: `to_beeai_messages` passes `message.response_metadata` by reference as the message `meta`, and `Message.__init__` writes `meta[\"createdAt\"]` into that dict. Each live chunk is now converted before LangChain merges the chunks for `on_llm_end`, so the merge finds two datetimes. Copying the dict in `to_beeai_messages` (`dict(message.response_metadata)`) fixes it. On `main` the conversion only ran on the already-merged message, which is why it didn't show up there.\n2. **The output can split into two messages.** LangChain gives chunks without an id the run id (`lc_run--…`) and appends a final empty chunk with that run id. With the langchain-anthropic pattern, where only `message_start` carries an id, the final `ChatModelOutput.output` becomes `[AssistantMessage(id=\"msg_1\", \"\"), AssistantMessage(id=\"lc_run--…\", \"Hello\")]`; on `main` it's a single `msg_1` message. Please give every chunk the same id in `_to_stream_responses`, preferring the first id that doesn't start with `lc_run`, as `AIMessageChunk.__add__` does.\n\nPlease add tests where several chunks carry non-empty `response_metadata`, and where only the first chunk has an id.\n"
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-04T12:03:08Z",
+   "body": "Thanks, both points are fixed, and keeping the event ID stable while rewriting the final ID is a fine trade-off.\n\nOne regression is left: **streamed tool calls lose their arguments.** LangChain providers stream a tool call as `tool_call_chunks`. Only the first chunk has the id and name, and the arguments arrive in fragments. `AIMessageChunk.tool_calls` parses each chunk's fragment on its own, so `to_beeai_messages` turns `'{\"ci'`, `'ty\": \"Pra'`, `'gue\"}'` into three calls with `{}` / partial args. On `main` the stream was merged before conversion, so this didn't happen.\n\nReproduction (a `GenericFakeChatModel` whose `_astream` yields three `AIMessageChunk(id=\"msg_1\", tool_call_chunks=[...])` with the fragments above, `bind_tools` returning `self`, then `model.run([...], stream=True)`):\n\n- `main`: `[('call_1', 'get_weather', '{\"city\": \"Prague\"}')]`\n- this branch: `[('call_1', 'get_weather', '{}')]`\n\nSo any agent run with `stream=True` on `ChatOpenAI` / `ChatAnthropic` would call its tools with empty input.\n\nThe core already merges fragments: a tool-call part without an id is appended to the previous call (`args +=` in `backend/message.py`), and `_create_stream` keeps merging in `tmp_chunk` until the output is valid. So converting each `AIMessageChunk`'s `tool_call_chunks` (raw `args` strings, `id`/`name` may be `None`) into `MessageToolCallContent` instead of its parsed `tool_calls` should be enough. Please add a test with a tool call split across chunks, including one with several calls (different `index`).\n"
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-08T12:07:00Z",
+   "body": "Thanks! I ran it against ChatOpenAI: text now streams chunk by chunk, and streamed parallel tool calls (including one without arguments) come out complete."
+  }
+ ],
  "review_comments": [],
- "comments": []
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-04T06:05:24Z",
+   "body": "Thanks, Tomas. The final response now uses the first provider ID even if it arrives after streaming starts. The `new_token` events keep their original ID, which is available on the final message as `meta[\"langchain_stream_id\"]` if the IDs differ. We could buffer the early chunks to give every event the provider ID if you'd prefer that tradeoff. A stream that never sends a provider ID would then have to wait until completion before emitting its buffered chunks.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-04T12:16:49Z",
+   "body": "\nThanks. The conversion for each streamed `AIMessageChunk` now uses its raw `tool_call_chunks`, so argument fragments stay strings with `id`/`name` possibly empty. The core joins them into one call, as you described. Messages that are not chunks still use the parsed `tool_calls`.\n\nA tool call without arguments needed one more fix. Providers such as Anthropic stream its arguments as empty strings, so the merged call stayed invalid and the stream failed with \"Failed to merge intermediate responses.\". At the end of the stream the adapter now sets empty arguments to `{}`.\n\nI added three tests. One splits `{\"city\": \"Prague\"}` over three chunks. One streams two calls (`index` 0 and 1), each split in two. The third streams a call with no arguments, both with and without `tools`. The first two failed before the tool-call-chunk change, the third failed before the `{}` default, and all pass now. The LangChain adapter suite passes (35 tests).\n\nOne thing I noticed: if `tools` are passed, `_prepare_model` still ends with a `RunnableLambda`, and LangChain merges the whole stream before the lambda runs. So the split-arguments regression only showed up without `tools`. Agent runs with tools therefore still get a single merged chunk rather than token-by-token output. Should I make that path stream too, here or in a separate PR?\n\nThis reply and the commits were drafted with AI assistance.\n\n"
+  }
+ ]
 }

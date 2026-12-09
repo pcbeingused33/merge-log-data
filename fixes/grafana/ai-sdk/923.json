@@ -1,0 +1,26 @@
+{
+ "repo": "grafana/ai-sdk",
+ "number": 923,
+ "url": "https://github.com/grafana/ai-sdk/pull/923",
+ "title": "fix(anthropic): keep web-tool number overrides aligned after forced-choice fallback",
+ "merged_at": "2026-12-08T13:16:29Z",
+ "files": [
+  {
+   "filename": "providers/anthropic/convert_request.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 1,
+   "patch": "@@ -555,7 +555,9 @@ func buildParamsWithCapabilities(modelID string, opts provider.CallOptions, stre\n \t\t\t\twarnings = append(warnings, forcedToolChoiceWarning(*tc))\n \t\t\t\tp.ToolChoice = anthropic.BetaToolChoiceUnionParam{OfAuto: &anthropic.BetaToolChoiceAutoParam{}}\n \t\t\t\tif tc.Type == provider.ToolChoiceTool {\n-\t\t\t\t\tp.Tools = toolsNamed(p.Tools, mapping.toProviderToolName(tc.ToolName))\n+\t\t\t\t\tname := mapping.toProviderToolName(tc.ToolName)\n+\t\t\t\t\tp.Tools = toolsNamed(p.Tools, name)\n+\t\t\t\t\ttools = providerToolsNamed(tools, name)\n \t\t\t\t}\n \t\t\tdefault:\n \t\t\t\tif tc.Type != provider.ToolChoiceAuto || len(opts.Tools) > 0 {\n@@ -2960,6 +2962,18 @@ func toolsNamed(tools []anthropic.BetaToolUnionParam, name string) []anthropic.B\n \treturn kept\n }\n \n+// providerToolsNamed returns the tools whose converted form toolsNamed keeps,\n+// so that index-based request patches stay aligned with the narrowed list.\n+func providerToolsNamed(tools []provider.Tool, name string) []provider.Tool {\n+\treturn slices.DeleteFunc(slices.Clone(tools), func(tool provider.Tool) bool {\n+\t\tif tool.Type != provider.ToolTypeProvider {\n+\t\t\treturn tool.Name != name\n+\t\t}\n+\t\tconverted, _, _ := convertProviderTool(tool)\n+\t\treturn len(toolsNamed([]anthropic.BetaToolUnionParam{converted}, name)) == 0\n+\t})\n+}\n+\n func convertToolChoice(tc provider.ToolChoice, mapping toolNameMapping) anthropic.BetaToolChoiceUnionParam {\n \tswitch tc.Type {\n \tcase provider.ToolChoiceAuto:"
+  },
+  {
+   "filename": "providers/anthropic/convert_request_test.go",
+   "status": "modified",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -257,6 +257,49 @@ func TestWebTool_HTTPNumberProjection(t *testing.T) {\n \t}\n }\n \n+func TestWebTool_HTTPNumberProjectionAfterForcedChoiceFallback(t *testing.T) {\n+\ttools := []provider.Tool{\n+\t\t{Type: provider.ToolTypeProvider, ID: \"anthropic.web_search_20250305\", Name: \"web_search\", Args: map[string]json.RawMessage{\"maxUses\": json.RawMessage(`1.5`)}},\n+\t\t{Type: provider.ToolTypeFunction, Name: \"lookup\", InputSchema: json.RawMessage(`{\"type\":\"object\"}`)},\n+\t}\n+\tfor _, stream := range []bool{false, true} {\n+\t\trequests := make(chan map[string]json.RawMessage, 1)\n+\t\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\t\tvar body map[string]json.RawMessage\n+\t\t\tif err := json.NewDecoder(r.Body).Decode(&body); err != nil {\n+\t\t\t\thttp.Error(w, err.Error(), http.StatusBadRequest)\n+\t\t\t\treturn\n+\t\t\t}\n+\t\t\trequests <- body\n+\t\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\t\tw.WriteHeader(http.StatusBadRequest)\n+\t\t\t_, _ = w.Write([]byte(`{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"captured\"}}`))\n+\t\t}))\n+\t\tmodel := New(\"test-key\", \"claude-sonnet-5-5\", WithRequestOptions(option.WithBaseURL(server.URL), option.WithHTTPClient(server.Client()), option.WithMaxRetries(0)))\n+\t\tmaxTokens := 1024\n+\t\topts := provider.CallOptions{\n+\t\t\tMaxOutputTokens: &maxTokens,\n+\t\t\tPrompt:          []provider.Message{provider.UserText(\"hello\")},\n+\t\t\tTools:           tools,\n+\t\t\tToolChoice:      &provider.ToolChoice{Type: provider.ToolChoiceTool, ToolName: \"lookup\"},\n+\t\t}\n+\t\tif stream {\n+\t\t\t_, err := model.DoStream(context.Background(), opts)\n+\t\t\trequire.Error(t, err)\n+\t\t} else {\n+\t\t\t_, err := model.DoGenerate(context.Background(), opts)\n+\t\t\trequire.Error(t, err)\n+\t\t}\n+\t\tbody := <-requests\n+\t\twant := `[{\"name\":\"lookup\",\"input_schema\":{\"type\":\"object\"}}]`\n+\t\tif stream {\n+\t\t\twant = `[{\"name\":\"lookup\",\"input_schema\":{\"type\":\"object\"},\"eager_input_streaming\":true}]`\n+\t\t}\n+\t\tassert.JSONEq(t, want, string(body[\"tools\"]), \"stream=%v\", stream)\n+\t\tserver.Close()\n+\t}\n+}\n+\n func TestToolChoiceNone_HTTPJSONFallbackDropsCallerToolNamedJSON(t *testing.T) {\n \tfor _, stream := range []bool{false, true} {\n \t\tt.Run(fmt.Sprintf(\"stream=%t\", stream), func(t *testing.T) {"
+  }
+ ],
+ "test_files": [
+  "providers/anthropic/convert_request_test.go"
+ ]
+}

@@ -1,0 +1,77 @@
+{
+ "repo": "mozilla-ai/any-llm",
+ "number": 1680,
+ "url": "https://github.com/mozilla-ai/any-llm/pull/1680",
+ "title": "fix: raise when a Groq, Mistral or Cerebras stream ends before finish_reason",
+ "merged_at": "2026-12-08T21:28:27Z",
+ "files": [
+  {
+   "filename": "docs/quickstart.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -137,7 +137,7 @@ for chunk in completion(\n     output += chunk_content\n ```\n \n-Ollama and Gemini (including native Gemini models on Vertex AI) raise `ProviderError` if a stream closes before the provider's terminal signal (Ollama's `done`, or a Gemini finish reason or prompt block). OpenAI-compatible providers, Azure, Bedrock, HuggingFace, Liner, otari, Sarvam, Together and watsonx raise it when a choice has started but the stream closes before that choice's `finish_reason`; a stream that sent no choices at all ends normally. In each case, chunks received before the error are still yielded. Anthropic raises it if the stream closes before `message_stop`, for both completion streams and its native `messages(stream=True)` iterator. Catch `ProviderError` around iteration, not just when opening the stream, and don't replay a partial turn as a completed message.\n+Ollama and Gemini (including native Gemini models on Vertex AI) raise `ProviderError` if a stream closes before the provider's terminal signal (Ollama's `done`, or a Gemini finish reason or prompt block). OpenAI-compatible providers, Azure, Bedrock, Cerebras, Groq, HuggingFace, Liner, Mistral, otari, Sarvam, Together and watsonx raise it when a choice has started but the stream closes before that choice's `finish_reason`; a stream that sent no choices at all ends normally. In each case, chunks received before the error are still yielded. Anthropic raises it if the stream closes before `message_stop`, for both completion streams and its native `messages(stream=True)` iterator. Catch `ProviderError` around iteration, not just when opening the stream, and don't replay a partial turn as a completed message.\n \n ### Rebuilding the message from a stream\n "
+  },
+  {
+   "filename": "src/any_llm/providers/cerebras/cerebras.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 2,
+   "patch": "@@ -6,6 +6,7 @@\n \n from any_llm.any_llm import AnyLLM\n from any_llm.utils.reasoning import replay_reasoning_content_as_reasoning\n+from any_llm.utils.streaming import raise_on_incomplete_stream\n from any_llm.utils.structured_output import get_strict_json_schema, is_structured_output_type\n \n MISSING_PACKAGES_ERROR = None\n@@ -122,8 +123,10 @@ async def _stream_completion_async(\n             **kwargs,\n         )\n \n-        async for chunk in cast(\"cerebras.AsyncStream[ChatCompletion]\", cerebras_stream):\n-            yield self._convert_completion_chunk_response(chunk)\n+        stream = cast(\"cerebras.AsyncStream[ChatCompletion]\", cerebras_stream)\n+        chunks = (self._convert_completion_chunk_response(chunk) async for chunk in stream)\n+        async for converted in raise_on_incomplete_stream(chunks, self.PROVIDER_NAME):\n+            yield converted\n \n     @override\n     async def _acompletion("
+  },
+  {
+   "filename": "src/any_llm/providers/cerebras/utils.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -26,7 +26,7 @@ def _create_openai_chunk_from_cerebras_chunk(chunk: ChatChunkResponse) -> ChatCo\n                 \"object\": \"chat.completion.chunk\",\n                 \"created\": 0,\n                 \"model\": \"cerebras-model\",\n-                \"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": None, \"logprobs\": None}],\n+                \"choices\": [],\n                 \"usage\": None,\n             }\n         )\n@@ -92,7 +92,7 @@ def _create_openai_chunk_from_cerebras_chunk(chunk: ChatChunkResponse) -> ChatCo\n     if usage:\n         chunk_dict[\"usage\"] = completion_usage_from_dict(usage.model_dump())\n \n-    chunk_dict[\"choices\"] = choice_dicts or [{\"index\": 0, \"delta\": {}, \"finish_reason\": None, \"logprobs\": None}]\n+    chunk_dict[\"choices\"] = choice_dicts\n \n     return ChatCompletionChunk.model_validate(chunk_dict)\n "
+  },
+  {
+   "filename": "src/any_llm/providers/groq/groq.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -10,6 +10,7 @@\n from any_llm.exceptions import UnsupportedParameterError\n from any_llm.types.responses import ParsedResponse, Response, ResponsesParams, ResponseStreamEvent\n from any_llm.utils.reasoning import replay_reasoning_content_as_reasoning\n+from any_llm.utils.streaming import raise_on_incomplete_stream\n from any_llm.utils.structured_output import (\n     build_responses_text_format,\n     get_json_schema,\n@@ -148,7 +149,7 @@ async def _stream() -> AsyncIterator[ChatCompletionChunk]:\n             async for chunk in stream:\n                 yield self._convert_completion_chunk_response(chunk)\n \n-        return _stream()\n+        return raise_on_incomplete_stream(_stream(), self.PROVIDER_NAME)\n \n     @override\n     async def _acompletion("
+  },
+  {
+   "filename": "src/any_llm/providers/mistral/mistral.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 2,
+   "patch": "@@ -11,6 +11,7 @@\n \n from any_llm.any_llm import AnyLLM\n from any_llm.exceptions import UnsupportedParameterError\n+from any_llm.utils.streaming import raise_on_incomplete_stream\n from any_llm.utils.structured_output import get_json_schema, is_structured_output_type\n from any_llm.utils.token_limit import resolve_output_token_limit\n \n@@ -191,8 +192,9 @@ async def _stream_completion_async(\n     ) -> AsyncIterator[ChatCompletionChunk]:\n         mistral_stream = await self.client.chat.stream_async(model=model, messages=messages, **kwargs)  # type: ignore[arg-type]\n \n-        async for event in mistral_stream:\n-            yield self._convert_completion_chunk_response(event)\n+        chunks = (self._convert_completion_chunk_response(event) async for event in mistral_stream)\n+        async for chunk in raise_on_incomplete_stream(chunks, self.PROVIDER_NAME):\n+            yield chunk\n \n     @override\n     async def _acompletion("
+  },
+  {
+   "filename": "src/any_llm/utils/streaming.py",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 1,
+   "patch": "@@ -8,6 +8,7 @@\n \n from openai.types.chat.chat_completion import ChoiceLogprobs\n \n+from any_llm.exceptions import ProviderError\n from any_llm.types.completion import (\n     ChatCompletion,\n     ChatCompletionChunk,\n@@ -23,11 +24,35 @@\n )\n \n if TYPE_CHECKING:\n-    from collections.abc import AsyncIterable, Iterable\n+    from collections.abc import AsyncIterable, AsyncIterator, Iterable\n \n     from openai.types.chat.chat_completion_token_logprob import ChatCompletionTokenLogprob\n \n \n+async def raise_on_incomplete_stream(\n+    chunks: AsyncIterable[ChatCompletionChunk], provider_name: str | None = None\n+) -> AsyncIterator[ChatCompletionChunk]:\n+    \"\"\"Yield ``chunks``, then raise if a choice that started never got a ``finish_reason``.\n+\n+    A stream that sent no choices ends normally. A choice stays finished once it has a ``finish_reason``,\n+    even if a later chunk (a usage-only one, say) mentions it again without one.\n+    \"\"\"\n+    started: set[int] = set()\n+    finished: set[int] = set()\n+    async for chunk in chunks:\n+        for choice in chunk.choices:\n+            started.add(choice.index)\n+            if choice.finish_reason is not None:\n+                finished.add(choice.index)\n+        yield chunk\n+    if unfinished := started - finished:\n+        msg = (\n+            \"The stream ended before the provider sent a finish_reason for choice(s) \"\n+            f\"{sorted(unfinished)}; the response is incomplete.\"\n+        )\n+        raise ProviderError(msg, provider_name=provider_name)\n+\n+\n def _merge_extra_content(target: dict[str, Any], update: dict[str, Any]) -> None:\n     \"\"\"Merge ``update`` into ``target``; nested dicts merge, lists are joined, any other value is replaced.\n "
+  },
+  {
+   "filename": "tests/unit/providers/test_cerebras_provider.py",
+   "status": "modified",
+   "additions": 35,
+   "deletions": 4,
+   "patch": "@@ -333,17 +333,48 @@ def make_choice(index: int, content: str) -> Mock:\n     assert [(choice.index, choice.delta.content) for choice in result.choices] == [(0, \"first\"), (1, \"second\")]\n \n \n-def test_convert_chunk_without_choices_keeps_one_empty_choice() -> None:\n+def test_convert_chunk_without_choices_keeps_choices_empty() -> None:\n     from unittest.mock import Mock\n \n     mock_chunk = Mock(id=\"chunk-id\", model=\"llama-3.3-70b\", created=1, usage=None)\n     mock_chunk.choices = []\n \n     result = _create_openai_chunk_from_cerebras_chunk(mock_chunk)\n \n-    assert len(result.choices) == 1\n-    assert result.choices[0].index == 0\n-    assert result.choices[0].delta.content is None\n+    assert result.choices == []\n+\n+\n+def test_convert_chunk_without_choices_attribute_keeps_choices_empty() -> None:\n+    from unittest.mock import Mock\n+\n+    mock_chunk = Mock(spec=[\"id\"])\n+\n+    result = _create_openai_chunk_from_cerebras_chunk(mock_chunk)\n+\n+    assert result.choices == []\n+\n+\n+@pytest.mark.asyncio\n+async def test_stream_of_choiceless_chunks_ends_normally() -> None:\n+    from cerebras.cloud.sdk.types.chat.chat_completion import ChatChunkResponse\n+\n+    raw = ChatChunkResponse.model_construct(\n+        id=\"c\", created=1, model=\"m\", object=\"chat.completion.chunk\", choices=[], usage=None\n+    )\n+\n+    async def sdk_stream() -> AsyncIterator[ChatChunkResponse]:\n+        yield raw\n+\n+    with patch(\"any_llm.providers.cerebras.cerebras.cerebras.AsyncCerebras\") as client_class:\n+        client_class.return_value.chat.completions.create = AsyncMock(return_value=sdk_stream())\n+        provider = CerebrasProvider(api_key=\"test-api-key\")\n+\n+    result = await provider._acompletion(\n+        CompletionParams(model_id=\"m\", messages=[{\"role\": \"user\", \"content\": \"Hi\"}], stream=True)\n+    )\n+    chunks = [chunk async for chunk in result]  # type: ignore[union-attr]\n+\n+    assert [chunk.choices for chunk in chunks] == [[]]\n \n \n _CEREBRAS_CACHED_USAGE = {"
+  },
+  {
+   "filename": "tests/unit/providers/test_incomplete_native_streams.py",
+   "status": "added",
+   "additions": 81,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,81 @@\n+from collections.abc import AsyncIterator\n+from typing import Any\n+from unittest.mock import AsyncMock, patch\n+\n+import pytest\n+\n+from any_llm.exceptions import ProviderError\n+from any_llm.types.completion import ChatCompletionChunk, CompletionParams\n+\n+PROVIDERS = [\"groq\", \"mistral\", \"cerebras\"]\n+\n+\n+def _chunk(finish_reason: str | None, *, choices: bool = True) -> ChatCompletionChunk:\n+    return ChatCompletionChunk.model_validate(\n+        {\n+            \"id\": \"chatcmpl-test\",\n+            \"object\": \"chat.completion.chunk\",\n+            \"created\": 1,\n+            \"model\": \"m\",\n+            \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"Hi\"}, \"finish_reason\": finish_reason}] if choices else [],\n+        }\n+    )\n+\n+\n+async def _stream(provider_name: str, chunks: list[ChatCompletionChunk]) -> AsyncIterator[ChatCompletionChunk]:\n+    \"\"\"Run the provider's streaming path over an SDK stream that yields ``chunks`` and then closes.\"\"\"\n+    pytest.importorskip({\"groq\": \"groq\", \"mistral\": \"mistralai\", \"cerebras\": \"cerebras.cloud.sdk\"}[provider_name])\n+\n+    async def sdk_stream() -> AsyncIterator[ChatCompletionChunk]:\n+        for chunk in chunks:\n+            yield chunk\n+\n+    sdk_client, create = {\n+        \"groq\": (\"any_llm.providers.groq.groq.AsyncGroq\", \"chat.completions.create\"),\n+        \"mistral\": (\"any_llm.providers.mistral.mistral.Mistral\", \"chat.stream_async\"),\n+        \"cerebras\": (\"any_llm.providers.cerebras.cerebras.cerebras.AsyncCerebras\", \"chat.completions.create\"),\n+    }[provider_name]\n+    module = __import__(f\"any_llm.providers.{provider_name}\", fromlist=[\"*\"])\n+    provider_class = getattr(module, f\"{provider_name.capitalize()}Provider\")\n+\n+    with patch(sdk_client) as client_class:\n+        target: Any = client_class.return_value\n+        *parents, method = create.split(\".\")\n+        for name in parents:\n+            target = getattr(target, name)\n+        setattr(target, method, AsyncMock(return_value=sdk_stream()))\n+        provider = provider_class(api_key=\"test-api-key\")\n+\n+    with patch.object(provider_class, \"_convert_completion_chunk_response\", side_effect=lambda chunk: chunk):\n+        result = await provider._acompletion(\n+            CompletionParams(model_id=\"m\", messages=[{\"role\": \"user\", \"content\": \"Hi\"}], stream=True)\n+        )\n+        async for chunk in result:\n+            yield chunk\n+\n+\n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\"provider_name\", PROVIDERS)\n+async def test_stream_raises_when_it_ends_before_finish_reason(provider_name: str) -> None:\n+    chunks = [_chunk(None), _chunk(None)]\n+    stream = _stream(provider_name, chunks)\n+    assert [await anext(stream), await anext(stream)] == chunks\n+    with pytest.raises(ProviderError, match=r\"finish_reason for choice\\(s\\) \\[0\\]\") as exc_info:\n+        await anext(stream)\n+    assert exc_info.value.provider_name == provider_name\n+\n+\n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\"provider_name\", PROVIDERS)\n+@pytest.mark.parametrize(\n+    \"chunks\",\n+    [\n+        [_chunk(None), _chunk(\"stop\")],\n+        [_chunk(\"stop\"), _chunk(None)],\n+        [_chunk(\"stop\"), _chunk(None, choices=False)],\n+        [],\n+    ],\n+    ids=[\"finished\", \"choice-repeated-after-finish\", \"trailing-usage-only\", \"empty\"],\n+)\n+async def test_stream_ends_normally(provider_name: str, chunks: list[ChatCompletionChunk]) -> None:\n+    assert [chunk async for chunk in _stream(provider_name, chunks)] == chunks"
+  },
+  {
+   "filename": "tests/unit/providers/test_mistral_provider.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -763,7 +763,7 @@ async def test_user_parameter_excluded_streaming() -> None:\n         mock_choice = Mock()\n         mock_choice.delta = mock_delta\n         mock_choice.index = 0\n-        mock_choice.finish_reason = None\n+        mock_choice.finish_reason = \"stop\"\n \n         mock_chunk = Mock()\n         mock_chunk.data = Mock()"
+  }
+ ],
+ "test_files": [
+  "tests/unit/providers/test_cerebras_provider.py",
+  "tests/unit/providers/test_incomplete_native_streams.py",
+  "tests/unit/providers/test_mistral_provider.py"
+ ]
+}

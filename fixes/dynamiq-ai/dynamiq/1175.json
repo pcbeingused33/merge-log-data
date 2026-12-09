@@ -1,0 +1,41 @@
+{
+ "repo": "dynamiq-ai/dynamiq",
+ "number": 1175,
+ "url": "https://github.com/dynamiq-ai/dynamiq/pull/1175",
+ "title": "fix(retrievers): keep the filter on a Milvus hybrid search",
+ "merged_at": "2026-12-03T11:18:34Z",
+ "files": [
+  {
+   "filename": "dynamiq/components/retrievers/milvus.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -78,6 +78,7 @@ def run(\n             docs = self.vector_store._hybrid_retrieval(\n                 query=query,\n                 query_embeddings=query_embeddings,\n+                filters=filters,\n                 top_k=top_k,\n                 content_key=content_key,\n                 embedding_key=embedding_key,"
+  },
+  {
+   "filename": "dynamiq/storages/vector/milvus/milvus.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -478,6 +478,7 @@ def _hybrid_retrieval(\n         embedding_key: str | None = None,\n         return_embeddings: bool = False,\n         drop_ratio_build: float = 0.0,\n+        filters: dict[str, Any] | None = None,\n     ) -> list[Document]:\n         \"\"\"\n         Perform a hybrid search using both dense (vector-based) and sparse (text-based) retrieval techniques.\n@@ -494,18 +495,22 @@ def _hybrid_retrieval(\n             embedding_key (Optional[str]): The field used to store vector in the storage.\n             return_embeddings (bool): Whether to return the embeddings of the retrieved documents.\n             drop_ratio_build (float): The ratio of small vector values to be dropped during indexing during text search.\n+            filters (dict[str, Any] | None): A dictionary of filters applied to both the dense and sparse search.\n \n         Returns:\n             List[Document]: A list of Document objects containing the retrieved documents.\n         \"\"\"\n \n+        filter_expression = Filter(filters).build_filter_expression() if filters else None\n+\n         search_param_1 = {\n             \"data\": query_embeddings,\n             \"anns_field\": embedding_key or self.embedding_key,\n             \"param\": {\n                 \"metric_type\": self.metric_type,\n             },\n             \"limit\": top_k_dense or top_k,\n+            \"expr\": filter_expression,\n         }\n         request_1 = AnnSearchRequest(**search_param_1)\n \n@@ -514,6 +519,7 @@ def _hybrid_retrieval(\n             \"anns_field\": \"sparse\",\n             \"param\": {\"metric_type\": \"BM25\", \"params\": {\"drop_ratio_build\": drop_ratio_build}},\n             \"limit\": top_k_sparse or top_k,\n+            \"expr\": filter_expression,\n         }\n         request_2 = AnnSearchRequest(**search_param_2)\n "
+  },
+  {
+   "filename": "tests/unit/components/retrievers/test_milvus_document_retriever.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -79,13 +79,16 @@ def test_run_hybrid_method(self):\n         mock_vector_store._hybrid_retrieval.return_value = mock_documents\n         mock_vector_store.metric_type = \"ip\"\n \n-        retriever = MilvusDocumentRetriever(vector_store=mock_vector_store, top_k=5)\n+        mock_filters = {\"field\": \"tenant\", \"operator\": \"==\", \"value\": \"a\"}\n+\n+        retriever = MilvusDocumentRetriever(vector_store=mock_vector_store, filters=mock_filters, top_k=5)\n \n         result = retriever.run(query=\"Document\", query_embedding=[0.1, 0.2, 0.3], exclude_document_embeddings=True)\n \n         mock_vector_store._hybrid_retrieval.assert_called_once_with(\n             query=\"Document\",\n             query_embeddings=[[0.1, 0.2, 0.3]],\n+            filters=mock_filters,\n             top_k=5,\n             content_key=None,\n             embedding_key=None,"
+  },
+  {
+   "filename": "tests/unit/storages/vector/milvus/test_milvus_storage.py",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 0,
+   "patch": "@@ -204,6 +204,23 @@ def test_hybrid_search(milvus_vector_store, mock_milvus_client):\n     assert documents[0].score == 0.1\n \n \n+@pytest.mark.parametrize(\n+    \"filters, expected_expr\",\n+    [\n+        ({\"field\": \"tenant\", \"operator\": \"==\", \"value\": \"a\"}, 'tenant == \"a\"'),\n+        (None, None),\n+        ({}, None),\n+    ],\n+)\n+def test_hybrid_search_applies_filters(milvus_vector_store, mock_milvus_client, filters, expected_expr):\n+    mock_milvus_client.hybrid_search.return_value = [[]]\n+\n+    milvus_vector_store._hybrid_retrieval(query=\"example\", query_embeddings=[[0.1, 0.2]], top_k=3, filters=filters)\n+\n+    requests = mock_milvus_client.hybrid_search.call_args.kwargs[\"reqs\"]\n+    assert [request.expr for request in requests] == [expected_expr, expected_expr]\n+\n+\n @pytest.mark.parametrize(\"dimension\", [None, 384, 768, 1024])\n def test_writer_params_dimension(dimension):\n     if dimension is None:"
+  }
+ ],
+ "test_files": [
+  "tests/unit/components/retrievers/test_milvus_document_retriever.py",
+  "tests/unit/storages/vector/milvus/test_milvus_storage.py"
+ ]
+}

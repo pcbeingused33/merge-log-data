@@ -1,0 +1,26 @@
+{
+ "repo": "ENTERPILOT/GoModel",
+ "number": 1636,
+ "url": "https://github.com/ENTERPILOT/GoModel/pull/1636",
+ "title": "fix(cohere): reject mismatched embedding counts",
+ "merged_at": "2026-12-01T16:00:04Z",
+ "files": [
+  {
+   "filename": "internal/providers/cohere/cohere_test.go",
+   "status": "modified",
+   "additions": 40,
+   "deletions": 3,
+   "patch": "@@ -428,10 +428,47 @@ func TestEmbeddingsTranslatesOpenAIShape(t *testing.T) {\n \tassert.Equal(t, 7, resp.Usage.TotalTokens)\n }\n \n+func TestEmbeddingsRejectsMismatchedVectorCount(t *testing.T) {\n+\tfor _, tc := range []struct {\n+\t\tname     string\n+\t\tencoding string\n+\t\tbody     string\n+\t\tmessage  string\n+\t}{\n+\t\t{\"fewer float vectors\", \"\", `{\"embeddings\":{\"float\":[[0.1]]}}`, \"Cohere returned 1 embeddings for 2 inputs\"},\n+\t\t{\"extra base64 vectors\", \"base64\", `{\"embeddings\":{\"base64\":[\"AAAA\",\"BBBB\",\"CCCC\"]}}`, \"Cohere returned 3 embeddings for 2 inputs\"},\n+\t\t{\"missing base64 vectors\", \"base64\", `{\"embeddings\":{\"float\":[[0.1],[0.2]]}}`, \"Cohere returned 0 embeddings for 2 inputs\"},\n+\t} {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tserver, _ := providertest.JSONServer(t, http.StatusOK, tc.body)\n+\t\t\tprovider := newTestProvider(\"key\", server.URL, server.Client(), llmclient.Hooks{})\n+\n+\t\t\tresp, err := provider.Embeddings(context.Background(), &core.EmbeddingRequest{\n+\t\t\t\tModel:          \"embed-v4.0\",\n+\t\t\t\tInput:          []string{\"one\", \"two\"},\n+\t\t\t\tEncodingFormat: tc.encoding,\n+\t\t\t})\n+\n+\t\t\tvar gatewayErr *core.GatewayError\n+\t\t\trequire.ErrorAs(t, err, &gatewayErr)\n+\t\t\tassert.Equal(t, http.StatusBadGateway, gatewayErr.HTTPStatusCode())\n+\t\t\tassert.Equal(t, tc.message, gatewayErr.Message)\n+\t\t\tassert.Nil(t, resp)\n+\t\t})\n+\t}\n+}\n+\n func TestEmbeddingsSupportsBase64(t *testing.T) {\n-\tresp := fromCohereEmbedResponse(&embedResponse{\n-\t\tEmbeddings: embedVectors{Base64: []string{\"AAAA\", \"BBBB\"}},\n-\t}, &core.EmbeddingRequest{Model: \"embed-v4.0\", EncodingFormat: \"base64\"})\n+\tserver, _ := providertest.JSONServer(t, http.StatusOK, `{\"embeddings\":{\"base64\":[\"AAAA\",\"BBBB\"]}}`)\n+\tprovider := newTestProvider(\"key\", server.URL, server.Client(), llmclient.Hooks{})\n+\n+\tresp, err := provider.Embeddings(context.Background(), &core.EmbeddingRequest{\n+\t\tModel:          \"embed-v4.0\",\n+\t\tInput:          []string{\"one\", \"two\"},\n+\t\tEncodingFormat: \"base64\",\n+\t})\n+\trequire.NoError(t, err)\n+\trequire.Len(t, resp.Data, 2)\n \tassert.Equal(t, `\"BBBB\"`, string(resp.Data[1].Embedding))\n }\n "
+  },
+  {
+   "filename": "internal/providers/cohere/embeddings.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 3,
+   "patch": "@@ -28,7 +28,7 @@ func (p *Provider) Embeddings(ctx context.Context, req *core.EmbeddingRequest) (\n \t}, &upstream); err != nil {\n \t\treturn nil, err\n \t}\n-\treturn fromCohereEmbedResponse(&upstream, req), nil\n+\treturn fromCohereEmbedResponse(&upstream, req, len(upstreamReq.Texts))\n }\n \n func toCohereEmbedRequest(req *core.EmbeddingRequest) (*embedRequest, error) {\n@@ -84,12 +84,16 @@ func embeddingTexts(input any) ([]string, error) {\n \t}\n }\n \n-func fromCohereEmbedResponse(resp *embedResponse, req *core.EmbeddingRequest) *core.EmbeddingResponse {\n+func fromCohereEmbedResponse(resp *embedResponse, req *core.EmbeddingRequest, inputCount int) (*core.EmbeddingResponse, error) {\n \tbase64Format := strings.EqualFold(strings.TrimSpace(req.EncodingFormat), \"base64\")\n \tcount := len(resp.Embeddings.Float)\n \tif base64Format {\n \t\tcount = len(resp.Embeddings.Base64)\n \t}\n+\tif count != inputCount {\n+\t\treturn nil, core.NewProviderError(\"cohere\", http.StatusBadGateway,\n+\t\t\tfmt.Sprintf(\"Cohere returned %d embeddings for %d inputs\", count, inputCount), nil)\n+\t}\n \tdata := make([]core.EmbeddingData, 0, count)\n \tfor i := 0; i < count; i++ {\n \t\tvar encoded json.RawMessage\n@@ -114,5 +118,5 @@ func fromCohereEmbedResponse(resp *embedResponse, req *core.EmbeddingRequest) *c\n \t\t\tPromptTokens: inputTokens,\n \t\t\tTotalTokens:  inputTokens,\n \t\t},\n-\t}\n+\t}, nil\n }"
+  }
+ ],
+ "test_files": [
+  "internal/providers/cohere/cohere_test.go"
+ ]
+}

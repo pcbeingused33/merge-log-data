@@ -1,0 +1,26 @@
+{
+ "repo": "i-am-bee/beeai-framework",
+ "number": 2043,
+ "url": "https://github.com/i-am-bee/beeai-framework/pull/2043",
+ "title": "fix(adapters): send tools and tool choice to LangChain models in their format",
+ "merged_at": "2026-12-03T17:37:52Z",
+ "files": [
+  {
+   "filename": "typescript/src/adapters/langchain/backend/chat.test.ts",
+   "status": "modified",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -6,9 +6,11 @@\n import { LangChainChatModel } from \"@/adapters/langchain/backend/chat.js\";\n import { ChatModelOutput } from \"@/backend/chat.js\";\n import { UserMessage } from \"@/backend/message.js\";\n+import { DynamicTool, StringToolOutput } from \"@/tools/base.js\";\n import { FakeListChatModel } from \"@langchain/core/utils/testing\";\n import { AIMessageChunk } from \"@langchain/core/messages\";\n import { describe, expect, it, onTestFinished, vi } from \"vitest\";\n+import { z } from \"zod\";\n \n const finishReasonFor = (response_metadata: Record<string, unknown>) => {\n   const model = new LangChainChatModel(new FakeListChatModel({ responses: [\"hi\"] }));\n@@ -78,3 +80,41 @@ describe(\"LangChain chat adapter stop sequences\", () => {\n     expect(await stopFor(parameters, input)).toEqual(expected);\n   });\n });\n+\n+describe(\"LangChain chat adapter tools\", () => {\n+  const weather = new DynamicTool({\n+    name: \"weather\",\n+    description: \"Current weather\",\n+    inputSchema: z.object({ city: z.string() }),\n+    handler: async () => new StringToolOutput(\"sunny\"),\n+  });\n+\n+  it.each([\n+    [weather, \"weather\", '{\"city\":\"Paris\"}'],\n+    [\"auto\", \"auto\", \"hi\"],\n+  ] as const)(\"sends tools and tool choice %#\", async (toolChoice, expected, response) => {\n+    const llm = new FakeListChatModel({ responses: [response] });\n+    const bindTools = vi.fn((_tools: unknown[]) => llm);\n+    Object.assign(llm, { bindTools });\n+    const generate = vi.spyOn(FakeListChatModel.prototype, \"_generate\");\n+    onTestFinished(() => generate.mockRestore());\n+\n+    await new LangChainChatModel(llm).create({\n+      messages: [new UserMessage(\"x\")],\n+      tools: [weather],\n+      toolChoice,\n+    });\n+\n+    expect(bindTools.mock.calls[0][0]).toEqual([\n+      {\n+        type: \"function\",\n+        function: {\n+          name: \"weather\",\n+          description: \"Current weather\",\n+          parameters: await weather.getInputJsonSchema(),\n+        },\n+      },\n+    ]);\n+    expect(generate.mock.calls[0][1]).toHaveProperty(\"tool_choice\", expected);\n+  });\n+});"
+  },
+  {
+   "filename": "typescript/src/adapters/langchain/backend/chat.ts",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 3,
+   "patch": "@@ -13,6 +13,7 @@ import {\n   ChatModelOutput,\n   ChatModelParameters,\n } from \"@/backend/chat.js\";\n+import { Tool } from \"@/tools/base.js\";\n import { RunContext } from \"@/context.js\";\n import { Emitter } from \"@/emitter/emitter.js\";\n import {\n@@ -83,7 +84,7 @@ export class LangChainChatModel extends ChatModel {\n     const preparedInput = this.prepareInput(input, run);\n     const response = this.lcLLM.bindTools\n       ? await this.lcLLM\n-          .bindTools(input.tools ?? [])\n+          .bindTools(await this.prepareTools(input))\n           .invoke(preparedInput.messages, preparedInput.options)\n       : await this.lcLLM.invoke(preparedInput.messages, preparedInput.options);\n \n@@ -98,7 +99,7 @@ export class LangChainChatModel extends ChatModel {\n \n     const stream = this.lcLLM.bindTools\n       ? await this.lcLLM\n-          .bindTools(input.tools ?? [])\n+          .bindTools(await this.prepareTools(input))\n           .stream(preparedInput.messages, preparedInput.options)\n       : await this.lcLLM.stream(preparedInput.messages, preparedInput.options);\n \n@@ -108,14 +109,27 @@ export class LangChainChatModel extends ChatModel {\n     }\n   }\n \n+  protected async prepareTools(input: ChatModelInput) {\n+    return await Promise.all(\n+      (input.tools ?? []).map(async (tool) => ({\n+        type: \"function\" as const,\n+        function: {\n+          name: tool.name,\n+          description: tool.description,\n+          parameters: await tool.getInputJsonSchema(),\n+        },\n+      })),\n+    );\n+  }\n+\n   protected prepareInput(input: ChatModelInput, run: RunContext<this>) {\n     const messages = toLCMessages(input.messages);\n \n     const options: BaseChatModelCallOptions = {\n       runId: run.runId,\n       stop: input.stopSequences ?? this.parameters.stopSequences,\n       signal: run.signal,\n-      tool_choice: input.toolChoice,\n+      tool_choice: input.toolChoice instanceof Tool ? input.toolChoice.name : input.toolChoice,\n     };\n \n     return { messages, options };"
+  }
+ ],
+ "test_files": [
+  "typescript/src/adapters/langchain/backend/chat.test.ts"
+ ]
+}

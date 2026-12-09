@@ -1,0 +1,41 @@
+{
+ "repo": "temporalio/sdk-dotnet",
+ "number": 1067,
+ "url": "https://github.com/temporalio/sdk-dotnet/pull/1067",
+ "title": "Fix decoding of workflow termination details",
+ "merged_at": "2026-12-01T01:01:05Z",
+ "files": [
+  {
+   "filename": "changelog/fixed/tidy-termination.md",
+   "status": "added",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1 @@\n+Fixed `WorkflowHandle.GetResultAsync` to retrieve and decode `TerminatedFailureException.Details` when external storage or a payload codec is configured."
+  },
+  {
+   "filename": "src/Temporalio/Client/WorkflowHandle.cs",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 1,
+   "patch": "@@ -162,7 +162,16 @@ await closeDataConverter.ToExceptionAsync(\n                             InboundFailureDetails? details = null;\n                             if (termAttr.Details != null && termAttr.Details.Payloads_.Count > 0)\n                             {\n-                                details = new(dataConverter.PayloadConverter, termAttr.Details.Payloads_);\n+                                // The client encodes termination details in workflow context,\n+                                // even for Nexus-started workflows.\n+                                var payloads = await ExternalStorageContext.For(dataConverter).Runner.RetrieveAsync(\n+                                    termAttr.Details.Payloads_, metrics: null, cancellationToken: default)\n+                                    .ConfigureAwait(false);\n+                                if (dataConverter.PayloadCodec is { } codec)\n+                                {\n+                                    payloads = await codec.DecodeAsync(payloads).ConfigureAwait(false);\n+                                }\n+                                details = new(dataConverter.PayloadConverter, payloads);\n                             }\n                             throw new WorkflowFailedException(new TerminatedFailureException(\n                                 new() { Message = message, TerminatedFailureInfo = new() },"
+  },
+  {
+   "filename": "tests/Temporalio.Tests/Client/WorkflowHandleTests.cs",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 2,
+   "patch": "@@ -3,6 +3,7 @@ namespace Temporalio.Tests.Client;\n using System;\n using Temporalio.Api.Enums.V1;\n using Temporalio.Client;\n+using Temporalio.Tests.Converters;\n using Xunit;\n using Xunit.Abstractions;\n \n@@ -232,15 +233,25 @@ public async Task CancelAsync_Simple_ThrowsProperException()\n         Assert.IsType<Exceptions.CanceledFailureException>(exc.InnerException);\n     }\n \n-    [Fact]\n-    public async Task TerminateAsync_Simple_ThrowsProperException()\n+    [Theory]\n+    [InlineData(false)]\n+    [InlineData(true)]\n+    public async Task TerminateAsync_Simple_ThrowsProperException(bool useCodec)\n     {\n         // Start\n         var arg = new KSWorkflowParams(new KSAction(Sleep: new(Millis: 50000)));\n         var handle = await Client.StartWorkflowAsync(\n             (IKitchenSinkWorkflow wf) => wf.RunAsync(arg),\n             new(id: $\"workflow-{Guid.NewGuid()}\", taskQueue: Env.KitchenSinkWorkerTaskQueue));\n \n+        if (useCodec)\n+        {\n+            var options = (TemporalClientOptions)Client.Options.Clone();\n+            options.DataConverter = options.DataConverter with { PayloadCodec = new Base64PayloadCodec() };\n+            var client = new TemporalClient(Client.Connection, options);\n+            handle = client.GetWorkflowHandle<IKitchenSinkWorkflow, string>(handle.Id, runId: handle.ResultRunId);\n+        }\n+\n         // Terminate\n         await handle.TerminateAsync(\n             \"Some reason\", new() { Details = new object[] { \"Some details\" } });"
+  },
+  {
+   "filename": "tests/Temporalio.Tests/Worker/ExternalStorageEndToEndTests.cs",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 0,
+   "patch": "@@ -241,6 +241,25 @@ await ExecuteWorkerAsync<FailureWorkflow>(client, async worker =>\n         });\n     }\n \n+    [Fact]\n+    public async Task TerminationDetail_IsOffloadedAndRetrieved()\n+    {\n+        var client = ClientWithExternalStorage();\n+        var handle = await client.StartWorkflowAsync(\n+            (ResultWorkflow wf) => wf.RunAsync(\"hi\"),\n+            new(id: $\"workflow-{Guid.NewGuid()}\", taskQueue: $\"tq-{Guid.NewGuid()}\"));\n+        await handle.TerminateAsync(\"reason\", new() { Details = new object[] { \"detail\" } });\n+\n+        var terminated = await FirstEventAsync(\n+            handle, e => e.WorkflowExecutionTerminatedEventAttributes != null);\n+        AssertReference(terminated.WorkflowExecutionTerminatedEventAttributes.Details);\n+\n+        var exception = await Assert.ThrowsAsync<WorkflowFailedException>(\n+            () => handle.GetResultAsync());\n+        var failure = Assert.IsType<TerminatedFailureException>(exception.InnerException);\n+        Assert.Equal(\"detail\", failure.Details?.ElementAt<string>(0));\n+    }\n+\n     [Fact]\n     [CloudTestExclusion(\n         CloudTestExclusionReason.NeedsCloudAdaptation,"
+  }
+ ],
+ "test_files": [
+  "tests/Temporalio.Tests/Client/WorkflowHandleTests.cs",
+  "tests/Temporalio.Tests/Worker/ExternalStorageEndToEndTests.cs"
+ ]
+}

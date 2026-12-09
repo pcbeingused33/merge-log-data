@@ -1,0 +1,26 @@
+{
+ "repo": "launchdarkly/flutter-client-sdk",
+ "number": 416,
+ "url": "https://github.com/launchdarkly/flutter-client-sdk/pull/416",
+ "title": "fix: Drop track events with a NaN or infinite metric value",
+ "merged_at": "2026-11-30T17:42:42Z",
+ "files": [
+  {
+   "filename": "packages/common_client/lib/src/ld_common_client.dart",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 0,
+   "patch": "@@ -988,7 +988,16 @@ final class LDCommonClient {\n   ///\n   /// The [eventName] is the key associated with the event or experiment. [data] is an optional parameter for additional\n   /// data to include in the event for data export. [metricValue] can be used to record numeric metric for experimentation.\n+  /// If [metricValue] is NaN or infinite, then the event is not recorded.\n   void track(String eventName, {LDValue? data, num? metricValue}) async {\n+    // NaN and infinity cannot be encoded as JSON, so such an event would cause\n+    // the whole event payload it is part of to be dropped.\n+    if (metricValue != null && !metricValue.isFinite) {\n+      _logger.warn('track called with a non-finite metric value for event '\n+          '\"$eventName\"; the event was not recorded');\n+      return;\n+    }\n+\n     _eventProcessor?.processCustomEvent(CustomEvent(\n         key: eventName,\n         context: _context,"
+  },
+  {
+   "filename": "packages/common_client/test/ld_dart_client_test.dart",
+   "status": "modified",
+   "additions": 49,
+   "deletions": 0,
+   "patch": "@@ -736,4 +736,53 @@ void main() {\n       expect(tags, isNull);\n     });\n   });\n+\n+  group('given a client which records events', () {\n+    late LDCommonClient client;\n+    late MockEventProcessor mockEventProcessor;\n+\n+    setUp(() async {\n+      mockEventProcessor = MockEventProcessor();\n+      client = LDCommonClient(\n+        TestConfig('the-sdk-key', AutoEnvAttributes.disabled),\n+        CommonPlatform(),\n+        LDContextBuilder().kind('user', 'bob').build(),\n+        DiagnosticSdkData(name: '', version: ''),\n+        dataSourceFactories: (LDCommonConfig config, LDLogger logger,\n+            HttpProperties properties) {\n+          return {\n+            ConnectionMode.streaming: (LDContext context) => TestDataSource(),\n+            ConnectionMode.polling: (LDContext context) => TestDataSource(),\n+          };\n+        },\n+        eventProcessorFactory: (\n+                {required allAttributesPrivate,\n+                required analyticsEventsPath,\n+                required client,\n+                required diagnosticEventsPath,\n+                required diagnosticRecordingInterval,\n+                diagnosticsManager,\n+                required endpoints,\n+                required eventCapacity,\n+                required flushInterval,\n+                required globalPrivateAttributes,\n+                required indexEvents,\n+                required logger}) =>\n+            mockEventProcessor,\n+      );\n+      await client.start();\n+    });\n+\n+    test('it tracks a finite metric value', () {\n+      client.track('my-event', metricValue: 1.5);\n+      expect(mockEventProcessor.customEvents.single.metricValue, 1.5);\n+    });\n+\n+    for (final value in [double.nan, double.infinity, -double.infinity]) {\n+      test('it does not track a custom event with metric value $value', () {\n+        client.track('my-event', metricValue: value);\n+        expect(mockEventProcessor.customEvents, isEmpty);\n+      });\n+    }\n+  });\n }"
+  }
+ ],
+ "test_files": [
+  "packages/common_client/test/ld_dart_client_test.dart"
+ ]
+}

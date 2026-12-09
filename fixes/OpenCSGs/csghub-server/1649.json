@@ -1,0 +1,26 @@
+{
+ "repo": "OpenCSGs/csghub-server",
+ "number": 1649,
+ "url": "https://github.com/OpenCSGs/csghub-server/pull/1649",
+ "title": "fix(aigateway): stop on data-only stream errors in the Responses adapter",
+ "merged_at": "2026-12-03T09:57:31Z",
+ "files": [
+  {
+   "filename": "aigateway/handler/responses_adapter_stream_writer.go",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 1,
+   "patch": "@@ -134,7 +134,7 @@ func (w *responsesAdapterStreamWriter) Write(data []byte) (int, error) {\n \t// Decoder errors are reserved for future checks such as buffer overflow.\n \tevents, _ := w.decoder.Write(data)\n \tfor _, event := range events {\n-\t\tif event.Type == \"error\" {\n+\t\tif event.Type == \"error\" || isChatStreamDataError(event.Data) {\n \t\t\tw.failResponseStream(event)\n \t\t\treturn len(data), nil\n \t\t}\n@@ -269,6 +269,28 @@ func (w *responsesAdapterStreamWriter) failResponseStream(event *streamdecoder.E\n \tw.writeRawEvent(event)\n }\n \n+// isChatStreamDataError reports whether a chunk carries an upstream error.\n+// OpenAI-style upstreams send mid-stream errors as data-only events, without an\n+// \"event: error\" line.\n+func isChatStreamDataError(data []byte) bool {\n+\tvar payload struct {\n+\t\tError any `json:\"error\"`\n+\t}\n+\tif err := json.Unmarshal(data, &payload); err != nil {\n+\t\treturn false\n+\t}\n+\tswitch value := payload.Error.(type) {\n+\tcase nil:\n+\t\treturn false\n+\tcase string:\n+\t\treturn value != \"\"\n+\tcase map[string]any:\n+\t\treturn len(value) > 0\n+\tdefault:\n+\t\treturn false\n+\t}\n+}\n+\n func (w *responsesAdapterStreamWriter) captureChatStreamUsage(chunk types.ChatCompletionChunk) {\n \tif chunk.Usage.PromptTokens == 0 && chunk.Usage.CompletionTokens == 0 && chunk.Usage.TotalTokens == 0 &&\n \t\tchunk.Usage.PromptTokensDetails.CachedTokens == 0 && chunk.Usage.CompletionTokensDetails.ReasoningTokens == 0 {"
+  },
+  {
+   "filename": "aigateway/handler/responses_adapter_stream_writer_test.go",
+   "status": "modified",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -141,6 +141,46 @@ func TestResponsesAdapterStreamWriterPassthroughUpstreamJSONError(t *testing.T)\n \trequire.NotContains(t, rec.Body.String(), \"[DONE]\")\n }\n \n+func TestResponsesAdapterStreamWriterForwardsDataOnlyError(t *testing.T) {\n+\tgin.SetMode(gin.TestMode)\n+\n+\tfor name, payload := range map[string]string{\n+\t\t\"error object\":          `{\"error\":{\"message\":\"upstream overloaded\",\"type\":\"server_error\"}}`,\n+\t\t\"error string\":          `{\"error\":\"upstream overloaded\"}`,\n+\t\t\"error alongside delta\": `{\"error\":{\"message\":\"upstream overloaded\"},\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\"}]}`,\n+\t} {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\trec := httptest.NewRecorder()\n+\t\t\tctx, _ := gin.CreateTestContext(rec)\n+\n+\t\t\tw := newResponsesAdapterStreamWriter(ctx.Writer, \"public-model\", nil, nil, \"\")\n+\t\t\t_, err := w.Write([]byte(\"data: \" + payload + \"\\n\\ndata: [DONE]\\n\\n\"))\n+\t\t\trequire.NoError(t, err)\n+\t\t\trequire.NoError(t, w.Finalize(http.StatusOK))\n+\n+\t\t\trequire.Equal(t, \"data: \"+payload+\"\\n\\n\", rec.Body.String())\n+\t\t})\n+\t}\n+}\n+\n+func TestResponsesAdapterStreamWriterIgnoresEmptyErrorField(t *testing.T) {\n+\tgin.SetMode(gin.TestMode)\n+\n+\tfor _, value := range []string{`null`, `\"\"`, `{}`} {\n+\t\tt.Run(value, func(t *testing.T) {\n+\t\t\trec := httptest.NewRecorder()\n+\t\t\tctx, _ := gin.CreateTestContext(rec)\n+\n+\t\t\tw := newResponsesAdapterStreamWriter(ctx.Writer, \"public-model\", nil, nil, \"\")\n+\t\t\t_, err := w.Write([]byte(`data: {\"error\":` + value + `,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}` + \"\\n\\ndata: [DONE]\\n\\n\"))\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\trequire.Contains(t, rec.Body.String(), `\"delta\":\"hi\"`)\n+\t\t\trequire.Contains(t, rec.Body.String(), \"event: response.completed\")\n+\t\t})\n+\t}\n+}\n+\n func TestResponsesAdapterStreamWriterFinalizeSkipsCompletionOnErrorStatus(t *testing.T) {\n \tgin.SetMode(gin.TestMode)\n \trec := httptest.NewRecorder()"
+  }
+ ],
+ "test_files": [
+  "aigateway/handler/responses_adapter_stream_writer_test.go"
+ ]
+}

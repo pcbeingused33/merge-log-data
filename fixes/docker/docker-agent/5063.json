@@ -1,0 +1,33 @@
+{
+ "repo": "docker/docker-agent",
+ "number": 5063,
+ "url": "https://github.com/docker/docker-agent/pull/5063",
+ "title": "fix(session): keep the session cost current when token usage is persisted",
+ "merged_at": "2026-12-01T11:10:23Z",
+ "files": [
+  {
+   "filename": "pkg/runtime/persistence_observer.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -186,7 +186,11 @@ func (p *PersistenceObserver) OnEvent(ctx context.Context, sess *session.Session\n \n \tcase *TokenUsageEvent:\n \t\tif e.Usage != nil {\n-\t\t\tif err := p.store.UpdateSessionTokens(ctx, sess.ID, e.Usage.InputTokens, e.Usage.OutputTokens, e.Usage.Cost); err != nil {\n+\t\t\t// The event's cost leaves out live sub-sessions, which report\n+\t\t\t// their own, so store the session total instead. Setting it on\n+\t\t\t// the session too keeps a later UpdateSession from undoing it.\n+\t\t\tcost := sess.SyncCost()\n+\t\t\tif err := p.store.UpdateSessionTokens(ctx, sess.ID, e.Usage.InputTokens, e.Usage.OutputTokens, cost); err != nil {\n \t\t\t\tslog.WarnContext(ctx, \"Failed to persist token usage\", \"session_id\", sess.ID, \"error\", err)\n \t\t\t}\n \t\t}"
+  },
+  {
+   "filename": "pkg/runtime/persistence_observer_cost_test.go",
+   "status": "added",
+   "additions": 64,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,64 @@\n+package runtime\n+\n+import (\n+\t\"path/filepath\"\n+\t\"testing\"\n+\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+\n+\t\"github.com/docker/docker-agent/pkg/chat\"\n+\t\"github.com/docker/docker-agent/pkg/session\"\n+\t\"github.com/docker/docker-agent/pkg/session/sqlitestore\"\n+)\n+\n+func TestPersistenceObserverKeepsCostWhenSessionIsStored(t *testing.T) {\n+\tt.Parallel()\n+\n+\tstore, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), \"session.db\"))\n+\trequire.NoError(t, err)\n+\tt.Cleanup(func() { assert.NoError(t, store.Close()) })\n+\n+\tsess := session.New(session.WithUserMessage(\"hi\"))\n+\trequire.NoError(t, store.AddSession(t.Context(), sess))\n+\tobs := newPersistenceObserver(store)\n+\n+\tsess.AddMessage(session.NewAgentMessage(\"root\", &chat.Message{Role: chat.MessageRoleAssistant, Content: \"answer\", Cost: 0.5}))\n+\tobs.OnEvent(t.Context(), sess, NewTokenUsageEvent(sess.ID, \"root\", SessionUsage(sess, 0)))\n+\trequire.NoError(t, store.UpdateSession(t.Context(), sess))\n+\n+\trow, err := store.GetSession(t.Context(), sess.ID)\n+\trequire.NoError(t, err)\n+\t_, _, cost := row.TokensAndCost()\n+\tassert.InDelta(t, 0.5, cost, 1e-9)\n+}\n+\n+func TestPersistenceObserverKeepsSubSessionCostAfterCompaction(t *testing.T) {\n+\tt.Parallel()\n+\n+\tstore, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), \"session.db\"))\n+\trequire.NoError(t, err)\n+\tt.Cleanup(func() { assert.NoError(t, store.Close()) })\n+\n+\tsess := session.New(session.WithUserMessage(\"hi\"))\n+\trequire.NoError(t, store.AddSession(t.Context(), sess))\n+\tobs := newPersistenceObserver(store)\n+\n+\tsess.AddMessage(session.NewAgentMessage(\"root\", &chat.Message{Role: chat.MessageRoleAssistant, Content: \"answer\", Cost: 0.5}))\n+\tsub := session.New()\n+\tsub.AddMessage(session.NewAgentMessage(\"child\", &chat.Message{Role: chat.MessageRoleAssistant, Content: \"done\", Cost: 2}))\n+\tsess.AddLiveSubSession(sub)\n+\trequire.NoError(t, store.PersistCompaction(t.Context(), sess, 10, 0, session.Item{Summary: \"summary\", Cost: 0.25}))\n+\tobs.OnEvent(t.Context(), sess, NewTokenUsageEvent(sess.ID, \"root\", SessionUsage(sess, 0)))\n+\n+\tstoredCost := func() float64 {\n+\t\trow, err := store.GetSession(t.Context(), sess.ID)\n+\t\trequire.NoError(t, err)\n+\t\t_, _, cost := row.TokensAndCost()\n+\t\treturn cost\n+\t}\n+\tassert.InDelta(t, 2.75, storedCost(), 1e-9, \"after observed compaction\")\n+\n+\trequire.NoError(t, store.UpdateSession(t.Context(), sess))\n+\tassert.InDelta(t, 2.75, storedCost(), 1e-9, \"after UpdateSession\")\n+}"
+  },
+  {
+   "filename": "pkg/session/session.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -979,6 +979,16 @@ func (s *Session) SetTokensAndCost(inputTokens, outputTokens int64, cost float64\n \ts.Cost = cost\n }\n \n+// SyncCost records the session's total cost, sub-sessions included, in the\n+// session-level field under s.mu and returns it, so that rows written from\n+// this session carry the same cost the store was last told.\n+func (s *Session) SyncCost() float64 {\n+\ts.mu.Lock()\n+\tdefer s.mu.Unlock()\n+\ts.Cost = s.totalCostLocked()\n+\treturn s.Cost\n+}\n+\n // SetTitle updates the session title under s.mu. Title writers (title\n // generation, HTTP title updates, granular store updates) run on\n // different goroutines than readers like the UpdateSession snapshot,"
+  }
+ ],
+ "test_files": [
+  "pkg/runtime/persistence_observer_cost_test.go"
+ ]
+}

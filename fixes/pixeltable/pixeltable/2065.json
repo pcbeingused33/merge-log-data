@@ -1,0 +1,26 @@
+{
+ "repo": "pixeltable/pixeltable",
+ "number": 2065,
+ "url": "https://github.com/pixeltable/pixeltable/pull/2065",
+ "title": "fix(gemini): count thinking tokens in the output token metric",
+ "merged_at": "2026-12-04T00:28:54Z",
+ "files": [
+  {
+   "filename": "pixeltable/functions/gemini.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 5,
+   "patch": "@@ -233,12 +233,13 @@ async def generate_content(\n                     img = PIL.Image.open(io.BytesIO(blob['data']))\n                     img.load()\n                     blob['data'] = img\n+        usage = result.get('usage_metadata')\n+        if usage is not None and usage.get('thoughts_token_count') is not None:\n+            # Gemini counts thinking tokens apart from the candidate tokens, but they are output tokens too\n+            n_out = (usage.get('candidates_token_count') or 0) + usage['thoughts_token_count']\n+            usage = {**usage, 'candidates_token_count': n_out}\n         telemetry_schemas.record_token_usage(\n-            f'{__name__}.generate_content',\n-            model,\n-            result.get('usage_metadata'),\n-            'prompt_token_count',\n-            'candidates_token_count',\n+            f'{__name__}.generate_content', model, usage, 'prompt_token_count', 'candidates_token_count'\n         )\n         return result\n "
+  },
+  {
+   "filename": "tests/functions/test_gemini.py",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 0,
+   "patch": "@@ -13,10 +13,12 @@\n \n import pixeltable as pxt\n import pixeltable.type_system as ts\n+from pixeltable import telemetry_schemas\n from pixeltable.runtime import get_runtime, reset_runtime\n \n from ..utils import (\n     DatabaseRoot,\n+    RecordingSubscriber,\n     ensure_s3_pytest_resources_access,\n     get_audio_files,\n     get_image_files,\n@@ -83,6 +85,35 @@ def test_response_without_content(self, outcome: str, init_env: None, monkeypatc\n         if outcome == 'blocked':\n             assert result['prompt_feedback']['block_reason'] == types.BlockedReason.SAFETY\n \n+    @pytest.mark.parametrize('thoughts', [None, 11])\n+    def test_token_usage_counts_thoughts(\n+        self,\n+        thoughts: int | None,\n+        init_env: None,\n+        monkeypatch: pytest.MonkeyPatch,\n+        telemetry_recorder: RecordingSubscriber,\n+    ) -> None:\n+        \"\"\"Gemini reports thinking tokens apart from candidate tokens; both are output tokens.\"\"\"\n+        skip_test_if_not_installed('google.genai')\n+        from google.genai import types\n+\n+        from pixeltable.functions import gemini\n+\n+        usage = types.GenerateContentResponseUsageMetadata(\n+            prompt_token_count=5, candidates_token_count=3, thoughts_token_count=thoughts\n+        )\n+        response = types.GenerateContentResponse(usage_metadata=usage)\n+        client = SimpleNamespace(\n+            aio=SimpleNamespace(models=SimpleNamespace(generate_content=AsyncMock(return_value=response)))\n+        )\n+        monkeypatch.setattr(gemini, '_genai_client', lambda: client)\n+        result = gemini.generate_content.exec(['Say something.'], {'model': 'gemini-test'})\n+        # the returned usage metadata stays as the API sent it\n+        assert result['usage_metadata'] == usage.model_dump()\n+        counts = {c: v for c, v, _ in telemetry_recorder.counter_adds}\n+        assert counts[telemetry_schemas.udf_input_tokens] == 5\n+        assert counts[telemetry_schemas.udf_output_tokens] == 3 + (thoughts or 0)\n+\n     def test_speech_blocked(self, init_env: None, monkeypatch: pytest.MonkeyPatch) -> None:\n         skip_test_if_not_installed('google.genai')\n         from pixeltable.functions import gemini"
+  }
+ ],
+ "test_files": [
+  "tests/functions/test_gemini.py"
+ ]
+}

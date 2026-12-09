@@ -1,0 +1,26 @@
+{
+ "repo": "Abilityai/trinity",
+ "number": 4799,
+ "url": "https://github.com/Abilityai/trinity/pull/4799",
+ "title": "fix(gemini): count thinking tokens as output tokens",
+ "merged_at": "2026-12-01T08:02:12Z",
+ "files": [
+  {
+   "filename": "docker/base-image/agent_server/services/gemini_runtime.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -704,7 +704,12 @@ def _process_stream_line(\n             stats = msg.get(\"stats\", {})\n             if stats:\n                 metadata.input_tokens = stats.get(\"input_tokens\", 0)\n-                metadata.output_tokens = stats.get(\"output_tokens\", 0)\n+                # gemini-cli's output_tokens is the candidates count only. Thinking\n+                # tokens are billed as output but appear just in total_tokens.\n+                metadata.output_tokens = max(\n+                    stats.get(\"output_tokens\", 0),\n+                    stats.get(\"total_tokens\", 0) - metadata.input_tokens,\n+                )\n                 metadata.duration_ms = stats.get(\"duration_ms\", metadata.duration_ms)\n \n             # Fallback to usage field if stats not present"
+  },
+  {
+   "filename": "tests/unit/test_gemini_thinking_tokens.py",
+   "status": "added",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,43 @@\n+\"\"\"Gemini thinking tokens are counted as output tokens and priced (#4798).\n+\n+gemini-cli's stream-json ``result`` stats report ``output_tokens`` as the\n+candidates count only; thinking tokens show up just in ``total_tokens``.\n+\n+Module under test: docker/base-image/agent_server/services/gemini_runtime.py\n+\"\"\"\n+from __future__ import annotations\n+\n+import json\n+\n+import pytest\n+\n+from agent_server.models import ExecutionMetadata\n+from agent_server.services import gemini_runtime\n+\n+pytestmark = pytest.mark.unit\n+\n+_MODEL = \"gemini-2.5-pro\"\n+\n+\n+def _parse(stats):\n+    metadata = ExecutionMetadata()\n+    gemini_runtime.GeminiRuntime()._process_stream_line(\n+        json.dumps({\"type\": \"result\", \"status\": \"success\", \"stats\": stats}),\n+        [], metadata, {}, {}, [], _MODEL,\n+    )\n+    return metadata\n+\n+\n+def test_thinking_tokens_are_counted_and_priced_as_output():\n+    # 1000 prompt + 200 candidates + 800 thoughts\n+    metadata = _parse({\"input_tokens\": 1000, \"output_tokens\": 200, \"total_tokens\": 2000})\n+\n+    assert metadata.input_tokens == 1000\n+    assert metadata.output_tokens == 1000\n+    assert metadata.cost_usd == gemini_runtime.calculate_gemini_cost(1000, 1000, _MODEL)\n+\n+\n+def test_stats_without_total_tokens_keep_output_tokens():\n+    metadata = _parse({\"input_tokens\": 1000, \"output_tokens\": 200})\n+\n+    assert metadata.output_tokens == 200"
+  }
+ ],
+ "test_files": [
+  "tests/unit/test_gemini_thinking_tokens.py"
+ ]
+}

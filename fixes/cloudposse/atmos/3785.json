@@ -1,0 +1,48 @@
+{
+ "repo": "cloudposse/atmos",
+ "number": 3785,
+ "url": "https://github.com/cloudposse/atmos/pull/3785",
+ "title": "fix(terraform): authenticate identity before deploy plan verification",
+ "merged_at": "2026-12-02T17:17:43Z",
+ "files": [
+  {
+   "filename": "internal/exec/terraform.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -133,6 +133,13 @@ func (terraformOperationServices) ProcessStacks(atmosConfig *schema.AtmosConfigu\n \treturn ProcessStacks(atmosConfig, configAndStacksInfo, checkStack, processTemplates, processYamlFunctions, skip, authManager)\n }\n \n+// SetupTerraformAuth authenticates the component's identity and wires it into the configuration's stores and secrets.\n+func (terraformOperationServices) SetupTerraformAuth(atmosConfig *schema.AtmosConfiguration, info *schema.ConfigAndStacksInfo) (auth.AuthManager, error) {\n+\tdefer perf.Track(atmosConfig, \"exec.terraformOperationServices.SetupTerraformAuth\")()\n+\n+\treturn terraformExecutor.SetupComponentAuthForCLI(atmosConfig, info)\n+}\n+\n // FindStacksMap returns processed stacks, raw manifests, and their deferred evaluation contexts.\n //\n //nolint:revive // Preserve raw stacks and deferred contexts in the shared contract."
+  },
+  {
+   "filename": "pkg/component/terraform/mock_runtime_test.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -272,6 +272,21 @@ func (mr *MockOperationServicesMockRecorder) ProcessCustomYamlTags(atmosConfig,\n \treturn mr.mock.ctrl.RecordCallWithMethodType(mr.mock, \"ProcessCustomYamlTags\", reflect.TypeOf((*MockOperationServices)(nil).ProcessCustomYamlTags), atmosConfig, input, currentStack, skip, stackInfo)\n }\n \n+// SetupTerraformAuth mocks base method.\n+func (m *MockOperationServices) SetupTerraformAuth(atmosConfig *schema.AtmosConfiguration, info *schema.ConfigAndStacksInfo) (auth.AuthManager, error) {\n+\tm.ctrl.T.Helper()\n+\tret := m.ctrl.Call(m, \"SetupTerraformAuth\", atmosConfig, info)\n+\tret0, _ := ret[0].(auth.AuthManager)\n+\tret1, _ := ret[1].(error)\n+\treturn ret0, ret1\n+}\n+\n+// SetupTerraformAuth indicates an expected call of SetupTerraformAuth.\n+func (mr *MockOperationServicesMockRecorder) SetupTerraformAuth(atmosConfig, info any) *gomock.Call {\n+\tmr.mock.ctrl.T.Helper()\n+\treturn mr.mock.ctrl.RecordCallWithMethodType(mr.mock, \"SetupTerraformAuth\", reflect.TypeOf((*MockOperationServices)(nil).SetupTerraformAuth), atmosConfig, info)\n+}\n+\n // ProcessStacks mocks base method.\n func (m *MockOperationServices) ProcessStacks(atmosConfig *schema.AtmosConfiguration, configAndStacksInfo schema.ConfigAndStacksInfo, checkStack, processTemplates, processYamlFunctions bool, skip []string, authManager auth.AuthManager) (schema.ConfigAndStacksInfo, error) {\n \tm.ctrl.T.Helper()"
+  },
+  {
+   "filename": "pkg/component/terraform/provider.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -324,6 +324,7 @@ type OperationServices interface {\n \tContainsStarlark(value any) bool\n \tBuildTerraformWorkspace(atmosConfig *schema.AtmosConfiguration, configAndStacksInfo schema.ConfigAndStacksInfo) (string, error)\n \tExecuteTerraform(info schema.ConfigAndStacksInfo, opts ...component.ExecutionOption) error\n+\tSetupTerraformAuth(atmosConfig *schema.AtmosConfiguration, info *schema.ConfigAndStacksInfo) (auth.AuthManager, error)\n }\n \n // Operations owns Terraform generation, plan comparison, and verification."
+  },
+  {
+   "filename": "pkg/component/terraform/verify_plan.go",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 1,
+   "patch": "@@ -84,8 +84,16 @@ func (s *Operations) resolveVerificationContext(info *schema.ConfigAndStacksInfo\n \t}\n \tvc.atmosConfig = atmosConfig\n \n+\t// Authenticate before processing stacks, as terraform execution does, so that YAML functions\n+\t// such as `!secret` and `!terraform.state` run with the selected identity's credentials.\n+\tauthInfo := *info\n+\tauthManager, err := s.host.SetupTerraformAuth(&atmosConfig, &authInfo)\n+\tif err != nil {\n+\t\treturn vc, fmt.Errorf(\"failed to authenticate for plan verification: %w\", err)\n+\t}\n+\n \t// Process stacks to resolve component metadata (metadata.component, component_folder_prefix).\n-\tprocessedInfo, err := s.host.ProcessStacks(&atmosConfig, *info, true, true, true, nil, nil)\n+\tprocessedInfo, err := s.host.ProcessStacks(&atmosConfig, authInfo, true, true, true, nil, authManager)\n \tif err != nil {\n \t\treturn vc, fmt.Errorf(\"error processing stacks for plan verification: %w\", err)\n \t}"
+  },
+  {
+   "filename": "pkg/component/terraform/verify_plan_auth_test.go",
+   "status": "added",
+   "additions": 54,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,54 @@\n+package terraform\n+\n+import (\n+\t\"errors\"\n+\t\"os\"\n+\t\"path/filepath\"\n+\t\"testing\"\n+\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+\t\"go.uber.org/mock/gomock\"\n+\n+\t\"github.com/cloudposse/atmos/pkg/auth\"\n+\t\"github.com/cloudposse/atmos/pkg/auth/types\"\n+\t\"github.com/cloudposse/atmos/pkg/schema\"\n+)\n+\n+func TestResolveVerificationContext_AuthenticatesBeforeProcessingStacks(t *testing.T) {\n+\tdir := t.TempDir()\n+\trequire.NoError(t, os.MkdirAll(filepath.Join(dir, \"stacks\"), 0o755))\n+\trequire.NoError(t, os.WriteFile(filepath.Join(dir, \"atmos.yaml\"), []byte(\"base_path: .\\nstacks:\\n  base_path: stacks\\n  included_paths: [\\\"**/*\\\"]\\n  name_pattern: \\\"{stage}\\\"\\ncomponents:\\n  terraform:\\n    base_path: components/terraform\\n\"), 0o600))\n+\trequire.NoError(t, os.WriteFile(filepath.Join(dir, \"stacks\", \"prod.yaml\"), []byte(\"vars:\\n  stage: prod\\n\"), 0o600))\n+\tt.Chdir(dir)\n+\n+\tctrl := gomock.NewController(t)\n+\thost := NewMockOperationServices(ctrl)\n+\tmanager := types.NewMockAuthManager(ctrl)\n+\tinfo := &schema.ConfigAndStacksInfo{ComponentFromArg: \"example\", Stack: \"prod\", Identity: \"ci\"}\n+\n+\tgomock.InOrder(\n+\t\thost.EXPECT().SetupTerraformAuth(gomock.Any(), gomock.Any()).Return(manager, nil),\n+\t\thost.EXPECT().ProcessStacks(gomock.Any(), gomock.Any(), true, true, true, gomock.Any(), auth.AuthManager(manager)).\n+\t\t\tReturn(schema.ConfigAndStacksInfo{FinalComponent: \"example\"}, nil),\n+\t)\n+\n+\tvc, err := NewOperations(host).resolveVerificationContext(info)\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, \"example\", vc.processedInfo.FinalComponent)\n+}\n+\n+func TestResolveVerificationContext_AuthenticationError(t *testing.T) {\n+\tdir := t.TempDir()\n+\trequire.NoError(t, os.MkdirAll(filepath.Join(dir, \"stacks\"), 0o755))\n+\trequire.NoError(t, os.WriteFile(filepath.Join(dir, \"atmos.yaml\"), []byte(\"base_path: .\\nstacks:\\n  base_path: stacks\\n  included_paths: [\\\"**/*\\\"]\\n  name_pattern: \\\"{stage}\\\"\\n\"), 0o600))\n+\trequire.NoError(t, os.WriteFile(filepath.Join(dir, \"stacks\", \"prod.yaml\"), []byte(\"vars:\\n  stage: prod\\n\"), 0o600))\n+\tt.Chdir(dir)\n+\n+\thost := NewMockOperationServices(gomock.NewController(t))\n+\tauthErr := errors.New(\"login failed\")\n+\thost.EXPECT().SetupTerraformAuth(gomock.Any(), gomock.Any()).Return(nil, authErr)\n+\n+\t_, err := NewOperations(host).resolveVerificationContext(&schema.ConfigAndStacksInfo{ComponentFromArg: \"example\", Stack: \"prod\"})\n+\trequire.ErrorIs(t, err, authErr)\n+}"
+  }
+ ],
+ "test_files": [
+  "pkg/component/terraform/mock_runtime_test.go",
+  "pkg/component/terraform/verify_plan_auth_test.go"
+ ]
+}

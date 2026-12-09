@@ -1,0 +1,26 @@
+{
+ "repo": "scylladb/python-driver",
+ "number": 1310,
+ "url": "https://github.com/scylladb/python-driver/pull/1310",
+ "title": "cluster: isolate policy errors in ProfileManager.on_remove",
+ "merged_at": "2026-12-01T03:58:20Z",
+ "files": [
+  {
+   "filename": "cassandra/cluster.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -734,7 +734,10 @@ def on_add(self, host):\n \n     def on_remove(self, host):\n         for p in self.profiles.values():\n-            p.load_balancing_policy.on_remove(host)\n+            try:\n+                p.load_balancing_policy.on_remove(host)\n+            except Exception:\n+                log.exception(\"Error in load balancing policy remove handler for host %s\", host)\n \n     @property\n     def default(self):"
+  },
+  {
+   "filename": "tests/unit/test_cluster.py",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 0,
+   "patch": "@@ -6361,6 +6361,28 @@ def remove_then_fail(_):\n     second.on_down.assert_not_called()\n \n \n+def test_profile_manager_remove_isolates_policy_errors():\n+    manager = ProfileManager()\n+    removed = Host('127.0.0.1', SimpleConvictionPolicy, host_id=uuid.uuid4())\n+    removed.set_location_info('local', 'rack1')\n+    healthy = Host('127.0.0.2', SimpleConvictionPolicy, host_id=uuid.uuid4())\n+    healthy.set_location_info('local', 'rack1')\n+\n+    failing = Mock()\n+    failing.on_remove.side_effect = RuntimeError('policy failed')\n+    later = DCAwareRoundRobinPolicy(local_dc='local')\n+    later._dc_live_hosts = {'local': (removed, healthy)}\n+    manager.profiles['first'] = ExecutionProfile(load_balancing_policy=failing)\n+    manager.profiles['later'] = ExecutionProfile(load_balancing_policy=later)\n+\n+    with patch('cassandra.cluster.log') as log:\n+        manager.on_remove(removed)\n+\n+    failing.on_remove.assert_called_once_with(removed)\n+    assert log.exception.call_count == 1\n+    assert list(later.make_query_plan()) == [healthy]\n+\n+\n class ExecutionProfileTest(unittest.TestCase):\n     def setUp(self):\n         if connection_class is None:"
+  }
+ ],
+ "test_files": [
+  "tests/unit/test_cluster.py"
+ ]
+}

@@ -1,0 +1,78 @@
+{
+ "repo": "kestra-io/plugin-ai",
+ "number": 589,
+ "url": "https://github.com/kestra-io/plugin-ai/pull/589",
+ "title": "fix(provider): honour configuration.responseFormat in DashScope, watsonx, OCI and LocalAI",
+ "merged_at": "2026-12-02T10:44:30Z",
+ "files": [
+  {
+   "filename": "src/main/java/io/kestra/plugin/ai/domain/ChatConfiguration.java",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -135,6 +135,10 @@ public dev.langchain4j.model.chat.request.ResponseFormat computeResponseFormat(R\n         return responseFormat.to(runContext);\n     }\n \n+    public dev.langchain4j.model.chat.request.ResponseFormat computeResponseFormatOrNull(RunContext runContext) throws IllegalVariableEvaluationException {\n+        return responseFormat == null ? null : responseFormat.to(runContext);\n+    }\n+\n     public boolean computeStrictJsonMode(RunContext runContext) throws IllegalVariableEvaluationException {\n         if (responseFormat == null) {\n             return false;"
+  },
+  {
+   "filename": "src/main/java/io/kestra/plugin/ai/provider/DashScope.java",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -19,6 +19,7 @@\n import dev.langchain4j.community.model.dashscope.*;\n import dev.langchain4j.model.chat.ChatModel;\n import dev.langchain4j.model.chat.listener.ChatModelListener;\n+import dev.langchain4j.model.chat.request.ChatRequestParameters;\n import dev.langchain4j.model.embedding.EmbeddingModel;\n import dev.langchain4j.model.image.ImageModel;\n import io.swagger.v3.oas.annotations.media.Schema;\n@@ -162,6 +163,9 @@ public ChatModel chatModel(RunContext runContext, ChatConfiguration configuratio\n             .repetitionPenalty(runContext.render(this.repetitionPenalty).as(Float.class).orElse(null))\n             .temperature(fTemperature)\n             .maxTokens(rMaxTokens)\n+            .defaultRequestParameters(ChatRequestParameters.builder()\n+                .responseFormat(configuration.computeResponseFormatOrNull(runContext))\n+                .build())\n             .listeners(allListeners)\n             .build();\n     }"
+  },
+  {
+   "filename": "src/main/java/io/kestra/plugin/ai/provider/LocalAI.java",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -13,6 +13,7 @@\n import io.kestra.plugin.ai.domain.ModelProvider;\n \n import dev.langchain4j.model.chat.ChatModel;\n+import dev.langchain4j.model.chat.request.ResponseFormatType;\n import dev.langchain4j.model.embedding.EmbeddingModel;\n import dev.langchain4j.model.image.ImageModel;\n import dev.langchain4j.model.localai.LocalAiChatModel;\n@@ -84,6 +85,12 @@ public ChatModel chatModel(RunContext runContext, ChatConfiguration configuratio\n \n     @Override\n     public ChatModel chatModel(RunContext runContext, ChatConfiguration configuration, Duration timeout) throws IllegalVariableEvaluationException {\n+        if (configuration.computeResponseFormat(runContext).type() == ResponseFormatType.JSON) {\n+            throw new IllegalArgumentException(\n+                \"LocalAI does not support a JSON response format: remove configuration.responseFormat or set its type to TEXT. \"\n+                    + \"For JSON mode, use the OpenAI provider with baseUrl set to your LocalAI OpenAI-compatible endpoint.\"\n+            );\n+        }\n         return LocalAiChatModel.builder()\n             .modelName(runContext.render(this.getModelName()).as(String.class).orElseThrow())\n             .baseUrl(runContext.render(this.baseUrl).as(String.class).orElseThrow()) // for local, it is required"
+  },
+  {
+   "filename": "src/main/java/io/kestra/plugin/ai/provider/OciGenAI.java",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -20,6 +20,8 @@\n import dev.langchain4j.community.model.oracle.oci.genai.OciGenAiChatModel;\n import dev.langchain4j.community.model.oracle.oci.genai.OciGenAiCohereChatModel;\n import dev.langchain4j.model.chat.ChatModel;\n+import dev.langchain4j.model.chat.request.ChatRequestParameters;\n+import dev.langchain4j.model.chat.request.ResponseFormatType;\n import dev.langchain4j.model.embedding.EmbeddingModel;\n import dev.langchain4j.model.image.ImageModel;\n import io.swagger.v3.oas.annotations.media.Schema;\n@@ -130,6 +132,13 @@ private AuthenticationDetailsProvider createAuthProvider(final RunContext runCon\n     }\n \n     private ChatModel buildGenAiChatModel(RunContext runContext, ChatConfiguration configuration, String modelName) throws IllegalVariableEvaluationException {\n+        var rResponseFormat = configuration.computeResponseFormatOrNull(runContext);\n+        if (rResponseFormat != null && rResponseFormat.type() == ResponseFormatType.JSON) {\n+            throw new IllegalArgumentException(\n+                \"Generic OCI GenAI models do not support JSON response format. Use a Cohere model or remove configuration.responseFormat.\"\n+            );\n+        }\n+\n         return OciGenAiChatModel.builder()\n             .modelName(modelName)\n             .compartmentId(runContext.render(this.getCompartmentId()).as(String.class).orElseThrow())\n@@ -140,6 +149,9 @@ private ChatModel buildGenAiChatModel(RunContext runContext, ChatConfiguration c\n             .topK(runContext.render(configuration.getTopK()).as(Integer.class).orElse(null))\n             .seed(runContext.render(configuration.getSeed()).as(Integer.class).orElse(null))\n             .maxTokens(runContext.render(configuration.getMaxToken()).as(Integer.class).orElse(null))\n+            .defaultRequestParameters(ChatRequestParameters.builder()\n+                .responseFormat(rResponseFormat)\n+                .build())\n             .build();\n     }\n \n@@ -154,6 +166,9 @@ private ChatModel buildCohereChatModel(RunContext runContext, ChatConfiguration\n             .topK(runContext.render(configuration.getTopK()).as(Integer.class).orElse(null))\n             .seed(runContext.render(configuration.getSeed()).as(Integer.class).orElse(null))\n             .maxTokens(runContext.render(configuration.getMaxToken()).as(Integer.class).orElse(null))\n+            .defaultRequestParameters(ChatRequestParameters.builder()\n+                .responseFormat(configuration.computeResponseFormatOrNull(runContext))\n+                .build())\n             .build();\n     }\n }"
+  },
+  {
+   "filename": "src/main/java/io/kestra/plugin/ai/provider/WatsonxAI.java",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -95,6 +95,7 @@ public ChatModel chatModel(RunContext runContext, ChatConfiguration configuratio\n             .logRequests(runContext.render(configuration.getLogRequests()).as(Boolean.class).orElse(false))\n             .logResponses(runContext.render(configuration.getLogResponses()).as(Boolean.class).orElse(false))\n             .maxOutputTokens(runContext.render(configuration.getMaxToken()).as(Integer.class).orElse(null))\n+            .responseFormat(configuration.computeResponseFormatOrNull(runContext))\n             .build();\n     }\n "
+  },
+  {
+   "filename": "src/test/java/io/kestra/plugin/ai/provider/DashScopeTest.java",
+   "status": "modified",
+   "additions": 34,
+   "deletions": 0,
+   "patch": "@@ -18,6 +18,7 @@\n import io.kestra.plugin.ai.domain.ChatMessage;\n import io.kestra.plugin.ai.domain.ChatMessageType;\n \n+import dev.langchain4j.model.chat.request.ResponseFormatType;\n import jakarta.inject.Inject;\n \n import static com.github.tomakehurst.wiremock.client.WireMock.*;\n@@ -86,6 +87,39 @@ void chatCompletion_shouldKeepProviderMaxTokensWhenConfigurationMaxTokenIsNotSet\n         );\n     }\n \n+    @Test\n+    void chatCompletion_shouldSendConfigurationResponseFormat() throws Exception {\n+        wireMock.stubFor(\n+            post(urlPathMatching(\".*/generation\"))\n+                .willReturn(okJson(\"\"\"\n+                    {\n+                      \"request_id\": \"dashscope-test\",\n+                      \"output\": {\n+                        \"choices\": [{\n+                          \"finish_reason\": \"stop\",\n+                          \"message\": {\"role\": \"assistant\", \"content\": \"{\\\\\"name\\\\\": \\\\\"John\\\\\"}\"}\n+                        }]\n+                      },\n+                      \"usage\": {\"input_tokens\": 10, \"output_tokens\": 3, \"total_tokens\": 13}\n+                    }\"\"\"))\n+        );\n+\n+        var task = ChatCompletion.builder()\n+            .messages(Property.ofValue(List.of(ChatMessage.builder().type(ChatMessageType.USER).content(\"Reply in JSON\").build())))\n+            .configuration(ChatConfiguration.builder()\n+                .responseFormat(ChatConfiguration.ResponseFormat.builder().type(Property.ofValue(ResponseFormatType.JSON)).build())\n+                .build())\n+            .provider(dashScope().build())\n+            .build();\n+\n+        task.run(runContextFactory.of(Map.of()));\n+\n+        wireMock.verify(\n+            postRequestedFor(urlPathMatching(\".*/generation\"))\n+                .withRequestBody(matchingJsonPath(\"$.parameters.response_format.type\", equalTo(\"json_object\")))\n+        );\n+    }\n+\n     private DashScope.DashScopeBuilder<?, ?> dashScope() {\n         return DashScope.builder()\n             .type(DashScope.class.getName())"
+  },
+  {
+   "filename": "src/test/java/io/kestra/plugin/ai/provider/LocalAITest.java",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -14,6 +14,7 @@\n import io.kestra.core.models.property.Property;\n import io.kestra.plugin.ai.domain.ChatConfiguration;\n \n+import dev.langchain4j.model.chat.request.ResponseFormatType;\n import jakarta.inject.Inject;\n \n import static com.github.tomakehurst.wiremock.client.WireMock.okJson;\n@@ -63,6 +64,16 @@ void chatModel_shouldReturnResponse() throws Exception {\n         assertThat(model.chat(\"Hello\")).isEqualTo(\"Hello John\");\n     }\n \n+    @Test\n+    void chatModel_shouldRejectJsonResponseFormat() {\n+        var configuration = ChatConfiguration.builder()\n+            .responseFormat(ChatConfiguration.ResponseFormat.builder().type(Property.ofValue(ResponseFormatType.JSON)).build())\n+            .build();\n+\n+        assertThatThrownBy(() -> localAi().chatModel(runContextFactory.of(Map.of()), configuration, Duration.ofSeconds(5)))\n+            .hasMessageContaining(\"remove configuration.responseFormat\");\n+    }\n+\n     private LocalAI localAi() {\n         return LocalAI.builder()\n             .type(LocalAI.class.getName())"
+  },
+  {
+   "filename": "src/test/java/io/kestra/plugin/ai/provider/OciGenAITest.java",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 1,
+   "patch": "@@ -19,9 +19,12 @@\n import io.kestra.plugin.ai.domain.ChatConfiguration;\n \n import dev.langchain4j.model.chat.ChatModel;\n+import dev.langchain4j.model.chat.request.ResponseFormat;\n+import dev.langchain4j.model.chat.request.ResponseFormatType;\n import jakarta.inject.Inject;\n \n import static org.assertj.core.api.Assertions.assertThat;\n+import static org.assertj.core.api.Assertions.assertThatThrownBy;\n \n // Changes the user.home system property: run alone, not in parallel with other test classes.\n @Isolated\n@@ -74,14 +77,39 @@ void chatModel_givenCohereModel_shouldNotRequireTopK() throws Exception {\n         assertThat(chatModel(\"cohere.command-r-plus\")).isNotNull();\n     }\n \n+    @Test\n+    void chatModel_shouldForwardResponseFormat() throws Exception {\n+        var configuration = ChatConfiguration.builder()\n+            .responseFormat(ChatConfiguration.ResponseFormat.builder().type(Property.ofValue(ResponseFormatType.JSON)).build())\n+            .build();\n+\n+        assertThat(chatModel(\"cohere.command-r-plus\", configuration).defaultRequestParameters().responseFormat())\n+            .isEqualTo(ResponseFormat.JSON);\n+    }\n+\n+    @Test\n+    void chatModel_givenGenericModel_shouldRejectJsonResponseFormat() {\n+        var configuration = ChatConfiguration.builder()\n+            .responseFormat(ChatConfiguration.ResponseFormat.builder().type(Property.ofValue(ResponseFormatType.JSON)).build())\n+            .build();\n+\n+        assertThatThrownBy(() -> chatModel(\"meta.llama-3.3-70b-instruct\", configuration))\n+            .isInstanceOf(IllegalArgumentException.class)\n+            .hasMessageContaining(\"remove configuration.responseFormat\");\n+    }\n+\n     private ChatModel chatModel(String modelName) throws Exception {\n+        return chatModel(modelName, ChatConfiguration.empty());\n+    }\n+\n+    private ChatModel chatModel(String modelName, ChatConfiguration configuration) throws Exception {\n         var provider = OciGenAI.builder()\n             .type(OciGenAI.class.getName())\n             .modelName(Property.ofValue(modelName))\n             .compartmentId(Property.ofValue(\"ocid1.compartment.oc1..aaaaaaaatest\"))\n             .region(Property.ofValue(\"us-chicago-1\"))\n             .build();\n \n-        return provider.chatModel(runContextFactory.of(Map.of()), ChatConfiguration.empty());\n+        return provider.chatModel(runContextFactory.of(Map.of()), configuration);\n     }\n }"
+  },
+  {
+   "filename": "src/test/java/io/kestra/plugin/ai/provider/WatsonxAITest.java",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -10,6 +10,8 @@\n import io.kestra.plugin.ai.domain.ChatConfiguration;\n \n import dev.langchain4j.model.chat.ChatModel;\n+import dev.langchain4j.model.chat.request.ResponseFormat;\n+import dev.langchain4j.model.chat.request.ResponseFormatType;\n import jakarta.inject.Inject;\n \n import static org.assertj.core.api.Assertions.assertThat;\n@@ -40,6 +42,15 @@ void chatModel_shouldHonourMaxTokenAndTopP() throws Exception {\n         assertThat(parameters.topP()).isEqualTo(0.5);\n     }\n \n+    @Test\n+    void chatModel_shouldForwardResponseFormat() throws Exception {\n+        var configuration = ChatConfiguration.builder()\n+            .responseFormat(ChatConfiguration.ResponseFormat.builder().type(Property.ofValue(ResponseFormatType.JSON)).build())\n+            .build();\n+\n+        assertThat(chatModel(configuration).defaultRequestParameters().responseFormat()).isEqualTo(ResponseFormat.JSON);\n+    }\n+\n     // Building the model does not call watsonx.ai.\n     private ChatModel chatModel(ChatConfiguration configuration) throws Exception {\n         var provider = WatsonxAI.builder()"
+  }
+ ],
+ "test_files": [
+  "src/test/java/io/kestra/plugin/ai/provider/DashScopeTest.java",
+  "src/test/java/io/kestra/plugin/ai/provider/LocalAITest.java",
+  "src/test/java/io/kestra/plugin/ai/provider/OciGenAITest.java",
+  "src/test/java/io/kestra/plugin/ai/provider/WatsonxAITest.java"
+ ]
+}

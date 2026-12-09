@@ -1,0 +1,47 @@
+{
+ "repo": "loro-dev/loro",
+ "number": 1360,
+ "url": "https://github.com/loro-dev/loro/pull/1360",
+ "title": "fix(undo): skip a tree move that would create a cycle",
+ "merged_at": "2026-12-04T16:46:07Z",
+ "files": [
+  {
+   "filename": ".changeset/fix-undo-tree-cycle-move.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"loro-crdt\": patch\n+---\n+\n+Fix `UndoManager` throwing `Cycle move` forever when undoing a tree move whose old parent was concurrently moved under the node. The cyclic move is now skipped, so older history stays reachable."
+  },
+  {
+   "filename": "context/undo-atomicity.md",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -64,6 +64,14 @@ have deleted it again; writing to it then always fails with `ContainerDeleted`\n returning `Ok(false)` when nothing else changed; skipping gives the same result.\n Regression: seed 740 in `crates/loro/tests/movable_list_undo_random.rs`.\n \n+## Cyclic tree moves are skipped\n+\n+The same holds for a tree move that would put a node under itself because a\n+concurrent change moved the old parent below it (#1359).\n+`move_at_with_target_for_apply_diff` skips that move and leaves the node where it\n+is; the other changes of the batch are applied. Regression:\n+`crates/loro/tests/undo_tree_cycle_move.rs`.\n+\n ## Unknown-container rejection\n \n Keep the existing [unknown-container contract](unknown-containers.md): a"
+  },
+  {
+   "filename": "crates/loro-internal/src/handler/tree.rs",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -642,6 +642,19 @@ impl TreeHandler {\n             return Ok(false);\n         }\n \n+        // A concurrent move may have put the new parent under the target. The\n+        // move can never succeed then, and failing would make undo retry this\n+        // item forever, so skip it (see context/undo-atomicity.md).\n+        let is_cyclic = a.with_state(|state| {\n+            state\n+                .as_tree_state()\n+                .unwrap()\n+                .is_ancestor_of(&target, &parent)\n+        });\n+        if is_cyclic {\n+            return Ok(false);\n+        }\n+\n         // println!(\n         //     \"move_at_with_target_for_apply_diff: {:?} {:?}\",\n         //     target, parent"
+  },
+  {
+   "filename": "crates/loro-internal/src/state/tree_state.rs",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -767,7 +767,7 @@ impl TreeState {\n     }\n \n     #[inline(never)]\n-    fn is_ancestor_of(&self, maybe_ancestor: &TreeID, node_id: &TreeParentId) -> bool {\n+    pub(crate) fn is_ancestor_of(&self, maybe_ancestor: &TreeID, node_id: &TreeParentId) -> bool {\n         if !self.trees.contains_key(maybe_ancestor) {\n             return false;\n         }"
+  },
+  {
+   "filename": "crates/loro/tests/undo_tree_cycle_move.rs",
+   "status": "added",
+   "additions": 58,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,58 @@\n+use loro::{ExportMode, LoroDoc, LoroResult, TreeID, TreeParentId, UndoManager};\n+\n+fn sync(from: &LoroDoc, to: &LoroDoc) {\n+    let updates = from.export(ExportMode::updates(&to.oplog_vv())).unwrap();\n+    to.import(&updates).unwrap();\n+}\n+\n+fn parent(doc: &LoroDoc, id: TreeID) -> TreeParentId {\n+    doc.get_tree(\"tree\").parent(id).unwrap()\n+}\n+\n+/// Undoing a move whose old parent was concurrently moved under the node would\n+/// form a cycle. That step can never succeed, so it must not block older\n+/// history (loro-dev/loro#1359).\n+#[test]\n+fn undo_move_back_under_a_descendant_is_skipped() -> LoroResult<()> {\n+    let a = LoroDoc::new();\n+    a.set_peer_id(2)?;\n+    let b = LoroDoc::new();\n+    b.set_peer_id(1)?;\n+    let mut undo = UndoManager::new(&a);\n+    undo.set_merge_interval(0);\n+    let ta = a.get_tree(\"tree\");\n+    let tb = b.get_tree(\"tree\");\n+\n+    let x = ta.create(None)?;\n+    let p1 = ta.create(None)?;\n+    let p2 = ta.create(None)?;\n+    a.commit();\n+    sync(&a, &b);\n+    ta.mov(x, p1)?;\n+    a.commit();\n+    ta.mov(x, p2)?;\n+    a.commit();\n+    // Ordered before a's first move, which is therefore ignored.\n+    tb.mov(p1, x)?;\n+    b.commit();\n+    sync(&b, &a);\n+    assert_eq!(parent(&a, x), TreeParentId::Node(p2));\n+    assert_eq!(parent(&a, p1), TreeParentId::Node(x));\n+\n+    // The move under p2 cannot be reverted to p1, so x stays where it is.\n+    undo.undo()?;\n+    assert_eq!(parent(&a, p1), TreeParentId::Node(x));\n+    while undo.can_undo() {\n+        undo.undo()?;\n+    }\n+    // Older history is still reachable: a's creations are undone.\n+    assert!(!ta.contains(x) || ta.is_node_deleted(&x)?);\n+    assert!(!ta.contains(p2) || ta.is_node_deleted(&p2)?);\n+\n+    while undo.can_redo() {\n+        undo.redo()?;\n+    }\n+    sync(&a, &b);\n+    assert_eq!(a.get_deep_value(), b.get_deep_value());\n+    Ok(())\n+}"
+  }
+ ],
+ "test_files": [
+  "crates/loro/tests/undo_tree_cycle_move.rs"
+ ]
+}

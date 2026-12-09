@@ -1,0 +1,33 @@
+{
+ "repo": "OpenCTI-Platform/connectors",
+ "number": 8697,
+ "url": "https://github.com/OpenCTI-Platform/connectors/pull/8697",
+ "title": "fix(cloudflare-rules-list): empty the list when the last IPv4 is deleted (#8694)",
+ "merged_at": "2026-12-07T13:41:06Z",
+ "files": [
+  {
+   "filename": "stream/cloudflare-rules-list/README.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -140,7 +140,8 @@ Each entry written to the Cloudflare list is tagged with a comment of the form\n   restart; nothing is persisted locally.\n - **Removals happen on delete events only.** A revoked or expired indicator is\n   dropped from the list when its delete event arrives, which requires\n-  `CONNECTOR_LIVE_STREAM_LISTEN_DELETE=true`.\n+  `CONNECTOR_LIVE_STREAM_LISTEN_DELETE=true`. Deleting the last cached IPv4\n+  uploads an empty snapshot, which empties the list.\n - **The Cloudflare list is owned by the connector.** Because each sync *replaces*\n   the entire list, any items added to it outside the connector are overwritten on\n   the next push. Use a dedicated list."
+  },
+  {
+   "filename": "stream/cloudflare-rules-list/src/cloudflare_rules_list/connector.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -40,6 +40,8 @@ def __init__(\n         # Snapshot of IPv4 values keyed by OpenCTI id.\n         self._indicator_cache: dict[str, str] = {}\n         self._last_sync_time = 0.0\n+        # True while a removal has not been uploaded yet.\n+        self._pending_removal = False\n \n     # ------------------------------------------------------------------ #\n     # IPv4 extraction\n@@ -126,6 +128,7 @@ def _handle_delete(self, data: dict) -> None:\n         indicator_id = self._object_id(data)\n         if indicator_id and indicator_id in self._indicator_cache:\n             del self._indicator_cache[indicator_id]\n+            self._pending_removal = True\n             self.logger.debug(\"Removed indicator from cache\", meta={\"id\": indicator_id})\n             self._check_sync()\n \n@@ -139,7 +142,7 @@ def _check_sync(self) -> None:\n \n     def _sync_to_cloudflare(self) -> None:\n         \"\"\"Push the full IPv4 snapshot to the Cloudflare Rules List.\"\"\"\n-        if not self._indicator_cache:\n+        if not self._indicator_cache and not self._pending_removal:\n             # Nothing to push -- do not open the throttle window, otherwise the\n             # first real indicator to arrive could be delayed by up to\n             # sync_interval before it is synced.\n@@ -172,6 +175,7 @@ def _sync_to_cloudflare(self) -> None:\n                 )\n             else:\n                 self.logger.info(\"Snapshot uploaded\", meta={\"count\": len(items)})\n+            self._pending_removal = False\n         except CloudflareAPIError as exc:\n             self.logger.error(\"Failed to sync to Cloudflare\", meta={\"error\": str(exc)})\n "
+  },
+  {
+   "filename": "stream/cloudflare-rules-list/tests/test_connector.py",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 0,
+   "patch": "@@ -228,6 +228,31 @@ def test_sync_to_cloudflare_handles_api_error(connector):\n     connector.logger.error.assert_called_once()\n \n \n+def test_delete_of_last_indicator_empties_the_list(connector):\n+    connector.client.replace_list_items.return_value = {}\n+    data = {\"id\": \"ind-1\", \"type\": \"ipv4-addr\", \"value\": \"1.1.1.1\"}\n+    connector.process_message(_msg(\"create\", data))\n+    connector.client.replace_list_items.reset_mock()\n+\n+    connector.process_message(_msg(\"delete\", data))\n+\n+    connector.client.replace_list_items.assert_called_once_with(\"list-123\", [])\n+\n+\n+def test_failed_empty_upload_is_retried_until_it_succeeds(connector):\n+    connector.sync_interval = 9999  # keep _handle_delete from syncing on its own\n+    connector._last_sync_time = float(\"inf\")\n+    connector._indicator_cache = {\"ind-1\": \"1.1.1.1\"}\n+    connector.client.replace_list_items.side_effect = [CloudflareAPIError(\"nope\"), {}]\n+    connector._handle_delete({\"id\": \"ind-1\"})\n+\n+    connector._sync_to_cloudflare()  # fails\n+    connector._sync_to_cloudflare()  # retried\n+    connector._sync_to_cloudflare()  # nothing left to push\n+\n+    assert connector.client.replace_list_items.call_count == 2\n+\n+\n # --------------------------------------------------------------------------- #\n # _full_sync\n # --------------------------------------------------------------------------- #"
+  }
+ ],
+ "test_files": [
+  "stream/cloudflare-rules-list/tests/test_connector.py"
+ ]
+}

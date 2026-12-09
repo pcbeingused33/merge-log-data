@@ -2,15 +2,61 @@
  "repo": "OpenAEV-Platform/client-python",
  "number": 381,
  "url": "https://github.com/OpenAEV-Platform/client-python/pull/381",
- "state": "open",
+ "state": "merged",
  "reviews": [
   {
    "role": "bot",
    "state": "COMMENTED",
    "submitted_at": "2026-11-13T06:55:11Z",
    "body": "<!-- ccr-overview-v2 -->\n\n### 🟢 Approval recommended\n\nNo active review issues were identified for the change to handle empty successful PUT responses.\n\n**No open issues** 🎉\n\n<details>\n<summary><strong>What changed in this PR</strong></summary>\n\nFixes #370 by accepting empty successful PUT responses, preventing false parsing errors and unnecessary fallback requests after bulk expectation updates.\n\n**Changes:**\n- Returns `{}` for empty 2xx PUT responses when `raw=False`, leaving raw-call behavior unchanged.\n- Adds regression tests for empty-body success and continued parsing errors on nonempty, non-JSON responses.\n\n| File | Description |\r\n| ---- | ----------- |\r\n| `test/​apis/​inject_expectation/​test_inject_expectation.py` | Tests bulk updates with empty and invalid response bodies. |\r\n| `pyoaev/​client.py` | Skips JSON parsing for empty successful non-raw PUT responses. |\n</details>\n\n<sub>Review effort: Balanced</sub>"
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-01T12:00:44Z",
+   "body": "The fix works end to end. I ran the reproduction script from #370 against OpenAEV 3.261126.1 (with the contract looked up by `textSearch` on the payload name, since it wasn't in the first 500 contracts):\n\n| pyoaev | `bulk_update()` | pending after | `update()` |\n|---|---|---|---|\n| 3.261126.1 | `OpenAEVParsingError` (`JSONDecodeError`) | `[]` | parsed dict |\n| this PR (bd2475b) | returns normally | `[]` | parsed dict |\n| this PR + the two suggestions below | returns normally | `[]` | parsed dict |\n\nTwo inline suggestions: the `raw` check, and tests that assert what `http_put` returns. With both applied, the full test suite passes (378 tests) and black and isort are clean.\n\nOut of scope here: `http_patch` also calls `result.json()` unconditionally, so a void PATCH endpoint would hit the same error."
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-03T12:48:57Z",
+   "body": "Thanks, LGTM!"
   }
  ],
- "review_comments": [],
- "comments": []
+ "review_comments": [
+  {
+   "role": "member",
+   "path": "pyoaev/client.py",
+   "created_at": "2026-12-01T12:00:44Z",
+   "body": "`raw` only changes how `post_data` is sent (as-is, as `application/octet-stream`, instead of JSON); `http_put` parses the response the same way either way. With `not raw`, a raw-body PUT to a void endpoint still raises `OpenAEVParsingError`. No caller passes `raw=True` to `http_put` today, so this keeps the check right rather than fixing a live bug.\n\n```suggestion\n        if not result.content:\n```"
+  },
+  {
+   "role": "member",
+   "path": "test/apis/inject_expectation/test_inject_expectation.py",
+   "created_at": "2026-12-01T12:00:44Z",
+   "body": "`bulk_update` always returns `None`, so `assertIsNone(result)` passes whatever `http_put` returns. If it returned the `Response` or `None` instead of `{}`, this test would still pass, while `inject_expectation.update()` hands that value straight to its callers.\n\nThis suggestion asserts `{}` on `http_put` and `update()` directly, and adds cases for 204, for a raw-body PUT (it fails without the change on `client.py`), and for a JSON body that is still parsed.\n\n````suggestion\ndef make_put_response(status_code=200, content=b\"\", payload=None):\n    class PutResponse:\n        def __init__(self):\n            self.status_code = status_code\n            self.history = None\n            self.content = content\n            self.headers = {\"Content-Type\": \"application/json\"} if content else {}\n\n        def json(self):\n            if payload is None:\n                raise ValueError(\"Expecting value: line 1 column 1 (char 0)\")\n            return payload\n\n    return PutResponse()\n\n\nclass TestEmptyPutResponse(TestCase):\n    @mock.patch(\"requests.Session.request\")\n    def test_bulk_update_empty_2xx_body_is_success(self, mock_request):\n        api_client = OpenAEV(\"url\", \"token\")\n        for status_code in (200, 204):\n            with self.subTest(status_code=status_code):\n                mock_request.return_value = make_put_response(status_code)\n\n                api_client.inject_expectation.bulk_update(\n                    {\n                        \"exp-1\": {\n                            \"collector_id\": \"c-1\",\n                            \"result\": \"Detected\",\n                            \"is_success\": True,\n                        }\n                    }\n                )\n\n                _, kwargs = mock_request.call_args\n                self.assertEqual(kwargs[\"method\"], \"put\")\n                self.assertEqual(kwargs[\"url\"], \"url/api/injects/expectations/bulk\")\n\n    @mock.patch(\"requests.Session.request\")\n    def test_http_put_empty_2xx_body_returns_empty_dict(self, mock_request):\n        api_client = OpenAEV(\"url\", \"token\")\n        for status_code in (200, 204):\n            with self.subTest(status_code=status_code):\n                mock_request.return_value = make_put_response(status_code)\n\n                result = api_client.http_put(\n                    \"/injects/expectations/bulk\", post_data={\"inputs\": {}}\n                )\n\n                self.assertEqual({}, result)\n\n    @mock.patch(\"requests.Session.request\")\n    def test_http_put_raw_empty_2xx_body_returns_empty_dict(self, mock_request):\n        mock_request.return_value = make_put_response(200)\n        api_client = OpenAEV(\"url\", \"token\")\n\n        result = api_client.http_put(\n            \"/injects/expectations/bulk\", post_data=b'{\"inputs\": {}}', raw=True\n        )\n\n        self.assertEqual({}, result)\n\n    @mock.patch(\"requests.Session.request\")\n    def test_update_empty_2xx_body_returns_empty_dict(self, mock_request):\n        mock_request.return_value = make_put_response(200)\n        api_client = OpenAEV(\"url\", \"token\")\n\n        result = api_client.inject_expectation.update(\n            \"exp-1\", {\"collector_id\": \"c-1\", \"result\": \"Detected\", \"is_success\": True}\n        )\n\n        self.assertEqual({}, result)\n        _, kwargs = mock_request.call_args\n        self.assertEqual(kwargs[\"url\"], \"url/api/injects/expectations/exp-1\")\n\n    @mock.patch(\"requests.Session.request\")\n    def test_update_json_body_is_still_parsed(self, mock_request):\n        payload = {\"inject_expectation_id\": \"exp-1\", \"inject_expectation_score\": 100}\n        mock_request.return_value = make_put_response(\n            200, content=b'{\"inject_expectation_id\": \"exp-1\"}', payload=payload\n        )\n        api_client = OpenAEV(\"url\", \"token\")\n\n        result = api_client.inject_expectation.update(\n            \"exp-1\", {\"collector_id\": \"c-1\", \"result\": \"Detected\", \"is_success\": True}\n        )\n\n        self.assertEqual(payload, result)\n\n    @mock.patch(\"requests.Session.request\")\n    def test_non_json_non_empty_body_still_raises(self, mock_request):\n        mock_request.return_value = make_put_response(200, content=b\"<html>\")\n        api_client = OpenAEV(\"url\", \"token\")\n\n        with self.assertRaises(OpenAEVParsingError):\n            api_client.inject_expectation.bulk_update({\"exp-1\": {}})\n````"
+  }
+ ],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-03T11:01:20Z",
+   "body": "Thanks, both suggestions applied as-is in 42b1854: the `raw` guard is gone, so `http_put` returns `{}` for any empty 2xx body, and the tests now assert `{}` on `http_put` and `update()` directly (200/204, raw-body PUT, JSON body still parsed). The raw-body case fails against the previous `client.py` and passes now; the inject_expectation tests pass (27 passed).\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-09T00:49:45Z",
+   "body": "Hi @mariot, gentle ping: this one is approved. Is anything else needed before it can be merged? Happy to rebase or adjust. Thanks!"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-09T06:58:17Z",
+   "body": "The merge was blocked by the required `codecov/patch` check, not by your changes. CI on a fork PR doesn't get our Codecov token, and Codecov rejects uploads without one, so that status was never posted here.\n\nTo get around it, I pushed your commits unchanged to a branch in this repo and opened #409, which runs the same CI with the token. Your authorship is kept, and the Codecov status should show up on this PR. Nothing to do on your side, thanks!\n"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-09T07:07:48Z",
+   "body": "Correction to my comment above: the three failing `ci/circleci` checks come from my push of your commits for #409, not from your code. CircleCI was removed from `main` in #402, but this branch still has `.circleci/config.yml`, so CircleCI ran on that push and couldn't clone the repo. Codecov then held back `codecov/patch` because the commit has failing checks. It reports 100% patch coverage.\n\nCould you merge `main` into your branch? The \"Update branch\" button on this PR does it. That removes the CircleCI config, and I'll run CI from #409 again so `codecov/patch` reports here.\n"
+  }
+ ]
 }

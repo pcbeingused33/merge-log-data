@@ -1,0 +1,38 @@
+{
+ "repo": "square/wire",
+ "number": 3832,
+ "url": "https://github.com/square/wire/pull/3832",
+ "title": "fix: skip map entries with unknown enum values in Moshi and Gson JSON",
+ "merged_at": "2026-11-30T14:25:46Z",
+ "files": [
+  {
+   "filename": "wire-gson-support/src/main/java/com/squareup/wire/GsonJsonIntegration.kt",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 2,
+   "patch": "@@ -20,6 +20,7 @@ import com.google.gson.JsonSyntaxException\n import com.google.gson.TypeAdapter\n import com.google.gson.reflect.TypeToken\n import com.google.gson.stream.JsonReader\n+import com.google.gson.stream.JsonToken\n import com.google.gson.stream.JsonWriter\n import com.squareup.wire.internal.JsonFormatter\n import com.squareup.wire.internal.JsonIntegration\n@@ -46,9 +47,10 @@ internal object GsonJsonIntegration : JsonIntegration<Gson, TypeAdapter<Any?>>()\n     framework: Gson,\n     keyFormatter: JsonFormatter<*>,\n     valueAdapter: TypeAdapter<Any?>,\n+    skipNull: Boolean,\n   ): TypeAdapter<Any?> {\n     @Suppress(\"UNCHECKED_CAST\")\n-    return MapJsonAdapter(keyFormatter, mapKeyTypeName(keyFormatter), valueAdapter).nullSafe() as TypeAdapter<Any?>\n+    return MapJsonAdapter(keyFormatter, mapKeyTypeName(keyFormatter), valueAdapter, skipNull).nullSafe() as TypeAdapter<Any?>\n   }\n \n   fun <T> TypeAdapter<T>.serializeNulls(): TypeAdapter<T> {\n@@ -132,6 +134,7 @@ internal object GsonJsonIntegration : JsonIntegration<Gson, TypeAdapter<Any?>>()\n     private val keyFormatter: JsonFormatter<K>,\n     private val keyTypeName: String,\n     private val valueAdapter: TypeAdapter<V>,\n+    private val skipNull: Boolean,\n   ) : TypeAdapter<Map<K, V>>() {\n     override fun read(reader: JsonReader): Map<K, V> {\n       val result = mutableMapOf<K, V>()\n@@ -143,8 +146,12 @@ internal object GsonJsonIntegration : JsonIntegration<Gson, TypeAdapter<Any?>>()\n         } catch (_: RuntimeException) {\n           throw JsonSyntaxException(\"expected a map key that is $keyTypeName\")\n         }\n+        val isJsonNull = reader.peek() == JsonToken.NULL\n         val value = valueAdapter.read(reader)\n-          ?: throw JsonSyntaxException(\"expected a map value that is not null\")\n+        if (value == null) {\n+          if (skipNull && !isJsonNull) continue\n+          throw JsonSyntaxException(\"expected a map value that is not null\")\n+        }\n         result[key] = value\n       }\n       reader.endObject()"
+  },
+  {
+   "filename": "wire-moshi-adapter/src/main/java/com/squareup/wire/MoshiJsonIntegration.kt",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 2,
+   "patch": "@@ -42,9 +42,10 @@ internal object MoshiJsonIntegration : JsonIntegration<Moshi, JsonAdapter<Any?>>\n     framework: Moshi,\n     keyFormatter: JsonFormatter<*>,\n     valueAdapter: JsonAdapter<Any?>,\n+    skipNull: Boolean,\n   ): JsonAdapter<Any?> {\n     @Suppress(\"UNCHECKED_CAST\")\n-    return MapJsonAdapter(keyFormatter, mapKeyTypeName(keyFormatter), valueAdapter).nullSafe() as JsonAdapter<Any?>\n+    return MapJsonAdapter(keyFormatter, mapKeyTypeName(keyFormatter), valueAdapter, skipNull).nullSafe() as JsonAdapter<Any?>\n   }\n \n   override fun structAdapter(framework: Moshi): JsonAdapter<Any?> = framework.adapter<Any?>(Object::class.java).serializeNulls().nullSafe()\n@@ -113,6 +114,7 @@ internal object MoshiJsonIntegration : JsonIntegration<Moshi, JsonAdapter<Any?>>\n     private val keyFormatter: JsonFormatter<K>,\n     private val keyTypeName: String,\n     private val valueAdapter: JsonAdapter<V>,\n+    private val skipNull: Boolean,\n   ) : JsonAdapter<Map<K, V>>() {\n     override fun fromJson(reader: JsonReader): Map<K, V> {\n       val result = mutableMapOf<K, V>()\n@@ -124,8 +126,12 @@ internal object MoshiJsonIntegration : JsonIntegration<Moshi, JsonAdapter<Any?>>\n         } catch (_: RuntimeException) {\n           throw JsonDataException(\"expected a map key that is $keyTypeName\")\n         }\n+        val isJsonNull = reader.peek() == JsonReader.Token.NULL\n         val value = valueAdapter.fromJson(reader)\n-          ?: throw JsonDataException(\"expected a map value that is not null\")\n+        if (value == null) {\n+          if (skipNull && !isJsonNull) continue\n+          throw JsonDataException(\"expected a map value that is not null\")\n+        }\n         result[key] = value\n       }\n       reader.endObject()"
+  },
+  {
+   "filename": "wire-runtime/src/jvmMain/kotlin/com/squareup/wire/internal/JsonIntegration.kt",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 1,
+   "patch": "@@ -38,11 +38,15 @@ abstract class JsonIntegration<F, A> {\n    */\n   abstract fun listAdapter(elementAdapter: A, skipNull: Boolean): A\n \n-  /** Returns an adapter iterates keys and values of the target adapter. */\n+  /**\n+   * Returns an adapter iterates keys and values of the target adapter. If [skipNull] is true,\n+   * entries whose value evaluates to null will be ignored. A JSON null is still rejected.\n+   */\n   abstract fun mapAdapter(\n     framework: F,\n     keyFormatter: JsonFormatter<*>,\n     valueAdapter: A,\n+    skipNull: Boolean,\n   ): A\n \n   /**\n@@ -94,6 +98,8 @@ abstract class JsonIntegration<F, A> {\n         framework = framework,\n         keyFormatter = mapKeyJsonFormatter(field.keyAdapter),\n         valueAdapter = singleAdapter,\n+        // We also ignore map entries with unrecognized constants for enum values.\n+        skipNull = jsonStringAdapter is EnumJsonFormatter<*>,\n       )\n       else -> singleAdapter\n     }"
+  },
+  {
+   "filename": "wire-tests/wire-json-shared-kotlin-tests/com/squareup/wire/WireJsonTest.kt",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 0,
+   "patch": "@@ -982,6 +982,18 @@ class WireJsonTest {\n     assertFailsToDecode(\"\"\"{\"mapInt32Int32\":{\"1\":null}}\"\"\", MapTypes::class.java)\n   }\n \n+  @Test fun mapEntryWithUnknownEnumValueIsSkipped() {\n+    val value = jsonLibrary.fromJson(\n+      \"\"\"{\"mapStringEnum\":{\"a\":\"A\",\"b\":\"NOT_A_CONSTANT\",\"c\":99}}\"\"\",\n+      AllTypesProto3::class.java,\n+    )\n+    assertThat(value.map_string_enum).isEqualTo(mapOf(\"a\" to AllTypesProto3.NestedEnum.A))\n+  }\n+\n+  @Test fun mapEnumValueThatIsNullIsRejected() {\n+    assertFailsToDecode(\"\"\"{\"mapStringEnum\":{\"a\":null}}\"\"\", AllTypesProto3::class.java)\n+  }\n+\n   @Test fun anyMessageWithTypeThatIsNotAStringIsRejected() {\n     assertFailsToDecode(\"\"\"{\"promotion\":{\"@type\":null}}\"\"\", PizzaDelivery::class.java)\n     assertFailsToDecode(\"\"\"{\"promotion\":{\"@type\":{\"a\":1}}}\"\"\", PizzaDelivery::class.java)"
+  }
+ ],
+ "test_files": []
+}

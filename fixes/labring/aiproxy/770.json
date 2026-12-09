@@ -1,0 +1,26 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 770,
+ "url": "https://github.com/labring/aiproxy/pull/770",
+ "title": "fix(tei): honor top_n in rerank responses",
+ "merged_at": "2026-12-01T09:15:26Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/text-embeddings-inference/rerank.go",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -166,6 +166,17 @@ func RerankHandler(\n \t\tTotalTokens: meta.RequestUsage.InputTokens,\n \t}\n \n+\t// TEI returns scores in descending order and has no top_n parameter.\n+\tif body, ok := common.GetCachedRequestBody(c.Request); ok {\n+\t\ttopNNode, err := common.GetJSONNodeNoCopy(body, \"top_n\")\n+\t\tif err == nil {\n+\t\t\tif topN, err := topNNode.StrictInt64(); err == nil && topN > 0 &&\n+\t\t\t\ttopN < int64(len(respSlice)) {\n+\t\t\t\trespSlice = respSlice[:topN]\n+\t\t\t}\n+\t\t}\n+\t}\n+\n \tresults := make([]*relaymodel.RerankResult, len(respSlice))\n \tfor i, v := range respSlice {\n \t\tresults[i] = v.ToRerankModel()"
+  },
+  {
+   "filename": "core/relay/adaptor/text-embeddings-inference/rerank_test.go",
+   "status": "modified",
+   "additions": 70,
+   "deletions": 0,
+   "patch": "@@ -4,12 +4,17 @@ import (\n \t\"bytes\"\n \t\"io\"\n \t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n \t\"testing\"\n \n \t\"github.com/bytedance/sonic\"\n+\t\"github.com/gin-gonic/gin\"\n+\t\"github.com/labring/aiproxy/core/model\"\n \t\"github.com/labring/aiproxy/core/relay/adaptor\"\n \ttextembeddingsinference \"github.com/labring/aiproxy/core/relay/adaptor/text-embeddings-inference\"\n \t\"github.com/labring/aiproxy/core/relay/meta\"\n+\trelaymodel \"github.com/labring/aiproxy/core/relay/model\"\n \t\"github.com/stretchr/testify/assert\"\n \t\"github.com/stretchr/testify/require\"\n )\n@@ -146,3 +151,68 @@ func TestConvertRerankRequestInvalidJSON(t *testing.T) {\n \trequire.Error(t, err)\n \tassert.Contains(t, err.Error(), \"failed to parse request body\")\n }\n+\n+func TestRerankHandlerTopN(t *testing.T) {\n+\tt.Parallel()\n+\n+\tfor _, tt := range []struct {\n+\t\tname string\n+\t\ttopN string\n+\t\twant int\n+\t}{\n+\t\t{name: \"top one\", topN: `,\"top_n\":1`, want: 1},\n+\t\t{name: \"omitted\", want: 2},\n+\t\t{name: \"above result count\", topN: `,\"top_n\":3`, want: 2},\n+\t\t{name: \"zero\", topN: `,\"top_n\":0`, want: 2},\n+\t\t{name: \"negative\", topN: `,\"top_n\":-1`, want: 2},\n+\t\t{name: \"null\", topN: `,\"top_n\":null`, want: 2},\n+\t\t{name: \"string\", topN: `,\"top_n\":\"1\"`, want: 2},\n+\t} {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\n+\t\t\trecorder := httptest.NewRecorder()\n+\t\t\tc, _ := gin.CreateTestContext(recorder)\n+\t\t\tc.Request = httptest.NewRequestWithContext(\n+\t\t\t\tt.Context(),\n+\t\t\t\thttp.MethodPost,\n+\t\t\t\t\"/v1/rerank\",\n+\t\t\t\tstrings.NewReader(\n+\t\t\t\t\t`{\"model\":\"tei\",\"query\":\"query\",\"documents\":[\"first\",\"second\"],\"return_documents\":true`+\n+\t\t\t\t\t\ttt.topN+`}`,\n+\t\t\t\t),\n+\t\t\t)\n+\t\t\tc.Request.Header.Set(\"Content-Type\", \"application/json\")\n+\n+\t\t\trequestMeta := &meta.Meta{ActualModel: \"tei\", RequestID: \"rerank-test\"}\n+\t\t\trequestMeta.RequestUsage.InputTokens = 7\n+\t\t\t_, err := textembeddingsinference.ConvertRerankRequest(requestMeta, c.Request)\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tresult, relayErr := textembeddingsinference.RerankHandler(\n+\t\t\t\trequestMeta,\n+\t\t\t\tc,\n+\t\t\t\t&http.Response{\n+\t\t\t\t\tStatusCode: http.StatusOK,\n+\t\t\t\t\tBody: io.NopCloser(strings.NewReader(\n+\t\t\t\t\t\t`[{\"index\":1,\"score\":0.9,\"text\":\"second\"},{\"index\":0,\"score\":0.2,\"text\":\"first\"}]`,\n+\t\t\t\t\t)),\n+\t\t\t\t},\n+\t\t\t)\n+\t\t\trequire.Nil(t, relayErr)\n+\t\t\trequire.Equal(t, http.StatusOK, recorder.Code)\n+\n+\t\t\tvar response relaymodel.RerankResponse\n+\t\t\trequire.NoError(t, sonic.Unmarshal(recorder.Body.Bytes(), &response))\n+\t\t\trequire.Len(t, response.Results, tt.want)\n+\t\t\tassert.Equal(t, &relaymodel.RerankResult{\n+\t\t\t\tIndex:          1,\n+\t\t\t\tRelevanceScore: 0.9,\n+\t\t\t\tDocument:       &relaymodel.Document{Text: \"second\"},\n+\t\t\t}, response.Results[0])\n+\t\t\tassert.Equal(t, requestMeta.RequestID, response.ID)\n+\t\t\tassert.Equal(t, &relaymodel.RerankMetaTokens{InputTokens: 7}, response.Meta.Tokens)\n+\t\t\tassert.Equal(t, model.Usage{InputTokens: 7, TotalTokens: 7}, result.Usage)\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/text-embeddings-inference/rerank_test.go"
+ ]
+}

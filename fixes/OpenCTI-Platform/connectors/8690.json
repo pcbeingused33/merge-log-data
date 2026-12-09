@@ -1,0 +1,26 @@
+{
+ "repo": "OpenCTI-Platform/connectors",
+ "number": 8690,
+ "url": "https://github.com/OpenCTI-Platform/connectors/pull/8690",
+ "title": "fix(crowdsec): fail on a rejected API key and cap CTI retries (#8689)",
+ "merged_at": "2026-12-08T09:36:04Z",
+ "files": [
+  {
+   "filename": "internal-enrichment/crowdsec/src/crowdsec/client.py",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 4,
+   "patch": "@@ -1,19 +1,24 @@\n # -*- coding: utf-8 -*-\n \"\"\"CrowdSec client module.\"\"\"\n \n-import itertools\n from dataclasses import dataclass\n from time import sleep\n from urllib.parse import urljoin\n \n import requests\n from pycti import OpenCTIConnectorHelper\n \n+MAX_ATTEMPTS = 5\n+\n \n class QuotaExceedException(Exception):\n     pass\n \n \n+class CrowdSecApiException(Exception):\n+    pass\n+\n+\n @dataclass\n class CrowdSecClient:\n     \"\"\"CrowdSec client.\"\"\"\n@@ -23,7 +28,7 @@ class CrowdSecClient:\n     api_key: str\n \n     def get_crowdsec_cti_for_ip(self, ip):\n-        for i in itertools.count(1, 1):\n+        for i in range(1, MAX_ATTEMPTS + 1):\n             resp = requests.get(\n                 urljoin(self.url, f\"smoke/{ip}\"),\n                 headers={\n@@ -42,9 +47,18 @@ def get_crowdsec_cti_for_ip(self, ip):\n                 )\n             elif resp.status_code == 200:\n                 return resp.json()\n+            elif resp.status_code in (401, 403):\n+                raise CrowdSecApiException(\n+                    f\"CrowdSec CTI returned {resp.status_code}. \"\n+                    \"Please check your CrowdSec CTI API key.\"\n+                )\n             else:\n                 self.helper.log_info(f\"CrowdSec CTI response {resp.text}\")\n                 self.helper.log_warning(\n-                    f\"CrowdSec CTI returned {resp.status_code} response status code. Retrying..\"\n+                    f\"CrowdSec CTI returned {resp.status_code} response status code.\"\n                 )\n-            sleep(2**i)\n+            if i < MAX_ATTEMPTS:\n+                sleep(2**i)\n+        raise CrowdSecApiException(\n+            f\"CrowdSec CTI returned {resp.status_code} after {MAX_ATTEMPTS} attempts\"\n+        )"
+  },
+  {
+   "filename": "internal-enrichment/crowdsec/tests/tests_crowdsec/test_client.py",
+   "status": "added",
+   "additions": 56,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,56 @@\n+# -*- coding: utf-8 -*-\n+\"\"\"CrowdSec client unittest.\"\"\"\n+\n+import itertools\n+from unittest.mock import MagicMock, patch\n+\n+import pytest\n+from crowdsec.client import CrowdSecClient\n+\n+\n+def make_client():\n+    return CrowdSecClient(helper=MagicMock(), url=\"https://cti.test/v2/\", api_key=\"k\")\n+\n+\n+def responses(status_code):\n+    \"\"\"Endless stream of responses, cut off so a looping client fails the test.\"\"\"\n+    resp = MagicMock(status_code=status_code, text=\"error\")\n+    return itertools.chain(itertools.repeat(resp, 10), [AssertionError(\"no retry cap\")])\n+\n+\n+@pytest.mark.parametrize(\"status_code\", [401, 403])\n+@patch(\"crowdsec.client.sleep\")\n+@patch(\"crowdsec.client.requests.get\")\n+def test_rejected_api_key_fails_without_retrying(get, sleep, status_code):\n+    get.side_effect = responses(status_code)\n+\n+    with pytest.raises(Exception, match=f\"{status_code}.*API key\"):\n+        make_client().get_crowdsec_cti_for_ip(\"1.2.3.4\")\n+\n+    assert get.call_count == 1\n+    sleep.assert_not_called()\n+\n+\n+@patch(\"crowdsec.client.sleep\")\n+@patch(\"crowdsec.client.requests.get\")\n+def test_server_errors_are_retried_a_limited_number_of_times(get, sleep):\n+    get.side_effect = responses(500)\n+\n+    with pytest.raises(Exception, match=\"500 after 5 attempts\"):\n+        make_client().get_crowdsec_cti_for_ip(\"1.2.3.4\")\n+\n+    assert get.call_count == 5\n+    assert [c.args[0] for c in sleep.call_args_list] == [2, 4, 8, 16]\n+\n+\n+@patch(\"crowdsec.client.sleep\")\n+@patch(\"crowdsec.client.requests.get\")\n+def test_transient_error_is_retried_until_success(get, sleep):\n+    ok = MagicMock(status_code=200)\n+    ok.json.return_value = {\"reputation\": \"malicious\"}\n+    get.side_effect = [MagicMock(status_code=503, text=\"busy\"), ok]\n+\n+    result = make_client().get_crowdsec_cti_for_ip(\"1.2.3.4\")\n+\n+    assert result == {\"reputation\": \"malicious\"}\n+    sleep.assert_called_once_with(2)"
+  }
+ ],
+ "test_files": [
+  "internal-enrichment/crowdsec/tests/tests_crowdsec/test_client.py"
+ ]
+}

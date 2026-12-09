@@ -1,0 +1,31 @@
+{
+ "repo": "Muvon/octomind",
+ "number": 339,
+ "url": "https://github.com/Muvon/octomind/pull/339",
+ "title": "fix(workflow): count resumed session cost once in the spinner",
+ "merged_at": "2026-12-05T03:19:52Z",
+ "files": [
+  {
+   "filename": "src/workflow/proc.rs",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -109,6 +109,10 @@ pub struct RunStepArgs {\n \tpub spinner: Option<ProgressBar>,\n \tpub wf_start: Instant,\n \tpub prior_cost: f64,\n+\t/// Cost the named session had already reported before this turn (0 for a\n+\t/// fresh session). `Cost` frames are cumulative, and this share is already\n+\t/// part of `prior_cost`.\n+\tpub session_base_cost: f64,\n \tpub prior_tools: u64,\n }\n \n@@ -164,6 +168,7 @@ pub async fn run_step(args: RunStepArgs) -> RunOutcome {\n \t\tspinner,\n \t\twf_start,\n \t\tprior_cost,\n+\t\tsession_base_cost,\n \t\tprior_tools,\n \t} = args;\n \n@@ -251,7 +256,7 @@ pub async fn run_step(args: RunStepArgs) -> RunOutcome {\n \t\t\t\t\tif let Some(line) = render_event_oneline(&msg) {\n \t\t\t\t\t\tlet agg = fmt_aggregate(\n \t\t\t\t\t\t\twf_start.elapsed(),\n-\t\t\t\t\t\t\tprior_cost + stats.cost,\n+\t\t\t\t\t\t\tprior_cost + (stats.cost - session_base_cost).max(0.0),\n \t\t\t\t\t\t\tprior_tools + stats.tool_count,\n \t\t\t\t\t\t);\n \t\t\t\t\t\tsp.set_message(format!(\"{line}   {agg}\"));"
+  },
+  {
+   "filename": "src/workflow/proc_tests.rs",
+   "status": "modified",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -284,6 +284,7 @@ async fn run_step_classifies_nonzero_exit_from_test_binary() {\n \t\tspinner: None,\n \t\twf_start: Instant::now(),\n \t\tprior_cost: 0.0,\n+\t\tsession_base_cost: 0.0,\n \t\tprior_tools: 0,\n \t};\n \t// current_exe() under `cargo test` is the test binary itself; the\n@@ -321,6 +322,7 @@ async fn run_step_with_full_args_and_timeout_wrapper_classifies_nonzero() {\n \t\tspinner: None,\n \t\twf_start: Instant::now(),\n \t\tprior_cost: 0.0,\n+\t\tsession_base_cost: 0.0,\n \t\tprior_tools: 0,\n \t};\n \tlet outcome = run_step(args).await;\n@@ -354,6 +356,7 @@ async fn run_step_forwards_skills_and_classifies_nonzero() {\n \t\tspinner: None,\n \t\twf_start: Instant::now(),\n \t\tprior_cost: 0.0,\n+\t\tsession_base_cost: 0.0,\n \t\tprior_tools: 0,\n \t};\n \tlet outcome = run_step(args).await;\n@@ -379,6 +382,7 @@ async fn run_step_missing_workdir_classifies_spawn_error() {\n \t\tspinner: None,\n \t\twf_start: Instant::now(),\n \t\tprior_cost: 0.0,\n+\t\tsession_base_cost: 0.0,\n \t\tprior_tools: 0,\n \t};\n \tlet outcome = run_step(args).await;\n@@ -404,6 +408,7 @@ async fn run_step_clears_spinner_on_failure() {\n \t\tspinner: Some(ProgressBar::new_spinner()),\n \t\twf_start: Instant::now(),\n \t\tprior_cost: 0.0,\n+\t\tsession_base_cost: 0.0,\n \t\tprior_tools: 0,\n \t};\n \tlet outcome = run_step(args).await;\n@@ -432,3 +437,50 @@ fn step_args_carry_readonly_only_when_the_step_sets_it() {\n \tassert!(readonly.windows(2).any(|pair| pair == [\"--name\", \"wf-1\"]));\n \tassert!(readonly.windows(2).any(|pair| pair == [\"--model\", \"ollama:m\"]));\n }\n+\n+#[cfg(unix)]\n+#[tokio::test]\n+async fn spinner_aggregate_counts_resumed_session_cost_once() {\n+\tuse std::os::unix::fs::PermissionsExt;\n+\n+\tlet dir = tempfile::tempdir().unwrap();\n+\tlet exe = dir.path().join(\"step.sh\");\n+\tstd::fs::write(\n+\t\t&exe,\n+\t\tr#\"#!/bin/sh\n+cat >/dev/null\n+echo '{\"type\":\"cost\",\"session_tokens\":1,\"session_cost\":0.3125,\"input_tokens\":1,\"output_tokens\":0,\"cache_read_tokens\":0,\"cache_write_tokens\":0,\"reasoning_tokens\":0,\"session_id\":\"s\"}'\n+echo '{\"type\":\"tool_use\",\"tool\":\"read\",\"tool_id\":\"t1\",\"server\":\"core\",\"params\":{},\"session_id\":\"s\"}'\n+echo '{\"type\":\"assistant\",\"content\":\"done\",\"session_id\":\"s\"}'\n+\"#,\n+\t)\n+\t.unwrap();\n+\tstd::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();\n+\n+\tlet spinner = ProgressBar::hidden();\n+\tset_test_step_exe(Some(exe));\n+\tlet outcome = run_step(RunStepArgs {\n+\t\trole: \"assistant\".to_string(),\n+\t\tprompt: \"again\".to_string(),\n+\t\tsession_name: Some(\"s\".to_string()),\n+\t\tmodel: None,\n+\t\tworkdir: None,\n+\t\tskills: None,\n+\t\tcapabilities: None,\n+\t\treadonly: false,\n+\t\ttimeout_secs: 0,\n+\t\tevent_prefix: None,\n+\t\tspinner: Some(spinner.clone()),\n+\t\twf_start: Instant::now(),\n+\t\t// $0.375 spent so far, $0.25 of it by this session's earlier turns.\n+\t\tprior_cost: 0.375,\n+\t\tsession_base_cost: 0.25,\n+\t\tprior_tools: 0,\n+\t})\n+\t.await;\n+\tset_test_step_exe(None);\n+\n+\tassert!(matches!(outcome, RunOutcome::Ok(_)), \"got {outcome:?}\");\n+\tlet message = spinner.message();\n+\tassert!(message.contains(\"$0.4375\"), \"got {message}\");\n+}"
+  },
+  {
+   "filename": "src/workflow/run.rs",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -361,6 +361,10 @@ impl Executor {\n \t\t\t\tspinner,\n \t\t\t\twf_start: self.started,\n \t\t\t\tprior_cost: self.totals.cost,\n+\t\t\t\tsession_base_cost: match s.session {\n+\t\t\t\t\tSessionMode::Continue => self.cost_baseline.get(&s.name).map_or(0.0, |b| b.cost),\n+\t\t\t\t\t_ => 0.0,\n+\t\t\t\t},\n \t\t\t\tprior_tools: self.totals.tools,\n \t\t\t};\n \t\t\tlet outcome = run_step(args).await;\n@@ -528,6 +532,7 @@ impl Executor {\n \t\t\t\t\t\tspinner: None,\n \t\t\t\t\t\twf_start: Instant::now(),\n \t\t\t\t\t\tprior_cost: 0.0,\n+\t\t\t\t\t\tsession_base_cost: 0.0,\n \t\t\t\t\t\tprior_tools: 0,\n \t\t\t\t\t};\n \t\t\t\t\tmatch run_step(args).await {"
+  }
+ ],
+ "test_files": []
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "Rails-Designer/perron",
+ "number": 230,
+ "url": "https://github.com/Rails-Designer/perron/pull/230",
+ "title": "fix(sitemap): leave preview resources out of sitemap.xml",
+ "merged_at": "2026-12-07T11:14:05Z",
+ "files": [
+  {
+   "filename": "lib/perron/site/builder/sitemap.rb",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -31,6 +31,7 @@ def generate\n                   else\n                     resources_for(route).reject(&:root?).each do |resource|\n                       next if resource.metadata.sitemap == false\n+                      next if preview?(resource)\n \n                       add_show_url(route, resource, with: builder, added_urls: added_urls)\n                     end\n@@ -111,11 +112,13 @@ def add_show_url(route, resource, with:, added_urls:)\n         def last_modified_for(collection)\n           return unless collection\n \n-          modification_dates = collection.send(:load_resources).select(&:buildable?).filter_map { it.metadata.updated_at }\n+          modification_dates = collection.send(:load_resources).select(&:buildable?).reject { preview?(it) }.filter_map { it.metadata.updated_at }\n \n           modification_dates.max&.iso8601\n         end\n \n+        def preview?(resource) = resource.respond_to?(:preview?) && resource.preview?\n+\n         def canonical_mismatch?(canonical, location)\n           return false unless canonical.is_a?(String) && canonical.present?\n "
+  },
+  {
+   "filename": "test/perron/site/builder/sitemap_test.rb",
+   "status": "modified",
+   "additions": 34,
+   "deletions": 0,
+   "patch": "@@ -131,6 +131,40 @@ class Perron::Site::Builder::SitemapTest < ActiveSupport::TestCase\n     assert_empty sitemap.xpath(\"//url[loc[text()='http://#{host}/version.json']]/lastmod\")\n   end\n \n+  test \"excludes preview resources so their secret links stay private\" do\n+    Perron.configuration.sitemap.enabled = true\n+    Content::Feature.configuration.sitemap.enabled = true\n+\n+    Perron::Site::Builder::Sitemap.new(Rails.root.join(\"output\")).generate\n+    sitemap = Nokogiri::XML(File.read(\"test/dummy/output/sitemap.xml\")).tap(&:remove_namespaces!)\n+    urls = sitemap.xpath(\"//url/loc\").map(&:text)\n+    host = Perron.configuration.default_url_options[:host]\n+\n+    assert_includes urls, \"http://#{host}/features/public-feature/\"\n+    assert_empty urls.grep(/beta-feature|custom-preview-feature|scheduled-feature/)\n+  ensure\n+    Content::Feature.configuration.sitemap.enabled = false\n+  end\n+\n+  test \"last_modified_for ignores preview resources\" do\n+    builder = Perron::Site::Builder::Sitemap.new(\"output\")\n+\n+    resource = Struct.new(:preview?, :updated_at) do\n+      def buildable? = true\n+\n+      def metadata = self\n+    end\n+\n+    published = resource.new(false, Time.utc(2024, 1, 1))\n+    preview = resource.new(true, Time.utc(2025, 1, 1))\n+\n+    collection = Class.new do\n+      define_method(:load_resources) { [published, preview] }\n+    end.new\n+\n+    assert_equal Time.utc(2024, 1, 1).iso8601, builder.send(:last_modified_for, collection)\n+  end\n+\n   test \"last_modified_for returns nil when no resource has updated_at\" do\n     builder = Perron::Site::Builder::Sitemap.new(\"output\")\n "
+  }
+ ],
+ "test_files": [
+  "test/perron/site/builder/sitemap_test.rb"
+ ]
+}

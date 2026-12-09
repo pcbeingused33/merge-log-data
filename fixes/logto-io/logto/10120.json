@@ -1,0 +1,40 @@
+{
+ "repo": "logto-io/logto",
+ "number": 10120,
+ "url": "https://github.com/logto-io/logto/pull/10120",
+ "title": "fix(connector): honor replyTo in mailjunky i18n template",
+ "merged_at": "2026-12-02T04:11:20Z",
+ "files": [
+  {
+   "filename": ".changeset/quiet-mailjunky-reply.md",
+   "status": "added",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,7 @@\n+---\n+\"@logto/connector-mailjunky\": patch\n+---\n+\n+honor `replyTo` of the i18n email template\n+\n+With a custom i18n email template, the MailJunky connector ignored the template's `replyTo`. It now sends it (with handlebars replaced) as `reply_to`, like the SMTP and SendGrid connectors; without it, the behavior is unchanged."
+  },
+  {
+   "filename": "packages/connectors/connector-mailjunky/src/index.test.ts",
+   "status": "modified",
+   "additions": 47,
+   "deletions": 0,
+   "patch": "@@ -156,6 +156,53 @@ describe('MailJunky connector', () => {\n     });\n   });\n \n+  it('should send the replyTo of the custom i18n template as reply_to', async () => {\n+    getI18nEmailTemplate.mockResolvedValue({\n+      subject: 'Passcode {{code}}',\n+      content: '<p>{{code}}</p>',\n+      contentType: 'text/html',\n+      replyTo: ' support+{{code}}@example.com ',\n+    });\n+\n+    nockSend({\n+      reply_to: 'support+123456@example.com',\n+    });\n+\n+    getConfig.mockResolvedValue(mockedConfig);\n+\n+    await connector.sendMessage({\n+      to: toEmail,\n+      type: TemplateType.Generic,\n+      payload: { code: '123456' },\n+    });\n+\n+    expect(nock.isDone()).toBe(true);\n+  });\n+\n+  it.each(['{{user.primaryEmail}}', '{{organization.email}}', 'invalid-address'])(\n+    'should omit reply_to when %s does not render to a valid email',\n+    async (replyTo) => {\n+      getI18nEmailTemplate.mockResolvedValue({\n+        subject: 'Passcode {{code}}',\n+        content: '<p>{{code}}</p>',\n+        replyTo,\n+      });\n+      getConfig.mockResolvedValue(mockedConfig);\n+\n+      const scope = nock(apiOrigin)\n+        .post('/api/v1/emails/send', (body) => !Object.hasOwn(parseBody(body), 'reply_to'))\n+        .reply(200, 'OK');\n+\n+      await connector.sendMessage({\n+        to: toEmail,\n+        type: TemplateType.Generic,\n+        payload: { code: '123456', user: {} },\n+      });\n+\n+      expect(scope.isDone()).toBe(true);\n+    }\n+  );\n+\n   it('should send plain-text email when custom template contentType is text/plain', async () => {\n     getI18nEmailTemplate.mockResolvedValue({\n       subject: 'Plain {{code}}',"
+  },
+  {
+   "filename": "packages/connectors/connector-mailjunky/src/index.ts",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 3,
+   "patch": "@@ -1,5 +1,6 @@\n-import { assert, trySafe } from '@silverhand/essentials';\n+import { assert, conditional, trySafe } from '@silverhand/essentials';\n import got, { HTTPError } from 'got';\n+import { z } from 'zod';\n \n import type {\n   CreateConnector,\n@@ -53,17 +54,33 @@ type BuildMailJunkyBodyInput = {\n   payload: SendMessagePayload;\n   fromEmail: string;\n   fromName?: string;\n+  replyTo?: string;\n };\n \n+const replyToAddressGuard = z.string().trim().email();\n+\n const buildParameters = (input: BuildMailJunkyBodyInput): PublicParameters => {\n-  const { to, subject, content, contentType = 'text/html', payload, fromEmail, fromName } = input;\n+  const {\n+    to,\n+    subject,\n+    content,\n+    contentType = 'text/html',\n+    payload,\n+    fromEmail,\n+    fromName,\n+    replyTo,\n+  } = input;\n   const renderedSubject = replaceSendMessageHandlebars(subject, payload);\n   const renderedContent = replaceSendMessageHandlebars(content, payload);\n+  const replyToAddress = replyTo\n+    ? replyToAddressGuard.safeParse(replaceSendMessageHandlebars(replyTo, payload))\n+    : undefined;\n \n   const base: PublicParameters = {\n     from: formatMailbox(fromEmail, fromName),\n     to,\n     subject: renderedSubject,\n+    ...conditional(replyToAddress?.success && { reply_to: replyToAddress.data }),\n   };\n \n   if (contentType === 'text/plain') {\n@@ -101,7 +118,7 @@ const sendMessage =\n       fromEmail: string,\n       fromName?: string\n     ): PublicParameters => {\n-      const { subject, content, contentType = 'text/html', sendFrom } = details;\n+      const { subject, content, contentType = 'text/html', sendFrom, replyTo } = details;\n       const renderedSendFrom = sendFrom\n         ? replaceSendMessageHandlebars(sendFrom, payload)\n         : undefined;\n@@ -117,6 +134,7 @@ const sendMessage =\n         payload,\n         fromEmail: parsedFromEmail,\n         fromName: parsedFromName,\n+        replyTo,\n       });\n     };\n "
+  },
+  {
+   "filename": "packages/connectors/connector-mailjunky/src/types.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -12,6 +12,7 @@ export type PublicParameters = {\n   from: string;\n   to: string;\n   subject: string;\n+  reply_to?: string;\n   html?: string;\n   text?: string;\n };"
+  }
+ ],
+ "test_files": [
+  "packages/connectors/connector-mailjunky/src/index.test.ts"
+ ]
+}

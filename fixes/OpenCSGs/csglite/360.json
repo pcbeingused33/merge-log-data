@@ -1,0 +1,40 @@
+{
+ "repo": "OpenCSGs/csglite",
+ "number": 360,
+ "url": "https://github.com/OpenCSGs/csglite/pull/360",
+ "title": "fix(server): report cut-off /v1/responses replies as incomplete",
+ "merged_at": "2026-12-02T05:03:25Z",
+ "files": [
+  {
+   "filename": "internal/server/handlers_responses.go",
+   "status": "modified",
+   "additions": 36,
+   "deletions": 14,
+   "patch": "@@ -820,7 +820,7 @@ func responsesContentText(content interface{}) string {\n func buildResponsesToolResponse(id, modelID string, created int64, resp api.OpenAIChatResponse, inputTokens int, status string) map[string]interface{} {\n \toutput, outputText := responsesOutputFromOpenAIChatResponse(resp)\n \tusage := responsesUsageFromOpenAI(resp, inputTokens, outputText)\n-\treturn map[string]interface{}{\n+\tresponse := map[string]interface{}{\n \t\t\"id\":                  id,\n \t\t\"object\":              \"response\",\n \t\t\"created_at\":          created,\n@@ -831,6 +831,23 @@ func buildResponsesToolResponse(id, modelID string, created int64, resp api.Open\n \t\t\"parallel_tool_calls\": responsesParallelToolCalls(output),\n \t\t\"usage\":               usage,\n \t}\n+\tmarkResponsesIncomplete(response, resp)\n+\treturn response\n+}\n+\n+// markResponsesIncomplete reports a reply the backend cut off (token limit or\n+// content filter) as incomplete instead of completed.\n+func markResponsesIncomplete(response map[string]interface{}, resp api.OpenAIChatResponse) bool {\n+\tif len(resp.Choices) == 0 || !isCutOffFinishReason(resp.Choices[0].FinishReason) {\n+\t\treturn false\n+\t}\n+\treason := *resp.Choices[0].FinishReason\n+\tif reason == \"length\" {\n+\t\treason = \"max_output_tokens\"\n+\t}\n+\tresponse[\"status\"] = \"incomplete\"\n+\tresponse[\"incomplete_details\"] = map[string]interface{}{\"reason\": reason}\n+\treturn true\n }\n \n func responsesOutputFromOpenAIChatResponse(resp api.OpenAIChatResponse) ([]interface{}, string) {\n@@ -1078,20 +1095,25 @@ func writeResponsesToolStream(w http.ResponseWriter, id, modelID string, created\n \t\t}\n \t}\n \n-\twriteResponsesSSE(w, \"response.completed\", map[string]interface{}{\n-\t\t\"type\":            \"response.completed\",\n+\tresponse := map[string]interface{}{\n+\t\t\"id\":                  id,\n+\t\t\"object\":              \"response\",\n+\t\t\"created_at\":          created,\n+\t\t\"status\":              \"completed\",\n+\t\t\"model\":               modelID,\n+\t\t\"output\":              output,\n+\t\t\"output_text\":         outputText,\n+\t\t\"parallel_tool_calls\": responsesParallelToolCalls(output),\n+\t\t\"usage\":               usage,\n+\t}\n+\tevent := \"response.completed\"\n+\tif markResponsesIncomplete(response, resp) {\n+\t\tevent = \"response.incomplete\"\n+\t}\n+\twriteResponsesSSE(w, event, map[string]interface{}{\n+\t\t\"type\":            event,\n \t\t\"sequence_number\": nextSequence(),\n-\t\t\"response\": map[string]interface{}{\n-\t\t\t\"id\":                  id,\n-\t\t\t\"object\":              \"response\",\n-\t\t\t\"created_at\":          created,\n-\t\t\t\"status\":              \"completed\",\n-\t\t\t\"model\":               modelID,\n-\t\t\t\"output\":              output,\n-\t\t\t\"output_text\":         outputText,\n-\t\t\t\"parallel_tool_calls\": responsesParallelToolCalls(output),\n-\t\t\t\"usage\":               usage,\n-\t\t},\n+\t\t\"response\":        response,\n \t})\n }\n "
+  },
+  {
+   "filename": "internal/server/handlers_responses_incomplete_test.go",
+   "status": "added",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,52 @@\n+package server\n+\n+import (\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/opencsgs/csglite/pkg/api\"\n+)\n+\n+func TestResponsesReportsCutOffReplyAsIncomplete(t *testing.T) {\n+\tfor finishReason, wantReason := range map[string]string{\n+\t\t\"length\":         \"max_output_tokens\",\n+\t\t\"content_filter\": \"content_filter\",\n+\t\t\"stop\":           \"\",\n+\t\t\"tool_calls\":     \"\",\n+\t} {\n+\t\tt.Run(finishReason, func(t *testing.T) {\n+\t\t\treason := finishReason\n+\t\t\tresp := api.OpenAIChatResponse{\n+\t\t\t\tChoices: []api.OpenAIChoice{{\n+\t\t\t\t\tMessage:      &api.Message{Role: \"assistant\", Content: \"partial answer\"},\n+\t\t\t\t\tFinishReason: &reason,\n+\t\t\t\t}},\n+\t\t\t}\n+\t\t\twantStatus, wantEvent := \"completed\", \"response.completed\"\n+\t\t\tif wantReason != \"\" {\n+\t\t\t\twantStatus, wantEvent = \"incomplete\", \"response.incomplete\"\n+\t\t\t}\n+\n+\t\t\tbody := buildResponsesToolResponse(\"resp_1\", \"m\", 1, resp, 3, \"completed\")\n+\t\t\tif body[\"status\"] != wantStatus {\n+\t\t\t\tt.Fatalf(\"status = %v, want %s\", body[\"status\"], wantStatus)\n+\t\t\t}\n+\t\t\tdetails, _ := body[\"incomplete_details\"].(map[string]interface{})\n+\t\t\tif got := stringValue(details[\"reason\"]); got != wantReason {\n+\t\t\t\tt.Fatalf(\"incomplete_details.reason = %q, want %q\", got, wantReason)\n+\t\t\t}\n+\n+\t\t\trec := httptest.NewRecorder()\n+\t\t\twriteResponsesToolStream(rec, \"resp_1\", \"m\", 1, resp, 3)\n+\t\t\tevents := strings.Split(strings.TrimSpace(rec.Body.String()), \"\\n\\n\")\n+\t\t\tlast := events[len(events)-1]\n+\t\t\tif !strings.HasPrefix(last, \"event: \"+wantEvent+\"\\n\") || !strings.Contains(last, `\"type\":\"`+wantEvent+`\"`) {\n+\t\t\t\tt.Fatalf(\"last event = %s, want %s\", last, wantEvent)\n+\t\t\t}\n+\t\t\tif wantReason != \"\" && !strings.Contains(last, `\"incomplete_details\":{\"reason\":\"`+wantReason+`\"}`) {\n+\t\t\t\tt.Fatalf(\"last event = %s, want incomplete_details\", last)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/server/static/openapi/local-api.json",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 0,
+   "patch": "@@ -19706,6 +19706,18 @@\n           },\n           \"usage\": {\n             \"$ref\": \"#/components/schemas/ResponsesUsage\"\n+          },\n+          \"incomplete_details\": {\n+            \"type\": \"object\",\n+            \"properties\": {\n+              \"reason\": {\n+                \"type\": \"string\",\n+                \"enum\": [\n+                  \"max_output_tokens\",\n+                  \"content_filter\"\n+                ]\n+              }\n+            }\n           }\n         }\n       },"
+  },
+  {
+   "filename": "openapi/local-api.json",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 0,
+   "patch": "@@ -19706,6 +19706,18 @@\n           },\n           \"usage\": {\n             \"$ref\": \"#/components/schemas/ResponsesUsage\"\n+          },\n+          \"incomplete_details\": {\n+            \"type\": \"object\",\n+            \"properties\": {\n+              \"reason\": {\n+                \"type\": \"string\",\n+                \"enum\": [\n+                  \"max_output_tokens\",\n+                  \"content_filter\"\n+                ]\n+              }\n+            }\n           }\n         }\n       },"
+  }
+ ],
+ "test_files": [
+  "internal/server/handlers_responses_incomplete_test.go"
+ ]
+}
