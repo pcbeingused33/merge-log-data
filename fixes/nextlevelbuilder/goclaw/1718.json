@@ -1,0 +1,40 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1718,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1718",
+ "title": "fix(providers): send Bearer api_key on Ollama /api/chat and /api/show",
+ "merged_at": "2026-12-05T01:10:43Z",
+ "files": [
+  {
+   "filename": "cmd/gateway_providers.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 2,
+   "patch": "@@ -185,13 +185,14 @@ func registerProviders(registry *providers.Registry, cfg *config.Config, modelRe\n \t\t\tbase = \"https://ollama.com\"\n \t\t}\n \t\tctx5s, cancel := context.WithTimeout(context.Background(), 5*time.Second)\n-\t\tnumCtx := providers.FetchOllamaModelContext(ctx5s, config.DockerLocalhost(base), \"llama3.3\", \"\")\n+\t\tnumCtx := providers.FetchOllamaModelContext(ctx5s, config.DockerLocalhost(base), \"llama3.3\", cfg.Providers.OllamaCloud.APIKey)\n \t\tcancel()\n \t\tvar numCtxPtr *int\n \t\tif numCtx != providers.OllamaDefaultNumCtx {\n \t\t\tnumCtxPtr = &numCtx\n \t\t}\n-\t\tregistry.Register(providers.NewOllamaProvider(\"ollama-cloud\", base, \"llama3.3\", numCtxPtr, nil))\n+\t\tregistry.Register(providers.NewOllamaProvider(\"ollama-cloud\", base, \"llama3.3\", numCtxPtr, nil).\n+\t\t\tWithAPIKey(cfg.Providers.OllamaCloud.APIKey))\n \t\tslog.Info(\"registered provider\", \"name\", \"ollama-cloud\")\n \t}\n \n@@ -353,6 +354,7 @@ func registerProvidersFromDB(registry *providers.Registry, provStore store.Provi\n \t\t\t}\n \t\t\tnumCtx := resolveOllamaNumCtx(&p)\n \t\t\tprov := providers.NewOllamaProvider(p.Name, config.DockerLocalhost(host), \"llama3.3\", numCtx, nil).\n+\t\t\t\tWithAPIKey(p.APIKey).\n \t\t\t\tWithThinkingEnabled(store.ParseThinkingEnabled(p.Settings))\n \t\t\tregistry.RegisterForTenant(p.TenantID, prov)\n \t\t\tslog.Info(\"registered provider from DB\", \"name\", p.Name)\n@@ -434,6 +436,7 @@ func registerProvidersFromDB(registry *providers.Registry, provStore store.Provi\n \t\t\t}\n \t\t\tnumCtx := resolveOllamaNumCtx(&p)\n \t\t\tprov := providers.NewOllamaProvider(p.Name, base, \"llama3.3\", numCtx, nil).\n+\t\t\t\tWithAPIKey(p.APIKey).\n \t\t\t\tWithThinkingEnabled(store.ParseThinkingEnabled(p.Settings))\n \t\t\tregistry.RegisterForTenant(p.TenantID, prov)\n \t\tcase store.ProviderNovita:"
+  },
+  {
+   "filename": "internal/http/providers.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -264,8 +264,9 @@ func (h *ProvidersHandler) registerInMemory(p *store.LLMProviderData) providerRu\n \t\t\thost = \"http://localhost:11434\"\n \t\t}\n \t\tdockerHost := config.DockerLocalhost(host)\n-\t\tnumCtx := h.resolveOllamaNumCtx(p, dockerHost, \"\")\n+\t\tnumCtx := h.resolveOllamaNumCtx(p, dockerHost, p.APIKey)\n \t\tprov := providers.NewOllamaProvider(p.Name, dockerHost, \"llama3.3\", numCtx, nil).\n+\t\t\tWithAPIKey(p.APIKey).\n \t\t\tWithThinkingEnabled(store.ParseThinkingEnabled(p.Settings))\n \t\th.providerReg.RegisterForTenant(p.TenantID, prov)\n \t\treturn providerRuntimeRegistered\n@@ -369,6 +370,7 @@ func (h *ProvidersHandler) registerInMemory(p *store.LLMProviderData) providerRu\n \t\t}\n \t\tnumCtx := h.resolveOllamaNumCtx(p, base, p.APIKey)\n \t\tprov := providers.NewOllamaProvider(p.Name, base, \"llama3.3\", numCtx, nil).\n+\t\t\tWithAPIKey(p.APIKey).\n \t\t\tWithThinkingEnabled(store.ParseThinkingEnabled(p.Settings))\n \t\th.providerReg.RegisterForTenant(p.TenantID, prov)\n \tdefault:"
+  },
+  {
+   "filename": "internal/providers/ollama.go",
+   "status": "modified",
+   "additions": 38,
+   "deletions": 0,
+   "patch": "@@ -23,6 +23,8 @@ type OllamaProvider struct {\n \tdefaultModel string\n \tapiKey       string\n \tnumCtx       *int\n+\tparsedURL    *url.URL\n+\thttpClient   *http.Client\n \tclient       *ollamaapi.Client\n \tretryConfig  RetryConfig\n \n@@ -66,12 +68,48 @@ func NewOllamaProvider(name, apiBase, defaultModel string, numCtx *int, httpClie\n \t\tapiBase:      base,\n \t\tdefaultModel: defaultModel,\n \t\tnumCtx:       numCtx,\n+\t\tparsedURL:    parsedURL,\n+\t\thttpClient:   httpClient,\n \t\tclient:       ollamaapi.NewClient(parsedURL, httpClient),\n \t\tretryConfig:  DefaultRetryConfig(),\n \t\tctxCache:     make(map[string]int),\n \t}\n }\n \n+// bearerAuthTransport wraps an http.RoundTripper to inject an Authorization: Bearer header.\n+type bearerAuthTransport struct {\n+\tbase   http.RoundTripper\n+\tapiKey string\n+}\n+\n+func (t *bearerAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {\n+\tclone := req.Clone(req.Context())\n+\tclone.Header.Set(\"Authorization\", \"Bearer \"+t.apiKey)\n+\tbase := t.base\n+\tif base == nil {\n+\t\tbase = http.DefaultTransport\n+\t}\n+\treturn base.RoundTrip(clone)\n+}\n+\n+// WithAPIKey configures a Bearer token sent as the Authorization header on all\n+// Ollama requests (/api/chat and /api/show). An empty key leaves requests\n+// unauthenticated.\n+func (p *OllamaProvider) WithAPIKey(apiKey string) *OllamaProvider {\n+\tp.apiKey = apiKey\n+\tclient := p.httpClient\n+\tif apiKey != \"\" {\n+\t\tc := *p.httpClient\n+\t\tc.Transport = &bearerAuthTransport{\n+\t\t\tbase:   p.httpClient.Transport,\n+\t\t\tapiKey: apiKey,\n+\t\t}\n+\t\tclient = &c\n+\t}\n+\tp.client = ollamaapi.NewClient(p.parsedURL, client)\n+\treturn p\n+}\n+\n // resolveNumCtx returns the context window to request for a given model.\n //\n // An explicitly configured num_ctx always wins — it is the operator's lever for"
+  },
+  {
+   "filename": "internal/providers/ollama_test.go",
+   "status": "modified",
+   "additions": 38,
+   "deletions": 0,
+   "patch": "@@ -233,3 +233,41 @@ func TestOllamaChatStream_NoRetryAfterChunkEmitted(t *testing.T) {\n \tassert.Equal(t, int32(1), calls.Load(), \"chat requests\")\n \tassert.Equal(t, \"Hel\", got)\n }\n+\n+func TestOllamaProvider_WithAPIKeySendsBearerAuth(t *testing.T) {\n+\tvar showAuth, chatAuth string\n+\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tswitch r.URL.Path {\n+\t\tcase \"/api/show\":\n+\t\t\tshowAuth = r.Header.Get(\"Authorization\")\n+\t\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\t\t_, _ = io.WriteString(w, `{\"model_info\":{\"llama.context_length\":32768}}`)\n+\t\tcase \"/api/chat\":\n+\t\t\tchatAuth = r.Header.Get(\"Authorization\")\n+\t\t\tw.Header().Set(\"Content-Type\", \"application/x-ndjson\")\n+\t\t\t_, _ = io.WriteString(w, `{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":true}`+\"\\n\")\n+\t\tdefault:\n+\t\t\thttp.NotFound(w, r)\n+\t\t}\n+\t}))\n+\tdefer srv.Close()\n+\n+\tp := NewOllamaProvider(\"ollama-cloud\", srv.URL, \"m\", nil, nil).WithAPIKey(\"ollama-secret-key\")\n+\tresp, err := p.Chat(context.Background(), ChatRequest{\n+\t\tMessages: []Message{{Role: \"user\", Content: \"hi\"}},\n+\t})\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, \"ok\", resp.Content)\n+\tassert.Equal(t, \"Bearer ollama-secret-key\", showAuth, \"/api/show Authorization header\")\n+\tassert.Equal(t, \"Bearer ollama-secret-key\", chatAuth, \"/api/chat Authorization header\")\n+\n+\t// Empty API key must not attach an Authorization header.\n+\tshowAuth, chatAuth = \"\", \"\"\n+\tpNoKey := NewOllamaProvider(\"ollama\", srv.URL, \"m\", nil, nil).WithAPIKey(\"\")\n+\t_, err = pNoKey.Chat(context.Background(), ChatRequest{\n+\t\tMessages: []Message{{Role: \"user\", Content: \"hi\"}},\n+\t})\n+\trequire.NoError(t, err)\n+\tassert.Empty(t, showAuth, \"/api/show should have no Authorization header without key\")\n+\tassert.Empty(t, chatAuth, \"/api/chat should have no Authorization header without key\")\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/providers/ollama_test.go"
+ ]
+}

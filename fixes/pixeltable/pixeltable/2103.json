@@ -1,0 +1,26 @@
+{
+ "repo": "pixeltable/pixeltable",
+ "number": 2103,
+ "url": "https://github.com/pixeltable/pixeltable/pull/2103",
+ "title": "fix(gemini): delete completed uploads when another upload fails",
+ "merged_at": "2026-12-09T23:56:14Z",
+ "files": [
+  {
+   "filename": "pixeltable/functions/gemini.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -263,7 +263,12 @@ async def _gemini_file_uploads(files: list[str]) -> AsyncIterator[list['genai.ty\n                         excs.ErrorCode.INVALID_DATA_FORMAT, f'Could not identify mime type of file: {file}'\n                     )\n                 tasks.append(client.aio.files.upload(file=file, config={'mime_type': mime_type}))\n-            uploaded = await asyncio.gather(*tasks)\n+            # Wait for every upload, so that the ones that completed are deleted even if another one failed\n+            results = await asyncio.gather(*tasks, return_exceptions=True)\n+            uploaded = [r for r in results if not isinstance(r, BaseException)]\n+            for r in results:\n+                if isinstance(r, BaseException):\n+                    raise r\n             await _poll_until_active(client.aio, uploaded, labels=files)\n \n         yield uploaded"
+  },
+  {
+   "filename": "tests/functions/test_gemini.py",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 0,
+   "patch": "@@ -169,6 +169,30 @@ def test_v1_rejection_names_api_version(\n             with pytest.raises(errors.ClientError, match=token):\n                 get_runtime().run_coro(speech)\n \n+    def test_file_uploads_deleted_when_one_fails(self, init_env: None, monkeypatch: pytest.MonkeyPatch) -> None:\n+        \"\"\"When one of several uploads fails, the ones that completed are still deleted from the server and the\n+        original error is raised.\"\"\"\n+        skip_test_if_not_installed('google.genai')\n+        from pixeltable.functions import gemini\n+\n+        def upload(file: str, config: dict) -> SimpleNamespace:\n+            if file == 'bad.mp4':\n+                raise OSError('upload failed')\n+            return SimpleNamespace(name='files/first')\n+\n+        delete = AsyncMock()\n+        files = SimpleNamespace(upload=AsyncMock(side_effect=upload), delete=delete)\n+        client = SimpleNamespace(aio=SimpleNamespace(files=files))\n+        monkeypatch.setattr(gemini, '_genai_client', lambda: client)\n+\n+        async def use_uploads() -> None:\n+            async with gemini._gemini_file_uploads(['first.mp4', 'bad.mp4']):\n+                pass\n+\n+        with pytest.raises(OSError, match='upload failed'):\n+            get_runtime().run_coro(use_uploads())\n+        delete.assert_awaited_once_with(name='files/first')\n+\n     def _mock_response(self, outcome: str, monkeypatch: pytest.MonkeyPatch) -> 'types.GenerateContentResponse':\n         \"\"\"Makes the gemini client return a response of the given shape, and returns that response.\"\"\"\n         from google.genai import types"
+  }
+ ],
+ "test_files": [
+  "tests/functions/test_gemini.py"
+ ]
+}

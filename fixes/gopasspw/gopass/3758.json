@@ -1,0 +1,26 @@
+{
+ "repo": "gopasspw/gopass",
+ "number": 3758,
+ "url": "https://github.com/gopasspw/gopass/pull/3758",
+ "title": "fix(sync): suppress success output after store failures",
+ "merged_at": "2026-12-04T10:05:30Z",
+ "files": [
+  {
+   "filename": "internal/action/sync.go",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 6,
+   "patch": "@@ -112,6 +112,7 @@ func (s *syncHandler) sync(ctx context.Context, store string, isAutosync bool) e\n \t\tnumEntries = len(l.List(tree.INF))\n \t}\n \tnumMPs := 0\n+\tfailed := false\n \n \tmps := s.Store.MountPoints()\n \tmps = append([]string{\"\"}, mps...)\n@@ -129,13 +130,15 @@ func (s *syncHandler) sync(ctx context.Context, store string, isAutosync bool) e\n \t\t}\n \n \t\tnumMPs++\n-\t\t_ = s.syncMount(ctx, mp, isAutosync)\n+\t\tif err := s.syncMount(ctx, mp, isAutosync); err != nil {\n+\t\t\tfailed = true\n+\t\t}\n \t}\n \n-\tif numMPs > 0 {\n-\t\tout.OKf(ctx, \"All done\")\n-\t} else {\n+\tif numMPs == 0 {\n \t\tout.Printf(ctx, \"⚠️ No remotes were found\")\n+\t} else if !failed {\n+\t\tout.OKf(ctx, \"All done\")\n \t}\n \n \t// If we just sync'ed all stores we can reset the auto-sync interval\n@@ -156,7 +159,7 @@ func (s *syncHandler) sync(ctx context.Context, store string, isAutosync bool) e\n \t\tdiff = fmt.Sprintf(\" Removed %d entries\", -1*numEntries)\n \t}\n \n-\tif numEntries != 0 {\n+\tif numEntries != 0 && !failed {\n \t\tctx = config.WithMount(ctx, store)\n \t\t_ = notify.Notify(ctx, \"gopass - sync\", fmt.Sprintf(\"Finished. Synced %d remotes.%s\", numMPs, diff))\n \t}\n@@ -211,7 +214,7 @@ func (s *syncHandler) syncMount(ctx context.Context, mp string, isAutosync bool)\n \t\tout.Printf(ctx, \"Skipped (no remote)\")\n \t\tdebug.Log(\"Failed to push %q to its remote: %s\", name, err)\n \n-\t\treturn err\n+\t\treturn nil\n \tcase errors.Is(err, backend.ErrNotSupported):\n \t\tout.Printf(ctxno, \"Skipped (not supported)\")\n \tcase errors.Is(err, store.ErrGitNotInit):"
+  },
+  {
+   "filename": "tests/sync_test.go",
+   "status": "modified",
+   "additions": 41,
+   "deletions": 0,
+   "patch": "@@ -23,6 +23,47 @@ func TestSync(t *testing.T) {\n \tassert.Contains(t, out, \"All done\")\n }\n \n+func TestSyncPushFailure(t *testing.T) {\n+\tts := newTester(t)\n+\tdefer ts.teardown()\n+\n+\tt.Setenv(\"GIT_CONFIG_NOSYSTEM\", \"1\")\n+\tt.Setenv(\"GIT_CONFIG_GLOBAL\", os.DevNull)\n+\tt.Setenv(\"GIT_AUTHOR_NAME\", \"gopass test\")\n+\tt.Setenv(\"GIT_AUTHOR_EMAIL\", \"gopass@example.com\")\n+\tt.Setenv(\"GIT_COMMITTER_NAME\", \"gopass test\")\n+\tt.Setenv(\"GIT_COMMITTER_EMAIL\", \"gopass@example.com\")\n+\n+\tout, err := ts.run(\"init --crypto=gpgcli --storage=gitfs \" + keyID)\n+\trequire.NoError(t, err, \"%s\", out)\n+\n+\tout, err = ts.run(\"sync\")\n+\trequire.NoError(t, err, \"%s\", out)\n+\trequire.Contains(t, out, \"Skipped (no remote)\")\n+\n+\tremote := filepath.Join(ts.tempDir, \"remote.git\")\n+\tout, err = ts.runCmd([]string{\"git\", \"init\", \"--bare\", remote}, nil)\n+\trequire.NoError(t, err, \"%s\", out)\n+\n+\trepo := ts.storeDir(\"root\")\n+\tout, err = ts.runCmd([]string{\"git\", \"-C\", repo, \"remote\", \"add\", \"origin\", remote}, nil)\n+\trequire.NoError(t, err, \"%s\", out)\n+\n+\tout, err = ts.run(\"sync\")\n+\trequire.NoError(t, err, \"%s\", out)\n+\trequire.Contains(t, out, \"All done\")\n+\n+\t// Keep the fetch URL valid so only the push fails.\n+\tout, err = ts.runCmd([]string{\"git\", \"-C\", repo, \"remote\", \"set-url\", \"--push\", \"origin\", filepath.Join(ts.tempDir, \"missing.git\")}, nil)\n+\trequire.NoError(t, err, \"%s\", out)\n+\n+\tout, err = ts.run(\"sync\")\n+\tassert.Contains(t, out, \"Failed to push\")\n+\tassert.NotContains(t, out, \"Failed to pull\")\n+\tassert.NotContains(t, out, \"All done\")\n+\trequire.NoError(t, err, \"%s\", out)\n+}\n+\n func createGPGKey(t *testing.T, ts *tester, name, email string) string {\n \tt.Helper()\n \te, err := openpgp.NewEntity(name, \"\", email, &packet.Config{"
+  }
+ ],
+ "test_files": [
+  "tests/sync_test.go"
+ ]
+}

@@ -1,0 +1,24 @@
+{
+ "repo": "resend/resend-rust",
+ "number": 160,
+ "url": "https://github.com/resend/resend-rust/pull/160",
+ "title": "fix(automations): deserialize draining, quota_exceeded, skipped and unknown statuses",
+ "merged_at": "2026-12-05T16:32:47Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 1,
+   "patch": "@@ -6,7 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),\n and this project adheres to\n [Semantic Versioning](https://semver.org/spec/v2.0.0.html).\n \n-<!--## Unreleased-->\n+## Unreleased\n+\n+### Fixed\n+\n+- Automation responses no longer fail to deserialize when `status` is `draining` or an\n+  unrecognized value, and automation runs accept the `quota_exceeded` and `skipped` statuses.\n+  `AutomationStatus` and `AutomationRunStatus` gained an `Unknown` variant for values this version\n+  of the SDK does not recognize, and `AutomationStatus` is now `#[non_exhaustive]`.\n \n ## [0.40.0] - 2026-12-05\n "
+  },
+  {
+   "filename": "src/automations.rs",
+   "status": "modified",
+   "additions": 57,
+   "deletions": 0,
+   "patch": "@@ -178,13 +178,21 @@ pub mod types {\n         pub connections: Vec<Connection>,\n     }\n \n+    #[non_exhaustive]\n     #[must_use]\n     #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]\n     #[serde(rename_all = \"snake_case\")]\n     pub enum AutomationStatus {\n         Enabled,\n         #[default]\n         Disabled,\n+        /// The automation is being stopped and is finishing its in-progress runs.\n+        ///\n+        /// Only returned by the API, it cannot be used when creating or updating an automation.\n+        Draining,\n+        /// A status this version of the SDK does not recognize.\n+        #[serde(other)]\n+        Unknown,\n     }\n \n     #[non_exhaustive]\n@@ -488,6 +496,11 @@ pub mod types {\n         Completed,\n         Failed,\n         Cancelled,\n+        QuotaExceeded,\n+        Skipped,\n+        /// A status this version of the SDK does not recognize.\n+        #[serde(other)]\n+        Unknown,\n     }\n \n     #[must_use]\n@@ -618,6 +631,50 @@ mod test {\n         let _res = serde_json::from_str::<Automation>(tmp).unwrap();\n     }\n \n+    #[test]\n+    fn deserialize_new_and_unknown_statuses() {\n+        use crate::automations::types::AutomationRunStatus;\n+        use crate::types::{AutomationMinimal, AutomationRun};\n+\n+        let automation = r#\"{\n+            \"id\": \"c9b16d4f-ba6c-4e2e-b044-6bf4404e57fd\",\n+            \"name\": \"Welcome series\",\n+            \"status\": \"draining\",\n+            \"created_at\": \"2026-10-01 12:00:00.000000+00\",\n+            \"updated_at\": null\n+        }\"#;\n+        let res = serde_json::from_str::<AutomationMinimal>(automation).unwrap();\n+        assert!(matches!(res.status, AutomationStatus::Draining));\n+\n+        let automation = automation.replace(\"draining\", \"some_future_status\");\n+        let res = serde_json::from_str::<AutomationMinimal>(&automation).unwrap();\n+        assert!(matches!(res.status, AutomationStatus::Unknown));\n+\n+        for (raw, expected) in [\n+            (\"quota_exceeded\", AutomationRunStatus::QuotaExceeded),\n+            (\"skipped\", AutomationRunStatus::Skipped),\n+            (\"some_future_status\", AutomationRunStatus::Unknown),\n+        ] {\n+            let run = format!(\n+                r#\"{{\n+                  \"id\": \"a1b2c3d4-e5f6-7890-abcd-ef1234567890\",\n+                  \"started_at\": null,\n+                  \"completed_at\": null,\n+                  \"created_at\": \"2026-10-01 12:00:00.000000+00\",\n+                  \"status\": \"{raw}\",\n+                  \"trigger\": null\n+                }}\"#\n+            );\n+            let _res = serde_json::from_str::<AutomationRun>(&run).unwrap();\n+            let status =\n+                serde_json::from_str::<AutomationRunStatus>(&format!(\"\\\"{raw}\\\"\")).unwrap();\n+            assert_eq!(\n+                std::mem::discriminant(&status),\n+                std::mem::discriminant(&expected)\n+            );\n+        }\n+    }\n+\n     /// Serves one empty list response on a local port and returns the base url together with\n     /// a handle that yields the request line the client sent.\n     #[cfg(not(feature = \"blocking\"))]"
+  }
+ ],
+ "test_files": []
+}

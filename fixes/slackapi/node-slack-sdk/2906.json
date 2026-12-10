@@ -1,0 +1,33 @@
+{
+ "repo": "slackapi/node-slack-sdk",
+ "number": 2906,
+ "url": "https://github.com/slackapi/node-slack-sdk/pull/2906",
+ "title": "fix(web-api): send readable stream arguments as multipart file parts",
+ "merged_at": "2026-12-08T15:44:51Z",
+ "files": [
+  {
+   "filename": ".changeset/web-api-stream-arguments.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"@slack/web-api\": patch\n+---\n+\n+fix(web-api): upload readable stream arguments such as `users.setPhoto` `image` as multipart file parts, as in v7, instead of sending them as JSON strings"
+  },
+  {
+   "filename": "packages/web-api/src/WebClient.test.ts",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -1278,6 +1278,27 @@ describe('WebClient', () => {\n     });\n   });\n \n+  describe('readable stream arguments', () => {\n+    it('should send a readable stream as a multipart file part', async () => {\n+      let sentBody: unknown;\n+      const customFetch: FetchFunction = async (_url, init) => {\n+        sentBody = init?.body;\n+        return new Response(JSON.stringify({ ok: true }), {\n+          status: 200,\n+          headers: { 'content-type': 'application/json' },\n+        });\n+      };\n+      const client = new WebClient(token, { fetch: customFetch, retryConfig: { retries: 0 } });\n+      await client.users.setPhoto({ image: fs.createReadStream('./test/fixtures/test-png.png') });\n+\n+      assert.ok(sentBody instanceof FormData, 'stream arguments must be sent as multipart/form-data');\n+      const part = sentBody.get('image');\n+      assert.ok(part instanceof Blob, 'stream argument must be sent as a file part');\n+      assert.equal((part as File).name, 'test-png.png');\n+      assert.deepEqual(Buffer.from(await part.arrayBuffer()), fs.readFileSync('./test/fixtures/test-png.png'));\n+    });\n+  });\n+\n   it('should throw an error if the response has no retry info', async () => {\n     const emptyHeaders: ReplyHeaders & { 'retry-after'?: never } = {}; // Ensure that 'retry-after' is not in the headers\n     const scope = nock('https://slack.com').post(/api/).reply(429, {}, emptyHeaders);"
+  },
+  {
+   "filename": "packages/web-api/src/WebClient.ts",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -1,5 +1,6 @@\n import { basename } from 'node:path';\n import { stringify as qsStringify } from 'node:querystring';\n+import { Readable } from 'node:stream';\n import zlib from 'node:zlib';\n \n import pQueue from 'p-queue';\n@@ -8,6 +9,7 @@ import { ChatStreamer, type ChatStreamerOptions } from './chat-stream';\n import { SlackError, WebAPIHTTPError, WebAPIPlatformError, WebAPIRateLimitedError, WebAPIRequestError } from './errors';\n import {\n   getAllFileUploadsToComplete,\n+  getFileDataAsStream,\n   getFileUploadJob,\n   getMultipleFileUploadJobs,\n   handleUnreadFileStreamErrors,\n@@ -595,6 +597,15 @@ export class WebClient extends Methods {\n     headers: Record<string, string>,\n     parseResponse: (response: FetchResponse) => Promise<T>,\n   ): Promise<T> {\n+    // Read stream arguments (e.g. users.setPhoto `image`) into buffers once, so they are sent as multipart file\n+    // parts and can be resent on retries. The stream's path or name is kept for the upload filename.\n+    for (const [key, value] of Object.entries(body)) {\n+      if (value instanceof Readable) {\n+        const { name, path } = value as Readable & { name?: unknown; path?: unknown };\n+        body[key] = Object.assign(await getFileDataAsStream(value), { name, path });\n+      }\n+    }\n+\n     const task = () =>\n       this.requestQueue.add(async () => {\n         // apps.event.authorizations.list will reject HTTP requests that send token in the body"
+  }
+ ],
+ "test_files": [
+  "packages/web-api/src/WebClient.test.ts"
+ ]
+}

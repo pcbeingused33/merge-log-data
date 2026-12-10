@@ -1,0 +1,26 @@
+{
+ "repo": "bruin-data/bruin",
+ "number": 3074,
+ "url": "https://github.com/bruin-data/bruin/pull/3074",
+ "title": "fix: report buffered query CSV write errors",
+ "merged_at": "2026-12-10T11:55:01Z",
+ "files": [
+  {
+   "filename": "cmd/fetch.go",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 15,
+   "patch": "@@ -402,21 +402,9 @@ func Query() *cli.Command {\n \t\t\t\t\t}\n \t\t\t\t\tfmt.Println(string(jsonData))\n \t\t\t\tcase \"csv\":\n-\t\t\t\t\twriter := csv.NewWriter(os.Stdout)\n-\t\t\t\t\tdefer writer.Flush()\n-\t\t\t\t\tif shouldOutputExecutionSummary(result) {\n-\t\t\t\t\t\tif err = writeExecutionSummaryCSV(writer, result.Execution); err != nil {\n-\t\t\t\t\t\t\treturn handleError(output, err)\n-\t\t\t\t\t\t}\n-\t\t\t\t\t} else {\n-\t\t\t\t\t\tif err = writer.Write(result.Columns); err != nil {\n-\t\t\t\t\t\t\treturn handleError(output, errors.Wrap(err, \"failed to write CSV header\"))\n-\t\t\t\t\t\t}\n-\t\t\t\t\t\tfor _, row := range result.Rows {\n-\t\t\t\t\t\t\tif err = writer.Write(formatQueryRowForCSV(row)); err != nil {\n-\t\t\t\t\t\t\t\treturn handleError(output, errors.Wrap(err, \"failed to write CSV row\"))\n-\t\t\t\t\t\t\t}\n-\t\t\t\t\t\t}\n+\t\t\t\t\tif err := writeQueryResultsCSV(os.Stdout, result); err != nil {\n+\t\t\t\t\t\tfmt.Fprintln(os.Stderr, \"Error:\", err)\n+\t\t\t\t\t\treturn cli.Exit(\"\", 1)\n \t\t\t\t\t}\n \t\t\t\tdefault:\n \t\t\t\t\tfmt.Printf(\"Invalid output type: %s\\n\", output)\n@@ -429,6 +417,27 @@ func Query() *cli.Command {\n \t}\n }\n \n+func writeQueryResultsCSV(out io.Writer, result *query.QueryResult) error {\n+\twriter := csv.NewWriter(out)\n+\tif shouldOutputExecutionSummary(result) {\n+\t\tif err := writeExecutionSummaryCSV(writer, result.Execution); err != nil {\n+\t\t\treturn err\n+\t\t}\n+\t} else {\n+\t\tif err := writer.Write(result.Columns); err != nil {\n+\t\t\treturn errors.Wrap(err, \"failed to write CSV header\")\n+\t\t}\n+\t\tfor _, row := range result.Rows {\n+\t\t\tif err := writer.Write(formatQueryRowForCSV(row)); err != nil {\n+\t\t\t\treturn errors.Wrap(err, \"failed to write CSV row\")\n+\t\t\t}\n+\t\t}\n+\t}\n+\n+\twriter.Flush()\n+\treturn errors.Wrap(writer.Error(), \"failed to flush CSV output\")\n+}\n+\n func validateQueryCommandFlags(c *cli.Command) error {\n \treturn validateFlags(\n \t\tc.String(\"connection\"),"
+  },
+  {
+   "filename": "cmd/fetch_test.go",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -1,10 +1,12 @@\n package cmd\n \n import (\n+\t\"bytes\"\n \t\"context\"\n \t\"encoding/csv\"\n \t\"encoding/json\"\n \t\"fmt\"\n+\t\"io\"\n \t\"math/big\"\n \t\"net/http\"\n \t\"net/http/httptest\"\n@@ -939,6 +941,33 @@ func TestFormatQueryRowsForJSON_Marshal(t *testing.T) {\n \t}\n }\n \n+type failingCSVWriter struct{}\n+\n+func (failingCSVWriter) Write([]byte) (int, error) {\n+\treturn 0, io.ErrClosedPipe\n+}\n+\n+func TestWriteQueryResultsCSV(t *testing.T) {\n+\tt.Parallel()\n+\n+\tresult := &query.QueryResult{\n+\t\tColumns: []string{\"name\"},\n+\t\tRows:    [][]interface{}{{\"bruin\"}},\n+\t}\n+\n+\tt.Run(\"flush error\", func(t *testing.T) {\n+\t\tt.Parallel()\n+\t\trequire.ErrorIs(t, writeQueryResultsCSV(failingCSVWriter{}, result), io.ErrClosedPipe)\n+\t})\n+\n+\tt.Run(\"successful output\", func(t *testing.T) {\n+\t\tt.Parallel()\n+\t\tvar out bytes.Buffer\n+\t\trequire.NoError(t, writeQueryResultsCSV(&out, result))\n+\t\tassert.Equal(t, \"name\\nbruin\\n\", out.String())\n+\t})\n+}\n+\n func pgNumeric(t *testing.T, text string) pgtype.Numeric {\n \tt.Helper()\n \tvar n pgtype.Numeric"
+  }
+ ],
+ "test_files": [
+  "cmd/fetch_test.go"
+ ]
+}

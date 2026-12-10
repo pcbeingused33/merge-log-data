@@ -1,0 +1,78 @@
+{
+ "repo": "Nano-Collective/nanocoder",
+ "number": 2591,
+ "url": "https://github.com/Nano-Collective/nanocoder/pull/2591",
+ "title": "fix: strip think tags from auxiliary LLM responses",
+ "merged_at": "2026-12-06T11:27:44Z",
+ "files": [
+  {
+   "filename": ".changeset/strip-think-tags-auxiliary-chat.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"@nanocollective/nanocoder\": patch\n+---\n+\n+Strip `<think>...</think>` blocks from auxiliary LLM responses in session title generation, conversation compaction summaries, `/commit`, and auto-commit messages so reasoning models do not leak thinking tags into titles, summaries, or commit messages."
+  },
+  {
+   "filename": "source/commands/commit.spec.tsx",
+   "status": "modified",
+   "additions": 39,
+   "deletions": 0,
+   "patch": "@@ -319,3 +319,42 @@ test('commit rejects an unknown option instead of ignoring it', async t => {\n \tt.true(output.includes('Unknown option \"--clipboard\"'));\n \tt.true(output.includes('/commit [--copy]'));\n });\n+\n+test('commit strips <think> blocks from the generated commit message', async t => {\n+\tconst command = createCommitCommand({\n+\t\thasStagedChanges: async () => true,\n+\t\texecGit: async () => 'diff --git a/file.ts b/file.ts\\n+const value = 1;',\n+\t\twriteClipboard: async () => {},\n+\t});\n+\n+\tconst result = await command.handler([], baseMessages, {\n+\t\t...testMetadata,\n+\t\tclient: createClient(\n+\t\t\t'<think>\\nAnalyzing the staged diff.\\n</think>\\n\\nfeat: add value constant',\n+\t\t),\n+\t});\n+\n+\tconst {lastFrame} = renderWithTheme(result as React.ReactElement);\n+\tconst output = lastFrame() || '';\n+\n+\tt.true(output.includes('feat: add value constant'));\n+\tt.false(output.includes('<think>'));\n+});\n+\n+test('commit warns when the model returns only <think> blocks', async t => {\n+\tconst command = createCommitCommand({\n+\t\thasStagedChanges: async () => true,\n+\t\texecGit: async () => 'diff --git a/file.ts b/file.ts\\n+const value = 1;',\n+\t\twriteClipboard: async () => {},\n+\t});\n+\n+\tconst result = await command.handler([], baseMessages, {\n+\t\t...testMetadata,\n+\t\tclient: createClient('<think>\\nonly thinking\\n</think>'),\n+\t});\n+\n+\tconst {lastFrame} = renderWithTheme(result as React.ReactElement);\n+\tconst output = lastFrame() || '';\n+\n+\tt.true(output.includes('Model returned an empty commit message.'));\n+});"
+  },
+  {
+   "filename": "source/commands/commit.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -1,4 +1,5 @@\n import {errorMsg, successMsg, warningMsg} from '@/components/message-factory';\n+import {stripThinkTags} from '@/tool-calling/index';\n import {COMMIT_SYSTEM_PROMPT} from '@/tools/git/commit-prompt';\n import {execGit, hasStagedChanges, truncateDiff} from '@/tools/git/utils';\n import type {Command} from '@/types/commands';\n@@ -80,7 +81,9 @@ export function createCommitCommand(\n \t\t\ttry {\n \t\t\t\tconst response = await client.chat(commitMessages, {}, {});\n \n-\t\t\t\tconst commitMessage = response?.choices?.[0]?.message?.content?.trim();\n+\t\t\t\tconst commitMessage = stripThinkTags(\n+\t\t\t\t\tresponse?.choices?.[0]?.message?.content ?? '',\n+\t\t\t\t).trim();\n \n \t\t\t\tif (!commitMessage) {\n \t\t\t\t\treturn warningMsg("
+  },
+  {
+   "filename": "source/conversation/compaction/llm-summariser.spec.ts",
+   "status": "modified",
+   "additions": 50,
+   "deletions": 0,
+   "patch": "@@ -373,3 +373,53 @@ test('summariseWithLLM keeps a display-only notice that falls in the recent tail\n \tt.truthy(notice, 'recent notices stay in history for rendering');\n \tt.true(notice!.displayOnly, 'and stay filtered from the payload');\n });\n+\n+test('summariseWithLLM strips <think> blocks from the model summary', async t => {\n+\tconst tokenizer = makeTokenizer();\n+\tconst client = makeClient(\n+\t\t() =>\n+\t\t\t'<think>\\nLet me summarise the conversation carefully.\\n</think>\\n\\n## Context\\nConcise summary.',\n+\t);\n+\n+\tconst messages: Message[] = [\n+\t\t{role: 'user', content: 'a'.repeat(2000)},\n+\t\t{role: 'assistant', content: 'b'.repeat(2000)},\n+\t\t{role: 'user', content: 'recent question'},\n+\t\t{role: 'assistant', content: 'recent answer'},\n+\t];\n+\n+\tconst {messages: result} = await summariseWithLLM({\n+\t\tmessages,\n+\t\tsystemMessage,\n+\t\tclient,\n+\t\ttokenizer,\n+\t\tkeepRecentMessages: 2,\n+\t});\n+\n+\tt.truthy(result);\n+\tt.false(result![0]!.content.includes('<think>'));\n+\tt.true(result![0]!.content.includes('Concise summary.'));\n+});\n+\n+test('summariseWithLLM returns failed when summary contains only <think> blocks', async t => {\n+\tconst tokenizer = makeTokenizer();\n+\tconst client = makeClient(() => '<think>\\nonly reasoning\\n</think>');\n+\n+\tconst messages: Message[] = [\n+\t\t{role: 'user', content: 'a'.repeat(2000)},\n+\t\t{role: 'assistant', content: 'b'.repeat(2000)},\n+\t\t{role: 'user', content: 'recent question'},\n+\t\t{role: 'assistant', content: 'recent answer'},\n+\t];\n+\n+\tconst {messages: result, reason} = await summariseWithLLM({\n+\t\tmessages,\n+\t\tsystemMessage,\n+\t\tclient,\n+\t\ttokenizer,\n+\t\tkeepRecentMessages: 2,\n+\t});\n+\n+\tt.is(result, null);\n+\tt.is(reason, 'failed');\n+});"
+  },
+  {
+   "filename": "source/conversation/compaction/llm-summariser.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -1,3 +1,4 @@\n+import {stripThinkTags} from '@/tool-calling/index';\n import type {LLMClient, Message} from '@/types/core';\n import type {Tokenizer} from '@/types/tokenization';\n import {stripTurnContext} from '@/utils/turn-context';\n@@ -126,7 +127,9 @@ export async function summariseWithLLM(\n \t\treturn {messages: null, reason: 'failed'};\n \t}\n \n-\tconst summaryContent = response?.choices?.[0]?.message?.content?.trim();\n+\tconst summaryContent = stripThinkTags(\n+\t\tresponse?.choices?.[0]?.message?.content ?? '',\n+\t).trim();\n \tif (!summaryContent) {\n \t\treturn {messages: null, reason: 'failed'};\n \t}"
+  },
+  {
+   "filename": "source/services/auto-commit.spec.ts",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -489,3 +489,13 @@ test.serial(\n \t\t}\n \t},\n );\n+\n+test('cleanMessage strips <think> blocks before removing code fences', t => {\n+\tt.is(\n+\t\tcleanMessage(\n+\t\t\t'<think>\\nInspecting diff...\\n</think>\\n\\n```\\nfeat: add helper\\n```',\n+\t\t),\n+\t\t'feat: add helper',\n+\t);\n+\tt.is(cleanMessage('<think>\\nonly reasoning\\n</think>'), '');\n+});"
+  },
+  {
+   "filename": "source/services/auto-commit.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -4,6 +4,7 @@ import {dirname, isAbsolute, relative, resolve} from 'node:path';\n import {getAppConfig} from '@/config/index';\n import {getToolFileArg} from '@/services/lifecycle-hooks';\n import {getSafeSessionCwd} from '@/services/session-cwd';\n+import {stripThinkTags} from '@/tool-calling/index';\n import {COMMIT_SYSTEM_PROMPT} from '@/tools/git/commit-prompt';\n import {execGit, truncateDiff} from '@/tools/git/utils';\n import type {LLMClient, Message} from '@/types/core';\n@@ -323,7 +324,7 @@ async function generateMessage(\n /** Strip the code fence a model sometimes wraps the message in despite the prompt. */\n export function cleanMessage(raw: string | undefined): string {\n \tif (!raw) return '';\n-\treturn raw\n+\treturn stripThinkTags(raw)\n \t\t.trim()\n \t\t.replace(/^```[\\w-]*\\s*\\n?/, '')\n \t\t.replace(/\\n?```$/, '')"
+  },
+  {
+   "filename": "source/session/title-generator.spec.ts",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -396,3 +396,10 @@ test('an image-only first message does not title the session after its context b\n \tconst content = '<turn-context>\\n## Project Context\\n- a\\n</turn-context>';\n \tt.is(deriveTitleFromFirstMessage(content), null);\n });\n+\n+test('sanitizeTitle strips <think> blocks before taking the first line', t => {\n+\tconst raw =\n+\t\t'<think>\\nThe user wants to fix session titles.\\n</think>\\n\\nFix session title generation';\n+\tt.is(sanitizeTitle(raw), 'Fix session title generation');\n+\tt.is(sanitizeTitle('<think>\\nonly thinking\\n</think>'), null);\n+});"
+  },
+  {
+   "filename": "source/session/title-generator.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -1,4 +1,5 @@\n import {MAX_SESSION_NAME_LENGTH} from '@/constants';\n+import {stripThinkTags} from '@/tool-calling/index';\n import type {LLMClient, Message} from '@/types/core';\n import {stripTurnContext} from '@/utils/turn-context';\n \n@@ -144,7 +145,9 @@ export function extractToolSummaries(messages: Message[]): string[] {\n  * null when nothing usable is left, and null means we keep the existing title.\n  */\n export function sanitizeTitle(raw: string): string | null {\n-\tconst firstLine = raw.split('\\n').find(line => line.trim().length > 0);\n+\tconst firstLine = stripThinkTags(raw)\n+\t\t.split('\\n')\n+\t\t.find(line => line.trim().length > 0);\n \tif (!firstLine) return null;\n \n \tconst cleaned = firstLine"
+  }
+ ],
+ "test_files": [
+  "source/commands/commit.spec.tsx",
+  "source/conversation/compaction/llm-summariser.spec.ts",
+  "source/services/auto-commit.spec.ts",
+  "source/session/title-generator.spec.ts"
+ ]
+}

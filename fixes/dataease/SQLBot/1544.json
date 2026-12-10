@@ -1,0 +1,26 @@
+{
+ "repo": "dataease/SQLBot",
+ "number": 1544,
+ "url": "https://github.com/dataease/SQLBot/pull/1544",
+ "title": "fix(db): reject nested and trailing writes in read-only SQL check",
+ "merged_at": "2026-12-07T09:07:36Z",
+ "files": [
+  {
+   "filename": "backend/apps/db/db.py",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 3,
+   "patch": "@@ -1296,14 +1296,22 @@ def check_sql_read(sql: str, ds: CoreDatasource | AssistantOutDsSchema) -> tuple\n         write_types = (\n             exp.Insert, exp.Update, exp.Delete,\n             exp.Create, exp.Drop, exp.Alter,\n-            exp.Merge, exp.Copy\n+            exp.Merge, exp.Copy, exp.TruncateTable,\n+            exp.Set, exp.Grant, exp.Revoke, exp.Into\n         )\n \n         for stmt in statements:\n             if stmt is None:\n                 continue\n-            if isinstance(stmt, write_types):\n-                return False, f\"SQL contains write operation: {type(stmt).__name__}\"\n+            # 递归检查，CTE 中的写操作和 SELECT ... INTO 也会被拦截\n+            write_node = stmt.find(*write_types)\n+            if write_node is not None:\n+                return False, f\"SQL contains write operation: {type(write_node).__name__}\"\n+            # sqlglot 无法解析的语句会退化为 Command（如 CALL），按其关键字检查\n+            if isinstance(stmt, exp.Command):\n+                command = str(stmt.this).upper()\n+                if command not in allowed_read_commands:\n+                    return False, f\"SQL command '{command}' is not allowed\"\n \n         if first_keyword not in allowed_read_commands:\n             return False, f\"SQL command '{first_keyword}' is not allowed. Only SELECT and WITH are permitted\""
+  },
+  {
+   "filename": "backend/tests/test_check_sql_read_writes.py",
+   "status": "added",
+   "additions": 58,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,58 @@\n+\"\"\"Regression coverage for write statements slipping through `check_sql_read` (issue 1542).\n+\n+The write check only looked at the type of each top-level statement, and the\n+keyword check only at the first word of the whole SQL. Writes nested in a CTE,\n+`SELECT ... INTO`, and a write placed after a harmless first statement were all\n+accepted as read-only.\n+\"\"\"\n+\n+from types import SimpleNamespace\n+\n+import pytest\n+import sqlbot_xpack  # noqa: F401  # Initialize the published wheel before app imports.\n+\n+from apps.db.constant import DB\n+from apps.db.db import check_sql_read, settings\n+\n+\n+def _ds(db: DB) -> SimpleNamespace:\n+    return SimpleNamespace(type=db.type)\n+\n+\n+@pytest.mark.parametrize(\n+    \"db, sql\",\n+    [\n+        (DB.pg, \"WITH d AS (DELETE FROM orders WHERE id = 1 RETURNING id) SELECT * FROM d\"),\n+        (DB.pg, \"WITH u AS (UPDATE orders SET amount = 0 RETURNING id) SELECT * FROM u\"),\n+        (DB.pg, \"WITH i AS (INSERT INTO orders (id) VALUES (1) RETURNING id) SELECT * FROM i\"),\n+        (DB.pg, \"SELECT id INTO leaked_copy FROM orders\"),\n+        (DB.pg, \"SELECT 1; TRUNCATE TABLE orders\"),\n+        (DB.pg, \"SELECT 1; SET default_transaction_read_only = off\"),\n+        (DB.pg, \"SELECT 1; GRANT ALL ON orders TO public\"),\n+        (DB.pg, \"SELECT 1; REVOKE ALL ON orders FROM public\"),\n+        (DB.mysql, \"SELECT 1; CALL sp_mutator()\"),\n+    ],\n+)\n+def test_nested_and_trailing_writes_are_rejected(db, sql):\n+    is_safe, _ = check_sql_read(sql, _ds(db))\n+    assert not is_safe\n+\n+\n+@pytest.mark.parametrize(\n+    \"db, sql\",\n+    [\n+        (DB.pg, \"WITH t AS (SELECT id FROM orders) SELECT * FROM t\"),\n+        (DB.pg, \"SELECT * FROM orders WHERE id IN (SELECT id FROM refunds)\"),\n+        (DB.mysql, \"SELECT id FROM orders; SELECT id FROM refunds\"),\n+    ],\n+)\n+def test_plain_reads_are_still_allowed(db, sql):\n+    is_safe, reason = check_sql_read(sql, _ds(db))\n+    assert is_safe, reason\n+\n+\n+def test_metadata_commands_still_follow_the_setting(monkeypatch):\n+    monkeypatch.setattr(settings, \"SQLBOT_ALLOW_METADATA_QUERIES\", True)\n+    assert check_sql_read(\"SHOW TABLES\", _ds(DB.mysql))[0]\n+    assert check_sql_read(\"EXPLAIN SELECT 1\", _ds(DB.pg))[0]\n+    assert not check_sql_read(\"SELECT 1; CALL sp_mutator()\", _ds(DB.mysql))[0]"
+  }
+ ],
+ "test_files": [
+  "backend/tests/test_check_sql_read_writes.py"
+ ]
+}

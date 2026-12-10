@@ -1,0 +1,26 @@
+{
+ "repo": "OpenCSGs/csghub-sdk",
+ "number": 149,
+ "url": "https://github.com/OpenCSGs/csghub-sdk/pull/149",
+ "title": "fix(download): report cached snapshot files in local dry runs",
+ "merged_at": "2026-12-04T02:08:43Z",
+ "files": [
+  {
+   "filename": "pycsghub/snapshot_download.py",
+   "status": "modified",
+   "additions": 30,
+   "deletions": 0,
+   "patch": "@@ -67,6 +67,36 @@ def snapshot_download(\n                     'Cannot find the requested files in the cached path and outgoing'\n                     ' traffic has been disabled. To enable model look-ups and downloads'\n                     \" online, set 'local_files_only' to False.\")\n+        if dry_run:\n+            cached_revision = revision or DEFAULT_REVISION\n+            filenames = filter_repo_objects(\n+                items=(\n+                    entry[\"Path\"]\n+                    for entry in cache.cached_files\n+                    if entry[\"Revision\"].startswith(cached_revision)\n+                    or cached_revision.startswith(entry[\"Revision\"])\n+                ),\n+                allow_patterns=allow_patterns,\n+                ignore_patterns=ignore_patterns,\n+            )\n+            infos = []\n+            for filename in filenames:\n+                local_path = os.path.join(cache.get_root_location(), filename)\n+                try:\n+                    file_size = os.path.getsize(local_path)\n+                except (FileNotFoundError, NotADirectoryError):\n+                    continue\n+                infos.append(\n+                    DryRunFileInfo(\n+                        commit_hash=cached_revision,\n+                        file_size=file_size,\n+                        filename=filename,\n+                        local_path=local_path,\n+                        is_cached=True,\n+                        will_download=False,\n+                    )\n+                )\n+            return infos\n         return cache.get_root_location()\n     else:\n         download_endpoint = get_endpoint(endpoint=endpoint)"
+  },
+  {
+   "filename": "pycsghub/test/snapshot_dry_run_test.py",
+   "status": "modified",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -1,13 +1,16 @@\n import os\n import unittest\n+from pathlib import Path\n from tempfile import TemporaryDirectory\n from types import SimpleNamespace\n from unittest.mock import patch\n \n from huggingface_hub.file_download import DryRunFileInfo\n from typer.testing import CliRunner\n \n+from pycsghub.cache import ModelFileSystemCache\n from pycsghub.cli import app\n+from pycsghub.snapshot_download import snapshot_download\n \n \n class TestDownloadDryRun(unittest.TestCase):\n@@ -58,3 +61,52 @@ def dry_run_result(**kwargs):\n                 self.assertEqual(result.exit_code, 0, result.output)\n                 self.assertIn(\"config.json\", result.output)\n                 self.assertIn(\"120\", result.output)\n+\n+\n+class TestLocalSnapshotDryRun(unittest.TestCase):\n+    @patch(\"pycsghub.snapshot_download.http_get\")\n+    @patch(\"pycsghub.utils.get_repo_info\")\n+    def test_reports_cached_files_without_network(self, repo_info, http_get):\n+        with TemporaryDirectory() as root:\n+            local_dir = Path(root) / \"out\"\n+            cache = ModelFileSystemCache(root, \"test\", \"repo\", local_dir=str(local_dir))\n+            for filename, revision in [\n+                (\"config.json\", \"test-revision\"),\n+                (\"weights.bin\", \"test-revision\"),\n+                (\"old.json\", \"other-revision\"),\n+                (\"missing.json\", \"test-revision\"),\n+            ]:\n+                source = Path(root) / filename\n+                source.write_bytes(b\"{}\")\n+                cache.put_file({\"Path\": filename, \"Revision\": revision}, str(source))\n+            (local_dir / \"missing.json\").unlink()\n+            index_path = Path(cache.cache_root_location) / cache.KEY_FILE_NAME\n+            original_index = index_path.read_bytes()\n+\n+            options = {\n+                \"repo_id\": \"test/repo\",\n+                \"revision\": \"test-revision\",\n+                \"cache_dir\": root,\n+                \"local_dir\": local_dir,\n+                \"local_files_only\": True,\n+                \"allow_patterns\": \"*.json\",\n+                \"force_download\": True,\n+            }\n+            self.assertEqual(snapshot_download(**options), str(local_dir))\n+            files = snapshot_download(**options, dry_run=True)\n+            self.assertEqual(index_path.read_bytes(), original_index)\n+            self.assertEqual(\n+                files,\n+                [\n+                    DryRunFileInfo(\n+                        commit_hash=\"test-revision\",\n+                        file_size=2,\n+                        filename=\"config.json\",\n+                        local_path=str(local_dir / \"config.json\"),\n+                        is_cached=True,\n+                        will_download=False,\n+                    )\n+                ],\n+            )\n+            repo_info.assert_not_called()\n+            http_get.assert_not_called()"
+  }
+ ],
+ "test_files": [
+  "pycsghub/test/snapshot_dry_run_test.py"
+ ]
+}

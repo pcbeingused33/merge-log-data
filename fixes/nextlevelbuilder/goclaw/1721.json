@@ -1,0 +1,26 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1721,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1721",
+ "title": "fix(tracing): don't double-bill cached prompt tokens in config pricing",
+ "merged_at": "2026-12-06T01:08:56Z",
+ "files": [
+  {
+   "filename": "internal/tracing/cost.go",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 1,
+   "patch": "@@ -25,7 +25,19 @@ func CalculateCost(pricing *config.ModelPricing, usage *providers.Usage) float64\n \tif pricing == nil || usage == nil {\n \t\treturn 0\n \t}\n-\tcost := float64(usage.PromptTokens) * pricing.InputPerMillion / 1_000_000\n+\t// OpenAI-style usage reports cached segments inside PromptTokens. Remove the\n+\t// segments that are billed below at their own rate so they are not charged twice.\n+\tpromptTokens := usage.PromptTokens\n+\tif usage.PromptTokensIncludeCachedSegments {\n+\t\tif pricing.CacheReadPerMillion > 0 {\n+\t\t\tpromptTokens -= usage.CacheReadTokens\n+\t\t}\n+\t\tif pricing.CacheCreatePerMillion > 0 {\n+\t\t\tpromptTokens -= usage.CacheCreationTokens\n+\t\t}\n+\t\tpromptTokens = max(promptTokens, 0)\n+\t}\n+\tcost := float64(promptTokens) * pricing.InputPerMillion / 1_000_000\n \n \t// Split completion tokens into visible output + thinking only when a distinct\n \t// ReasoningPerMillion rate is set. Otherwise price the full CompletionTokens"
+  },
+  {
+   "filename": "internal/tracing/cost_test.go",
+   "status": "modified",
+   "additions": 30,
+   "deletions": 0,
+   "patch": "@@ -233,3 +233,33 @@ func TestCalculateCostFromUsagePricingIgnoresUnpricedRequestTelemetry(t *testing\n \t\tt.Fatalf(\"cost = %.9f, want 0.002\", got)\n \t}\n }\n+\n+func TestCalculateCost_PromptIncludesCachedSegments(t *testing.T) {\n+\tpricing := &config.ModelPricing{\n+\t\tInputPerMillion:     1.0,\n+\t\tCacheReadPerMillion: 0.1,\n+\t}\n+\tusage := &providers.Usage{\n+\t\tPromptTokens:                      1000,\n+\t\tCacheReadTokens:                   800,\n+\t\tPromptTokensIncludeCachedSegments: true,\n+\t}\n+\t// 200 uncached * 1/M + 800 cached * 0.1/M = 0.0002 + 0.00008 = 0.00028\n+\tif got := CalculateCost(pricing, usage); !floatEquals(got, 0.00028) {\n+\t\tt.Errorf(\"got %v, want 0.00028\", got)\n+\t}\n+}\n+\n+func TestCalculateCost_PromptIncludesCachedSegments_NoCacheRate(t *testing.T) {\n+\t// Without a cache rate the cached share stays billed at the input rate\n+\t// rather than becoming free.\n+\tpricing := &config.ModelPricing{InputPerMillion: 1.0}\n+\tusage := &providers.Usage{\n+\t\tPromptTokens:                      1000,\n+\t\tCacheReadTokens:                   800,\n+\t\tPromptTokensIncludeCachedSegments: true,\n+\t}\n+\tif got := CalculateCost(pricing, usage); !floatEquals(got, 0.001) {\n+\t\tt.Errorf(\"got %v, want 0.001\", got)\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/tracing/cost_test.go"
+ ]
+}

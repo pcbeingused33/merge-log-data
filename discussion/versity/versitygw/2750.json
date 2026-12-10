@@ -1,0 +1,122 @@
+{
+ "repo": "versity/versitygw",
+ "number": 2750,
+ "url": "https://github.com/versity/versitygw/pull/2750",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-07T18:47:48Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-08T14:41:12Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-09T10:12:59Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-10T20:11:46Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-10T22:02:15Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "backend/common.go",
+   "created_at": "2026-12-07T18:44:55Z",
+   "body": "S3 tokenises these headers more loosely than a comma split. Measured on AWS: `If-None-Match: W/\"<etag>\"` → 304 and `If-Match: W/\"<etag>\"` → 200, alone or inside a list, and the same for the copy-source headers. `\"abc\" \"<etag>\"` (no comma) matches too. With this change they still return 200 / 412. Weak validators are what caches and browsers send, which is the client class #2747 is about.\n\nAWS behaves as if it splits on `\"`, `,` and whitespace and matches any token equal to `*` or the ETag. Suggestion:\n\n```go\nfor _, v := range strings.FieldsFunc(list, func(r rune) bool {\n\treturn r == '\"' || r == ',' || r == ' ' || r == '\\t'\n}) {\n```\n\nThis reproduced every AWS result I probed."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/common.go",
+   "created_at": "2026-12-07T18:46:09Z",
+   "body": " A list sent as repeated header lines is still not matched: `If-Match: \"abc\"` + `If-Match: \"<etag>\"` returns 412 here and 200 on AWS (likewise `If-None-Match` → 304 and `x-amz-copy-source-if-match` → 200). `ParsePreconditionMatchHeaders` reads only the first line via `ctx.Get`. Please join the `PeekAll` values with `,` for the read and copy-source headers in `ParsePreconditionHeaders`. Leave the conditional-write callers (PutObject, CompleteMultipartUpload, CopyObject destination) as they are: AWS does not list-match there."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/common_test.go",
+   "created_at": "2026-12-07T18:47:01Z",
+   "body": "Please add integration tests: this unit test passes a pre-trimmed string and never goes through header parsing. ETag-list rows can go into the existing tables in `GetObject_conditional_reads`, `HeadObject_conditional_reads` and `testCopySourcePreconditions` (which covers CopyObject and UploadPartCopy): ETag first and last in the list, no match, `*` in a list, `W/\"<etag>\"`, and a list combined with the other match header. The SDK sends `IfMatch` / `CopySourceIfMatch` as a raw string, so only the repeated-header-line case needs a raw signed request."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/common_test.go",
+   "created_at": "2026-12-07T18:47:18Z",
+   "body": "Unit coverage gaps: nothing exercises `EvaluateCopySourcePreconditions` with a list, although the copy path changes too (adding a list value to the `matches` slice at line 669 would cover the whole cross-product). There are also no cases for `*` inside a list, an empty element against an empty ETag, or a weak `W/\"<etag>\"`."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/common.go",
+   "created_at": "2026-12-07T18:47:41Z",
+   "body": "Nit: please state in the comment that this applies only to the read and copy-source preconditions. `EvaluateObjectPutPreconditions` and `EvaluateObjectDeletePreconditions` must keep comparing the whole value: AWS returns 412 for `If-Match: \"abc\", \"<etag>\"` on PutObject and DeleteObject. The `EvaluatePreconditions` doc (lines 855–856) should mention lists too. The description's \"single-value behaviour is unchanged\" is also not exact: `\"<etag>`, `<etag>\"` and `*` inside a list now match (which agrees with AWS)."
+  },
+  {
+   "role": "contributor",
+   "path": "tests/integration/GetObject.go",
+   "created_at": "2026-12-08T14:39:39Z",
+   "body": "This breaks the azure CI job. The azure backend returns the ETag header without quotes (`0x...-1`), so `weak` becomes `W/0x...-1`: a single token that correctly doesn't match (AWS also answers 412 for an unquoted `W/<etag>`). Against Azurite, `GetObject_conditional_reads`, `HeadObject_conditional_reads` and `CopyObject_conditional_reads` all fail at test case 132 with 412. Please quote it explicitly here, in `HeadObject.go:411` and in `utils.go:1800`:\n\n```go\nweak := `W/\"` + etagTrimmed + `\"`\n```\n\nWith that change the three tests pass on both azure and posix."
+  },
+  {
+   "role": "contributor",
+   "path": "s3api/utils/precondition.go",
+   "created_at": "2026-12-08T14:40:13Z",
+   "body": "Nit: this is the third copy of the option/prefix block in this file. After this change no caller passes `WithCopySource()` to `ParsePreconditionMatchHeaders`, so its `opts` parameter and prefix branch are dead. Please move the prefix into one small helper and drop the unused options there. A unit test for `parseETagListHeader` next to `TestParseIfMatchSize` (repeated lines, an empty line, the copy-source prefix) would also be welcome."
+  },
+  {
+   "role": "contributor",
+   "path": "tests/integration/GetObject.go",
+   "created_at": "2026-12-08T14:40:43Z",
+   "body": "Nits on this test:\n- It re-implements the SigV4 signing that `createSignedReq` already does. A variant of that helper that takes `http.Header` would avoid the copy.\n- It is named `ConditionalReads_*` but lives in GetObject.go under `TestGetObject` and also covers HeadObject and CopyObject. Please follow the `<Action>_<case>` naming of the neighbouring tests.\n- UploadPartCopy is missing (it does pass with repeated copy-source lines, I checked).\n- Only the status is asserted. For the 412 case `checkHTTPResponseApiErr` would also check the `Condition`."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/common_test.go",
+   "created_at": "2026-12-08T14:41:09Z",
+   "body": "Nit: this comment is stale. The read evaluator is now fed by `utils.ParsePreconditionHeaders` (`parseETagListHeader`), not `ParsePreconditionMatchHeaders`. Also, `TestEvaluatePreconditionsEmptyETagElement` (line 628) checks only `If-Match`. Please cover `If-None-Match` too: the wrong 304 was the worse symptom."
+  },
+  {
+   "role": "contributor",
+   "path": "tests/integration/GetObject.go",
+   "created_at": "2026-12-09T09:33:33Z",
+   "body": "The two UploadPartCopy rows break the azure CI job. The azure backend doesn't support UploadPartCopy (500 on Azurite), and `full-flow --azure` skips the whole `TestUploadPartCopy` group, but this test runs under `TestGetObject`. Against Azurite it fails with `test case 6 failed: expected status 200, instead got 500` (my earlier comment asked for these rows without mentioning this).\n\nPlease move the copy-source rows (CopyObject and UploadPartCopy) out of this GetObject test and into `testCopySourcePreconditions`, after its table loop, using `createSignedReqWithHeader` against the `path` it already receives. That covers both actions through `CopyObject_conditional_reads` and `UploadPartCopy_conditional_reads`, which is already gated off for azure, and leaves only the GET and HEAD rows here."
+  }
+ ],
+ "comments": [
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-05T12:57:06Z",
+   "body": "This won't automatically run in continuous integration without approval. A member of the Versity organization must allow it."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-07T19:58:06Z",
+   "body": "Thanks for the AWS probes. The latest commit addresses all the points:\n\n- the value is now split on `\"`, `,`, space and tab, as suggested, so weak validators and space-separated lists match;\n- repeated header lines are joined in `ParsePreconditionHeaders` for the read and copy-source headers; the conditional-write callers are unchanged;\n- added the integration rows and a raw signed request test for repeated lines, plus the missing unit cases;\n- updated both doc comments and the PR description.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-08T15:17:35Z",
+   "body": "\nThanks, the latest commit covers these:\n\n- `weak` is now `W/\"` + `etagTrimmed` + `\"` in the three places;\n- the header prefix lives in one helper, `ParsePreconditionMatchHeaders` no longer takes options, and `parseETagListHeader` has a unit test;\n- the repeated-lines test is now `GetObject_conditional_reads_repeated_header_lines`, signs through a `http.Header` variant of `createSignedReq`, covers UploadPartCopy, and checks the error and `Condition` for the 412 cases;\n- fixed the stale comment and added the `If-None-Match` case for the empty element.\n\nThe unit and conditional integration tests pass on posix; they have not been run against Azurite here.\n\nThis reply was drafted with AI assistance.\n\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-09T11:20:02Z",
+   "body": "Thanks, moved them in the latest commit: the CopyObject and UploadPartCopy repeated-line rows now run at the end of `testCopySourcePreconditions` against the `path` it receives, so they are covered by `CopyObject_conditional_reads` and `UploadPartCopy_conditional_reads` (the latter stays skipped for azure). `GetObject_conditional_reads_repeated_header_lines` keeps only the GET and HEAD rows.\n\nThose tests pass on posix; they have not been run against Azurite here.\n\n\nThis reply was drafted with AI assistance.\n"
+  }
+ ]
+}

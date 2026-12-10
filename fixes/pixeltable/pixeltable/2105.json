@@ -1,0 +1,26 @@
+{
+ "repo": "pixeltable/pixeltable",
+ "number": 2105,
+ "url": "https://github.com/pixeltable/pixeltable/pull/2105",
+ "title": "Fix event loop blocking during Together image downloads",
+ "merged_at": "2026-12-09T02:07:29Z",
+ "files": [
+  {
+   "filename": "pixeltable/functions/together.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -5,6 +5,7 @@\n the [Working with Together AI](https://docs.pixeltable.com/howto/providers/working-with-together) tutorial.\n \"\"\"\n \n+import asyncio\n import base64\n import io\n from typing import TYPE_CHECKING, Any\n@@ -221,7 +222,7 @@ async def image_generations(prompt: str, *, model: str, model_kwargs: dict[str,\n         return img\n     elif url is not None:\n         try:\n-            resp = requests.get(url, timeout=60.0)\n+            resp = await asyncio.to_thread(requests.get, url, timeout=60.0)\n             resp.raise_for_status()\n             with io.BytesIO(resp.content) as fp:\n                 image = PIL.Image.open(fp)"
+  },
+  {
+   "filename": "tests/functions/test_together.py",
+   "status": "modified",
+   "additions": 36,
+   "deletions": 0,
+   "patch": "@@ -1,3 +1,10 @@\n+import asyncio\n+import io\n+import threading\n+from types import SimpleNamespace\n+from unittest.mock import AsyncMock\n+\n+import PIL.Image\n import pytest\n \n import pixeltable as pxt\n@@ -7,6 +14,35 @@\n pytestmark = pytest.mark.db_roots('local', reason='UDF/integration test')\n \n \n+def test_image_download_leaves_event_loop_responsive(monkeypatch: pytest.MonkeyPatch) -> None:\n+    from pixeltable.functions import together\n+\n+    url = 'https://example.com/generated.png'\n+    with io.BytesIO() as image_bytes:\n+        PIL.Image.new('RGB', (2, 3)).save(image_bytes, format='PNG')\n+        response = SimpleNamespace(content=image_bytes.getvalue(), raise_for_status=lambda: None)\n+    generate = AsyncMock(return_value=SimpleNamespace(data=[SimpleNamespace(url=url)]))\n+    monkeypatch.setattr(\n+        together, '_together_client', lambda: SimpleNamespace(images=SimpleNamespace(generate=generate))\n+    )\n+\n+    async def generate_image() -> PIL.Image.Image:\n+        loop = asyncio.get_running_loop()\n+        callback_ran = threading.Event()\n+\n+        def download(download_url: str, *, timeout: float) -> SimpleNamespace:\n+            assert download_url == url\n+            assert timeout == 60.0\n+            loop.call_soon_threadsafe(callback_ran.set)\n+            assert callback_ran.wait(timeout=2), 'The event loop was blocked during the image download'\n+            return response\n+\n+        monkeypatch.setattr(together.requests, 'get', download)\n+        return await together.image_generations.aexec('a prompt', model='a model')\n+\n+    assert asyncio.run(generate_image()).size == (2, 3)\n+\n+\n @pytest.mark.expensive\n @pytest.mark.skip_merge_queue\n @rerun_on_network_error()"
+  }
+ ],
+ "test_files": [
+  "tests/functions/test_together.py"
+ ]
+}

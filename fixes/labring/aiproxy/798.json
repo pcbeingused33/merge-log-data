@@ -1,0 +1,62 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 798,
+ "url": "https://github.com/labring/aiproxy/pull/798",
+ "title": "fix(relay): forward upstream Claude stream error events in Gemini and Bedrock handlers",
+ "merged_at": "2026-12-05T14:04:32Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/anthropic/error.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -30,6 +30,16 @@ func OpenAIErrorHandlerWithBody(statusCode int, respBody []byte) adaptor.Error {\n \treturn relaymodel.WrapperOpenAIErrorWithMessage(e.Message, e.Type, statusCode)\n }\n \n+func GeminiErrorHandlerWithBody(statusCode int, respBody []byte) adaptor.Error {\n+\tstatusCode, e := GetErrorWithBody(statusCode, respBody)\n+\n+\treturn relaymodel.NewGeminiError(statusCode, relaymodel.GeminiError{\n+\t\tMessage: e.Message,\n+\t\tStatus:  e.Type,\n+\t\tCode:    statusCode,\n+\t})\n+}\n+\n func ErrorHandler(resp *http.Response) adaptor.Error {\n \tstatusCode, e := GetError(resp)\n \treturn relaymodel.NewAnthropicError(statusCode, e)"
+  },
+  {
+   "filename": "core/relay/adaptor/anthropic/gemini.go",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 0,
+   "patch": "@@ -280,6 +280,7 @@ func GeminiStreamHandler(\n \n \tusage := model.Usage{}\n \tupstreamID := \"\"\n+\twrited := false\n \n \tstreamState := NewGeminiStreamState()\n \n@@ -300,6 +301,21 @@ func GeminiStreamHandler(\n \t\t\tcontinue\n \t\t}\n \n+\t\tif claudeResp.Type == \"error\" {\n+\t\t\tstreamErr := GeminiErrorHandlerWithBody(http.StatusBadRequest, data)\n+\t\t\tif !writed {\n+\t\t\t\treturn adaptor.DoResponseResult{\n+\t\t\t\t\tUsage:      usage,\n+\t\t\t\t\tUpstreamID: upstreamID,\n+\t\t\t\t}, streamErr\n+\t\t\t}\n+\n+\t\t\tlog.Errorf(\"response error: %+v\", streamErr)\n+\t\t\t_ = render.GeminiObjectData(c, streamErr)\n+\n+\t\t\tbreak\n+\t\t}\n+\n \t\tif claudeResp.Message != nil && claudeResp.Message.ID != \"\" && upstreamID == \"\" {\n \t\t\tupstreamID = claudeResp.Message.ID\n \t\t}\n@@ -311,6 +327,7 @@ func GeminiStreamHandler(\n \t\t)\n \t\tif geminiResp != nil {\n \t\t\t_ = render.GeminiObjectData(c, geminiResp)\n+\t\t\twrited = true\n \n \t\t\tif geminiResp.UsageMetadata != nil {\n \t\t\t\tusage = geminiResp.UsageMetadata.ToModelUsage()"
+  },
+  {
+   "filename": "core/relay/adaptor/anthropic/openai.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -636,7 +636,7 @@ func OpenAIStreamHandler(\n \t\t\tif writed {\n \t\t\t\tlog.Errorf(\"response error: %+v\", err)\n \n-\t\t\t\tif !isStreamErrorEvent(data) {\n+\t\t\t\tif !IsStreamErrorEvent(data) {\n \t\t\t\t\tcontinue\n \t\t\t\t}\n \n@@ -733,7 +733,7 @@ func OpenAIStreamHandler(\n \t}, nil\n }\n \n-func isStreamErrorEvent(data []byte) bool {\n+func IsStreamErrorEvent(data []byte) bool {\n \tvar event relaymodel.ClaudeStreamResponse\n \treturn sonic.Unmarshal(data, &event) == nil && event.Type == \"error\"\n }"
+  },
+  {
+   "filename": "core/relay/adaptor/anthropic/stream_error_test.go",
+   "status": "modified",
+   "additions": 67,
+   "deletions": 0,
+   "patch": "@@ -93,3 +93,70 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"outpu\n \tassert.NotContains(t, output, `\"error\"`)\n \tassert.Contains(t, output, \"[DONE]\")\n }\n+\n+func TestGeminiStreamHandler_ErrorBeforeOutput(t *testing.T) {\n+\tgin.SetMode(gin.TestMode)\n+\n+\tbody := `data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n+\n+`\n+\n+\trecorder := httptest.NewRecorder()\n+\tc, _ := gin.CreateTestContext(recorder)\n+\tc.Request = httptest.NewRequestWithContext(\n+\t\tt.Context(),\n+\t\thttp.MethodPost,\n+\t\t\"/v1beta/models/claude:streamGenerateContent\",\n+\t\tnil,\n+\t)\n+\n+\t_, err := anthropic.GeminiStreamHandler(\n+\t\t&meta.Meta{OriginModel: \"claude\", ActualModel: \"claude\"},\n+\t\tc,\n+\t\t&http.Response{\n+\t\t\tStatusCode: http.StatusOK,\n+\t\t\tBody:       io.NopCloser(strings.NewReader(body)),\n+\t\t},\n+\t)\n+\trequire.Error(t, err)\n+\tassert.Equal(t, http.StatusTooManyRequests, err.StatusCode())\n+\tassert.Contains(t, err.Error(), \"Overloaded\")\n+\tassert.Empty(t, recorder.Body.String())\n+}\n+\n+func TestGeminiStreamHandler_ErrorAfterOutput(t *testing.T) {\n+\tgin.SetMode(gin.TestMode)\n+\n+\tbody := `data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n+\n+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n+\n+data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n+\n+`\n+\n+\trecorder := httptest.NewRecorder()\n+\tc, _ := gin.CreateTestContext(recorder)\n+\tc.Request = httptest.NewRequestWithContext(\n+\t\tt.Context(),\n+\t\thttp.MethodPost,\n+\t\t\"/v1beta/models/claude:streamGenerateContent\",\n+\t\tnil,\n+\t)\n+\n+\tresult, err := anthropic.GeminiStreamHandler(\n+\t\t&meta.Meta{OriginModel: \"claude\", ActualModel: \"claude\"},\n+\t\tc,\n+\t\t&http.Response{\n+\t\t\tStatusCode: http.StatusOK,\n+\t\t\tBody:       io.NopCloser(strings.NewReader(body)),\n+\t\t},\n+\t)\n+\trequire.Nil(t, err)\n+\n+\toutput := recorder.Body.String()\n+\tassert.Contains(t, output, `\"text\":\"Hel\"`)\n+\tassert.Contains(t, output, `\"message\":\"Overloaded\"`)\n+\tassert.Contains(t, output, `\"status\":\"overloaded_error\"`)\n+\tassert.Equal(t, \"msg_1\", result.UpstreamID)\n+}"
+  },
+  {
+   "filename": "core/relay/adaptor/aws/claude/gemini.go",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -140,6 +140,27 @@ func GeminiStreamHandler(\n \t\t\t\tcontinue\n \t\t\t}\n \n+\t\t\tif claudeResp.Type == \"error\" {\n+\t\t\t\tstreamErr := anthropic.GeminiErrorHandlerWithBody(\n+\t\t\t\t\thttp.StatusBadRequest,\n+\t\t\t\t\tv.Value.Bytes,\n+\t\t\t\t)\n+\t\t\t\tif !writed {\n+\t\t\t\t\treturn adaptor.DoResponseResult{\n+\t\t\t\t\t\tUsage:      usage,\n+\t\t\t\t\t\tUpstreamID: upstreamID,\n+\t\t\t\t\t}, streamErr\n+\t\t\t\t}\n+\n+\t\t\t\tlog.Errorf(\"response error: %+v\", streamErr)\n+\t\t\t\t_ = render.GeminiObjectData(c, streamErr)\n+\n+\t\t\t\treturn adaptor.DoResponseResult{\n+\t\t\t\t\tUsage:      usage,\n+\t\t\t\t\tUpstreamID: upstreamID,\n+\t\t\t\t}, nil\n+\t\t\t}\n+\n \t\t\tif claudeResp.Message != nil && claudeResp.Message.ID != \"\" && upstreamID == \"\" {\n \t\t\t\tupstreamID = claudeResp.Message.ID\n \t\t\t}"
+  },
+  {
+   "filename": "core/relay/adaptor/aws/claude/openai.go",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 10,
+   "patch": "@@ -107,14 +107,25 @@ func OpenaiStreamHandler(\n \n \tlog := common.GetLogger(c)\n \n+loop:\n \tfor event := range stream.Events() {\n \t\tswitch v := event.(type) {\n \t\tcase *types.ResponseStreamMemberChunk:\n \t\t\tresponse, err := streamState.StreamResponse2OpenAI(meta, v.Value.Bytes)\n \t\t\tif err != nil {\n \t\t\t\tif writed {\n \t\t\t\t\tlog.Errorf(\"response error: %+v\", err)\n-\t\t\t\t\tcontinue\n+\n+\t\t\t\t\tif !anthropic.IsStreamErrorEvent(v.Value.Bytes) {\n+\t\t\t\t\t\tcontinue\n+\t\t\t\t\t}\n+\n+\t\t\t\t\t// the upstream failed mid-stream: pass the error on\n+\t\t\t\t\t// instead of ending the stream as a success\n+\t\t\t\t\t_ = render.OpenaiObjectData(c, err)\n+\t\t\t\t\tfailed = true\n+\n+\t\t\t\t\tbreak loop\n \t\t\t\t}\n \n \t\t\t\tif usage == nil {\n@@ -173,16 +184,18 @@ func OpenaiStreamHandler(\n \n \t// A Bedrock mid-stream failure is reported on stream.Err(), not as a chunk.\n \t// Before any output it is returned so the relay can retry.\n-\tif streamErr := stream.Err(); streamErr != nil {\n-\t\tif !writed {\n-\t\t\treturn adaptor.DoResponseResult{}, bedrockStreamError(meta, streamErr)\n-\t\t}\n+\tif !failed {\n+\t\tif streamErr := stream.Err(); streamErr != nil {\n+\t\t\tif !writed {\n+\t\t\t\treturn adaptor.DoResponseResult{}, bedrockStreamError(meta, streamErr)\n+\t\t\t}\n \n-\t\t// the upstream failed mid-stream: pass the error on\n-\t\t// instead of ending the stream as a success\n-\t\tlog.Errorf(\"response error: %+v\", streamErr)\n-\t\t_ = render.OpenaiObjectData(c, bedrockStreamError(meta, streamErr))\n-\t\tfailed = true\n+\t\t\t// the upstream failed mid-stream: pass the error on\n+\t\t\t// instead of ending the stream as a success\n+\t\t\tlog.Errorf(\"response error: %+v\", streamErr)\n+\t\t\t_ = render.OpenaiObjectData(c, bedrockStreamError(meta, streamErr))\n+\t\t\tfailed = true\n+\t\t}\n \t}\n \n \tif usage == nil {"
+  },
+  {
+   "filename": "core/relay/adaptor/aws/claude/stream_error_test.go",
+   "status": "modified",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -208,3 +208,55 @@ func TestOpenaiStreamHandler_StreamErrStatus(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+const errorEventChunk = `{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}`\n+\n+func TestGeminiStreamHandler_ErrorChunkBeforeOutput(t *testing.T) {\n+\toutput, _, err := runStreamResult(\n+\t\tt,\n+\t\tawsa.GeminiStreamHandler,\n+\t\tmode.Gemini,\n+\t\t\"/v1beta/models/claude:streamGenerateContent\",\n+\t\tnil,\n+\t\terrorEventChunk,\n+\t)\n+\n+\trequire.Error(t, err)\n+\tassert.Equal(t, http.StatusTooManyRequests, err.StatusCode())\n+\tassert.Contains(t, err.Error(), \"Overloaded\")\n+\tassert.Empty(t, output)\n+}\n+\n+func TestGeminiStreamHandler_ErrorChunkAfterOutput(t *testing.T) {\n+\toutput, _, err := runStreamResult(\n+\t\tt,\n+\t\tawsa.GeminiStreamHandler,\n+\t\tmode.Gemini,\n+\t\t\"/v1beta/models/claude:streamGenerateContent\",\n+\t\tnil,\n+\t\ttextDeltaChunk,\n+\t\terrorEventChunk,\n+\t)\n+\n+\trequire.Nil(t, err)\n+\tassert.Contains(t, output, `\"text\":\"Hel\"`)\n+\tassert.Contains(t, output, `\"message\":\"Overloaded\"`)\n+\tassert.Contains(t, output, `\"status\":\"overloaded_error\"`)\n+}\n+\n+func TestOpenaiStreamHandler_ErrorChunkAfterOutput(t *testing.T) {\n+\toutput, _, err := runStreamResult(\n+\t\tt,\n+\t\tawsa.OpenaiStreamHandler,\n+\t\tmode.ChatCompletions,\n+\t\t\"/v1/chat/completions\",\n+\t\tnil,\n+\t\ttextDeltaChunk,\n+\t\terrorEventChunk,\n+\t)\n+\n+\trequire.Nil(t, err)\n+\tassert.Contains(t, output, `\"content\":\"Hel\"`)\n+\tassert.Contains(t, output, `\"message\":\"Overloaded\"`)\n+\tassert.NotContains(t, output, \"[DONE]\")\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/anthropic/stream_error_test.go",
+  "core/relay/adaptor/aws/claude/stream_error_test.go"
+ ]
+}

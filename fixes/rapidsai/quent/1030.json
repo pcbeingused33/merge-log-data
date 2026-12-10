@@ -1,0 +1,38 @@
+{
+ "repo": "rapidsai/quent",
+ "number": 1030,
+ "url": "https://github.com/rapidsai/quent/pull/1030",
+ "title": "fix(codegen): match Python stub event arguments to bridge names",
+ "merged_at": "2026-12-07T12:24:11Z",
+ "files": [
+  {
+   "filename": "experimental/vibe/codegen/python/src/common.rs",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -25,6 +25,10 @@ pub(crate) fn raw_ident(name: impl Into<String>) -> syn::Ident {\n     }\n }\n \n+pub(crate) fn event_arg_ident(name: impl ToString) -> syn::Ident {\n+    raw_ident(py_safe(&to_case(name, Case::Snake)))\n+}\n+\n pub(crate) fn rust_path(root: &syn::Path, path: &Path, suffix: &str) -> TokenStream {\n     let modules = path\n         .namespace()"
+  },
+  {
+   "filename": "experimental/vibe/codegen/python/src/lib.rs",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 4,
+   "patch": "@@ -10,8 +10,8 @@ mod stubs;\n use std::path::Path;\n \n use common::{\n-    is_python_identifier, model_path, path_pascal, path_snake, pretty, py_safe, raw_ident,\n-    rust_path, to_case,\n+    event_arg_ident, is_python_identifier, model_path, path_pascal, path_snake, pretty, py_safe,\n+    raw_ident, rust_path, to_case,\n };\n use convert_case::Case;\n use proc_macro2::{Span, TokenStream};\n@@ -20,6 +20,7 @@ use quent_fsm::{Fsm, FsmConstraint, SEQUENCE_FIELD_NAME};\n use quent_ref_target::RefTargetConstraint;\n use quent_schema::{Cardinality, Schema};\n use quote::{format_ident, quote};\n+use syn::ext::IdentExt;\n \n pub use quent_schema;\n \n@@ -281,7 +282,7 @@ fn validate_names(schema: &Schema, options: &Options) -> Result<(), GenerateErro\n                     py_safe(&format!(\"{}_emitted\", to_case(event.name(), Case::Snake))),\n                 )?;\n             }\n-            validate_python_fields(\n+            validate_event_args(\n                 options\n                     .timestamped_methods\n                     .then_some(\"timestamp_ns\")\n@@ -378,6 +379,14 @@ fn validate_python_fields<'a>(names: impl Iterator<Item = &'a str>) -> Result<()\n     Ok(())\n }\n \n+fn validate_event_args<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), GenerateError> {\n+    let mut generated = std::collections::BTreeSet::new();\n+    for name in names {\n+        reserve_name(&mut generated, event_arg_ident(name).unraw().to_string())?;\n+    }\n+    Ok(())\n+}\n+\n fn reserve_name(\n     names: &mut std::collections::BTreeSet<String>,\n     name: String,\n@@ -1321,7 +1330,7 @@ fn event_methods(\n         .collect::<Vec<_>>();\n     let args = fields\n         .iter()\n-        .map(|field| raw_ident(py_safe(&to_case(field.name(), Case::Snake))))\n+        .map(|field| event_arg_ident(field.name()))\n         .collect::<Vec<_>>();\n     let params = args\n         .iter()"
+  },
+  {
+   "filename": "experimental/vibe/codegen/python/src/stubs.rs",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -3,8 +3,9 @@\n \n use quent_ref_target::RefTarget;\n use quent_schema::{DataType, Schema};\n+use syn::ext::IdentExt;\n \n-use crate::common::{path_pascal, path_snake, py_safe, to_case};\n+use crate::common::{event_arg_ident, path_pascal, path_snake, py_safe, to_case};\n use crate::{GeneratedFile, Options};\n use convert_case::Case;\n use quent_fsm::{Fsm, SEQUENCE_FIELD_NAME};\n@@ -320,7 +321,7 @@ fn emit_event_method(\n         .map(|field| {\n             format!(\n                 \"{}: {}\",\n-                py_safe(&to_case(field.name(), Case::Snake)),\n+                event_arg_ident(field.name()).unraw(),\n                 py_type(schema, field.ty()),\n             )\n         })\n@@ -461,7 +462,7 @@ fn event_doc_text(event: &quent_schema::Event, skip_sequence: bool) -> Option<St\n         if fields.is_empty() {\n             fields.push_str(\"Args:\");\n         }\n-        let name = py_safe(&to_case(field.name(), Case::Snake));\n+        let name = event_arg_ident(field.name()).unraw().to_string();\n         let mut lines = docs.split('\\n');\n         fields.push_str(\"\\n    \");\n         fields.push_str(&name);"
+  },
+  {
+   "filename": "experimental/vibe/codegen/python/src/tests.rs",
+   "status": "modified",
+   "additions": 64,
+   "deletions": 0,
+   "patch": "@@ -561,6 +561,70 @@ fn preserves_schema_namespaces_in_exported_names() {\n     );\n }\n \n+#[test]\n+fn stub_event_arguments_match_bridge_identifiers() {\n+    let schema = parse_from_str(\n+        r#\"\n+quent: '0.1.0'\n+model: keywords\n+entities:\n+  Worker:\n+    events:\n+      reported:\n+        attributes:\n+          self: { type: u64, doc: The reporting worker. }\n+          crate: u64\n+          super: u64\n+          type: u64\n+          from: u64\n+\"#,\n+        None,\n+    )\n+    .unwrap()\n+    .schema;\n+    let options = timestamped();\n+    let bridge = emit(&schema, &options).unwrap().remove(0);\n+    let content = bridge.content.split_whitespace().collect::<String>();\n+    assert!(content.contains(\"signature=(*,self_,crate_,super_,r#type,from_)\"));\n+\n+    let stubs = emit_stubs(&schema, &options).unwrap();\n+    let worker = class_body(&stubs[0].content, \"WorkerHandle\");\n+    let fields = \"self_: int, crate_: int, super_: int, type: int, from_: int\";\n+    assert!(\n+        worker.contains(&format!(\"def reported(self, *, {fields}) -> None\")),\n+        \"{worker}\"\n+    );\n+    assert!(\n+        worker.contains(&format!(\n+            \"def reported_at(self, timestamp_ns: int, *, {fields}) -> None\"\n+        )),\n+        \"{worker}\"\n+    );\n+    assert!(\n+        worker.contains(\"Args:\\n            self_: The reporting worker.\"),\n+        \"{worker}\"\n+    );\n+}\n+\n+#[test]\n+fn rejects_event_arguments_with_same_bridge_identifier() {\n+    let schema = parse_from_str(\n+        r#\"\n+quent: '0.1.0'\n+model: collision\n+entities:\n+  Worker: { events: { reported: { attributes: { crate: u64, crate_: u64 } } } }\n+\"#,\n+        None,\n+    )\n+    .unwrap()\n+    .schema;\n+    assert!(matches!(\n+        emit(&schema, &Options::default()),\n+        Err(GenerateError::NameCollision { name }) if name == \"crate_\"\n+    ));\n+}\n+\n fn python_stubs(model: &str, options: &Options) -> String {\n     let schema = parse_from_str(model, None).unwrap().schema;\n     emit_stubs(&schema, options)"
+  }
+ ],
+ "test_files": []
+}

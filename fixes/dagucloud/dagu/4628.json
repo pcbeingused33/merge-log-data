@@ -1,0 +1,26 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 4628,
+ "url": "https://github.com/dagucloud/dagu/pull/4628",
+ "title": "fix(llm/anthropic): preserve stop_reason in streaming done event",
+ "merged_at": "2026-12-05T01:01:33Z",
+ "files": [
+  {
+   "filename": "internal/llm/providers/anthropic/anthropic.go",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 3,
+   "patch": "@@ -468,8 +468,12 @@ func (p *Provider) streamResponse(ctx context.Context, body io.ReadCloser, event\n \t// cumulative output, so each event's usage is merged into what the\n \t// stream has seen.\n \tvar usage *apiUsage\n+\tvar stopReason string\n \tdone := func() llm.StreamEvent {\n-\t\tevent := llm.StreamEvent{Done: true}\n+\t\tevent := llm.StreamEvent{\n+\t\t\tDone:         true,\n+\t\t\tFinishReason: stopReason,\n+\t\t}\n \t\tif usage != nil {\n \t\t\ttotal := usage.llm()\n \t\t\tevent.Usage = &total\n@@ -509,6 +513,9 @@ func (p *Provider) streamResponse(ctx context.Context, body io.ReadCloser, event\n \t\t\t}\n \n \t\tcase \"message_delta\":\n+\t\t\tif event.Delta != nil && event.Delta.StopReason != \"\" {\n+\t\t\t\tstopReason = event.Delta.StopReason\n+\t\t\t}\n \t\t\tif event.Usage != nil {\n \t\t\t\tusage = usage.merge(*event.Usage)\n \t\t\t}\n@@ -648,8 +655,9 @@ type streamEvent struct {\n \t\tUsage *apiUsage `json:\"usage,omitempty\"`\n \t} `json:\"message,omitempty\"`\n \tDelta *struct {\n-\t\tType string `json:\"type\"`\n-\t\tText string `json:\"text,omitempty\"`\n+\t\tType       string `json:\"type\"`\n+\t\tText       string `json:\"text,omitempty\"`\n+\t\tStopReason string `json:\"stop_reason,omitempty\"`\n \t} `json:\"delta,omitempty\"`\n \tUsage *apiUsage `json:\"usage,omitempty\"`\n \tError *struct {"
+  },
+  {
+   "filename": "internal/llm/providers/anthropic/anthropic_test.go",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 0,
+   "patch": "@@ -508,6 +508,31 @@ func TestStreamResponse_MergesUsage(t *testing.T) {\n \tassert.Equal(t, llm.Usage{PromptTokens: 120, CompletionTokens: 40, TotalTokens: 160, CachedPromptTokens: 100, CacheWritePromptTokens: 8}, *usage)\n }\n \n+func TestStreamResponse_PreservesStopReason(t *testing.T) {\n+\tt.Parallel()\n+\n+\tstream := \"data: {\\\"type\\\":\\\"message_start\\\",\\\"message\\\":{\\\"usage\\\":{\\\"input_tokens\\\":10,\\\"output_tokens\\\":1}}}\\n\\n\" +\n+\t\t\"data: {\\\"type\\\":\\\"message_delta\\\",\\\"delta\\\":{\\\"stop_reason\\\":\\\"max_tokens\\\"},\\\"usage\\\":{\\\"output_tokens\\\":32}}\\n\\n\" +\n+\t\t\"data: {\\\"type\\\":\\\"message_stop\\\"}\\n\\n\"\n+\n+\tprovider := &Provider{}\n+\tevents := make(chan llm.StreamEvent)\n+\tgo provider.streamResponse(context.Background(), io.NopCloser(strings.NewReader(stream)), events)\n+\n+\tvar doneEvent *llm.StreamEvent\n+\tfor event := range events {\n+\t\trequire.NoError(t, event.Error)\n+\t\tif event.Done {\n+\t\t\te := event\n+\t\t\tdoneEvent = &e\n+\t\t}\n+\t}\n+\trequire.NotNil(t, doneEvent)\n+\tassert.Equal(t, \"max_tokens\", doneEvent.FinishReason)\n+\trequire.NotNil(t, doneEvent.Usage)\n+\tassert.Equal(t, 32, doneEvent.Usage.CompletionTokens)\n+}\n+\n func TestBuildRequestBody_Sampling(t *testing.T) {\n \tt.Parallel()\n "
+  }
+ ],
+ "test_files": [
+  "internal/llm/providers/anthropic/anthropic_test.go"
+ ]
+}

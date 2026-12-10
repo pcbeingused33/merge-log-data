@@ -1,0 +1,33 @@
+{
+ "repo": "lmnr-ai/lmnr-python",
+ "number": 470,
+ "url": "https://github.com/lmnr-ai/lmnr-python/pull/470",
+ "title": "fix(litellm): record cache write tokens in Responses spans",
+ "merged_at": "2026-12-09T20:53:41Z",
+ "files": [
+  {
+   "filename": "src/lmnr/opentelemetry_lib/opentelemetry/instrumentation/litellm/wrappers/responses/__init__.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -124,6 +124,11 @@ def process_responses_response(\n             details = to_dict(input_details)\n             cache_read_tokens = cast(int, details.get(\"cached_tokens\") or 0)\n             set_span_attribute(span, \"gen_ai.usage.cache_read.input_tokens\", cache_read_tokens)\n+            set_span_attribute(\n+                span,\n+                \"gen_ai.usage.cache_write.input_tokens\",\n+                details.get(\"cache_write_tokens\"),\n+            )\n \n     final_items = []\n     if reasoning := response_dict.get(\"reasoning\"):"
+  },
+  {
+   "filename": "src/lmnr/opentelemetry_lib/opentelemetry/instrumentation/litellm/wrappers/responses/streaming.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -67,6 +67,11 @@ def _set_final_response_attributes(\n                 details = to_dict(input_details)\n                 cache_read_tokens = cast(int, details.get(\"cached_tokens\") or 0)\n                 set_span_attribute(span, \"gen_ai.usage.cache_read.input_tokens\", cache_read_tokens)\n+                set_span_attribute(\n+                    span,\n+                    \"gen_ai.usage.cache_write.input_tokens\",\n+                    details.get(\"cache_write_tokens\"),\n+                )\n \n         # Handle output messages/items\n         final_items: list[dict[str, Any]] = []"
+  },
+  {
+   "filename": "tests/test_instrumentations/test_litellm.py",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -24,6 +24,12 @@\n     process_completion_async_streaming_response,\n     process_completion_streaming_response,\n )\n+from lmnr.opentelemetry_lib.opentelemetry.instrumentation.litellm.wrappers.responses import (\n+    process_responses_response,\n+)\n+from lmnr.opentelemetry_lib.opentelemetry.instrumentation.litellm.wrappers.responses.streaming import (\n+    process_responses_streaming_response,\n+)\n from lmnr.version import __version__\n \n \n@@ -1883,6 +1889,33 @@ def test_litellm_responses_via_completion_bridge_creates_one_span(\n     check_span_has_basic_attributes(spans[0])\n \n \n+@pytest.mark.parametrize(\"stream\", [False, True])\n+def test_litellm_responses_records_cache_write_tokens(\n+    span_exporter: InMemorySpanExporter, stream: bool\n+):\n+    response: dict[str, Any] = {\n+        \"usage\": {\n+            \"input_tokens\": 100,\n+            \"output_tokens\": 10,\n+            \"total_tokens\": 110,\n+            \"input_tokens_details\": {\"cached_tokens\": 25, \"cache_write_tokens\": 40},\n+        },\n+    }\n+    span = Laminar.start_span(\"litellm.responses\", span_type=\"LLM\")\n+    if stream:\n+        chunks = [{\"type\": \"response.completed\", \"response\": response}]\n+        assert list(process_responses_streaming_response(span, iter(chunks))) == chunks\n+    else:\n+        with Laminar.use_span(span, end_on_exit=True):\n+            process_responses_response(span, response)\n+\n+    (finished_span,) = span_exporter.get_finished_spans()\n+    attributes = finished_span.attributes or {}\n+    assert attributes[\"gen_ai.usage.cache_read.input_tokens\"] == 25\n+    assert attributes[\"gen_ai.usage.input_tokens\"] == 100\n+    assert attributes[\"gen_ai.usage.cache_write.input_tokens\"] == 40\n+\n+\n @pytest.mark.vcr(record_mode=\"once\")\n def test_litellm_responses_basic(span_exporter: InMemorySpanExporter):\n     if \"OPENAI_API_KEY\" not in os.environ:"
+  }
+ ],
+ "test_files": [
+  "tests/test_instrumentations/test_litellm.py"
+ ]
+}

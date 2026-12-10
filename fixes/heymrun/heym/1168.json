@@ -1,0 +1,40 @@
+{
+ "repo": "heymrun/heym",
+ "number": 1168,
+ "url": "https://github.com/heymrun/heym/pull/1168",
+ "title": "fix(rag): preserve CSV values under duplicate headers",
+ "merged_at": "2026-12-04T08:02:20Z",
+ "files": [
+  {
+   "filename": "backend/app/services/csv_utils.py",
+   "status": "added",
+   "additions": 23,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,23 @@\n+def dedupe_headers(header: list[str]) -> list[str]:\n+    \"\"\"Make duplicate header names unique (``a, a`` -> ``a, a_2``).\n+\n+    A generated suffix is bumped until the candidate is free — not already used\n+    and not another original column name elsewhere in the header — so a real\n+    column such as ``a_2`` is never overwritten and no value is dropped.\n+    \"\"\"\n+    originals = set(header)\n+    used: set[str] = set()\n+    next_index: dict[str, int] = {}\n+    result: list[str] = []\n+    for name in header:\n+        candidate = name\n+        if candidate in used:\n+            index = next_index.get(name, 2)\n+            candidate = f\"{name}_{index}\"\n+            while candidate in used or candidate in originals:\n+                index += 1\n+                candidate = f\"{name}_{index}\"\n+            next_index[name] = index + 1\n+        used.add(candidate)\n+        result.append(candidate)\n+    return result"
+  },
+  {
+   "filename": "backend/app/services/file_processor.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -7,6 +7,8 @@\n from dataclasses import dataclass\n from typing import Protocol\n \n+from app.services.csv_utils import dedupe_headers\n+\n \n def _is_struck_glyph(token: str) -> bool:\n     \"\"\"A single letter or a doubled one (\"m\", \"mm\"): what faux-bold PDF text splits into.\"\"\"\n@@ -437,6 +439,8 @@ def process_csv(\n         actual_size = file_size if file_size is not None else len(file_content)\n         text = _decode_text(file_content)\n         reader = csv.DictReader(io.StringIO(text, newline=\"\"))\n+        if reader.fieldnames is not None:\n+            reader.fieldnames = dedupe_headers(reader.fieldnames)\n         chunks = []\n \n         for row_num, row in enumerate(reader, start=1):"
+  },
+  {
+   "filename": "backend/app/services/node_execution/nodes/converter_node.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 24,
+   "patch": "@@ -9,6 +9,7 @@\n \n import xmltodict\n \n+from app.services.csv_utils import dedupe_headers\n from app.services.node_execution.base import NodeExecutionContext\n \n _DELIMITER_ESCAPES = {\"\\\\t\": \"\\t\", \"\\\\n\": \"\\n\", \"\\\\r\": \"\\r\"}\n@@ -43,29 +44,6 @@ def _resolve_delimiter(raw: object) -> str:\n     return text[:1] or \",\"\n \n \n-def _dedupe_headers(header: list[str]) -> list[str]:\n-    \"\"\"Make duplicate header names unique (``a, a`` -> ``a, a_2``).\n-\n-    A generated suffix is bumped until the candidate is free — not already used\n-    and not another original column name elsewhere in the header — so a real\n-    column such as ``a_2`` is never overwritten and no value is dropped.\n-    \"\"\"\n-    originals = list(header)\n-    used: set[str] = set()\n-    result: list[str] = []\n-    for name in originals:\n-        candidate = name\n-        if candidate in used:\n-            index = 2\n-            candidate = f\"{name}_{index}\"\n-            while candidate in used or candidate in originals:\n-                index += 1\n-                candidate = f\"{name}_{index}\"\n-        used.add(candidate)\n-        result.append(candidate)\n-    return result\n-\n-\n def _coerce_rows(value: object) -> list:\n     \"\"\"Normalize an arbitrary value into a list of rows for CSV building.\"\"\"\n     if isinstance(value, str):\n@@ -117,7 +95,7 @@ def _csv_to_json(text: object, delimiter: str, has_header: bool, trim_values: bo\n         return []\n     if not has_header:\n         return rows\n-    header = _dedupe_headers(rows[0])\n+    header = dedupe_headers(rows[0])\n     return [\n         {header[i]: (row[i] if i < len(row) else \"\") for i in range(len(header))}\n         for row in rows[1:]"
+  },
+  {
+   "filename": "backend/tests/test_file_processor.py",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -12,6 +12,7 @@\n \n from reportlab.pdfgen import canvas\n \n+from app.services.csv_utils import dedupe_headers\n from app.services.file_processor import FileProcessor, TextChunk\n \n \n@@ -237,6 +238,26 @@ def test_parses_rows_into_chunks(self) -> None:\n         self.assertEqual(chunks[1].text, \"name: Bob | age: 25\")\n         self.assertEqual(chunks[1].metadata[\"row\"], 2)\n \n+    def test_duplicate_headers_keep_all_values_without_reusing_existing_names(self) -> None:\n+        csv_bytes = b\"city,city,city_2\\nParis,Rome,Oslo\"\n+        chunks = FileProcessor().process_file(csv_bytes, \"cities.csv\")\n+\n+        self.assertEqual(\n+            [chunk.text for chunk in chunks], [\"city: Paris | city_3: Rome | city_2: Oslo\"]\n+        )\n+\n+    def test_dedupe_headers_is_linear_for_many_repeated_names(self) -> None:\n+        header = [\"\"] * 100_000\n+\n+        self.assertEqual(\n+            dedupe_headers(header), [\"\"] + [f\"_{index}\" for index in range(2, 100_001)]\n+        )\n+\n+    def test_empty_and_header_only_csv_return_no_chunks(self) -> None:\n+        for csv_bytes in (b\"\", b\"a,a\\n\"):\n+            with self.subTest(csv_bytes=csv_bytes):\n+                self.assertEqual(FileProcessor().process_csv(csv_bytes, \"empty.csv\"), [])\n+\n     def test_rows_with_all_empty_values_are_skipped(self) -> None:\n         csv_bytes = b\"name,age\\n,\\nBob,25\"\n         chunks = FileProcessor().process_csv(csv_bytes, \"people.csv\")"
+  }
+ ],
+ "test_files": [
+  "backend/tests/test_file_processor.py"
+ ]
+}

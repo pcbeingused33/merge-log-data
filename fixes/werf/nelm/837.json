@@ -1,0 +1,26 @@
+{
+ "repo": "werf/nelm",
+ "number": 837,
+ "url": "https://github.com/werf/nelm/pull/837",
+ "title": "fix: don't fail on missing apply managed fields entry in dry-run result",
+ "merged_at": "2026-12-10T11:33:50Z",
+ "files": [
+  {
+   "filename": "pkg/plan/resource_info.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -575,7 +575,8 @@ func fixHelmUpdateManagedFields(ctx context.Context, localRes *resource.Installa\n \t\treturn e.Manager == common.DefaultFieldManager && e.Operation == v1.ManagedFieldsOperationApply\n \t})\n \tif !found {\n-\t\treturn nil, false, fmt.Errorf(\"find apply managed fields entry in dry-run result\")\n+\t\t// Server-side apply records no entry if the manifest owns no fields, e.g. it has only identity fields.\n+\t\treturn origFields, false, nil\n \t}\n \n \tresurrectedFieldsBytes, err := json.Marshal(fixedEntry.FieldsV1)"
+  },
+  {
+   "filename": "pkg/plan/resource_info_internal_test.go",
+   "status": "modified",
+   "additions": 35,
+   "deletions": 0,
+   "patch": "@@ -22,6 +22,7 @@ import (\n \t\"github.com/werf/nelm/v2/pkg/featgate\"\n \t\"github.com/werf/nelm/v2/pkg/kube/fake\"\n \t\"github.com/werf/nelm/v2/pkg/resource\"\n+\t\"github.com/werf/nelm/v2/pkg/resource/spec\"\n )\n \n func TestAdoptDeckhouseControllerFieldsGateEnvVarName(t *testing.T) {\n@@ -249,6 +250,40 @@ func TestFilterDelResourcesPresentInInstResources(t *testing.T) {\n \t}\n }\n \n+func TestFixManagedFieldsNoApplyEntryInDryRunResult(t *testing.T) {\n+\tcf, err := fake.NewClientFactory(context.Background())\n+\trequire.NoError(t, err)\n+\n+\t// The API server records no apply entry for a manifest that has only identity fields.\n+\tcf.Dynamic().(*dynamicfake.FakeDynamicClient).PrependReactor(\"patch\", \"configmaps\", func(ktesting.Action) (bool, runtime.Object, error) {\n+\t\treturn true, &unstructured.Unstructured{Object: map[string]interface{}{\n+\t\t\t\"apiVersion\": \"v1\",\n+\t\t\t\"kind\":       \"ConfigMap\",\n+\t\t\t\"metadata\":   map[string]interface{}{\"name\": \"bare\", \"namespace\": \"default\"},\n+\t\t}}, nil\n+\t})\n+\n+\tresSpec := makeResourceSpec(\"bare\", \"default\", gvkConfigMap)\n+\tresSpec.Unstruct = &unstructured.Unstructured{Object: map[string]interface{}{}}\n+\tresSpec.Unstruct.SetGroupVersionKind(gvkConfigMap)\n+\tresSpec.Unstruct.SetName(\"bare\")\n+\tresSpec.Unstruct.SetNamespace(\"default\")\n+\n+\tliveObj := resSpec.Unstruct.DeepCopy()\n+\tliveObj.SetManagedFields([]v1.ManagedFieldsEntry{\n+\t\ttestAIManagedFieldsEntry(common.DefaultFieldManager, v1.ManagedFieldsOperationUpdate, `{\"f:metadata\":{\"f:labels\":{\"f:app.kubernetes.io/managed-by\":{}}}}`),\n+\t})\n+\n+\tchanged, err := fixManagedFields(context.Background(), liveObj, &resource.InstallableResource{ResourceSpec: resSpec}, false, \"default\", cf, []*spec.ResourceSpec{resSpec})\n+\trequire.NoError(t, err)\n+\tassert.True(t, changed)\n+\n+\tmanagedFields := liveObj.GetManagedFields()\n+\trequire.Len(t, managedFields, 1)\n+\tassert.Equal(t, v1.ManagedFieldsOperationApply, managedFields[0].Operation)\n+\tassert.JSONEq(t, `{\"f:metadata\":{\"f:labels\":{\"f:app.kubernetes.io/managed-by\":{}}}}`, string(managedFields[0].FieldsV1.Raw))\n+}\n+\n func TestIterateInstallableResourceInfos(t *testing.T) {\n \tfor _, tt := range []struct {\n \t\tname                 string"
+  }
+ ],
+ "test_files": [
+  "pkg/plan/resource_info_internal_test.go"
+ ]
+}

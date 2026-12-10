@@ -1,0 +1,33 @@
+{
+ "repo": "craftcms/commerce",
+ "number": 4504,
+ "url": "https://github.com/craftcms/commerce/pull/4504",
+ "title": "fix: use the order's store for partial payment amounts",
+ "merged_at": "2026-12-08T11:01:10Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -3,6 +3,7 @@\n ## Unreleased\n \n - Fixed a bug where per item discounts were rounded using the current store’s currency instead of the order’s currency.\n+- Fixed a bug where partial payment amounts on orders from other stores used the current store’s payment currencies. ([#4504](https://github.com/craftcms/commerce/pull/4504))\n \n ## 5.7.9 - 2026-11-18\n "
+  },
+  {
+   "filename": "src/elements/Order.php",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 2,
+   "patch": "@@ -2803,7 +2803,7 @@ public function getPaymentAmount(): float\n      */\n     public function setPaymentAmount(float $amount): void\n     {\n-        $paymentCurrency = Plugin::getInstance()->getPaymentCurrencies()->getPaymentCurrencyByIso($this->getPaymentCurrency());\n+        $paymentCurrency = Plugin::getInstance()->getPaymentCurrencies()->getPaymentCurrencyByIso($this->getPaymentCurrency(), $this->getStore()->id);\n         $amount = Currency::round($amount, $paymentCurrency);\n \n         if ($amount > 0) {\n@@ -2820,7 +2820,16 @@ public function setPaymentAmount(float $amount): void\n      */\n     public function isPaymentAmountPartial(): bool\n     {\n-        $paymentAmountInPrimaryCurrency = Plugin::getInstance()->getPaymentCurrencies()->convertCurrency($this->getPaymentAmount(), $this->getPaymentCurrency(), $this->currency, true);\n+        $paymentAmountInPrimaryCurrency = $this->getPaymentAmount();\n+\n+        // Only convert if we have differing currencies\n+        if ($this->currency !== $this->getPaymentCurrency()) {\n+            $tellerFrom = Plugin::getInstance()->getCurrencies()->getTeller($this->getPaymentCurrency());\n+            $paymentAmount = $tellerFrom->convertToMoney($paymentAmountInPrimaryCurrency);\n+            $paymentAmountInOrderCurrency = Plugin::getInstance()->getPaymentCurrencies()->convertAmount($paymentAmount, $this->currency, $this->getStore()->id);\n+\n+            $paymentAmountInPrimaryCurrency = (float)$this->getTeller()->convertToString($paymentAmountInOrderCurrency);\n+        }\n \n         return $paymentAmountInPrimaryCurrency < $this->getOutstandingBalance();\n     }"
+  },
+  {
+   "filename": "tests/unit/elements/order/OrderPaymentAmountTest.php",
+   "status": "modified",
+   "additions": 39,
+   "deletions": 0,
+   "patch": "@@ -11,9 +11,11 @@\n use Craft;\n use craft\\commerce\\elements\\Order;\n use craft\\commerce\\models\\LineItem;\n+use craft\\commerce\\models\\Store;\n use craft\\commerce\\models\\Transaction;\n use craft\\commerce\\Plugin;\n use craft\\commerce\\records\\Transaction as TransactionRecord;\n+use craft\\commerce\\services\\Stores;\n use craftcommercetests\\fixtures\\PaymentCurrenciesFixture;\n use UnitTester;\n \n@@ -103,6 +105,43 @@ public function testOrderPaymentAmounts(): void\n         self::assertEquals($this->order->getPaymentAmount(), $this->order->getOutstandingBalance());\n     }\n \n+    /**\n+     * The payment amount of an order from another store must use that store's\n+     * payment currencies, not those of the store for the current site.\n+     */\n+    public function testPaymentAmountUsesOrderStore(): void\n+    {\n+        $plugin = Plugin::getInstance();\n+        $stores = $plugin->getStores();\n+\n+        $order = new Order();\n+        $order->storeId = $stores->getPrimaryStore()->id;\n+        $order->currency = 'USD';\n+\n+        $lineItem = new LineItem();\n+        $lineItem->price = 10;\n+        $lineItem->qty = 3;\n+        $order->setLineItems([$lineItem]);\n+        $order->setPaymentCurrency('AUD');\n+\n+        // The current site belongs to a JPY store without the order's payment currencies.\n+        $currentStore = new Store();\n+        $currentStore->id = 999;\n+        $currentStore->setCurrency('JPY');\n+\n+        try {\n+            $plugin->set('stores', $this->make(Stores::class, [\n+                'getCurrentStore' => $currentStore,\n+            ]));\n+\n+            $order->setPaymentAmount(10.555);\n+            self::assertSame(10.56, $order->getPaymentAmount());\n+            self::assertTrue($order->isPaymentAmountPartial());\n+        } finally {\n+            $plugin->set('stores', $stores);\n+        }\n+    }\n+\n     /**\n      * @dataProvider isPaymentAmountPartialDataProvider\n      */"
+  }
+ ],
+ "test_files": [
+  "tests/unit/elements/order/OrderPaymentAmountTest.php"
+ ]
+}

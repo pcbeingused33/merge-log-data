@@ -1,0 +1,26 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 804,
+ "url": "https://github.com/labring/aiproxy/pull/804",
+ "title": "fix(moonshot): omit fixed sampling parameters for Kimi K2.6, K2.7 Code and K3",
+ "merged_at": "2026-12-05T14:05:04Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/moonshot/adaptor.go",
+   "status": "modified",
+   "additions": 41,
+   "deletions": 0,
+   "patch": "@@ -112,6 +112,12 @@ func (a *Adaptor) ConvertRequest(\n }\n \n func patchReasoningFromNode(meta *meta.Meta, node *ast.Node) error {\n+\tif node != nil && hasFixedSamplingParams(meta) {\n+\t\tfor _, key := range fixedSamplingParamKeys {\n+\t\t\t_, _ = node.Unset(key)\n+\t\t}\n+\t}\n+\n \treasoning, err := utils.ParseOpenAIReasoningFromNode(node)\n \tif err != nil {\n \t\treturn err\n@@ -121,8 +127,16 @@ func patchReasoningFromNode(meta *meta.Meta, node *ast.Node) error {\n }\n \n func patchReasoningRequest(meta *meta.Meta, openAIReq *relaymodel.GeneralOpenAIRequest) error {\n+\tif openAIReq != nil && hasFixedSamplingParams(meta) {\n+\t\topenAIReq.Temperature = nil\n+\t\topenAIReq.TopP = nil\n+\t\topenAIReq.PresencePenalty = nil\n+\t\topenAIReq.FrequencyPenalty = nil\n+\t}\n+\n \treasoning := utils.ParseOpenAIReasoning(openAIReq)\n \tapplyReasoningToMoonshotRequest(meta, openAIReq, reasoning)\n+\n \treturn nil\n }\n \n@@ -186,6 +200,33 @@ func supportsThinkingToggle(meta *meta.Meta) bool {\n \t\tstrings.HasPrefix(modelName, \"kimi-k2.6\")\n }\n \n+// fixedSamplingParamKeys are the sampling parameters that Moonshot fixes for\n+// some Kimi models and rejects when the client sends a different value.\n+var fixedSamplingParamKeys = []string{\n+\t\"temperature\",\n+\t\"top_p\",\n+\t\"presence_penalty\",\n+\t\"frequency_penalty\",\n+}\n+\n+// hasFixedSamplingParams reports whether the model uses fixed sampling\n+// parameters, so client-provided values must be omitted and Moonshot applies\n+// its own settings.\n+// https://platform.kimi.ai/docs/api/models-overview.md\n+func hasFixedSamplingParams(meta *meta.Meta) bool {\n+\tswitch strings.ToLower(moonshotModelName(meta)) {\n+\tcase \"kimi-k2.6\",\n+\t\t\"kimi-k2.7-code\",\n+\t\t\"kimi-k2.7-code-highspeed\",\n+\t\t\"kimi-k3\",\n+\t\t\"kimi-k3.1-pro\",\n+\t\t\"kimi-k3.1-pro-highspeed\":\n+\t\treturn true\n+\tdefault:\n+\t\treturn false\n+\t}\n+}\n+\n func moonshotModelName(meta *meta.Meta) string {\n \tif meta == nil {\n \t\treturn \"\""
+  },
+  {
+   "filename": "core/relay/adaptor/moonshot/adaptor_test.go",
+   "status": "modified",
+   "additions": 83,
+   "deletions": 0,
+   "patch": "@@ -175,6 +175,89 @@ func TestConvertChatCompletionsRequestDropsReasoningForNonToggleKimiModel(t *tes\n \t}\n }\n \n+func TestConvertRequestOmitsFixedSamplingParams(t *testing.T) {\n+\tsamplingKeys := []string{\"temperature\", \"top_p\", \"presence_penalty\", \"frequency_penalty\"}\n+\n+\ttests := []struct {\n+\t\tmodel string\n+\t\tkeep  bool\n+\t}{\n+\t\t{model: \"kimi-k2.6\"},\n+\t\t{model: \"kimi-k2.7-code\"},\n+\t\t{model: \"kimi-k2.7-code-highspeed\"},\n+\t\t{model: \"kimi-k3\"},\n+\t\t{model: \"kimi-k3.1-pro\"},\n+\t\t{model: \"kimi-k3.1-pro-highspeed\"},\n+\t\t{model: \"kimi-k2-0905-preview\", keep: true},\n+\t\t{model: \"moonshot-v1-8k\", keep: true},\n+\t}\n+\n+\trequests := []struct {\n+\t\tmode mode.Mode\n+\t\tpath string\n+\t\tbody string\n+\t}{\n+\t\t{\n+\t\t\tmode: mode.ChatCompletions,\n+\t\t\tpath: \"/v1/chat/completions\",\n+\t\t\tbody: `{\n+\t\t\t\t\"model\":\"m\",\n+\t\t\t\t\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\n+\t\t\t\t\"temperature\":0.2,\n+\t\t\t\t\"top_p\":0.9,\n+\t\t\t\t\"presence_penalty\":0.1,\n+\t\t\t\t\"frequency_penalty\":0.1\n+\t\t\t}`,\n+\t\t},\n+\t\t{\n+\t\t\tmode: mode.Anthropic,\n+\t\t\tpath: \"/v1/messages\",\n+\t\t\tbody: `{\n+\t\t\t\t\"model\":\"m\",\n+\t\t\t\t\"max_tokens\":16,\n+\t\t\t\t\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\n+\t\t\t\t\"temperature\":0.2,\n+\t\t\t\t\"top_p\":0.9\n+\t\t\t}`,\n+\t\t},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tfor _, r := range requests {\n+\t\t\tt.Run(tt.model+\"/\"+r.mode.String(), func(t *testing.T) {\n+\t\t\t\tadaptor := &Adaptor{}\n+\t\t\t\tm := &meta.Meta{\n+\t\t\t\t\tMode:        r.mode,\n+\t\t\t\t\tActualModel: tt.model,\n+\t\t\t\t}\n+\n+\t\t\t\tpayload := convertAndDecodePayload(t, adaptor, m, newJSONRequest(t, r.path, r.body))\n+\n+\t\t\t\tfor _, key := range samplingKeys {\n+\t\t\t\t\tif r.mode == mode.Anthropic &&\n+\t\t\t\t\t\t(key == \"presence_penalty\" || key == \"frequency_penalty\") {\n+\t\t\t\t\t\tcontinue\n+\t\t\t\t\t}\n+\n+\t\t\t\t\t_, exists := payload[key]\n+\t\t\t\t\tif tt.keep && !exists {\n+\t\t\t\t\t\tt.Fatalf(\"expected %s to be forwarded for %s\", key, tt.model)\n+\t\t\t\t\t}\n+\n+\t\t\t\t\tif !tt.keep && exists {\n+\t\t\t\t\t\tt.Fatalf(\n+\t\t\t\t\t\t\t\"expected %s to be omitted for %s, got %#v\",\n+\t\t\t\t\t\t\tkey,\n+\t\t\t\t\t\t\ttt.model,\n+\t\t\t\t\t\t\tpayload[key],\n+\t\t\t\t\t\t)\n+\t\t\t\t\t}\n+\t\t\t\t}\n+\t\t\t})\n+\t\t}\n+\t}\n+}\n+\n func newJSONRequest(t *testing.T, path, body string) *http.Request {\n \tt.Helper()\n "
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/moonshot/adaptor_test.go"
+ ]
+}

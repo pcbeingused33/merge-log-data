@@ -1,0 +1,41 @@
+{
+ "repo": "dbcli/mycli",
+ "number": 2495,
+ "url": "https://github.com/dbcli/mycli/pull/2495",
+ "title": "Use MySQL tokenization for Polars input",
+ "merged_at": "2026-12-04T09:18:03Z",
+ "files": [
+  {
+   "filename": "changelog.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -10,6 +10,7 @@ Bug Fixes\n --------\n * Display `DATE` and `TIME` scalars returned by `.|` transforms.\n * Stop truncating `/llm` table schemas at MySQL's `group_concat_max_len`.\n+* Allow backslash-escaped apostrophes in REPL queries with or without Polars transforms.\n \n \n Documentation"
+  },
+  {
+   "filename": "mycli/packages/dataframes/transform.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -118,7 +118,7 @@ def _is_coerceable_scalarish(value: Any) -> bool:\n def parse_polars_transform(command: str) -> PolarsPipeline | None:\n     \"\"\"Parse a SQL statement with optional Polars transform and file output.\"\"\"\n     try:\n-        tokens = sqlglot.tokenize(command)\n+        tokens = sqlglot.tokenize(command, read='mysql')\n     except sqlglot.errors.TokenError as exc:\n         raise PolarsTransformError(f'Unable to parse Polars transform: {exc}') from exc\n "
+  },
+  {
+   "filename": "mycli_test/pytests/test_main_modes_repl.py",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -2441,6 +2441,33 @@ def run(\n     assert cli.output_calls[-1][1] == SQLResult(header=['count'], rows=[(1,)])\n \n \n+@pytest.mark.parametrize(\n+    ('sql', 'suffix'),\n+    [\n+        (r\"SELECT 'can\\'t';\", ''),\n+        (r\"SELECT 'can\\'t'\", ' .| df'),\n+        (\"SELECT 'literal .| df .> output.parquet $| cat $> output.csv'\", ''),\n+    ],\n+)\n+def test_one_iteration_respects_mysql_quoted_strings(monkeypatch: pytest.MonkeyPatch, sql: str, suffix: str) -> None:\n+    patch_repl_runtime_defaults(monkeypatch)\n+    result = SQLResult(header=['value'], rows=[('value',)])\n+    execute = SimpleNamespace(dbname='db', connection_id=0, run=Mock(return_value=iter([result])))\n+    cli = make_repl_cli(execute)\n+    prepare = Mock(return_value=object())\n+    monkeypatch.setattr(repl_mode, 'prepare_polars_transform', prepare)\n+    monkeypatch.setattr(repl_mode, 'run_polars_transform', Mock(return_value=result))\n+\n+    repl_mode._one_iteration(cli, repl_mode.ReplState(), sql + suffix)\n+\n+    execute.run.assert_called_once_with(sql)\n+    if suffix:\n+        prepare.assert_called_once_with(sql, 'df')\n+    else:\n+        prepare.assert_not_called()\n+    assert cli.query_history[-1].successful\n+\n+\n @pytest.mark.parametrize('command', ['SELECT 1 .| df', 'SELECT 1 .| df .> result.parquet', 'SELECT 1 .> result.parquet'])\n def test_polars_pipeline_shows_transforming_state(monkeypatch: pytest.MonkeyPatch, command: str) -> None:\n     patch_repl_runtime_defaults(monkeypatch)"
+  },
+  {
+   "filename": "mycli_test/pytests/test_polars_transform.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -375,7 +375,7 @@ def test_parse_polars_transform_rejects_invalid_commands(command: str, message:\n \n \n def test_parse_polars_transform_reports_tokenizer_error(monkeypatch: pytest.MonkeyPatch) -> None:\n-    def fail_tokenize(command: str) -> list[Any]:\n+    def fail_tokenize(command: str, *, read: str | None = None) -> list[Any]:\n         raise polars_transform.sqlglot.errors.TokenError('bad token')\n \n     monkeypatch.setattr(polars_transform.sqlglot, 'tokenize', fail_tokenize)"
+  }
+ ],
+ "test_files": [
+  "mycli_test/pytests/test_main_modes_repl.py",
+  "mycli_test/pytests/test_polars_transform.py"
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 418,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/418",
+ "title": "fix(load): preserve table text in DOCX and PPTX files",
+ "merged_at": "2026-12-04T03:51:05Z",
+ "files": [
+  {
+   "filename": "npcpy/data/load.py",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 3,
+   "patch": "@@ -11,6 +11,9 @@\n \n try:\n     from docx import Document\n+    from docx.oxml.ns import qn\n+    from docx.table import Table\n+    from docx.text.paragraph import Paragraph\n except ImportError:\n     Document = None\n \n@@ -65,8 +68,14 @@ def load_docx(file_path):\n     if Document is None:\n         raise ImportError(\"Please install python-docx to load .docx files.\")\n     doc = Document(file_path)\n-    full_text = \"\\n\".join([para.text for para in doc.paragraphs])\n-    return full_text\n+    parts = []\n+    for element in doc.element.body:\n+        if element.tag == qn(\"w:p\"):\n+            parts.append(Paragraph(element, doc).text)\n+        elif element.tag == qn(\"w:tbl\"):\n+            table = Table(element, doc)\n+            parts.extend(\"\\t\".join(cell.text for cell in row.cells) for row in table.rows)\n+    return \"\\n\".join(parts)\n \n def load_pptx(file_path):\n     if Presentation is None:\n@@ -75,7 +84,10 @@ def load_pptx(file_path):\n     full_text = \"\"\n     for slide in prs.slides:\n         for shape in slide.shapes:\n-            if hasattr(shape, \"text\"):\n+            if shape.has_table:\n+                for row in shape.table.rows:\n+                    full_text += \"\\t\".join(cell.text for cell in row.cells) + \"\\n\"\n+            elif hasattr(shape, \"text\"):\n                 full_text += shape.text + \"\\n\"\n     return full_text\n "
+  },
+  {
+   "filename": "npcpy/memory/knowledge_store.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 11,
+   "patch": "@@ -210,18 +210,13 @@ def _extract_text(self, file_path: str) -> str:\n                 reader = PdfReader(file_path)\n                 return \"\\n\".join((p.extract_text() or \"\") for p in reader.pages)\n             if ext == \".docx\":\n-                from docx import Document\n-                doc = Document(file_path)\n-                return \"\\n\".join(p.text for p in doc.paragraphs)\n+                from npcpy.data.load import load_docx\n+\n+                return load_docx(file_path)\n             if ext == \".pptx\":\n-                from pptx import Presentation\n-                prs = Presentation(file_path)\n-                parts = []\n-                for slide in prs.slides:\n-                    for shape in slide.shapes:\n-                        if hasattr(shape, \"text\"):\n-                            parts.append(shape.text)\n-                return \"\\n\".join(parts)\n+                from npcpy.data.load import load_pptx\n+\n+                return load_pptx(file_path).removesuffix(\"\\n\")\n             if ext in (\".xlsx\", \".xls\"):\n                 import pandas as pd\n                 sheets = pd.read_excel(file_path, sheet_name=None)"
+  },
+  {
+   "filename": "tests/test_load.py",
+   "status": "modified",
+   "additions": 55,
+   "deletions": 0,
+   "patch": "@@ -273,6 +273,61 @@ def test_load_pdf(self):\n             shutil.rmtree(temp_dir)\n \n \n+@pytest.mark.parametrize(\"use_knowledge_store\", [False, True])\n+def test_load_docx_table_text(tmp_path, use_knowledge_store):\n+    docx = pytest.importorskip(\"docx\")\n+    from npcpy.data.load import load_docx\n+    from npcpy.memory.knowledge_store import KnowledgeStore\n+\n+    document = docx.Document()\n+    document.add_paragraph(\"Quarterly results\")\n+    table = document.add_table(rows=2, cols=2)\n+    table.cell(0, 0).text = \"Region\"\n+    table.cell(0, 1).text = \"Revenue\"\n+    table.cell(1, 0).text = \"North\"\n+    table.cell(1, 1).text = \"120\"\n+    document.add_paragraph(\"Revenue is in thousands.\")\n+    path = str(tmp_path / \"results.docx\")\n+    document.save(path)\n+\n+    load = load_docx\n+    if use_knowledge_store:\n+        load = KnowledgeStore(str(tmp_path))._extract_text\n+    assert load(path).splitlines() == [\n+        \"Quarterly results\",\n+        \"Region\\tRevenue\",\n+        \"North\\t120\",\n+        \"Revenue is in thousands.\",\n+    ]\n+\n+\n+@pytest.mark.parametrize(\"use_knowledge_store\", [False, True])\n+def test_load_pptx_table_text(tmp_path, use_knowledge_store):\n+    pptx = pytest.importorskip(\"pptx\")\n+    from npcpy.data.load import load_pptx\n+    from npcpy.memory.knowledge_store import KnowledgeStore\n+\n+    presentation = pptx.Presentation()\n+    slide = presentation.slides.add_slide(presentation.slide_layouts[6])\n+    slide.shapes.add_textbox(0, 0, 1000000, 300000).text = \"Quarterly results\"\n+    table = slide.shapes.add_table(2, 2, 0, 300000, 1000000, 600000).table\n+    table.cell(0, 0).text = \"Region\"\n+    table.cell(0, 1).text = \"Revenue\"\n+    table.cell(1, 0).text = \"North\"\n+    table.cell(1, 1).text = \"120\"\n+    path = str(tmp_path / \"results.pptx\")\n+    presentation.save(path)\n+\n+    load = load_pptx\n+    if use_knowledge_store:\n+        load = KnowledgeStore(str(tmp_path))._extract_text\n+    assert load(path).splitlines() == [\n+        \"Quarterly results\",\n+        \"Region\\tRevenue\",\n+        \"North\\t120\",\n+    ]\n+\n+\n @pytest.mark.slow\n class TestLoadAudio:\n     \"\"\"Test audio file loading - requires faster_whisper (slow, loads model).\"\"\""
+  }
+ ],
+ "test_files": [
+  "tests/test_load.py"
+ ]
+}

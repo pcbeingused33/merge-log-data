@@ -1,0 +1,26 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 799,
+ "url": "https://github.com/labring/aiproxy/pull/799",
+ "title": "fix(ali): avoid nil pointer dereference in RerankHandler when usage is nil",
+ "merged_at": "2026-12-05T14:02:47Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/ali/rerank.go",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 11,
+   "patch": "@@ -318,17 +318,6 @@ func RerankHandler(\n \t\t)\n \t}\n \n-\trerankResp := relaymodel.RerankResponse{\n-\t\tMeta: relaymodel.RerankMeta{\n-\t\t\tTokens: &relaymodel.RerankMetaTokens{\n-\t\t\t\tInputTokens:  rerankResponse.Usage.TotalTokens,\n-\t\t\t\tOutputTokens: 0,\n-\t\t\t},\n-\t\t},\n-\t\tResults: rerankResponse.Output.Results,\n-\t\tID:      rerankResponse.RequestID,\n-\t}\n-\n \tvar usage model.Usage\n \tif rerankResponse.Usage == nil {\n \t\tusage = model.Usage{\n@@ -342,6 +331,17 @@ func RerankHandler(\n \t\t}\n \t}\n \n+\trerankResp := relaymodel.RerankResponse{\n+\t\tMeta: relaymodel.RerankMeta{\n+\t\t\tTokens: &relaymodel.RerankMetaTokens{\n+\t\t\t\tInputTokens:  int64(usage.InputTokens),\n+\t\t\t\tOutputTokens: 0,\n+\t\t\t},\n+\t\t},\n+\t\tResults: rerankResponse.Output.Results,\n+\t\tID:      rerankResponse.RequestID,\n+\t}\n+\n \tjsonResponse, err := sonic.Marshal(&rerankResp)\n \tif err != nil {\n \t\treturn adaptor.DoResponseResult{Usage: usage}, relaymodel.WrapperOpenAIError("
+  },
+  {
+   "filename": "core/relay/adaptor/ali/rerank_test.go",
+   "status": "modified",
+   "additions": 74,
+   "deletions": 0,
+   "patch": "@@ -4,13 +4,18 @@ package ali\n import (\n \t\"bytes\"\n \t\"errors\"\n+\t\"io\"\n \t\"net/http\"\n \t\"net/http/httptest\"\n+\t\"strings\"\n \t\"testing\"\n \n \t\"github.com/bytedance/sonic\"\n+\t\"github.com/gin-gonic/gin\"\n+\t\"github.com/labring/aiproxy/core/model\"\n \t\"github.com/labring/aiproxy/core/relay/adaptor\"\n \t\"github.com/labring/aiproxy/core/relay/meta\"\n+\trelaymodel \"github.com/labring/aiproxy/core/relay/model\"\n )\n \n func TestConvertRerankRequestUsesSonicAST(t *testing.T) {\n@@ -252,3 +257,72 @@ func assertRerankContent(t *testing.T, item any, key, value string) {\n \t\tt.Fatalf(\"unexpected %s content: %#v\", key, item)\n \t}\n }\n+\n+func TestRerankHandlerNilUsage(t *testing.T) {\n+\tt.Parallel()\n+\n+\tgin.SetMode(gin.TestMode)\n+\n+\tcases := []struct {\n+\t\tname string\n+\t\tbody string\n+\t}{\n+\t\t{\n+\t\t\tname: \"omitted usage\",\n+\t\t\tbody: `{\"request_id\":\"req-1\",\"output\":{\"results\":[{\"index\":0,\"relevance_score\":0.9}]}}`,\n+\t\t},\n+\t\t{\n+\t\t\tname: \"null usage\",\n+\t\t\tbody: `{\"request_id\":\"req-2\",\"output\":{\"results\":[{\"index\":1,\"relevance_score\":0.8}]},\"usage\":null}`,\n+\t\t},\n+\t}\n+\n+\tfor _, tc := range cases {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\n+\t\t\trecorder := httptest.NewRecorder()\n+\t\t\tctx, _ := gin.CreateTestContext(recorder)\n+\t\t\tctx.Request = httptest.NewRequestWithContext(\n+\t\t\t\tt.Context(),\n+\t\t\t\thttp.MethodPost,\n+\t\t\t\t\"/rerank\",\n+\t\t\t\tnil,\n+\t\t\t)\n+\t\t\tresp := &http.Response{\n+\t\t\t\tStatusCode: http.StatusOK,\n+\t\t\t\tHeader:     http.Header{\"Content-Type\": []string{\"application/json\"}},\n+\t\t\t\tBody:       io.NopCloser(strings.NewReader(tc.body)),\n+\t\t\t}\n+\n+\t\t\tm := &meta.Meta{\n+\t\t\t\tRequestUsage: model.Usage{\n+\t\t\t\t\tInputTokens: 42,\n+\t\t\t\t},\n+\t\t\t}\n+\n+\t\t\tresult, relayErr := RerankHandler(m, ctx, resp)\n+\t\t\tif relayErr != nil {\n+\t\t\t\tt.Fatalf(\"RerankHandler returned error: %v\", relayErr)\n+\t\t\t}\n+\n+\t\t\tif result.Usage.InputTokens != 42 || result.Usage.TotalTokens != 42 {\n+\t\t\t\tt.Fatalf(\"unexpected usage: %+v\", result.Usage)\n+\t\t\t}\n+\n+\t\t\tvar out relaymodel.RerankResponse\n+\t\t\tif err := sonic.Unmarshal(recorder.Body.Bytes(), &out); err != nil {\n+\t\t\t\tt.Fatalf(\"unmarshal response: %v\", err)\n+\t\t\t}\n+\n+\t\t\tif out.Meta.Tokens == nil || out.Meta.Tokens.InputTokens != 42 ||\n+\t\t\t\tout.Meta.Tokens.OutputTokens != 0 {\n+\t\t\t\tt.Fatalf(\"unexpected response tokens: %+v\", out.Meta.Tokens)\n+\t\t\t}\n+\n+\t\t\tif len(out.Results) != 1 {\n+\t\t\t\tt.Fatalf(\"expected 1 result, got %d\", len(out.Results))\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/ali/rerank_test.go"
+ ]
+}

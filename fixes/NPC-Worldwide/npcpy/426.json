@@ -1,0 +1,26 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 426,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/426",
+ "title": "fix(embeddings): batch OpenAI embedding requests",
+ "merged_at": "2026-12-06T06:00:32Z",
+ "files": [
+  {
+   "filename": "npcpy/gen/embeddings.py",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 3,
+   "patch": "@@ -62,13 +62,39 @@ def get_ollama_embeddings(\n     )\n     return response[\"embeddings\"]\n \n+# OpenAI rejects an embeddings request with more than 2048 inputs or more than\n+# 300k tokens in total. Characters are a conservative stand-in for tokens.\n+OPENAI_EMBED_MAX_INPUTS = 2048\n+OPENAI_EMBED_MAX_CHARS = 300_000\n+\n+\n+def _openai_embedding_batches(texts: List[str]):\n+    batch, batch_chars = [], 0\n+    for text in texts:\n+        size = len(text) if isinstance(text, str) else 0\n+        if batch and (\n+            len(batch) >= OPENAI_EMBED_MAX_INPUTS\n+            or batch_chars + size > OPENAI_EMBED_MAX_CHARS\n+        ):\n+            yield batch\n+            batch, batch_chars = [], 0\n+        batch.append(text)\n+        batch_chars += size\n+    if batch:\n+        yield batch\n+\n+\n def get_openai_embeddings(\n     texts: List[str], model: str = \"text-embedding-3-small\"\n ) -> List[List[float]]:\n-    \"\"\"Generate embeddings using OpenAI.\"\"\"\n+    \"\"\"Generate embeddings using OpenAI, splitting the inputs into batches\n+    that fit the per-request limits.\"\"\"\n     client = OpenAI()\n-    response = client.embeddings.create(input=texts, model=model)\n-    return [embedding.embedding for embedding in response.data]\n+    embeddings = []\n+    for batch in _openai_embedding_batches(texts):\n+        response = client.embeddings.create(input=batch, model=model)\n+        embeddings.extend(embedding.embedding for embedding in response.data)\n+    return embeddings\n \n def store_embeddings_for_model(\n     texts,"
+  },
+  {
+   "filename": "tests/test_openai_embeddings_batching.py",
+   "status": "added",
+   "additions": 54,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,54 @@\n+import sys\n+from types import SimpleNamespace\n+\n+import pytest\n+\n+from npcpy.gen import embeddings as embeddings_mod\n+\n+\n+@pytest.fixture\n+def fake_openai(monkeypatch):\n+    \"\"\"Fake OpenAI client that enforces the per-request input-count limit.\"\"\"\n+    calls = []\n+\n+    class FakeEmbeddings:\n+        def create(self, input, model):\n+            calls.append(list(input))\n+            if len(input) > 2048:\n+                raise ValueError(\"'$.input' is invalid: at most 2048 inputs\")\n+            return SimpleNamespace(\n+                data=[SimpleNamespace(embedding=[float(t)]) for t in input]\n+            )\n+\n+    class FakeOpenAI:\n+        def __init__(self, *a, **kw):\n+            self.embeddings = FakeEmbeddings()\n+\n+    monkeypatch.setattr(embeddings_mod, \"OpenAI\", FakeOpenAI, raising=False)\n+    return calls\n+\n+\n+def test_more_than_2048_inputs_are_split_and_order_kept(fake_openai):\n+    texts = [str(i) for i in range(5000)]\n+    out = embeddings_mod.get_openai_embeddings(texts)\n+    assert out == [[float(i)] for i in range(5000)]\n+    assert all(len(c) <= 2048 for c in fake_openai)\n+    assert len(fake_openai) == 3\n+\n+\n+def test_large_chunks_are_split_by_size(fake_openai):\n+    # 100 chunks of 8000 chars (the RAG chunk size) is well over the\n+    # per-request token budget even though it is under 2048 inputs.\n+    texts = [\"1\" * 8000] * 100\n+    out = embeddings_mod.get_openai_embeddings(texts)\n+    assert len(out) == 100\n+    assert len(fake_openai) > 1\n+    assert all(\n+        sum(len(t) for t in c) <= embeddings_mod.OPENAI_EMBED_MAX_CHARS\n+        for c in fake_openai\n+    )\n+\n+\n+def test_small_input_is_one_request(fake_openai):\n+    assert embeddings_mod.get_openai_embeddings([\"1\", \"2\"]) == [[1.0], [2.0]]\n+    assert len(fake_openai) == 1"
+  }
+ ],
+ "test_files": [
+  "tests/test_openai_embeddings_batching.py"
+ ]
+}

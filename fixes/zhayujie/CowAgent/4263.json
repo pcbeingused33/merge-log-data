@@ -1,0 +1,26 @@
+{
+ "repo": "zhayujie/CowAgent",
+ "number": 4263,
+ "url": "https://github.com/zhayujie/CowAgent/pull/4263",
+ "title": "fix: send max_completion_tokens for GPT-5/o-series on chat completions",
+ "merged_at": "2026-12-06T11:00:01Z",
+ "files": [
+  {
+   "filename": "models/openai_compatible_bot.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 2,
+   "patch": "@@ -158,9 +158,11 @@ def call_with_tools(self, messages, tools=None, stream=False, **kwargs):\n                 for key in (\"temperature\", \"top_p\", \"frequency_penalty\", \"presence_penalty\"):\n                     request_params.pop(key, None)\n             \n-            # Add max_tokens if specified\n+            # Add max_tokens if specified. Reasoning models reject max_tokens\n+            # on /v1/chat/completions and require max_completion_tokens.\n             if kwargs.get(\"max_tokens\"):\n-                request_params[\"max_tokens\"] = kwargs[\"max_tokens\"]\n+                token_key = \"max_completion_tokens\" if is_gpt5_reasoning else \"max_tokens\"\n+                request_params[token_key] = kwargs[\"max_tokens\"]\n             \n             # Add tools if provided\n             if tools:"
+  },
+  {
+   "filename": "tests/test_compatible_reasoning_max_tokens.py",
+   "status": "added",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,52 @@\n+\"\"\"GPT-5.x / o-series models get the token cap as ``max_completion_tokens``.\n+\n+OpenAI's reasoning models reject ``max_tokens`` on /v1/chat/completions with\n+HTTP 400 (\"Use 'max_completion_tokens' instead\"), and the agent always passes a\n+``max_tokens`` value taken from the model catalog.\n+\"\"\"\n+\n+import os\n+import sys\n+\n+import pytest\n+\n+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))\n+\n+from models.openai_compatible_bot import OpenAICompatibleBot  # noqa: E402\n+\n+\n+class _Bot(OpenAICompatibleBot):\n+    def __init__(self):\n+        self.sent = None\n+\n+    def get_api_config(self):\n+        return {\"api_key\": \"k\", \"api_base\": \"https://example.com/v1\", \"model\": \"some-model\"}\n+\n+    def _handle_sync_response(self, request_params, api_key, api_base):\n+        self.sent = request_params\n+        return {}\n+\n+    def _handle_stream_response(self, request_params, api_key, api_base):\n+        self.sent = request_params\n+        return iter(())\n+\n+\n+MESSAGES = [{\"role\": \"user\", \"content\": \"hi\"}]\n+\n+\n+@pytest.mark.parametrize(\"model\", [\"gpt-5.4\", \"gpt-5-mini\", \"o3\", \"o4-mini\"])\n+@pytest.mark.parametrize(\"stream\", [False, True])\n+def test_reasoning_models_send_max_completion_tokens(model, stream):\n+    bot = _Bot()\n+    bot.call_with_tools(MESSAGES, tools=None, stream=stream, model=model, max_tokens=4096)\n+\n+    assert \"max_tokens\" not in bot.sent\n+    assert bot.sent[\"max_completion_tokens\"] == 4096\n+\n+\n+def test_other_models_keep_max_tokens():\n+    bot = _Bot()\n+    bot.call_with_tools(MESSAGES, tools=None, stream=False, model=\"some-model\", max_tokens=4096)\n+\n+    assert bot.sent[\"max_tokens\"] == 4096\n+    assert \"max_completion_tokens\" not in bot.sent"
+  }
+ ],
+ "test_files": [
+  "tests/test_compatible_reasoning_max_tokens.py"
+ ]
+}

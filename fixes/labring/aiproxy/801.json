@@ -1,0 +1,56 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 801,
+ "url": "https://github.com/labring/aiproxy/pull/801",
+ "title": "fix(adaptor): return 502 instead of 200 for upstream errors in coze, cohere, and ali image handlers",
+ "merged_at": "2026-12-05T14:04:48Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/ali/image.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -823,7 +823,7 @@ func ImageHandler(\n \t\treturn adaptor.DoResponseResult{}, relaymodel.WrapperOpenAIErrorWithMessage(\n \t\t\taliResponse.Output.Message,\n \t\t\t\"ali_error\",\n-\t\t\tresp.StatusCode,\n+\t\t\thttp.StatusBadGateway,\n \t\t)\n \t}\n "
+  },
+  {
+   "filename": "core/relay/adaptor/ali/image_test.go",
+   "status": "added",
+   "additions": 74,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,74 @@\n+//nolint:testpackage\n+package ali\n+\n+import (\n+\t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/gin-gonic/gin\"\n+\tcoremodel \"github.com/labring/aiproxy/core/model\"\n+\t\"github.com/labring/aiproxy/core/relay/meta\"\n+\t\"github.com/labring/aiproxy/core/relay/mode\"\n+)\n+\n+func TestImageHandlerFailedTaskReturnsBadGateway(t *testing.T) {\n+\tt.Parallel()\n+\n+\tgin.SetMode(gin.TestMode)\n+\n+\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tif r.URL.Path != \"/api/v1/tasks/task-123\" {\n+\t\t\tt.Errorf(\"unexpected task path: %s\", r.URL.Path)\n+\t\t\tw.WriteHeader(http.StatusNotFound)\n+\t\t\treturn\n+\t\t}\n+\n+\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\tw.WriteHeader(http.StatusOK)\n+\t\t_, _ = w.Write(\n+\t\t\t[]byte(\n+\t\t\t\t`{\"output\":{\"task_id\":\"task-123\",\"task_status\":\"FAILED\",\"message\":\"image generation failed\"}}`,\n+\t\t\t),\n+\t\t)\n+\t}))\n+\tdefer server.Close()\n+\n+\tw := httptest.NewRecorder()\n+\tc, _ := gin.CreateTestContext(w)\n+\tc.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, \"/\", nil)\n+\n+\tchannel := &coremodel.Channel{\n+\t\tBaseURL: server.URL,\n+\t\tKey:     \"test-key\",\n+\t}\n+\tm := meta.NewMeta(channel, mode.ImagesGenerations, \"wanx-v1\", coremodel.ModelConfig{})\n+\tm.Set(MetaResponseFormat, \"url\")\n+\n+\tresp := &http.Response{\n+\t\tStatusCode: http.StatusOK,\n+\t\tBody: io.NopCloser(strings.NewReader(\n+\t\t\t`{\"output\":{\"task_id\":\"task-123\",\"task_status\":\"PENDING\"}}`,\n+\t\t)),\n+\t}\n+\n+\t_, err := ImageHandler(m, c, resp)\n+\tif err == nil {\n+\t\tt.Fatal(\"expected error for failed ali image task, got nil\")\n+\t}\n+\n+\tif err.StatusCode() != http.StatusBadGateway {\n+\t\tt.Fatalf(\"expected status %d, got %d\", http.StatusBadGateway, err.StatusCode())\n+\t}\n+\n+\tbody, marshalErr := err.MarshalJSON()\n+\tif marshalErr != nil {\n+\t\tt.Fatalf(\"marshal error: %v\", marshalErr)\n+\t}\n+\n+\tif !strings.Contains(string(body), `\"message\":\"image generation failed\"`) {\n+\t\tt.Fatalf(\"expected error message, got %s\", body)\n+\t}\n+}"
+  },
+  {
+   "filename": "core/relay/adaptor/cohere/main.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -263,8 +263,8 @@ func Handler(\n \tif cohereResponse.ResponseID == \"\" {\n \t\treturn adaptor.DoResponseResult{}, relaymodel.WrapperOpenAIErrorWithMessage(\n \t\t\tcohereResponse.Message,\n-\t\t\tresp.StatusCode,\n-\t\t\tresp.StatusCode,\n+\t\t\thttp.StatusBadGateway,\n+\t\t\thttp.StatusBadGateway,\n \t\t)\n \t}\n "
+  },
+  {
+   "filename": "core/relay/adaptor/cohere/main_test.go",
+   "status": "modified",
+   "additions": 35,
+   "deletions": 0,
+   "patch": "@@ -276,3 +276,38 @@ func TestConvertRequestMaxCompletionTokens(t *testing.T) {\n \t\tt.Fatalf(\"MaxTokens = %d, want 123\", got)\n \t}\n }\n+\n+func TestHandlerEmptyResponseIDReturnsBadGateway(t *testing.T) {\n+\tt.Parallel()\n+\n+\tgin.SetMode(gin.TestMode)\n+\n+\tw := httptest.NewRecorder()\n+\tc, _ := gin.CreateTestContext(w)\n+\tc.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, \"/\", nil)\n+\n+\tresp := &http.Response{\n+\t\tStatusCode: http.StatusOK,\n+\t\tBody: io.NopCloser(strings.NewReader(\n+\t\t\t`{\"message\":\"upstream failure\"}`,\n+\t\t)),\n+\t}\n+\n+\t_, err := Handler(&meta.Meta{}, c, resp)\n+\tif err == nil {\n+\t\tt.Fatal(\"expected error for empty response_id, got nil\")\n+\t}\n+\n+\tif err.StatusCode() != http.StatusBadGateway {\n+\t\tt.Fatalf(\"expected status %d, got %d\", http.StatusBadGateway, err.StatusCode())\n+\t}\n+\n+\tbody, marshalErr := err.MarshalJSON()\n+\tif marshalErr != nil {\n+\t\tt.Fatalf(\"marshal error: %v\", marshalErr)\n+\t}\n+\n+\tif !strings.Contains(string(body), `\"message\":\"upstream failure\"`) {\n+\t\tt.Fatalf(\"expected error message, got %s\", body)\n+\t}\n+}"
+  },
+  {
+   "filename": "core/relay/adaptor/coze/error_test.go",
+   "status": "modified",
+   "additions": 38,
+   "deletions": 0,
+   "patch": "@@ -4,9 +4,12 @@ package coze\n import (\n \t\"io\"\n \t\"net/http\"\n+\t\"net/http/httptest\"\n \t\"strings\"\n \t\"testing\"\n \n+\t\"github.com/gin-gonic/gin\"\n+\t\"github.com/labring/aiproxy/core/relay/meta\"\n \trelaymodel \"github.com/labring/aiproxy/core/relay/model\"\n )\n \n@@ -42,3 +45,38 @@ func TestErrorHandlerParsesCozeError(t *testing.T) {\n \t\tt.Fatalf(\"expected upstream type, got %s\", body)\n \t}\n }\n+\n+func TestHandlerNonZeroCodeReturnsBadGateway(t *testing.T) {\n+\tt.Parallel()\n+\n+\tgin.SetMode(gin.TestMode)\n+\n+\tw := httptest.NewRecorder()\n+\tc, _ := gin.CreateTestContext(w)\n+\tc.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, \"/\", nil)\n+\n+\tresp := &http.Response{\n+\t\tStatusCode: http.StatusOK,\n+\t\tBody: io.NopCloser(strings.NewReader(\n+\t\t\t`{\"code\":4001,\"msg\":\"upstream failure\"}`,\n+\t\t)),\n+\t}\n+\n+\t_, err := Handler(&meta.Meta{}, c, resp)\n+\tif err == nil {\n+\t\tt.Fatal(\"expected error for non-zero coze code, got nil\")\n+\t}\n+\n+\tif err.StatusCode() != http.StatusBadGateway {\n+\t\tt.Fatalf(\"expected status %d, got %d\", http.StatusBadGateway, err.StatusCode())\n+\t}\n+\n+\tbody, marshalErr := err.MarshalJSON()\n+\tif marshalErr != nil {\n+\t\tt.Fatalf(\"marshal error: %v\", marshalErr)\n+\t}\n+\n+\tif !strings.Contains(string(body), `\"message\":\"upstream failure\"`) {\n+\t\tt.Fatalf(\"expected error message, got %s\", body)\n+\t}\n+}"
+  },
+  {
+   "filename": "core/relay/adaptor/coze/main.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -195,7 +195,7 @@ func Handler(\n \t\treturn adaptor.DoResponseResult{}, relaymodel.WrapperOpenAIErrorWithMessage(\n \t\t\tcozeResponse.Msg,\n \t\t\tcozeResponse.Code,\n-\t\t\tresp.StatusCode,\n+\t\t\thttp.StatusBadGateway,\n \t\t)\n \t}\n "
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/ali/image_test.go",
+  "core/relay/adaptor/cohere/main_test.go",
+  "core/relay/adaptor/coze/error_test.go"
+ ]
+}

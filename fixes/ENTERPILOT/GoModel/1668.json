@@ -1,0 +1,26 @@
+{
+ "repo": "ENTERPILOT/GoModel",
+ "number": 1668,
+ "url": "https://github.com/ENTERPILOT/GoModel/pull/1668",
+ "title": "fix(cohere): keep length finish reason for truncated streamed tool calls",
+ "merged_at": "2026-12-03T20:54:35Z",
+ "files": [
+  {
+   "filename": "internal/providers/cohere/cohere_test.go",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -257,6 +257,34 @@ func TestStreamChatCompletionConvertsCohereEvents(t *testing.T) {\n \t}\n }\n \n+func TestStreamChatCompletionKeepsLengthFinishAfterToolCall(t *testing.T) {\n+\tserver, _ := providertest.SSEServer(t, sseBody(\n+\t\t`data: {\"type\":\"message-start\",\"id\":\"stream-id\",\"delta\":{\"message\":{\"role\":\"assistant\"}}}`,\n+\t\t``,\n+\t\t`data: {\"type\":\"tool-call-start\",\"index\":0,\"delta\":{\"message\":{\"tool_calls\":{\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"\"}}}}}`,\n+\t\t``,\n+\t\t`data: {\"type\":\"tool-call-delta\",\"index\":0,\"delta\":{\"message\":{\"tool_calls\":{\"function\":{\"arguments\":\"{\\\"q\\\":\"}}}}}`,\n+\t\t``,\n+\t\t`data: {\"type\":\"message-end\",\"delta\":{\"finish_reason\":\"MAX_TOKENS\"}}`,\n+\t\t``,\n+\t))\n+\n+\tprovider := newTestProvider(\"key\", server.URL, server.Client(), llmclient.Hooks{})\n+\tstream, err := provider.StreamChatCompletion(context.Background(), &core.ChatRequest{\n+\t\tModel:    \"command-a\",\n+\t\tMessages: []core.Message{{Role: \"user\", Content: \"hello\"}},\n+\t})\n+\trequire.NoError(t, err)\n+\tdefer stream.Close()\n+\n+\tbody, err := io.ReadAll(stream)\n+\trequire.NoError(t, err)\n+\n+\toutput := string(body)\n+\tassert.Contains(t, output, `\"finish_reason\":\"length\"`)\n+\tassert.NotContains(t, output, `\"finish_reason\":\"tool_calls\"`, \"truncated tool call reported as complete\")\n+}\n+\n func TestStreamChatCompletionReturnsGenerationFailure(t *testing.T) {\n \tserver, _ := providertest.SSEServer(t, sseBody(\n \t\t`data: {\"type\":\"message-start\",\"id\":\"stream-id\",\"delta\":{\"message\":{\"role\":\"assistant\"}}}`,"
+  },
+  {
+   "filename": "internal/providers/cohere/stream.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -205,7 +205,9 @@ func (s *cohereStreamState) consume(out io.Writer, raw string) error {\n \t\t\treturn writeStreamError(out, failure.Message)\n \t\t}\n \t\tfinish := normalizeFinishReason(event.Delta.FinishReason)\n-\t\tif s.sawToolCalls {\n+\t\t// Keep \"length\" when the token limit cut the turn short, even if a\n+\t\t// tool call had started: the call may be incomplete.\n+\t\tif s.sawToolCalls && finish == \"stop\" {\n \t\t\tfinish = \"tool_calls\"\n \t\t}\n \t\treturn s.writeFinish(out, finish, event.Delta.Usage)"
+  }
+ ],
+ "test_files": [
+  "internal/providers/cohere/cohere_test.go"
+ ]
+}

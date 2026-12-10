@@ -1,0 +1,26 @@
+{
+ "repo": "opengeos/geoai",
+ "number": 1062,
+ "url": "https://github.com/opengeos/geoai/pull/1062",
+ "title": "fix(dinov3): pool validation and test IoU across batches",
+ "merged_at": "2026-12-04T13:51:22Z",
+ "files": [
+  {
+   "filename": "geoai/dinov3_finetune.py",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 4,
+   "patch": "@@ -414,6 +414,11 @@ def __init__(\n         if num_classes < 2:\n             raise ValueError(f\"num_classes must be >= 2, got {num_classes}\")\n \n+        from .timm_segment import _PooledIoU\n+\n+        self.val_iou = _PooledIoU(num_classes, ignore_index)\n+        self.test_iou = _PooledIoU(num_classes, ignore_index)\n+\n         # --- backbone ---\n         self.backbone = self._load_backbone(model_name, weights_path)\n         self.patch_size: int = self.backbone.patch_size\n@@ -576,9 +581,9 @@ def validation_step(self, batch: Any, batch_idx: int) -> torch.Tensor:\n         logits = self(x)\n         loss = self.loss_fn(logits, y)\n         pred = torch.argmax(logits, dim=1)\n-        iou = self._compute_miou(pred, y)\n+        self.val_iou.update(pred, y)\n         self.log(\"val_loss\", loss, on_epoch=True, prog_bar=True)\n-        self.log(\"val_iou\", iou, on_epoch=True, prog_bar=True)\n+        self.log(\"val_iou\", self.val_iou, on_step=False, on_epoch=True, prog_bar=True)\n         return loss\n \n     def test_step(self, batch: Any, batch_idx: int) -> torch.Tensor:\n@@ -587,9 +592,9 @@ def test_step(self, batch: Any, batch_idx: int) -> torch.Tensor:\n         logits = self(x)\n         loss = self.loss_fn(logits, y)\n         pred = torch.argmax(logits, dim=1)\n-        iou = self._compute_miou(pred, y)\n+        self.test_iou.update(pred, y)\n         self.log(\"test_loss\", loss, on_epoch=True)\n-        self.log(\"test_iou\", iou, on_epoch=True)\n+        self.log(\"test_iou\", self.test_iou, on_step=False, on_epoch=True)\n         return loss\n \n     def _compute_miou("
+  },
+  {
+   "filename": "tests/test_dinov3_finetune.py",
+   "status": "modified",
+   "additions": 37,
+   "deletions": 0,
+   "patch": "@@ -622,6 +622,43 @@ def test_miou_all_ignored_returns_zero(self, mock_load):\n         iou = model._compute_miou(pred, target)\n         self.assertEqual(iou.item(), 0.0)\n \n+    @patch(\"geoai.dinov3_finetune.DINOv3Segmenter._load_backbone\")\n+    def test_evaluation_iou_is_pooled(self, mock_load):\n+        \"\"\"Validation and test mIoU should be independent of batching.\"\"\"\n+        from lightning.pytorch import Trainer\n+        from torch.utils.data import DataLoader, TensorDataset\n+\n+        from geoai.dinov3_finetune import DINOv3Segmenter\n+\n+        mock_load.return_value = self._make_mock_backbone(embed_dim=64)\n+        model = DINOv3Segmenter(num_classes=3, decoder_features=32)\n+        target = torch.zeros((2, 4, 4), dtype=torch.long)\n+        target[1, 0, 0] = 1\n+        target[1, 0, 1] = 255\n+        logits = torch.zeros((2, 3, 4, 4))\n+        logits[:, 0] = 1\n+        logits[1, 2, 0, 1] = 2\n+        dataset = TensorDataset(logits, target)\n+        # Class 0 has IoU 30/31, class 1 has IoU 0/1, and class 2\n+        # appears only on an ignored pixel.\n+        expected = (30 / 31) / 2\n+        with patch.object(model, \"forward\", side_effect=lambda x: x):\n+            for batch_size in (1, 2):\n+                loader = DataLoader(dataset, batch_size=batch_size)\n+                trainer = Trainer(\n+                    accelerator=\"cpu\",\n+                    logger=False,\n+                    enable_checkpointing=False,\n+                    enable_progress_bar=False,\n+                )\n+                for evaluate, key in (\n+                    (trainer.validate, \"val_iou\"),\n+                    (trainer.test, \"test_iou\"),\n+                ):\n+                    with self.subTest(batch_size=batch_size, metric=key):\n+                        result = evaluate(model, loader, verbose=False)\n+                        self.assertAlmostEqual(result[0][key], expected, delta=1e-6)\n+\n     @patch(\"geoai.dinov3_finetune.DINOv3Segmenter._load_backbone\")\n     def test_unpack_batch_supports_torchgeo_dict(self, mock_load):\n         \"\"\"TorchGeo-style dict batches should convert to DINOv3 tensors.\"\"\""
+  }
+ ],
+ "test_files": [
+  "tests/test_dinov3_finetune.py"
+ ]
+}

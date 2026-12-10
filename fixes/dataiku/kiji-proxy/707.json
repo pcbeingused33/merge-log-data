@@ -1,0 +1,26 @@
+{
+ "repo": "dataiku/kiji-proxy",
+ "number": 707,
+ "url": "https://github.com/dataiku/kiji-proxy/pull/707",
+ "title": "fix(proxy): restore PII in Mistral and custom provider streams",
+ "merged_at": "2026-12-10T20:48:44Z",
+ "files": [
+  {
+   "filename": "src/backend/proxy/streaming.go",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 4,
+   "patch": "@@ -406,11 +406,15 @@ func streamSSEResponse(conn net.Conn, resp *http.Response, codec streamCodec) er\n \n // codecForProvider selects the SSE codec matching the upstream provider's stream\n // grammar. OpenAI (incl. ChatGPT-login Codex on chatgpt.com) speaks the\n-// Responses-API event shape; everything else uses the Anthropic grammar, which\n-// is also the safe default.\n+// Responses-API event shape, and OpenAI-compatible providers (Mistral, Custom)\n+// stream chat.completion.chunk events that the same codec restores; everything\n+// else uses the Anthropic grammar, which is also the safe default.\n func codecForProvider(provider *providers.Provider, mapping map[string]string) streamCodec {\n-\tif provider != nil && (*provider).GetType() == providers.ProviderTypeOpenAI {\n-\t\treturn newOpenAICodec(mapping)\n+\tif provider != nil {\n+\t\tswitch (*provider).GetType() {\n+\t\tcase providers.ProviderTypeOpenAI, providers.ProviderTypeMistral, providers.ProviderTypeCustom:\n+\t\t\treturn newOpenAICodec(mapping)\n+\t\t}\n \t}\n \treturn newAnthropicCodec(mapping)\n }"
+  },
+  {
+   "filename": "src/backend/proxy/streaming_test.go",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 0,
+   "patch": "@@ -8,6 +8,8 @@ import (\n \t\"net/http\"\n \t\"strings\"\n \t\"testing\"\n+\n+\t\"github.com/dataiku/kiji-proxy/src/backend/providers\"\n )\n \n // --- restoreCore / splitSafe ---\n@@ -653,3 +655,21 @@ func TestStreamSnapshotRestoredOnFlush(t *testing.T) {\n \t\t}\n \t}\n }\n+\n+// Mistral and Custom providers stream OpenAI-style chat.completion.chunk\n+// events, so they must use the OpenAI codec (which restores those chunks)\n+// rather than the Anthropic passthrough codec.\n+func TestCodecForProvider_OpenAICompatibleProvidersRestoreChatChunks(t *testing.T) {\n+\tvar mistral providers.Provider = providers.NewMistralProvider(\"api.mistral.ai\", \"k\", nil)\n+\tvar custom providers.Provider = providers.NewCustomProvider(\"example.com\", \"k\", nil)\n+\tfor name, p := range map[string]providers.Provider{\"mistral\": mistral, \"custom\": custom} {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\tcodec := codecForProvider(&p, map[string]string{\"Nicole\": \"Priya\"})\n+\t\t\tout := string(codec.transformEvent(sseLines(\n+\t\t\t\t`data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi Nicole\"}}]}` + \"\\n\\n\")))\n+\t\t\tif strings.Contains(out, \"Nicole\") || !strings.Contains(out, \"Priya\") {\n+\t\t\t\tt.Errorf(\"dummy value not restored for %s stream: %s\", name, out)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "src/backend/proxy/streaming_test.go"
+ ]
+}

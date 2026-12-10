@@ -1,0 +1,26 @@
+{
+ "repo": "StarTrail-org/LEANN",
+ "number": 511,
+ "url": "https://github.com/StarTrail-org/LEANN/pull/511",
+ "title": "fix(embeddings): send one Content per text to Gemini embed_content",
+ "merged_at": "2026-12-07T22:57:08Z",
+ "files": [
+  {
+   "filename": "packages/leann-core/src/leann/embedding_compute.py",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 2,
+   "patch": "@@ -1526,13 +1526,22 @@ def compute_embeddings_gemini(\n         batch_texts = texts[i : i + max_batch_size]\n \n         try:\n-            # Use the embed_content method from the new Google GenAI SDK\n+            # One Content per text: gemini-embedding-2 aggregates a plain list of\n+            # strings into a single embedding instead of one per input.\n             response = client.models.embed_content(\n                 model=model_name,\n-                contents=batch_texts,\n+                contents=[\n+                    genai.types.Content(parts=[genai.types.Part(text=text)]) for text in batch_texts\n+                ],\n                 config=genai.types.EmbedContentConfig(task_type=task_type),\n             )\n \n+            if len(response.embeddings) != len(batch_texts):\n+                raise RuntimeError(\n+                    f\"Gemini API returned {len(response.embeddings)} embedding(s) \"\n+                    f\"for {len(batch_texts)} input(s)\"\n+                )\n+\n             # Extract embeddings from response\n             for embedding_data in response.embeddings:\n                 all_embeddings.append(embedding_data.values)"
+  },
+  {
+   "filename": "tests/test_gemini_embeddings.py",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 1,
+   "patch": "@@ -23,7 +23,9 @@ def embed_content(monkeypatch):\n     )\n     genai = SimpleNamespace(\n         Client=Mock(return_value=client),\n-        types=SimpleNamespace(EmbedContentConfig=SimpleNamespace),\n+        types=SimpleNamespace(\n+            EmbedContentConfig=SimpleNamespace, Content=SimpleNamespace, Part=SimpleNamespace\n+        ),\n     )\n     google = SimpleNamespace(genai=genai)\n     monkeypatch.setitem(sys.modules, \"google\", google)\n@@ -51,3 +53,27 @@ def test_gemini_search_uses_query_task(embed_content, tmp_path):\n     searcher.compute_query_embedding(\"Find documents\", use_server_if_available=False)\n \n     assert embed_content.call_args.kwargs[\"config\"].task_type == \"RETRIEVAL_QUERY\"\n+\n+\n+def test_gemini_batch_sends_one_content_per_text(embed_content):\n+    # gemini-embedding-2 aggregates every entry of a plain string list into a\n+    # single vector; only separate Content objects get one vector each.\n+    def fake_embed_content(*, model, contents, config):\n+        if all(isinstance(item, str) for item in contents):\n+            return SimpleNamespace(embeddings=[SimpleNamespace(values=[1.0, 1.0])])\n+        return SimpleNamespace(\n+            embeddings=[\n+                SimpleNamespace(values=[float(len(item.parts[0].text)), 0.0]) for item in contents\n+            ]\n+        )\n+\n+    embed_content.side_effect = fake_embed_content\n+\n+    embeddings = compute_embeddings([\"a\", \"bb\", \"ccc\"], \"gemini-embedding-2\", mode=\"gemini\")\n+\n+    assert embeddings.tolist() == [[1.0, 0.0], [2.0, 0.0], [3.0, 0.0]]\n+\n+\n+def test_gemini_batch_rejects_embedding_count_mismatch(embed_content):\n+    with pytest.raises(RuntimeError, match=\"1 embedding\"):\n+        compute_embeddings([\"a\", \"b\"], \"gemini-embedding-2\", mode=\"gemini\")"
+  }
+ ],
+ "test_files": [
+  "tests/test_gemini_embeddings.py"
+ ]
+}

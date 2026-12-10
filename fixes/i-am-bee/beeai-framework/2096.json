@@ -1,0 +1,41 @@
+{
+ "repo": "i-am-bee/beeai-framework",
+ "number": 2096,
+ "url": "https://github.com/i-am-bee/beeai-framework/pull/2096",
+ "title": "fix(adapters): honor documented base URL and organization env vars",
+ "merged_at": "2026-12-05T20:37:59Z",
+ "files": [
+  {
+   "filename": "typescript/src/adapters/azure-openai/backend/client.test.ts",
+   "status": "modified",
+   "additions": 37,
+   "deletions": 0,
+   "patch": "@@ -35,4 +35,41 @@ describe(\"AzureOpenAIClient\", () => {\n     new AzureOpenAIClient({ resourceName: \"test\", apiKey: \"test\" });\n     expect(vi.mocked(createAzure).mock.calls[0][0]?.headers).toEqual({ \"X-Env\": \"fallback\" });\n   });\n+\n+  it(\"reads baseURL from AZURE_OPENAI_API_BASE when AZURE_OPENAI_API_ENDPOINT is unset\", () => {\n+    vi.stubEnv(\"AZURE_OPENAI_API_ENDPOINT\", \"\");\n+    vi.stubEnv(\"AZURE_OPENAI_API_BASE\", \"https://custom.azure.example/openai\");\n+    new AzureOpenAIClient({ apiKey: \"test\" });\n+    expect(vi.mocked(createAzure).mock.calls[0][0]?.baseURL).toBe(\n+      \"https://custom.azure.example/openai\",\n+    );\n+  });\n+\n+  it(\"falls back to AZURE_API_BASE for baseURL\", () => {\n+    vi.stubEnv(\"AZURE_OPENAI_API_ENDPOINT\", \"\");\n+    vi.stubEnv(\"AZURE_OPENAI_API_BASE\", \"\");\n+    vi.stubEnv(\"AZURE_API_BASE\", \"https://fallback.azure.example/openai\");\n+    new AzureOpenAIClient({ apiKey: \"test\" });\n+    expect(vi.mocked(createAzure).mock.calls[0][0]?.baseURL).toBe(\n+      \"https://fallback.azure.example/openai\",\n+    );\n+  });\n+\n+  it(\"appends /openai to a resource endpoint set in AZURE_OPENAI_API_BASE\", async () => {\n+    vi.stubEnv(\"AZURE_OPENAI_API_ENDPOINT\", \"\");\n+    vi.stubEnv(\"AZURE_OPENAI_API_BASE\", \"https://my-resource.openai.azure.com/\");\n+    const fetch = vi.fn(async (_input: RequestInfo | URL) => new Response(\"{}\", { status: 500 }));\n+    const client = new AzureOpenAIClient({ apiKey: \"test\", fetch });\n+    expect(vi.mocked(createAzure).mock.calls[0][0]?.baseURL).toBe(\n+      \"https://my-resource.openai.azure.com/openai\",\n+    );\n+    await expect(\n+      client.instance\n+        .chat(\"gpt-4o\")\n+        .doGenerate({ prompt: [{ role: \"user\", content: [{ type: \"text\", text: \"hi\" }] }] }),\n+    ).rejects.toThrow();\n+    expect(String(fetch.mock.calls[0]?.[0])).toMatch(\n+      /^https:\\/\\/my-resource\\.openai\\.azure\\.com\\/openai\\/v1\\/chat\\/completions\\?/,\n+    );\n+  });\n });"
+  },
+  {
+   "filename": "typescript/src/adapters/azure-openai/backend/client.ts",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 1,
+   "patch": "@@ -10,6 +10,19 @@ import { parseHeadersFromEnv, vercelFetcher } from \"@/adapters/vercel/backend/ut\n \n export type AzureOpenAIClientSettings = AzureOpenAIProviderSettings;\n \n+// The Python adapter takes these as the resource endpoint (https://<resource>.openai.azure.com/),\n+// while the AI SDK expects the URL to include the /openai path.\n+function getBaseURLFromPythonEnv(): string | undefined {\n+  const endpoint = (getEnv(\"AZURE_OPENAI_API_BASE\") || getEnv(\"AZURE_API_BASE\"))?.replace(\n+    /\\/+$/,\n+    \"\",\n+  );\n+  if (!endpoint) {\n+    return undefined;\n+  }\n+  return /\\/openai(\\/v1)?$/i.test(endpoint) ? endpoint : `${endpoint}/openai`;\n+}\n+\n export class AzureOpenAIClient extends BackendClient<\n   AzureOpenAIClientSettings,\n   AzureOpenAIProvider\n@@ -18,7 +31,8 @@ export class AzureOpenAIClient extends BackendClient<\n     return createAzure({\n       ...this.settings,\n       apiKey: this.settings.apiKey || getEnv(\"AZURE_OPENAI_API_KEY\"),\n-      baseURL: this.settings.baseURL || getEnv(\"AZURE_OPENAI_API_ENDPOINT\"),\n+      baseURL:\n+        this.settings.baseURL || getEnv(\"AZURE_OPENAI_API_ENDPOINT\") || getBaseURLFromPythonEnv(),\n       resourceName: this.settings.resourceName || getEnv(\"AZURE_OPENAI_API_RESOURCE\"),\n       apiVersion: this.settings.apiVersion || getEnv(\"AZURE_OPENAI_API_VERSION\"),\n       headers: {"
+  },
+  {
+   "filename": "typescript/src/adapters/openai/backend/client.test.ts",
+   "status": "added",
+   "additions": 49,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,49 @@\n+/**\n+ * Copyright 2025 © BeeAI a Series of LF Projects, LLC\n+ * SPDX-License-Identifier: Apache-2.0\n+ */\n+\n+import { createOpenAI } from \"@ai-sdk/openai\";\n+import { OpenAIClient } from \"@/adapters/openai/backend/client.js\";\n+\n+vi.mock(\"@ai-sdk/openai\", async (importOriginal) => {\n+  const mod = await importOriginal<typeof import(\"@ai-sdk/openai\")>();\n+  return { ...mod, createOpenAI: vi.fn(mod.createOpenAI) };\n+});\n+\n+describe(\"OpenAIClient\", () => {\n+  afterEach(() => {\n+    vi.unstubAllEnvs();\n+    vi.mocked(createOpenAI).mockClear();\n+  });\n+\n+  it(\"reads baseURL from OPENAI_API_BASE when OPENAI_API_ENDPOINT is unset\", () => {\n+    vi.stubEnv(\"OPENAI_API_ENDPOINT\", \"\");\n+    vi.stubEnv(\"OPENAI_API_BASE\", \"https://custom.openai.example/v1\");\n+    new OpenAIClient({ apiKey: \"test\" });\n+    expect(vi.mocked(createOpenAI).mock.calls[0][0]?.baseURL).toBe(\n+      \"https://custom.openai.example/v1\",\n+    );\n+  });\n+\n+  it(\"prefers OPENAI_API_ENDPOINT over OPENAI_API_BASE\", () => {\n+    vi.stubEnv(\"OPENAI_API_ENDPOINT\", \"https://endpoint.openai.example/v1\");\n+    vi.stubEnv(\"OPENAI_API_BASE\", \"https://base.openai.example/v1\");\n+    new OpenAIClient({ apiKey: \"test\" });\n+    expect(vi.mocked(createOpenAI).mock.calls[0][0]?.baseURL).toBe(\n+      \"https://endpoint.openai.example/v1\",\n+    );\n+  });\n+\n+  it(\"reads organization from OPENAI_ORGANIZATION\", () => {\n+    vi.stubEnv(\"OPENAI_ORGANIZATION\", \"org-from-env\");\n+    new OpenAIClient({ apiKey: \"test\" });\n+    expect(vi.mocked(createOpenAI).mock.calls[0][0]?.organization).toBe(\"org-from-env\");\n+  });\n+\n+  it(\"prefers explicit organization setting over OPENAI_ORGANIZATION\", () => {\n+    vi.stubEnv(\"OPENAI_ORGANIZATION\", \"org-from-env\");\n+    new OpenAIClient({ apiKey: \"test\", organization: \"org-from-settings\" });\n+    expect(vi.mocked(createOpenAI).mock.calls[0][0]?.organization).toBe(\"org-from-settings\");\n+  });\n+});"
+  },
+  {
+   "filename": "typescript/src/adapters/openai/backend/client.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -15,7 +15,8 @@ export class OpenAIClient extends BackendClient<OpenAIClientSettings, OpenAIProv\n     return createOpenAI({\n       ...this.settings,\n       apiKey: this.settings?.apiKey || getEnv(\"OPENAI_API_KEY\"),\n-      baseURL: this.settings?.baseURL || getEnv(\"OPENAI_API_ENDPOINT\"),\n+      baseURL: this.settings?.baseURL || getEnv(\"OPENAI_API_ENDPOINT\") || getEnv(\"OPENAI_API_BASE\"),\n+      organization: this.settings?.organization || getEnv(\"OPENAI_ORGANIZATION\"),\n       headers: {\n         ...parseHeadersFromEnv(\"OPENAI_API_HEADERS\"),\n         ...this.settings?.headers,"
+  }
+ ],
+ "test_files": [
+  "typescript/src/adapters/azure-openai/backend/client.test.ts",
+  "typescript/src/adapters/openai/backend/client.test.ts"
+ ]
+}

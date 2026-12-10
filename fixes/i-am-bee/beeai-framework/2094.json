@@ -1,0 +1,33 @@
+{
+ "repo": "i-am-bee/beeai-framework",
+ "number": 2094,
+ "url": "https://github.com/i-am-bee/beeai-framework/pull/2094",
+ "title": "fix(adapters): stream RequirementAgent final answer in OpenAI server",
+ "merged_at": "2026-12-05T20:32:04Z",
+ "files": [
+  {
+   "filename": "typescript/src/adapters/openai/serve/api.test.ts",
+   "status": "modified",
+   "additions": 41,
+   "deletions": 0,
+   "patch": "@@ -9,6 +9,7 @@ import { z } from \"zod\";\n import { ChatCompletionAPI } from \"@/adapters/openai/serve/api.js\";\n import { ResponsesAPI } from \"@/adapters/openai/serve/responses_api.js\";\n import { ReActAgent } from \"@/agents/react/agent.js\";\n+import { RequirementAgent } from \"@/agents/requirement/agent.js\";\n import { ToolCallingAgent } from \"@/agents/toolCalling/agent.js\";\n import { ChatModel, ChatModelInput, ChatModelOutput } from \"@/backend/chat.js\";\n import { AssistantMessage } from \"@/backend/message.js\";\n@@ -105,6 +106,19 @@ function createReActAgent(): AnyAgent {\n   return agent as unknown as AnyAgent;\n }\n \n+function createRequirementAgent(): AnyAgent {\n+  const agent = new RequirementAgent({\n+    llm: new ScriptedModel([\n+      { toolName: \"lookup\", input: {} },\n+      { toolName: \"final_answer\", input: { response: \"requirement done\" } },\n+    ]),\n+    tools: [new LookupTool()],\n+    memory: new UnconstrainedMemory(),\n+  });\n+  vi.spyOn(agent, \"clone\").mockResolvedValue(agent);\n+  return agent as unknown as AnyAgent;\n+}\n+\n async function stream(api: ChatCompletionAPI | ResponsesAPI, body: object): Promise<string> {\n   const req = Object.assign(new EventEmitter(), { body, headers: {} });\n   const chunks: string[] = [];\n@@ -177,4 +191,31 @@ describe(\"OpenAI-compatible server streaming\", () => {\n \n     expect(deltas).toEqual([\"lead done\"]);\n   });\n+\n+  it(\"streams the final answer of a RequirementAgent (chat completions)\", async () => {\n+    const api = new ChatCompletionAPI(async () => createRequirementAgent());\n+    const output = await stream(api, {\n+      model: \"requirement\",\n+      stream: true,\n+      messages: [{ role: \"user\", content: \"go\" }],\n+    });\n+    const deltas = output\n+      .split(\"\\n\\n\")\n+      .filter((line) => line.startsWith(\"data: {\"))\n+      .map((line) => JSON.parse(line.slice(\"data: \".length)).choices[0].delta.content)\n+      .filter(Boolean);\n+\n+    expect(deltas).toEqual([\"requirement done\"]);\n+  });\n+\n+  it(\"streams the final answer of a RequirementAgent (responses)\", async () => {\n+    const api = new ResponsesAPI(async () => createRequirementAgent());\n+    const output = await stream(api, { model: \"requirement\", stream: true, input: \"go\" });\n+    const deltas = output\n+      .split(\"\\n\\n\")\n+      .filter((event) => event.startsWith(\"event: response.output_text.delta\\n\"))\n+      .map((event) => JSON.parse(event.split(\"\\ndata: \")[1]).delta);\n+\n+    expect(deltas).toEqual([\"requirement done\"]);\n+  });\n });"
+  },
+  {
+   "filename": "typescript/src/adapters/openai/serve/api.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -68,8 +68,7 @@ export class ChatCompletionAPI {\n               // Match all events — required because the emitter is typed as\n               // Emitter<unknown> at the AnyAgent abstraction. We emit text deltas\n               // from \"update\" (ReActAgent's final answer, not its thoughts or tool steps) and from \"success\"\n-              // (ToolCallingAgent emits only start/success, with the final answer\n-              // in state.result). This keeps streaming working for both agents.\n+              // (ToolCallingAgent stores the final answer in state.result, RequirementAgent in state.answer).\n               // Only this run's events: a sub-agent's answer (e.g. after a handoff) is not the reply.\n               emitter.match(\n                 \"*.*\",\n@@ -78,7 +77,9 @@ export class ChatCompletionAPI {\n                   if (event.name === \"update\" && eventData?.update?.key === \"final_answer\") {\n                     delta = eventData?.update?.value;\n                   } else if (event.name === \"success\") {\n-                    delta = eventData?.state?.result?.text;\n+                    delta =\n+                      eventData?.state?.result?.text ??\n+                      (eventData?.response ? eventData?.state?.answer?.text : undefined);\n                   }\n                   if (!delta || res.writableEnded || res.destroyed) {\n                     return;"
+  },
+  {
+   "filename": "typescript/src/adapters/openai/serve/responses_api.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -173,8 +173,7 @@ export class ResponsesAPI {\n               // Match all events — required because the emitter is typed as\n               // Emitter<unknown> at the AnyAgent abstraction. We emit text deltas\n               // from \"update\" (ReActAgent's final answer, not its thoughts or tool steps) and from \"success\"\n-              // (ToolCallingAgent emits only start/success, with the final answer\n-              // in state.result). This keeps streaming working for both agents.\n+              // (ToolCallingAgent stores the final answer in state.result, RequirementAgent in state.answer).\n               // Only this run's events: a sub-agent's answer (e.g. after a handoff) is not the reply.\n               emitter.match(\n                 \"*.*\",\n@@ -183,7 +182,9 @@ export class ResponsesAPI {\n                   if (event.name === \"update\" && data?.update?.key === \"final_answer\") {\n                     delta = data?.update?.value;\n                   } else if (event.name === \"success\") {\n-                    delta = data?.state?.result?.text;\n+                    delta =\n+                      data?.state?.result?.text ??\n+                      (data?.response ? data?.state?.answer?.text : undefined);\n                   }\n                   if (!delta || res.writableEnded || res.destroyed) {\n                     return;"
+  }
+ ],
+ "test_files": [
+  "typescript/src/adapters/openai/serve/api.test.ts"
+ ]
+}

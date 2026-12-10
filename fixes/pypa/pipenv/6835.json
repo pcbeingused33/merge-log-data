@@ -1,0 +1,33 @@
+{
+ "repo": "pypa/pipenv",
+ "number": 6835,
+ "url": "https://github.com/pypa/pipenv/pull/6835",
+ "title": "fix(requirements): match normalized Pipfile package names",
+ "merged_at": "2026-12-04T19:09:58Z",
+ "files": [
+  {
+   "filename": "news/+requirements-normalized-names.bugfix.rst",
+   "status": "added",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,2 @@\n+Fix ``pipenv requirements --from-pipfile`` dropping direct dependencies when\n+their Pipfile and lockfile names differ in punctuation or case."
+  },
+  {
+   "filename": "pipenv/routines/requirements.py",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 7,
+   "patch": "@@ -1,6 +1,7 @@\n import re\n import sys\n \n+from pipenv.patched.pip._vendor.packaging.utils import canonicalize_name\n from pipenv.utils.dependencies import (\n     get_lockfile_section_using_pipfile_category,\n     get_pipfile_category_using_lockfile_section,\n@@ -34,6 +35,15 @@ def _print_trusted_host(source):\n         print(f\"--trusted-host {host_and_port}\")\n \n \n+def _filter_pipfile_dependencies(locked_deps, pipfile_names):\n+    canonical_names = {canonicalize_name(name) for name in pipfile_names}\n+    return {\n+        name: spec\n+        for name, spec in locked_deps.items()\n+        if canonicalize_name(name) in canonical_names\n+    }\n+\n+\n def generate_requirements(\n     project,\n     dev=False,\n@@ -91,26 +101,26 @@ def generate_requirements(\n                     get_pipfile_category_using_lockfile_section(category),\n                     set(),\n                 )\n-                category_deps = {\n-                    k: v for k, v in category_deps.items() if k in category_package_names\n-                }\n+                category_deps = _filter_pipfile_dependencies(\n+                    category_deps, category_package_names\n+                )\n             deps.update(category_deps)\n     else:\n         if dev or dev_only:\n             dev_deps = lockfile[\"develop\"]\n             if from_pipfile:\n                 # Only use dev-packages names when filtering dev dependencies\n                 dev_package_names = pipfile_package_names.get(\"dev-packages\", set())\n-                dev_deps = {k: v for k, v in dev_deps.items() if k in dev_package_names}\n+                dev_deps = _filter_pipfile_dependencies(dev_deps, dev_package_names)\n             deps.update(dev_deps)\n         if not dev_only:\n             default_deps = lockfile[\"default\"]\n             if from_pipfile:\n                 # Only use packages names when filtering default dependencies\n                 default_package_names = pipfile_package_names.get(\"packages\", set())\n-                default_deps = {\n-                    k: v for k, v in default_deps.items() if k in default_package_names\n-                }\n+                default_deps = _filter_pipfile_dependencies(\n+                    default_deps, default_package_names\n+                )\n             deps.update(default_deps)\n \n     pip_installable_lines = requirements_from_lockfile("
+  },
+  {
+   "filename": "tests/unit/test_requirements_from_pipfile.py",
+   "status": "added",
+   "additions": 59,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,59 @@\n+import json\n+import os\n+import subprocess\n+import sys\n+from pathlib import Path\n+\n+import pytest\n+\n+\n+@pytest.mark.parametrize(\n+    (\"options\", \"expected\"),\n+    [\n+        ([], [\"ruamel.yaml==0.18.6\", \"requests==2.32.3\"]),\n+        ([\"--dev-only\"], [\"zope-interface==7.2\"]),\n+        ([\"--categories\", \"docs\"], [\"backports.zoneinfo==0.2.1\"]),\n+    ],\n+)\n+def test_requirements_from_pipfile_keeps_dotted_names(tmp_path, options, expected):\n+    pipfile = tmp_path / \"Pipfile\"\n+    pipfile.write_text(\n+        '[packages]\\n\"ruamel-yaml\" = \"*\"\\nrequests = \"*\"\\n'\n+        '\\n[dev-packages]\\n\"zope.interface\" = \"*\"\\n'\n+        '\\n[docs]\\n\"backports_zoneinfo\" = \"*\"\\n',\n+        encoding=\"utf-8\",\n+    )\n+    lock = {\n+        \"_meta\": {\n+            \"sources\": [\n+                {\"url\": \"https://pypi.org/simple\", \"name\": \"pypi\", \"verify_ssl\": True}\n+            ],\n+            \"hash\": {\"sha256\": \"0\" * 64},\n+            \"pipfile-spec\": 6,\n+        },\n+        \"default\": {\n+            \"ruamel.yaml\": {\"version\": \"==0.18.6\"},\n+            \"requests\": {\"version\": \"==2.32.3\"},\n+            \"idna\": {\"version\": \"==3.10\"},\n+        },\n+        \"develop\": {\"zope-interface\": {\"version\": \"==7.2\"}},\n+        \"docs\": {\"backports.zoneinfo\": {\"version\": \"==0.2.1\"}},\n+    }\n+    pipfile.with_suffix(\".lock\").write_text(json.dumps(lock), encoding=\"utf-8\")\n+    env = {\n+        **os.environ,\n+        \"PYTHONPATH\": str(Path(__file__).resolve().parents[2]),\n+        \"PIPENV_PIPFILE\": str(pipfile),\n+        \"PIPENV_IGNORE_VIRTUALENVS\": \"1\",\n+        \"PIPENV_DONT_LOAD_ENV\": \"1\",\n+    }\n+    result = subprocess.run(\n+        [sys.executable, \"-m\", \"pipenv\", \"requirements\", \"--from-pipfile\", *options],\n+        cwd=tmp_path,\n+        env=env,\n+        text=True,\n+        capture_output=True,\n+        check=False,\n+    )\n+    assert result.returncode == 0, result.stderr\n+    assert result.stdout.splitlines() == [\"-i https://pypi.org/simple\", *expected]"
+  }
+ ],
+ "test_files": [
+  "tests/unit/test_requirements_from_pipfile.py"
+ ]
+}

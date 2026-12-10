@@ -1,0 +1,31 @@
+{
+ "repo": "rapidsai/quent",
+ "number": 1028,
+ "url": "https://github.com/rapidsai/quent/pull/1028",
+ "title": "fix(events-build): reject combined event enum name collisions",
+ "merged_at": "2026-12-04T11:28:24Z",
+ "files": [
+  {
+   "filename": "crates/events-build/src/events.rs",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 3,
+   "patch": "@@ -27,11 +27,16 @@ pub(crate) fn reexports(event_runtime: &Runtime) -> TokenStream {\n     }\n }\n \n+/// Returns the Rust name of an entity's event payload enum.\n+pub(crate) fn entity_event_ident(entity: &Entity) -> syn::Ident {\n+    raw_ident(format!(\"{}Event\", path_name_pascal(entity.path())))\n+}\n+\n /// Generates a Rust marker type for a schema entity and links it to that entity's\n /// event payload enum. Also gives the event payload enum its schema entity name.\n pub(crate) fn entity_types(entity: &Entity, event_runtime: &Runtime) -> TokenStream {\n     let marker = raw_ident(path_name_pascal(entity.path()));\n-    let event = raw_ident(format!(\"{}Event\", path_name_pascal(entity.path())));\n+    let event = entity_event_ident(entity);\n     let marker_doc = format!(\"Marker type for the `{}` entity.\", entity.path());\n     let stream_name = entity.path().to_string();\n     let runtime = &event_runtime.events;\n@@ -58,8 +63,7 @@ pub(crate) fn entity_event_payload_enum(\n     opts: &Options,\n     event_runtime: &Runtime,\n ) -> Result<TokenStream, Error> {\n-    let entity_pascal = path_name_pascal(entity.path());\n-    let enum_ident = raw_ident(format!(\"{entity_pascal}Event\"));\n+    let enum_ident = entity_event_ident(entity);\n     let docs = doc_attr_or(\n         entity.annotations().docs(),\n         &format!(\"Events emitted by `{}` entities.\", entity.path()),"
+  },
+  {
+   "filename": "crates/events-build/src/model.rs",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 3,
+   "patch": "@@ -10,11 +10,12 @@ use quote::quote;\n use syn::Ident;\n \n use crate::{\n-    DeclarationKind, Error, NameScope, Options, Runtime,\n+    Declaration, DeclarationKind, Error, NameScope, Options, Runtime,\n     common::{\n         check_unique_idents, derive_attr, module_ident, path_name_pascal, raw_ident,\n         relative_type_path, to_case, type_ident,\n     },\n+    events::entity_event_ident,\n     namespace::Namespace,\n };\n \n@@ -68,6 +69,33 @@ fn generate_combined(\n         },\n     )?;\n     let event = event_ident(schema, namespace);\n+    if let Some(entity) = namespace\n+        .entities()\n+        .iter()\n+        .find(|entity| entity_event_ident(entity) == event)\n+    {\n+        let second = match namespace.path().last() {\n+            Some(name) => Declaration {\n+                kind: DeclarationKind::Namespace,\n+                name: name.clone(),\n+            },\n+            None => Declaration {\n+                kind: DeclarationKind::Model,\n+                name: schema.name().clone(),\n+            },\n+        };\n+        return Err(Error::NameCollision {\n+            scope: Box::new(NameScope::Types {\n+                namespace: namespace.path().to_vec(),\n+            }),\n+            first: Declaration {\n+                kind: DeclarationKind::Entity,\n+                name: entity.path().name().clone(),\n+            },\n+            second,\n+            generated: event.to_string(),\n+        });\n+    }\n     let docs = if namespace.path().is_empty() {\n         format!(\"Events emitted by the `{}` model.\", schema.name())\n     } else {\n@@ -89,7 +117,7 @@ fn generate_combined(\n \n     let entity_variants = namespace.entities().iter().map(|entity| {\n         let variant = raw_ident(path_name_pascal(entity.path()));\n-        let event = raw_ident(format!(\"{}Event\", path_name_pascal(entity.path())));\n+        let event = entity_event_ident(entity);\n         quote! { #variant(#event) }\n     });\n     let child_variants = namespace.children_with_entities().map(|child| {\n@@ -105,7 +133,7 @@ fn generate_combined(\n \n     let entity_conversions = namespace.entities().iter().map(|entity| {\n         let variant = raw_ident(path_name_pascal(entity.path()));\n-        let source = raw_ident(format!(\"{}Event\", path_name_pascal(entity.path())));\n+        let source = entity_event_ident(entity);\n         quote! {\n             impl ::core::convert::From<#source> for #event {\n                 fn from(event: #source) -> Self {"
+  },
+  {
+   "filename": "crates/events-build/src/tests.rs",
+   "status": "modified",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -210,6 +210,46 @@ fn rejects_names_that_generate_the_same_rust_identifier() {\n     }\n }\n \n+#[test]\n+fn rejects_combined_event_enum_name_collision() {\n+    let colliding = schema(\n+        \"Demo\",\n+        [entity(\"FooBar::FooBar\", [event(\"created\", [])])],\n+        [],\n+    );\n+    let renamed = schema(\"Demo\", [entity(\"FooBar::Task\", [event(\"created\", [])])], []);\n+    let combined = Options {\n+        combined_event: true,\n+        ..Options::default()\n+    };\n+\n+    match generate_str(&colliding, &combined, &runtime()) {\n+        Err(Error::NameCollision {\n+            scope,\n+            first,\n+            second,\n+            generated,\n+        }) => {\n+            assert_eq!(\n+                *scope,\n+                NameScope::Types {\n+                    namespace: vec![ident(\"FooBar\")]\n+                }\n+            );\n+            assert_eq!(first.to_string(), \"entity `FooBar`\");\n+            assert_eq!(second.to_string(), \"namespace `FooBar`\");\n+            assert_eq!(generated, \"FooBarEvent\");\n+        }\n+        Ok(source) => panic!(\n+            \"expected a name collision, generated {} FooBarEvent enums\",\n+            source.matches(\"pub enum FooBarEvent\").count()\n+        ),\n+        Err(error) => panic!(\"expected a name collision, got {error:?}\"),\n+    }\n+    assert!(generate_str(&renamed, &combined, &runtime()).is_ok());\n+    assert!(generate_str(&colliding, &Options::default(), &runtime()).is_ok());\n+}\n+\n pub(crate) fn runtime() -> crate::Runtime {\n     crate::Runtime {\n         events: syn::parse_quote!(::quent_events),"
+  }
+ ],
+ "test_files": []
+}

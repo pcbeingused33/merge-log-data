@@ -1,0 +1,26 @@
+{
+ "repo": "ardanlabs/kronk",
+ "number": 1235,
+ "url": "https://github.com/ardanlabs/kronk/pull/1235",
+ "title": "fix(model): report reconciled reasoning usage after stop flush",
+ "merged_at": "2026-12-06T04:17:10Z",
+ "files": [
+  {
+   "filename": "sdk/kronk/model/batchgen_finish.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -317,6 +317,8 @@ func (e *batchEngine) finishSlot(s *slot, err error) {\n \t\t\t\treturn\n \t\t\t}\n \t\t}\n+\t\t// Flushing can reclassify buffered tokens without changing the total.\n+\t\tusage.CompletionTokensDetails.ReasoningTokens = s.reasonTokens\n \t}\n \n \tif flusher, ok := s.stateMachine.(StateMachineFlusher); ok {"
+  },
+  {
+   "filename": "sdk/kronk/model/chat_test.go",
+   "status": "modified",
+   "additions": 49,
+   "deletions": 0,
+   "patch": "@@ -10,7 +10,9 @@ import (\n \t\"testing\"\n \n \t\"github.com/ardanlabs/kronk/sdk/applog\"\n+\t\"github.com/ardanlabs/kronk/sdk/kronk/model/internal/speculation\"\n \t\"github.com/hybridgroup/yzma/pkg/llama\"\n+\t\"go.opentelemetry.io/otel/trace/noop\"\n )\n \n func TestChatResponseErrPreservesErrorIdentity(t *testing.T) {\n@@ -2014,6 +2016,53 @@ func TestProcessDecodedPieceRetainsResultOnParserEOG(t *testing.T) {\n \t}\n }\n \n+func TestFinishSlotReportsReconciledStopGateUsage(t *testing.T) {\n+\tctx := t.Context()\n+\t_, span := noop.NewTracerProvider().Tracer(\"test\").Start(ctx, \"finish-slot\")\n+\tresponses := make(chan ChatResponse, 3)\n+\ts := slot{\n+\t\tactive:       true,\n+\t\tjob:          &chatJob{ctx: ctx, ch: responses, id: \"id\", object: ObjectChatText},\n+\t\tspan:         span,\n+\t\treasonFlag:   1,\n+\t\tstopGate:     newStopGate([]string{\"Answer END\"}),\n+\t\tstateMachine: &flushStateMachine{classifyResult: Result{Channel: ChannelAnswer, Content: \"Answer\"}},\n+\t\tfinishReason: FinishReasonLength,\n+\t}\n+\ts.job.params.Stream = true\n+\ts.job.params.IncludeUsage = true\n+\tpiece := stopPiece{content: \"Answer\", provisionalReason: true}\n+\taccountStopPiece(&s, piece)\n+\tif emitted, matched := s.stopGate.feed(piece); matched || len(emitted) != 0 {\n+\t\tt.Fatalf(\"stop gate feed: got emitted=%v matched=%t, want pending\", emitted, matched)\n+\t}\n+\n+\te := batchEngine{model: &Model{log: noopLog}}\n+\te.model.activeStreams.Add(1)\n+\te.speculation = speculation.NewDisabled(&e)\n+\te.finishSlot(&s, nil)\n+\n+\tvar answer string\n+\tvar usage *Usage\n+\tfor resp := range responses {\n+\t\tif len(resp.Choices) == 1 && resp.Choices[0].Delta != nil {\n+\t\t\tanswer += resp.Choices[0].Delta.Content\n+\t\t}\n+\t\tif resp.Usage != nil {\n+\t\t\tusage = resp.Usage\n+\t\t}\n+\t}\n+\tif answer != \"Answer\" {\n+\t\tt.Errorf(\"streamed answer: got %q, want %q\", answer, \"Answer\")\n+\t}\n+\tif usage == nil {\n+\t\tt.Fatal(\"stream did not include final usage\")\n+\t}\n+\tif reasoning := usage.CompletionTokensDetails.ReasoningTokens; reasoning != 0 || usage.CompletionTokens != 1 || usage.TotalTokens != 1 {\n+\t\tt.Errorf(\"final usage: got reasoning=%d completion=%d total=%d, want 0/1/1\", reasoning, usage.CompletionTokens, usage.TotalTokens)\n+\t}\n+}\n+\n func TestReconcileParserEOGRemainder(t *testing.T) {\n \treleased := stopPiece{content: \"released\", provisionalReason: true}\n \tpending := stopPiece{content: \"pending\", provisionalReason: true}"
+  }
+ ],
+ "test_files": [
+  "sdk/kronk/model/chat_test.go"
+ ]
+}

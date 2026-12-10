@@ -1,0 +1,26 @@
+{
+ "repo": "promptfoo/promptfoo",
+ "number": 12856,
+ "url": "https://github.com/promptfoo/promptfoo/pull/12856",
+ "title": "fix(llama): strip trailing slashes from LLAMA_BASE_URL and surface HTTP/API errors",
+ "merged_at": "2026-12-10T05:45:33Z",
+ "files": [
+  {
+   "filename": "src/providers/llama.ts",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 20,
+   "patch": "@@ -71,17 +71,19 @@ export class LlamaProvider implements ApiProvider {\n       logit_bias: this.config?.logit_bias,\n     };\n \n-    const url = resolveProviderEnv(this.env, ['LLAMA_BASE_URL'])?.value || 'http://localhost:8080';\n+    const url = (\n+      resolveProviderEnv(this.env, ['LLAMA_BASE_URL'])?.value || 'http://localhost:8080'\n+    ).replace(/\\/+$/, '');\n \n-    interface LlamaCompletionResponse {\n-      content: string;\n-    }\n-\n-    let data: LlamaCompletionResponse;\n-    let cached = false;\n-    let latencyMs: number | undefined;\n+    let response;\n     try {\n-      ({ data, cached, latencyMs } = await fetchWithCache<LlamaCompletionResponse>(\n+      response = await fetchWithCache<\n+        | {\n+            content?: string;\n+            error?: string | { message?: string };\n+          }\n+        | string\n+      >(\n         `${url}/completion`,\n         {\n           method: 'POST',\n@@ -91,23 +93,26 @@ export class LlamaProvider implements ApiProvider {\n           body: JSON.stringify(body),\n         },\n         getRequestTimeoutMs(),\n-      ));\n+      );\n     } catch (err) {\n       return {\n         error: `API call error: ${String(err)}`,\n       };\n     }\n \n-    try {\n-      return {\n-        output: data.content,\n-        cached,\n-        latencyMs,\n-      };\n-    } catch (err) {\n-      return {\n-        error: `API response error: ${String(err)}: ${JSON.stringify(data)}`,\n-      };\n+    const { data, status, statusText, cached, latencyMs } = response;\n+    const error = typeof data === 'string' ? undefined : data?.error;\n+    const message = typeof error === 'string' ? error : error?.message;\n+    if (status < 200 || status >= 300) {\n+      const detail = message ?? (typeof data === 'string' ? data.trim() : undefined);\n+      return { error: `API error: ${status} ${statusText}${detail ? `: ${detail}` : ''}` };\n+    }\n+    if (error != null) {\n+      return { error: `API error: ${message || 'Unknown llama.cpp error'}` };\n+    }\n+    if (typeof data === 'string' || typeof data?.content !== 'string') {\n+      return { error: 'API response error: Missing completion content' };\n     }\n+    return { output: data.content, cached, latencyMs };\n   }\n }"
+  },
+  {
+   "filename": "test/providers/llama.test.ts",
+   "status": "modified",
+   "additions": 44,
+   "deletions": 0,
+   "patch": "@@ -58,3 +58,47 @@ it('reports a null completion as an error', async () => {\n   expect(result.error).toMatch(/response|content/i);\n   expect(result.output).toBeUndefined();\n });\n+\n+it('strips trailing slashes from LLAMA_BASE_URL', async () => {\n+  http.mockResolvedValueOnce(Response.json({ content: 'answer' }));\n+  const provider = new LlamaProvider('model', {\n+    env: { LLAMA_BASE_URL: 'http://localhost:8080///' },\n+  });\n+  await provider.callApi('prompt');\n+  expect(http.mock.calls[0][0].url).toBe('http://localhost:8080/completion');\n+});\n+\n+it.each([\n+  {\n+    name: 'a structured llama-server error on HTTP 503',\n+    response: () =>\n+      Response.json(\n+        { error: { code: 503, message: 'Loading model', type: 'unavailable_error' } },\n+        { status: 503, statusText: 'Service Unavailable' },\n+      ),\n+    error: 'API error: 503 Service Unavailable: Loading model',\n+  },\n+  {\n+    name: 'HTTP 404 without an error payload',\n+    response: () => Response.json('File Not Found', { status: 404, statusText: 'Not Found' }),\n+    error: 'API error: 404 Not Found: File Not Found',\n+  },\n+  {\n+    name: 'an error field on HTTP 200',\n+    response: () => Response.json({ error: 'Context size exceeded' }),\n+    error: 'API error: Context size exceeded',\n+  },\n+])('reports $name', async ({ response, error }) => {\n+  http.mockImplementation(async () => response());\n+  const result = await withFetchRetryContext(0, () => new LlamaProvider('model').callApi('prompt'));\n+  expect(result.error).toBe(error);\n+  expect(result.output).toBeUndefined();\n+});\n+\n+it('does not include an unexpected error payload in the result', async () => {\n+  http.mockResolvedValueOnce(Response.json({ content: 'private prompt' }, { status: 400 }));\n+  const result = await new LlamaProvider('model').callApi('prompt');\n+  expect(result.output).toBeUndefined();\n+  expect(result.error).toContain('400');\n+  expect(result.error).not.toContain('private prompt');\n+});"
+  }
+ ],
+ "test_files": [
+  "test/providers/llama.test.ts"
+ ]
+}

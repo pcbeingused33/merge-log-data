@@ -1,0 +1,33 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 427,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/427",
+ "title": "fix(image): stop forcing 1024x1024 on gen_image/generate_image defaults",
+ "merged_at": "2026-12-06T05:59:38Z",
+ "files": [
+  {
+   "filename": "npcpy/gen/image_gen.py",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 11,
+   "patch": "@@ -434,8 +434,8 @@ def generate_image(\n     prompt: str,\n     model: str ,\n     provider: str ,\n-    height: int = 1024,\n-    width: int = 1024,\n+    height: Optional[int] = None,\n+    width: Optional[int] = None,\n     n_images: int = 1,\n     api_key: Optional[str] = None,\n     api_url: Optional[str] = None,\n@@ -451,8 +451,8 @@ def generate_image(\n         prompt (str): The prompt for generating/editing the image.\n         model (str): The model to use.\n         provider (str): The provider to use ('openai', 'diffusers', 'gemini', 'ollama').\n-        height (int): The height of the output image.\n-        width (int): The width of the output image.\n+        height (int): The height of the output image. None lets the provider pick.\n+        width (int): The width of the output image. None lets the provider pick.\n         n_images (int): Number of images to generate.\n         api_key (str): API key for the provider.\n         api_url (str): API URL for the provider.\n@@ -491,8 +491,8 @@ def generate_image(\n                 image = generate_image_diffusers(\n                     prompt=prompt, \n                     model=model_to_use,\n-                    height=height, \n-                    width=width\n+                    height=height or 1024,\n+                    width=width or 1024,\n                 )\n                 all_generated_pil_images.append(image)\n             except MemoryError as e:\n@@ -527,16 +527,16 @@ def generate_image(\n         images = ollama_image_gen(\n             prompt=prompt,\n             model=model,\n-            height=height,\n-            width=width,\n+            height=height or 1024,\n+            width=width or 1024,\n             n_images=n_images,\n             api_url=api_url\n         )\n         all_generated_pil_images.extend(images)\n \n     else:\n         valid_sizes = [\"256x256\", \"512x512\", \"1024x1024\", \"1024x1792\", \"1792x1024\"]\n-        size = f\"{width}x{height}\"\n+        size = f\"{width or 1024}x{height or 1024}\"\n         \n         # [] is not an edit. LiteLLM image generation has no attachment argument,\n         # and treating an empty list as an edit rejects a plain generation call.\n@@ -578,8 +578,8 @@ def edit_image(\n     image_path: str,\n     provider: str = \"openai\",\n     model: str = None,\n-    height: int = 1024,\n-    width: int = 1024,\n+    height: Optional[int] = None,\n+    width: Optional[int] = None,\n     save_path: Optional[str] = None,\n     api_key: Optional[str] = None,\n ):"
+  },
+  {
+   "filename": "npcpy/llm_funcs.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -35,8 +35,8 @@ def gen_image(\n     model: str = None,\n     provider: str = None,\n     npc: Any = None,\n-    height: int = 1024,\n-    width: int = 1024,\n+    height: Optional[int] = None,\n+    width: Optional[int] = None,\n     n_images: int=1, \n     input_images: List[Union[str, bytes, PIL.Image.Image]] = None,\n     save = False, "
+  },
+  {
+   "filename": "tests/test_image_gen_defaults.py",
+   "status": "modified",
+   "additions": 52,
+   "deletions": 1,
+   "patch": "@@ -49,11 +49,62 @@ def test_generate_image_openai_with_empty_attachments(monkeypatch):\n     )\n \n     images.generate.assert_called_once_with(\n-        model=\"gpt-image-2.5-sunburst\", prompt=\"a cat\", n=1, size=\"1024x1024\"\n+        model=\"gpt-image-2.5-sunburst\", prompt=\"a cat\", n=1, size=\"auto\"\n     )\n     images.edit.assert_not_called()\n \n \n+@pytest.fixture\n+def openai_images(monkeypatch):\n+    images = Mock()\n+    images.generate.return_value = types.SimpleNamespace(data=[])\n+    client = types.SimpleNamespace(images=images)\n+    monkeypatch.setitem(sys.modules, \"openai\", types.SimpleNamespace(OpenAI=lambda: client))\n+    return images\n+\n+\n+def test_gen_image_openai_without_dims_sends_auto_size(openai_images):\n+    from npcpy.llm_funcs import gen_image\n+\n+    gen_image(\"a cat\", model=\"gpt-image-2.5-sunburst\", provider=\"openai\")\n+\n+    assert openai_images.generate.call_args.kwargs[\"size\"] == \"auto\"\n+\n+\n+def test_generate_image_openai_keeps_explicit_dims(openai_images):\n+    image_gen.generate_image(\n+        \"a cat\", model=\"gpt-image-2.5-sunburst\", provider=\"openai\", height=1536, width=1024\n+    )\n+\n+    assert openai_images.generate.call_args.kwargs[\"size\"] == \"1024x1536\"\n+\n+\n+def test_generate_image_diffusers_without_dims_keeps_1024(monkeypatch):\n+    calls = []\n+\n+    def fake_diffusers(**kwargs):\n+        calls.append(kwargs)\n+        return Image.new(\"RGB\", (4, 4))\n+\n+    monkeypatch.setattr(image_gen, \"generate_image_diffusers\", fake_diffusers)\n+    image_gen.generate_image(\"a cat\", model=\"sd\", provider=\"diffusers\")\n+\n+    assert (calls[0][\"height\"], calls[0][\"width\"]) == (1024, 1024)\n+\n+\n+def test_generate_image_ollama_without_dims_keeps_1024(monkeypatch):\n+    calls = []\n+\n+    def fake_ollama(**kwargs):\n+        calls.append(kwargs)\n+        return []\n+\n+    monkeypatch.setattr(image_gen, \"ollama_image_gen\", fake_ollama)\n+    image_gen.generate_image(\"a cat\", model=\"x/z-image-turbo\", provider=\"ollama\")\n+\n+    assert (calls[0][\"height\"], calls[0][\"width\"]) == (1024, 1024)\n+\n+\n def test_edit_image_openai_default_model_is_not_retired(sent_models, tmp_path):\n     path = tmp_path / \"in.png\"\n     Image.new(\"RGB\", (4, 4)).save(path)"
+  }
+ ],
+ "test_files": [
+  "tests/test_image_gen_defaults.py"
+ ]
+}

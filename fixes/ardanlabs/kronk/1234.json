@@ -1,0 +1,54 @@
+{
+ "repo": "ardanlabs/kronk",
+ "number": 1234,
+ "url": "https://github.com/ardanlabs/kronk/pull/1234",
+ "title": "fix(bucky): honor base path for local library commands",
+ "merged_at": "2026-12-06T04:11:42Z",
+ "files": [
+  {
+   "filename": ".manual/chapter-18-bucky.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -106,7 +106,9 @@ kronk bucky libs --remove-install --arch=amd64 --os=linux --processor=cuda\n ```\n \n The commands use the running model server by default. Add `--local` to manage\n-the files directly without a server.\n+the files directly without a server. Pass `--base-path` to manage bundles under\n+`<base-path>/bucky-libraries`. An explicit path takes precedence over\n+`KRONK_BASE_PATH`.\n \n The BUI's **Whisper Libraries** screen provides the same installation and\n removal operations when the server is running. Default library installation or"
+  },
+  {
+   "filename": "cmd/kronk/bucky/libs/bundles.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -19,6 +19,7 @@ import (\n // one of install/list/listCombo/remove should be true when isInstallOp\n // returns true; runInstall* functions return an error otherwise.\n type installOpts struct {\n+\tbasePath  string\n \tarch      string\n \tos        string\n \tprocessor string\n@@ -51,7 +52,7 @@ func runInstallLocal(ctx context.Context, opts installOpts) error {\n \t\treturn nil\n \t}\n \n-\tlib, err := libs.New()\n+\tlib, err := libs.New(libs.WithBasePath(opts.basePath))\n \tif err != nil {\n \t\treturn fmt.Errorf(\"bucky libs: install: %w\", err)\n \t}"
+  },
+  {
+   "filename": "cmd/kronk/bucky/libs/cmd.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -2,6 +2,7 @@\n package libs\n \n import (\n+\t\"github.com/ardanlabs/kronk/cmd/kronk/client\"\n \t\"github.com/spf13/cobra\"\n )\n \n@@ -107,7 +108,9 @@ func run(cmd *cobra.Command) error {\n \tlistInstalls, _ := cmd.Flags().GetBool(\"list-installs\")\n \tremoveInstall, _ := cmd.Flags().GetBool(\"remove-install\")\n \n+\tbasePath := client.GetBasePath(cmd)\n \topts := installOpts{\n+\t\tbasePath:  basePath,\n \t\tarch:      arch,\n \t\tos:        opSys,\n \t\tprocessor: processor,\n@@ -126,7 +129,7 @@ func run(cmd *cobra.Command) error {\n \t}\n \n \tif local {\n-\t\treturn runDefaultLocal(cmd.Context(), upgrade, version)\n+\t\treturn runDefaultLocal(cmd.Context(), basePath, upgrade, version)\n \t}\n \treturn runDefaultWeb(cmd.Context(), upgrade, version)\n }"
+  },
+  {
+   "filename": "cmd/kronk/bucky/libs/cmd_test.go",
+   "status": "added",
+   "additions": 67,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,67 @@\n+package libs\n+\n+import (\n+\t\"io\"\n+\t\"os\"\n+\t\"path/filepath\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/spf13/cobra\"\n+)\n+\n+func TestListInstallsLocalBasePath(t *testing.T) {\n+\tt.Setenv(\"KRONK_BASE_PATH\", t.TempDir())\n+\tt.Setenv(\"KRONK_BUCKY_LIB_PATH\", \"\")\n+\tt.Setenv(\"KRONK_ARCH\", \"amd64\")\n+\tt.Setenv(\"KRONK_OS\", \"linux\")\n+\tt.Setenv(\"KRONK_PROCESSOR\", \"cpu\")\n+\n+\tbasePath := t.TempDir()\n+\tbundle := filepath.Join(basePath, \"bucky-libraries\", \"linux\", \"amd64\", \"cpu\")\n+\tif err := os.MkdirAll(bundle, 0o755); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tconst version = \"fixture-version\"\n+\tconst metadata = `{\"version\":\"` + version + `\",\"arch\":\"amd64\",\"os\":\"linux\",\"processor\":\"cpu\"}`\n+\tif err := os.WriteFile(filepath.Join(bundle, \"version.json\"), []byte(metadata), 0o644); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\n+\troot := &cobra.Command{Use: \"kronk\"}\n+\troot.PersistentFlags().String(\"base-path\", \"\", \"\")\n+\tbucky := &cobra.Command{Use: \"bucky\"}\n+\troot.AddCommand(bucky)\n+\tbucky.AddCommand(Cmd)\n+\tt.Cleanup(func() {\n+\t\tbucky.RemoveCommand(Cmd)\n+\t\tfor _, name := range []string{\"local\", \"list-installs\"} {\n+\t\t\tflag := Cmd.Flags().Lookup(name)\n+\t\t\tflag.Value.Set(flag.DefValue)\n+\t\t\tflag.Changed = false\n+\t\t}\n+\t})\n+\troot.SetArgs([]string{\"bucky\", \"libs\", \"--local\", \"--list-installs\", \"--base-path\", basePath})\n+\n+\treader, writer, err := os.Pipe()\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tdefer reader.Close()\n+\tstdout := os.Stdout\n+\tos.Stdout = writer\n+\tt.Cleanup(func() { os.Stdout = stdout })\n+\terr = root.ExecuteContext(t.Context())\n+\twriter.Close()\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\n+\toutput, err := io.ReadAll(reader)\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tif !strings.Contains(string(output), version) {\n+\t\tt.Fatalf(\"listed installs = %q, want version %q from --base-path\", output, version)\n+\t}\n+}"
+  },
+  {
+   "filename": "cmd/kronk/bucky/libs/libs.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -19,11 +19,12 @@ import (\n // or the latest published release when upgrade is set) and then\n // initializes the bucky runtime against the install path so the\n // libraries can be loaded.\n-func runDefaultLocal(ctx context.Context, upgrade bool, version string) error {\n+func runDefaultLocal(ctx context.Context, basePath string, upgrade bool, version string) error {\n \tctx, cancel := context.WithTimeout(ctx, 15*time.Minute)\n \tdefer cancel()\n \n \tlib, err := libs.New(\n+\t\tlibs.WithBasePath(basePath),\n \t\tlibs.WithLibPath(\"\"),\n \t\tlibs.WithVersion(version),\n \t\tlibs.WithAllowUpgrade(upgrade),"
+  },
+  {
+   "filename": "cmd/server/api/frontends/bui/src/components/DocsManual.tsx",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -5698,7 +5698,7 @@ kronk bucky libs --install --arch=amd64 --os=linux --processor=cuda13\n # List or remove installed bundles.\n kronk bucky libs --list-installs\n kronk bucky libs --remove-install --arch=amd64 --os=linux --processor=cuda`}</code></pre>\n-          <p>The commands use the running model server by default. Add <code>--local</code> to manage the files directly without a server.</p>\n+          <p>The commands use the running model server by default. Add <code>--local</code> to manage the files directly without a server. Pass <code>--base-path</code> to manage bundles under <code>&lt;base-path&gt;/bucky-libraries</code>. An explicit path takes precedence over <code>KRONK_BASE_PATH</code>.</p>\n           <p>The BUI's <strong>Whisper Libraries</strong> screen provides the same installation and removal operations when the server is running. Default library installation or verification failures stop startup; install a compatible managed bundle with <code>kronk bucky libs --local</code>, then <strong>restart the server</strong>. If startup reached native initialization but Bucky failed, the server can remain running in degraded mode and the BUI can manage libraries. It does not automatically retry initialization.</p>\n           <p>Libraries are installed below <code>~/.kronk/bucky-libraries/</code> by default. Kronk normally treats the detected processor as a preference and verifies that the corresponding whisper.cpp bundle can run on the host. CPU and Metal are retained when published for the platform. CUDA is retained only when <code>nvidia-smi</code> reports a compatible driver and every GPU visible through <code>CUDA_VISIBLE_DEVICES</code> meets the bundle's compute-capability requirement:</p>\n           <table className=\"flags-table\">"
+  }
+ ],
+ "test_files": [
+  "cmd/kronk/bucky/libs/cmd_test.go"
+ ]
+}

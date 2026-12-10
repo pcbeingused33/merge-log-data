@@ -1,0 +1,55 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 787,
+ "url": "https://github.com/labring/aiproxy/pull/787",
+ "title": "fix(relay): forward embedding dimensions to Gemini and Ollama",
+ "merged_at": "2026-12-03T18:26:27Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/gemini/embeddings.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -30,7 +30,8 @@ func ConvertEmbeddingRequest(\n \n \tfor i, input := range inputs {\n \t\trequests[i] = EmbeddingRequest{\n-\t\t\tModel: model,\n+\t\t\tModel:                model,\n+\t\t\tOutputDimensionality: request.Dimensions,\n \t\t\tContent: relaymodel.GeminiChatContent{\n \t\t\t\tParts: []*relaymodel.GeminiPart{\n \t\t\t\t\t{"
+  },
+  {
+   "filename": "core/relay/adaptor/gemini/embeddings_test.go",
+   "status": "modified",
+   "additions": 47,
+   "deletions": 0,
+   "patch": "@@ -53,3 +53,50 @@ func TestEmbeddingHandlerKeepsBatchIndex(t *testing.T) {\n \t\tassert.InDelta(t, 0.1*float64(i+1), item.Embedding[0], 1e-9)\n \t}\n }\n+\n+func TestConvertEmbeddingRequestForwardsDimensions(t *testing.T) {\n+\treq := httptest.NewRequestWithContext(\n+\t\tcontext.Background(),\n+\t\thttp.MethodPost,\n+\t\t\"/v1/embeddings\",\n+\t\tstrings.NewReader(`{\"model\":\"gemini-embedding-001\",\"input\":[\"a\",\"b\"],\"dimensions\":768}`),\n+\t)\n+\n+\tresult, err := gemini.ConvertEmbeddingRequest(\n+\t\t&meta.Meta{ActualModel: \"gemini-embedding-001\"},\n+\t\treq,\n+\t)\n+\trequire.NoError(t, err)\n+\n+\tbody, err := io.ReadAll(result.Body)\n+\trequire.NoError(t, err)\n+\n+\tvar got gemini.BatchEmbeddingRequest\n+\trequire.NoError(t, sonic.Unmarshal(body, &got))\n+\trequire.Len(t, got.Requests, 2)\n+\n+\tfor _, r := range got.Requests {\n+\t\tassert.Equal(t, 768, r.OutputDimensionality)\n+\t}\n+}\n+\n+// A request without dimensions must not send the field, so that the model\n+// default applies.\n+func TestConvertEmbeddingRequestOmitsDimensionsWhenAbsent(t *testing.T) {\n+\treq := httptest.NewRequestWithContext(\n+\t\tcontext.Background(),\n+\t\thttp.MethodPost,\n+\t\t\"/v1/embeddings\",\n+\t\tstrings.NewReader(`{\"model\":\"gemini-embedding-001\",\"input\":\"a\"}`),\n+\t)\n+\n+\tresult, err := gemini.ConvertEmbeddingRequest(\n+\t\t&meta.Meta{ActualModel: \"gemini-embedding-001\"},\n+\t\treq,\n+\t)\n+\trequire.NoError(t, err)\n+\n+\tbody, err := io.ReadAll(result.Body)\n+\trequire.NoError(t, err)\n+\tassert.NotContains(t, string(body), \"outputDimensionality\")\n+}"
+  },
+  {
+   "filename": "core/relay/adaptor/ollama/main.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -348,8 +348,9 @@ func ConvertEmbeddingRequest(\n \trequest.Model = meta.ActualModel\n \n \tdata, err := sonic.Marshal(&EmbeddingRequest{\n-\t\tModel: request.Model,\n-\t\tInput: request.ParseInput(),\n+\t\tModel:      request.Model,\n+\t\tInput:      request.ParseInput(),\n+\t\tDimensions: request.Dimensions,\n \t\tOptions: &Options{\n \t\t\tSeed:             int(request.Seed),\n \t\t\tTemperature:      request.Temperature,"
+  },
+  {
+   "filename": "core/relay/adaptor/ollama/main_test.go",
+   "status": "modified",
+   "additions": 55,
+   "deletions": 0,
+   "patch": "@@ -398,3 +398,58 @@ func TestConvertRequest_TopKOmittedWhenAbsent(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestConvertEmbeddingRequest_ForwardsDimensions(t *testing.T) {\n+\tm := meta.NewMeta(\n+\t\t&model.Channel{Type: model.ChannelTypeOllama},\n+\t\t0,\n+\t\t\"llama2\",\n+\t\tmodel.ModelConfig{},\n+\t)\n+\n+\tbody := `{\"model\":\"llama2\",\"input\":\"hi\",\"dimensions\":256}`\n+\treq, _ := http.NewRequestWithContext(\n+\t\tt.Context(),\n+\t\thttp.MethodPost,\n+\t\t\"http://localhost:11434/api/embed\",\n+\t\tstrings.NewReader(body),\n+\t)\n+\n+\tresult, err := ollama.ConvertEmbeddingRequest(m, req)\n+\tassert.NoError(t, err)\n+\n+\tbodyBytes, _ := io.ReadAll(result.Body)\n+\n+\tvar got map[string]any\n+\tassert.NoError(t, json.Unmarshal(bodyBytes, &got))\n+\tassert.EqualValues(t, 256, got[\"dimensions\"])\n+}\n+\n+// A request without dimensions must not send the field, so that the model\n+// default applies instead of a zero value.\n+func TestConvertEmbeddingRequest_DimensionsOmittedWhenAbsent(t *testing.T) {\n+\tm := meta.NewMeta(\n+\t\t&model.Channel{Type: model.ChannelTypeOllama},\n+\t\t0,\n+\t\t\"llama2\",\n+\t\tmodel.ModelConfig{},\n+\t)\n+\n+\treq, _ := http.NewRequestWithContext(\n+\t\tt.Context(),\n+\t\thttp.MethodPost,\n+\t\t\"http://localhost:11434/api/embed\",\n+\t\tstrings.NewReader(`{\"model\":\"llama2\",\"input\":\"hi\"}`),\n+\t)\n+\n+\tresult, err := ollama.ConvertEmbeddingRequest(m, req)\n+\tassert.NoError(t, err)\n+\n+\tbodyBytes, _ := io.ReadAll(result.Body)\n+\n+\tvar got map[string]any\n+\tassert.NoError(t, json.Unmarshal(bodyBytes, &got))\n+\n+\t_, sent := got[\"dimensions\"]\n+\tassert.False(t, sent, \"dimensions must stay absent, got %v\", got)\n+}"
+  },
+  {
+   "filename": "core/relay/adaptor/ollama/model.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -62,9 +62,10 @@ type ChatResponse struct {\n }\n \n type EmbeddingRequest struct {\n-\tOptions *Options `json:\"options,omitempty\"`\n-\tModel   string   `json:\"model\"`\n-\tInput   []string `json:\"input\"`\n+\tOptions    *Options `json:\"options,omitempty\"`\n+\tModel      string   `json:\"model\"`\n+\tInput      []string `json:\"input\"`\n+\tDimensions int      `json:\"dimensions,omitempty\"`\n }\n \n type EmbeddingResponse struct {"
+  },
+  {
+   "filename": "core/relay/model/completions.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -75,6 +75,7 @@ type GeneralOpenAIRequest struct {\n \tMaxCompletionTokens  int                 `json:\"max_completion_tokens,omitempty\"`\n \tTopK                 int                 `json:\"top_k,omitempty\"`\n \tNumCtx               int                 `json:\"num_ctx,omitempty\"`\n+\tDimensions           int                 `json:\"dimensions,omitempty\"`\n \tStream               bool                `json:\"stream,omitempty\"`\n \tParallelToolCalls    *bool               `json:\"parallel_tool_calls,omitempty\"`\n \tReasoningEffort      *string             `json:\"reasoning_effort,omitempty\"`"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/gemini/embeddings_test.go",
+  "core/relay/adaptor/ollama/main_test.go"
+ ]
+}

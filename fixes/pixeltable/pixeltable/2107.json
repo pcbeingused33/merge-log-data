@@ -1,0 +1,33 @@
+{
+ "repo": "pixeltable/pixeltable",
+ "number": 2107,
+ "url": "https://github.com/pixeltable/pixeltable/pull/2107",
+ "title": "fix(openrouter): forward extra_body without duplicate keywords",
+ "merged_at": "2026-12-09T02:07:29Z",
+ "files": [
+  {
+   "filename": "pixeltable/agent_guides/providers.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -90,6 +90,8 @@ class Notes(TableModel, name='notes'):\n - `openai.responses()` takes an image as `{'type': 'input_image', 'image_url': photo}`.\n - `openai.vision()` is deprecated and warns with `PixeltableDeprecationWarning`; `chat_completions()` and\n   `responses()` take images as above.\n+- `openrouter.chat_completions()` forwards `model_kwargs['extra_body']` to OpenRouter. The explicit `provider` and\n+  `transforms` arguments take precedence over the corresponding keys in that body.\n \n ## Replies\n "
+  },
+  {
+   "filename": "pixeltable/functions/openrouter.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 7,
+   "patch": "@@ -123,16 +123,17 @@ async def chat_completions(\n     if tool_choice is not None and not tool_choice['parallel_tool_calls']:\n         model_kwargs['parallel_tool_calls'] = False\n \n-    # Prepare OpenRouter-specific parameters for extra_body\n-    extra_body: dict[str, Any] = {}\n-    if provider is not None:\n-        extra_body['provider'] = provider\n-    if transforms is not None:\n-        extra_body['transforms'] = transforms\n+    extra_body = model_kwargs.pop('extra_body', None)\n+    if provider is not None or transforms is not None:\n+        extra_body = dict(extra_body or {})\n+        if provider is not None:\n+            extra_body['provider'] = provider\n+        if transforms is not None:\n+            extra_body['transforms'] = transforms\n \n     # Make the API call\n     result = await _openrouter_client().chat.completions.create(\n-        messages=messages, model=model, extra_body=extra_body if extra_body else None, **model_kwargs\n+        messages=messages, model=model, extra_body=extra_body, **model_kwargs\n     )\n     return result.model_dump(mode='json')\n "
+  },
+  {
+   "filename": "tests/functions/test_openrouter.py",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 1,
+   "patch": "@@ -1,3 +1,7 @@\n+import asyncio\n+from types import SimpleNamespace\n+from unittest.mock import AsyncMock, Mock\n+\n import pytest\n \n import pixeltable as pxt\n@@ -11,9 +15,31 @@\n     validate_update_status,\n )\n \n-pytestmark = pytest.mark.db_roots('local', reason='UDF/integration test')\n+\n+@pytest.mark.parametrize('with_routing', [False, True])\n+def test_chat_completions_extra_body(monkeypatch: pytest.MonkeyPatch, with_routing: bool) -> None:\n+    from pixeltable.functions import openrouter\n+\n+    create = AsyncMock(return_value=Mock(model_dump=Mock(return_value={'choices': []})))\n+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))\n+    monkeypatch.setattr(openrouter, '_openrouter_client', lambda: client)\n+    monkeypatch.setattr(openrouter, 'Env', Mock())\n+\n+    messages = [{'role': 'user', 'content': 'Hello'}]\n+    model_kwargs = {'extra_body': {'provider': {'require_parameters': True}, 'usage': {'include': True}}}\n+    routing = {'provider': {'order': ['OpenAI']}, 'transforms': ['middle-out']} if with_routing else {}\n+    expected_body = {**model_kwargs['extra_body'], **routing}\n+\n+    result = asyncio.run(\n+        openrouter.chat_completions.py_fns[0](messages, model='test-model', model_kwargs=model_kwargs, **routing)\n+    )\n+\n+    create.assert_awaited_once_with(messages=messages, model='test-model', extra_body=expected_body)\n+    assert model_kwargs == {'extra_body': {'provider': {'require_parameters': True}, 'usage': {'include': True}}}\n+    assert result == {'choices': []}\n \n \n+@pytest.mark.db_roots('local', reason='UDF/integration test')\n @pytest.mark.expensive\n @pytest.mark.skip_merge_queue\n @rerun_on_network_error()"
+  }
+ ],
+ "test_files": [
+  "tests/functions/test_openrouter.py"
+ ]
+}

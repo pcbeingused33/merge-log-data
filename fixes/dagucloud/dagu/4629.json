@@ -1,0 +1,41 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 4629,
+ "url": "https://github.com/dagucloud/dagu/pull/4629",
+ "title": "fix(llm): trim trailing slashes from provider base URL",
+ "merged_at": "2026-12-05T01:17:02Z",
+ "files": [
+  {
+   "filename": "internal/llm/provider.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -7,6 +7,7 @@ import (\n \t\"context\"\n \t\"fmt\"\n \t\"os\"\n+\t\"strings\"\n )\n \n // Provider is the interface that all LLM providers must implement.\n@@ -166,6 +167,7 @@ func NewProvider(providerType ProviderType, cfg Config) (Provider, error) {\n \tif cfg.BaseURL == \"\" {\n \t\tcfg.BaseURL = DefaultBaseURL(providerType)\n \t}\n+\tcfg.BaseURL = strings.TrimRight(cfg.BaseURL, \"/\")\n \n \tprovider, err := factory(cfg)\n \tif err != nil {"
+  },
+  {
+   "filename": "internal/llm/provider_test.go",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 0,
+   "patch": "@@ -174,3 +174,20 @@ func TestNewProvider_DisableRequestTimeout(t *testing.T) {\n \tassert.Equal(t, DefaultConfig().MaxInterval, captured.MaxInterval)\n \tassert.Equal(t, DefaultConfig().Multiplier, captured.Multiplier)\n }\n+\n+func TestNewProvider_TrimsTrailingSlashFromBaseURL(t *testing.T) {\n+\torig := registry\n+\tdefer func() { registry = orig }()\n+\tregistry = make(map[ProviderType]ProviderFactory)\n+\n+\ttestType := ProviderType(\"test-trim-slash\")\n+\tvar captured Config\n+\tRegisterProvider(testType, func(cfg Config) (Provider, error) {\n+\t\tcaptured = cfg\n+\t\treturn &mockProvider{name: \"test-trim-slash\"}, nil\n+\t})\n+\n+\t_, err := NewProvider(testType, Config{BaseURL: \"http://127.0.0.1:11434/v1//\"})\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, \"http://127.0.0.1:11434/v1\", captured.BaseURL)\n+}"
+  },
+  {
+   "filename": "internal/llm/providers/local/local.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -45,6 +45,7 @@ func New(cfg llm.Config) (llm.Provider, error) {\n \tif cfg.BaseURL == \"\" {\n \t\tcfg.BaseURL = llm.DefaultBaseURL(llm.ProviderLocal)\n \t}\n+\tcfg.BaseURL = strings.TrimRight(cfg.BaseURL, \"/\")\n \n \treturn &Provider{\n \t\tconfig:     cfg,"
+  },
+  {
+   "filename": "internal/llm/providers/local/local_test.go",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -7,6 +7,8 @@ import (\n \t\"context\"\n \t\"encoding/json\"\n \t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n \t\"strings\"\n \t\"testing\"\n \n@@ -70,3 +72,28 @@ func TestStreamResponse_Error(t *testing.T) {\n \trequire.ErrorContains(t, got[1].Error, \"upstream overloaded\")\n \tassert.True(t, llm.IsRetryable(got[1].Error))\n }\n+\n+func TestNew_TrimsTrailingSlashFromBaseURL(t *testing.T) {\n+\tt.Parallel()\n+\n+\tvar gotPath string\n+\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tgotPath = r.URL.Path\n+\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\t_, _ = w.Write([]byte(`{\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}`))\n+\t}))\n+\tdefer server.Close()\n+\n+\tprovider, err := New(llm.Config{\n+\t\tBaseURL: server.URL + \"/v1/\",\n+\t})\n+\trequire.NoError(t, err)\n+\n+\tresp, err := provider.Chat(context.Background(), &llm.ChatRequest{\n+\t\tModel:    \"llama3\",\n+\t\tMessages: []llm.Message{{Role: llm.RoleUser, Content: \"Hello\"}},\n+\t})\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, \"ok\", resp.Content)\n+\tassert.Equal(t, \"/v1/chat/completions\", gotPath)\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/llm/provider_test.go",
+  "internal/llm/providers/local/local_test.go"
+ ]
+}

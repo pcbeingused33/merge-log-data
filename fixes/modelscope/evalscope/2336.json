@@ -1,0 +1,26 @@
+{
+ "repo": "modelscope/evalscope",
+ "number": 2336,
+ "url": "https://github.com/modelscope/evalscope/pull/2336",
+ "title": "fix(bridge): forward Responses text.format json_schema upstream",
+ "merged_at": "2026-12-08T09:57:28Z",
+ "files": [
+  {
+   "filename": "evalscope/agent/external/bridge/server.py",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -1150,6 +1150,7 @@ def _build_responses_generate_config(body: Dict[str, Any]) -> GenerateConfig:\n \n     Field name differences vs chat completions:\n     * ``max_output_tokens`` (Responses) ↔ ``max_tokens`` (chat)\n+    * ``text.format`` (Responses, flat) ↔ ``response_format.json_schema`` (chat)\n     * ``reasoning`` (e.g. ``{effort: 'high'}``) — Responses-only, currently\n       log-warned and dropped (no downstream backend wired up).\n \n@@ -1167,6 +1168,20 @@ def _build_responses_generate_config(body: Dict[str, Any]) -> GenerateConfig:\n         kwargs['top_p'] = body['top_p']\n     if 'parallel_tool_calls' in body:\n         kwargs['parallel_tool_calls'] = bool(body['parallel_tool_calls'])\n+    text = body.get('text')\n+    text_format = text.get('format') if isinstance(text, dict) else None\n+    if isinstance(text_format, dict) and text_format.get('type') == 'json_schema':\n+        try:\n+            kwargs['response_schema'] = ResponseSchema(\n+                name=text_format.get('name') or None,\n+                json_schema=RawResponseSchema.model_validate(text_format.get('schema')),\n+                description=text_format.get('description'),\n+                strict=text_format.get('strict'),\n+            )\n+        except ValidationError:\n+            logger.warning('bridge: ignoring malformed text.format')\n+    elif isinstance(text_format, dict) and text_format.get('type') not in (None, 'text', 'json_object'):\n+        logger.warning(f'bridge: unsupported text.format type {text_format.get(\"type\")!r} - dropping')\n     if body.get('reasoning') is not None:\n         logger.warning(\n             f'bridge: /openai/v1/responses received reasoning={body[\"reasoning\"]!r}; '"
+  },
+  {
+   "filename": "tests/agent/external/test_openai_bridge_gen_params.py",
+   "status": "modified",
+   "additions": 36,
+   "deletions": 2,
+   "patch": "@@ -36,7 +36,7 @@ def _post_json(url: str, body: dict, token: str) -> dict:\n         return json.loads(resp.read().decode('utf-8'))\n \n \n-def _run(body: dict) -> tuple[dict, dict]:\n+def _run(body: dict, endpoint: str = 'chat/completions') -> tuple[dict, dict]:\n     requests = []\n \n     def capture(request: httpx.Request) -> httpx.Response:\n@@ -63,7 +63,7 @@ async def _go() -> tuple[dict, dict]:\n             model = Model(api=api, config=GenerateConfig(extra_body={'top_k': 10}))\n             try:\n                 async with proxy.trial_session(model=model, framework='mock') as session:\n-                    url = f'{proxy.base_url}/openai/v1/chat/completions'\n+                    url = f'{proxy.base_url}/openai/v1/{endpoint}'\n                     response = await asyncio.to_thread(_post_json, url, body, session.token)\n                     upstream, = requests\n                     return response, upstream\n@@ -138,3 +138,37 @@ def test_ignores_unsupported_formats_and_malformed_options(response_format: dict\n     assert response['choices'][0]['message']['content'] == 'ok'\n     assert 'response_format' not in upstream\n     assert 'logit_bias' not in upstream\n+\n+\n+def test_responses_forwards_text_format_json_schema() -> None:\n+    schema = {\n+        'type': 'object',\n+        'properties': {'answer': {'type': 'string'}},\n+        'required': ['answer'],\n+        'additionalProperties': False,\n+    }\n+    body = {\n+        'model': 'mock-openai',\n+        'input': 'hi',\n+        'text': {'format': {'type': 'json_schema', 'name': 'answer_schema', 'schema': schema, 'strict': True}},\n+    }\n+    _, upstream = _run(body, endpoint='responses')\n+    assert upstream['response_format']['type'] == 'json_schema'\n+    assert upstream['response_format']['json_schema']['name'] == 'answer_schema'\n+    assert upstream['response_format']['json_schema']['strict'] is True\n+    assert upstream['response_format']['json_schema']['schema'] == schema\n+\n+\n+@pytest.mark.parametrize(\n+    'text',\n+    [\n+        {'format': {'type': 'text'}},\n+        {'format': {'type': 'json_object'}},\n+        {'format': {'type': 'json_schema', 'name': 'x', 'schema': {}, 'strict': []}},\n+        {'verbosity': 'low'},\n+    ],\n+)\n+def test_responses_ignores_unsupported_or_malformed_text_format(text: dict) -> None:\n+    body = {'model': 'mock-openai', 'input': 'hi', 'text': text}\n+    _, upstream = _run(body, endpoint='responses')\n+    assert 'response_format' not in upstream"
+  }
+ ],
+ "test_files": [
+  "tests/agent/external/test_openai_bridge_gen_params.py"
+ ]
+}

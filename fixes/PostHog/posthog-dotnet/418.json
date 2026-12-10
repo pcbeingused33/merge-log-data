@@ -1,0 +1,33 @@
+{
+ "repo": "PostHog/posthog-dotnet",
+ "number": 418,
+ "url": "https://github.com/PostHog/posthog-dotnet/pull/418",
+ "title": "fix(ai): capture output of non-streaming Responses API calls",
+ "merged_at": "2026-12-04T10:09:00Z",
+ "files": [
+  {
+   "filename": ".changeset/openai-responses-non-stream-output.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"PostHog.AI\": patch\n+---\n+\n+The OpenAI handler now captures `$ai_output_choices` for non-streaming Responses API calls from the response's `output` items, as it already does for streamed ones. Previously only Chat Completions `choices` were read, so non-streaming `/v1/responses` generations had no output."
+  },
+  {
+   "filename": "src/PostHog.AI/PostHogOpenAIHandler.cs",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 5,
+   "patch": "@@ -647,15 +647,19 @@ is JsonValue outputTokens\n             return null;\n         }\n \n-        if (\n-            eventName == PostHogAIFieldNames.Generation\n-            && responseJson[\"choices\"] is JsonArray choices\n-        )\n+        if (eventName != PostHogAIFieldNames.Generation)\n+        {\n+            return null;\n+        }\n+\n+        if (responseJson[\"choices\"] is JsonArray choices)\n         {\n             return choices;\n         }\n \n-        return null;\n+        // The Responses API (/v1/responses) returns its items in `output`, which the\n+        // streaming path already reports from the terminal response event.\n+        return responseJson[\"output\"] as JsonArray;\n     }\n \n     private sealed class TrackingStream : Stream"
+  },
+  {
+   "filename": "tests/PostHog.AI.Tests/PostHogOpenAIHandlerTests.cs",
+   "status": "modified",
+   "additions": 58,
+   "deletions": 0,
+   "patch": "@@ -1126,6 +1126,64 @@ public async Task SendAsyncTakesModelFromChatCompletionStreamChunks()\n         Assert.Equal(\"gpt-4o-2024-08-06\", props[PostHogAIFieldNames.Model]);\n     }\n \n+    [Theory]\n+    [InlineData(false)]\n+    [InlineData(true)]\n+    public async Task SendAsyncCapturesOutputFromNonStreamingResponsesApi(bool privacyMode)\n+    {\n+        var requestBody = new { model = \"gpt-4o\", input = \"Tell me a joke\" };\n+        const string expectedOutput = \"\"\"\n+            [\n+                {\"type\":\"message\",\"id\":\"msg_123\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Why did the chicken\",\"annotations\":[]}]},\n+                {\"type\":\"function_call\",\"id\":\"fc_123\",\"call_id\":\"call_123\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}\n+            ]\n+            \"\"\";\n+        var responseBody = new\n+        {\n+            id = \"resp_123\",\n+            @object = \"response\",\n+            status = \"completed\",\n+            model = \"gpt-4o\",\n+            output = JsonNode.Parse(expectedOutput),\n+            usage = new { input_tokens = 10, output_tokens = 5, total_tokens = 15 },\n+        };\n+        _innerHandler.Response = new HttpResponseMessage(HttpStatusCode.OK)\n+        {\n+            Content = new StringContent(\n+                JsonSerializer.Serialize(responseBody),\n+                Encoding.UTF8,\n+                \"application/json\"\n+            ),\n+        };\n+        using var requestContent = new StringContent(\n+            JsonSerializer.Serialize(requestBody),\n+            Encoding.UTF8,\n+            \"application/json\"\n+        );\n+\n+        using (PostHogAIContext.BeginScope(privacyMode: privacyMode))\n+        {\n+            using var response = await _client.PostAsync(\n+                new Uri(\"/v1/responses\", UriKind.Relative),\n+                requestContent\n+            );\n+            Assert.True(response.IsSuccessStatusCode);\n+        }\n+\n+        var capture = Assert.Single(_postHogClient.ReceivedCalls());\n+        Assert.Equal(PostHogAIFieldNames.Generation, capture.GetArguments()[1]);\n+        var props = Assert.IsType<Dictionary<string, object>>(capture.GetArguments()[2]);\n+        if (privacyMode)\n+        {\n+            Assert.False(props.ContainsKey(PostHogAIFieldNames.OutputChoices));\n+        }\n+        else\n+        {\n+            var output = Assert.IsType<JsonArray>(props[PostHogAIFieldNames.OutputChoices]);\n+            Assert.True(JsonNode.DeepEquals(JsonNode.Parse(expectedOutput), output));\n+        }\n+    }\n+\n     private static bool VerifyStreamingProps(Dictionary<string, object> props)\n     {\n         if ("
+  }
+ ],
+ "test_files": [
+  "tests/PostHog.AI.Tests/PostHogOpenAIHandlerTests.cs"
+ ]
+}

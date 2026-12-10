@@ -1,0 +1,26 @@
+{
+ "repo": "launchdarkly/java-core",
+ "number": 306,
+ "url": "https://github.com/launchdarkly/java-core/pull/306",
+ "title": "fix: cache FDv2 polling ETags after parsing",
+ "merged_at": "2026-12-08T14:51:11Z",
+ "files": [
+  {
+   "filename": "lib/sdk/server/src/main/java/com/launchdarkly/sdk/server/DefaultFDv2Requestor.java",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 8,
+   "patch": "@@ -123,7 +123,14 @@ public void onResponse(@Nonnull Call call, @Nonnull Response response) {\n                             return;\n                         }\n \n-                        // Update ETag cache\n+                        // The documentation indicates that the body will not be null for a response passed to the\n+                        // onResponse callback.\n+                        String responseBody = Objects.requireNonNull(response.body()).string();\n+                        logger.debug(\"Received FDv2 polling response\");\n+\n+                        List<FDv2Event> events = FDv2Event.parseEventsArray(responseBody);\n+\n+                        // Only update the ETag cache after the payload has been parsed.\n                         String newEtag = response.header(\"ETag\");\n                         synchronized (etags) {\n                             if (newEtag != null) {\n@@ -133,13 +140,6 @@ public void onResponse(@Nonnull Call call, @Nonnull Response response) {\n                             }\n                         }\n \n-                        // The documentation indicates that the body will not be null for a response passed to the\n-                        // onResponse callback.\n-                        String responseBody = Objects.requireNonNull(response.body()).string();\n-                        logger.debug(\"Received FDv2 polling response\");\n-\n-                        List<FDv2Event> events = FDv2Event.parseEventsArray(responseBody);\n-\n                         // Create and return the response\n                         FDv2PayloadResponse pollingResponse = FDv2PayloadResponse.success(events, response.headers(), response.code());\n                         future.complete(pollingResponse);"
+  },
+  {
+   "filename": "lib/sdk/server/src/test/java/com/launchdarkly/sdk/server/DefaultFDv2RequestorTest.java",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -362,6 +362,33 @@ public void invalidJsonThrowsException() throws Exception {\n         }\n     }\n \n+    @Test\n+    public void invalidJsonDoesNotCacheEtag() throws Exception {\n+        Handler invalidResponse = Handlers.all(\n+            Handlers.header(\"ETag\", \"invalid-etag\"),\n+            Handlers.bodyJson(\"{ invalid json }\")\n+        );\n+        Handler validResponse = Handlers.bodyJson(VALID_EVENTS_JSON);\n+\n+        try (HttpServer server = HttpServer.start(Handlers.sequential(invalidResponse, validResponse))) {\n+            try (DefaultFDv2Requestor requestor = makeRequestor(server)) {\n+                try {\n+                    requestor.Poll(Selector.EMPTY).get(5, TimeUnit.SECONDS);\n+                    fail(\"Expected ExecutionException\");\n+                } catch (ExecutionException e) {\n+                    assertThat(e.getCause(), notNullValue());\n+                }\n+\n+                assertNull(server.getRecorder().requireRequest().getHeader(\"If-None-Match\"));\n+\n+                FDv2Requestor.FDv2PayloadResponse response =\n+                    requestor.Poll(Selector.EMPTY).get(5, TimeUnit.SECONDS);\n+                assertEquals(3, response.getEvents().size());\n+                assertNull(server.getRecorder().requireRequest().getHeader(\"If-None-Match\"));\n+            }\n+        }\n+    }\n+\n     @Test\n     public void missingEventsPropertyThrowsException() throws Exception {\n         Handler resp = Handlers.bodyJson(\"{}\");"
+  }
+ ],
+ "test_files": [
+  "lib/sdk/server/src/test/java/com/launchdarkly/sdk/server/DefaultFDv2RequestorTest.java"
+ ]
+}

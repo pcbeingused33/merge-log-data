@@ -1,0 +1,117 @@
+{
+ "repo": "versity/versitygw",
+ "number": 2751,
+ "url": "https://github.com/versity/versitygw/pull/2751",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-07T18:41:11Z",
+   "body": "Integration tests are missing. The description lists three paths, but `validateTag` also serves CreateBucket tags and the POST `tagging` field, so seven request paths change. Please cover each in `tests/integration`; the invalid-tag tables already exist:\n\n- `PutObjectTagging_invalid_tags`\n- `PutBucketTagging_invalid_tags`\n- `CreateBucket_invalid_tags`\n- `PutObject_tagging`\n- `CreateMultipartUpload_with_tagging`\n- `CopyObject_should_replace_tagging`\n- `PostObject_invalid_tagging`\n\nEach should assert the exact S3 message, and that `AWS:x` is accepted for object tags and rejected for bucket tags."
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-08T14:45:34Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-09T10:16:12Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-10T20:12:06Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-10T22:04:23Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "backend/common.go",
+   "created_at": "2026-12-07T18:39:03Z",
+   "body": "S3 doesn't answer this with the generic key message. Measured on AWS for object tags (PutObjectTagging, `x-amz-tagging` on PutObject / CreateMultipartUpload / CopyObject REPLACE, POST `tagging` field):\n\n`400 InvalidTag` — `Your TagKey cannot be prefixed with aws:` with `<TagKey>aws:x</TagKey>`\n\nPlease add a dedicated error code in `s3err` instead of reusing `ErrInvalidTagKey`. The integration tests compare the message."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/common.go",
+   "created_at": "2026-12-07T18:39:44Z",
+   "body": "`validateTag` is shared by object and bucket tags, but S3 treats them differently. Bucket tags, measured on AWS:\n\n- PutBucketTagging `aws:x` → `System tags cannot be added/updated by requester`\n- PutBucketTagging / CreateBucket `AWS:x`, `Aws:x` → `Invalid Tag. Tags cannot start with \"aws:\"(case insensitive) unless they are System Tags that start with \"aws:\"(case sensitive)`\n- CreateBucket `aws:x` → `User-defined tag keys can't start with \"aws:\". This prefix is reserved for system tags. Remove \"aws:\" from your tag keys and try again.` (no `<TagKey>` element)\n\nWith this change `AWS:x` is still accepted and stored on both bucket paths. The case-sensitive check is only right for object tags, so the validation needs to know which kind of tag set it is checking."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/common.go",
+   "created_at": "2026-12-07T18:40:12Z",
+   "body": "Check order for bucket tags: S3 validates the whole tag set (keys, values, duplicates) before the `aws:` check. On PutBucketTagging, `aws:x`=`v!` answers `The TagValue you have provided is invalid`, and `[aws:x=v, k!=v]` reports `k!`. `main` matched that; with this change both report `aws:x`.\n\nFor object tags the order here (key → prefix → value) matches S3."
+  },
+  {
+   "role": "contributor",
+   "path": "s3api/utils/utils_test.go",
+   "created_at": "2026-12-07T18:40:38Z",
+   "body": "This covers only the XML path with the object limit. Please also add:\n- cases that must stay valid: `AWS:x` for object tags, `aws` without the colon, a value of `aws:x`\n- a bucket-limit case\n- `backend.ParseObjectTags` (the `x-amz-tagging` path, which has no unit test today), including the encoded form `aws%3Ax=v`"
+  },
+  {
+   "role": "contributor",
+   "path": "backend/common.go",
+   "created_at": "2026-12-08T14:43:24Z",
+   "body": "Thanks, the single-key cases all match S3 now. On the limit question: S3 runs both `aws:` checks before the tag count. Measured on PutBucketTagging and CreateBucket: 51 tags including `aws:x` → system-tag / user-defined error, including `AWS:x` → the mixed-case error. Here both answer `Bucket tag count cannot be greater than 50`.\n\nPlease move the bucket prefix checks above the limit check."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/common.go",
+   "created_at": "2026-12-08T14:44:01Z",
+   "body": "Correction to my earlier note on check order: it was measured for the lower-case `aws:` key only. The mixed-case check is per tag on S3, after that tag's key and value checks and before the duplicate check and the later tags. Measured on PutBucketTagging and CreateBucket:\n\n- `[AWS:x, k!]`, `[AWS:x, k=v!]`, `[AWS:x, AWS:x]` → the mixed-case error for `AWS:x`\n- `[aws:x, AWS:y]` → the mixed-case error for `AWS:y`, not the exact-case one\n\nSo for bucket kinds the mixed-case check belongs in `validateTag` after the value check, and only the exact-case check stays in a pass after the loop."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/common.go",
+   "created_at": "2026-12-08T14:44:22Z",
+   "body": "Nit: `limit` and `limitErr` follow from `kind`, so a caller can now pass a mismatched combination. Consider deriving both from `kind` here; `utils.TagLimit` then duplicates `TagSetKind` and `ParseTagging` could take the kind directly."
+  },
+  {
+   "role": "contributor",
+   "path": "tests/integration/PutObject.go",
+   "created_at": "2026-12-08T14:44:51Z",
+   "body": "Nit: these two error cases sit inside the `// success cases` block, so the success cases below now read as part of \"reserved prefix\". Please move them to their own section next to `// invalid tag keys`. Same in `CreateMultipartUpload_with_tagging` and `CopyObject_should_replace_tagging`."
+  },
+  {
+   "role": "contributor",
+   "path": "tests/integration/PutBucketTagging.go",
+   "created_at": "2026-12-08T14:45:20Z",
+   "body": "Two gaps in the bucket coverage:\n- Nothing asserts the `<TagKey>` element. Please add `aws:x` (`ErrBucketSystemTag`) and `AWS:x` (`ErrBucketTagKeyAWSPrefix`) to `PutBucketTagging_invalid_tag_error_fields`, as you did for the object error.\n- Once the order is fixed, please pin it here and in `CreateBucket_invalid_tags`: 51 tags including `aws:x`, `[AWS:x, k!]` and `[aws:x, AWS:y]`."
+  },
+  {
+   "role": "contributor",
+   "path": "tests/integration/PutBucketTagging.go",
+   "created_at": "2026-12-09T10:16:07Z",
+   "body": "Nit: `overLimitTags` is also used from `CreateBucket.go`, so `utils.go` would be a better home for it."
+  }
+ ],
+ "comments": [
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-05T13:12:05Z",
+   "body": "This won't automatically run in continuous integration without approval. A member of the Versity organization must allow it."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-07T20:11:02Z",
+   "body": "\nPushed 87a4bc19: dedicated error codes in `s3err` with the messages you measured, object and bucket tag sets are now validated differently (case rule and check order), and the unit and integration cases you listed are added.\n\nTwo points your measurements did not cover, so please check them: all the new errors use the `InvalidTag` code, and the two PutBucketTagging errors and the mixed-case CreateBucket error keep the `<TagKey>` element. For bucket tags the prefix check also runs after the tag count limit.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-08T15:25:54Z",
+   "body": "\nPushed two commits with these changes: both bucket `aws:` checks now run before the tag count, the mixed-case check is per tag in `validateTag` after the value check, and only the exact-case check stays in a pass after the loop. `ParseTagSet` derives the limit from the kind and `ParseTagging` takes the kind, so `utils.TagLimit` is gone. The error cases moved to their own section, `PutBucketTagging_invalid_tag_error_fields` asserts `<TagKey>` for both bucket errors, and the order cases are pinned for PutBucketTagging and CreateBucket.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

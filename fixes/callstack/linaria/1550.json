@@ -1,0 +1,41 @@
+{
+ "repo": "callstack/linaria",
+ "number": 1550,
+ "url": "https://github.com/callstack/linaria/pull/1550",
+ "title": "fix(server): keep unused keyframes and rule-less at-rules in other CSS",
+ "merged_at": "2026-12-07T09:27:39Z",
+ "files": [
+  {
+   "filename": ".changeset/keep-other-keyframes.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+'@linaria/server': patch\n+---\n+\n+`collect` keeps keyframes that no critical rule uses, and top-level at-rules without rules (`@import`, `@property`, `@counter-style`…), in `other` instead of dropping them."
+  },
+  {
+   "filename": "packages/server/__tests__/__snapshots__/collect.test.ts.snap",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 1,
+   "patch": "@@ -53,7 +53,12 @@ exports[`classname in @rule critical 1`] = `\n `;\n \n exports[`classname in @rule other 1`] = `\n-\"@supports (object-fit: cover) {\n+\"@keyframes() {\n+  .linaria {\n+  }\n+}\n+\n+@supports (object-fit: cover) {\n   .other {\n   }\n }\n@@ -89,6 +94,10 @@ exports[`classname in @rule other 1`] = `\n   .other {\n   }\n }\n+@keyframes() {\n+  .other {\n+  }\n+}\n @viewport() {\n   .other {\n   }"
+  },
+  {
+   "filename": "packages/server/__tests__/collect.test.ts",
+   "status": "modified",
+   "additions": 56,
+   "deletions": 0,
+   "patch": "@@ -442,3 +442,59 @@ test.each([\n   });\n   expect(names).toEqual(expected);\n });\n+\n+test('puts keyframes used only by other rules into other', () => {\n+  const css = dedent`\n+    .linaria { animation: spin 1s; }\n+    .other { animation: fade 1s; }\n+    @keyframes spin { to { transform: rotate(360deg); } }\n+    @keyframes fade { to { opacity: 0; } }\n+  `;\n+  const { critical, other } = collect(html, css);\n+\n+  expect(critical).toBe(\n+    '.linaria { animation: spin 1s; }\\n@keyframes spin { to { transform: rotate(360deg); } }'\n+  );\n+  expect(other).toBe(\n+    '.other { animation: fade 1s; }\\n@keyframes fade { to { opacity: 0; } }'\n+  );\n+});\n+\n+test('keeps top-level at-rules without rules in other, in stylesheet order', () => {\n+  const css = dedent`\n+    @import url(\"theme.css\");\n+    @property --angle { syntax: '<angle>'; inherits: false; initial-value: 0deg; }\n+    .other { color: red; }\n+    @counter-style thumbs { system: cyclic; symbols: \"👍\"; suffix: \" \"; }\n+    .linaria { color: blue; }\n+  `;\n+  const { critical, other } = collect(html, css);\n+\n+  expect(critical).toBe('.linaria { color: blue; }');\n+  expect(other).toBe(\n+    [\n+      '@import url(\"theme.css\");',\n+      \"@property --angle { syntax: '<angle>'; inherits: false; initial-value: 0deg; }\",\n+      '.other { color: red; }',\n+      '@counter-style thumbs { system: cyclic; symbols: \"👍\"; suffix: \" \"; }',\n+    ].join('\\n')\n+  );\n+});\n+\n+test('does not put at-rules emptied by nested at-rules into other', () => {\n+  const css = dedent`\n+    @media (min-width: 1px) {\n+      /* grid */\n+      @supports (display: grid) { .linaria { color: red; } }\n+    }\n+  `;\n+  const { other } = collect(html, css);\n+\n+  expect(other).toBe('');\n+});\n+\n+test('ends a statement at-rule with a semicolon when it is the last in other', () => {\n+  const { other } = collect(html, '@import url(\"theme.css\");');\n+\n+  expect(other).toBe('@import url(\"theme.css\");');\n+});"
+  },
+  {
+   "filename": "packages/server/src/collect.ts",
+   "status": "modified",
+   "additions": 49,
+   "deletions": 21,
+   "patch": "@@ -160,21 +160,57 @@ export default function collect(\n     }\n   });\n \n+  // Names can appear anywhere in each shorthand, including after timing functions.\n+  criticalNodes.forEach((node) => {\n+    if (node.type !== 'rule' && node.type !== 'atrule') {\n+      return;\n+    }\n+    node.walkDecls(/animation/, (decl) => {\n+      postcss.list.comma(decl.value).forEach((animation) => {\n+        postcss.list.space(animation).forEach((token) => {\n+          animations.add(token);\n+        });\n+      });\n+    });\n+  });\n+\n   // Keyframes are looked up only where they used to stay in the stylesheet: in top-level at-rules that were not\n   // handled. Top-level rules and handled at-rules leave the stylesheet with their contents.\n   const keyframes: AtRule[] = [];\n+  const otherCount = otherNodes.length;\n   stylesheet.each((node) => {\n     if (node.type !== 'atrule' || handledTopLevelAtRules.has(node)) {\n       return;\n     }\n     if (node.name === 'keyframes') {\n-      keyframes.push(node);\n-    } else {\n+      if (animations.has(node.params)) {\n+        keyframes.push(node);\n+      } else {\n+        // Used only by other rules, or by none: other is served as a stylesheet of its own\n+        otherNodes.push(node);\n+      }\n+    } else if (node.name !== 'font-face') {\n+      let hasKeyframes = false;\n       node.walkAtRules('keyframes', (rule) => {\n-        keyframes.push(rule);\n+        hasKeyframes = true;\n+        if (animations.has(rule.params)) {\n+          keyframes.push(rule);\n+        }\n       });\n+      // At-rules without rules of their own (@import, @property, @counter-style...) are not visited by walkRules.\n+      // At-rules whose nested at-rules were all moved out are left with comments at most: there is nothing to keep.\n+      const isEmptied = node.nodes?.every((child) => child.type === 'comment');\n+      if (!hasKeyframes && !isEmptied) {\n+        otherNodes.push(node);\n+      }\n     }\n   });\n+  if (otherNodes.length > otherCount) {\n+    // Rules were collected first; put the at-rules back in their place in the stylesheet\n+    otherNodes.sort(\n+      (a, b) => (a.source?.start?.offset ?? 0) - (b.source?.start?.offset ?? 0)\n+    );\n+  }\n \n   // Detach all top-level nodes at once, so `append` does not remove them from the stylesheet one by one\n   stylesheet.removeAll();\n@@ -183,26 +219,15 @@ export default function collect(\n   critical.append(criticalNodes);\n   other.append(otherNodes);\n \n-  critical.walkDecls(/animation/, (decl) => {\n-    // Names can appear anywhere in each shorthand, including after timing functions.\n-    postcss.list.comma(decl.value).forEach((animation) => {\n-      postcss.list.space(animation).forEach((token) => {\n-        animations.add(token);\n-      });\n-    });\n-  });\n-\n   keyframes.forEach((rule) => {\n-    if (animations.has(rule.params)) {\n-      // After two or more critical nodes, keyframes take the whitespace of the last one; after a single node they keep\n-      // their own. Set here, because postcss 8.4 copies it on `append` and postcss 8.5.19+ keeps that of a detached node\n-      const { first, last } = critical;\n-      if (last && last !== first) {\n-        // eslint-disable-next-line no-param-reassign\n-        rule.raws.before = last.raws.before;\n-      }\n-      critical.append(rule);\n+    // After two or more critical nodes, keyframes take the whitespace of the last one; after a single node they keep\n+    // their own. Set here, because postcss 8.4 copies it on `append` and postcss 8.5.19+ keeps that of a detached node\n+    const { first, last } = critical;\n+    if (last && last !== first) {\n+      // eslint-disable-next-line no-param-reassign\n+      rule.raws.before = last.raws.before;\n     }\n+    critical.append(rule);\n   });\n \n   // The first node still has the whitespace that preceded it in the stylesheet\n@@ -212,6 +237,9 @@ export default function collect(\n   if (other.first) {\n     other.first.raws.before = '';\n   }\n+  // A statement at-rule (@import, @layer a, b...) can be the last node: keep its semicolon\n+  critical.raws.semicolon = true;\n+  other.raws.semicolon = true;\n \n   return {\n     critical: critical.toString(),"
+  }
+ ],
+ "test_files": [
+  "packages/server/__tests__/__snapshots__/collect.test.ts.snap",
+  "packages/server/__tests__/collect.test.ts"
+ ]
+}

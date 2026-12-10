@@ -1,0 +1,40 @@
+{
+ "repo": "Abilityai/trinity",
+ "number": 4937,
+ "url": "https://github.com/Abilityai/trinity/pull/4937",
+ "title": "fix(mcp): report stopped status and sanitized name in rename_agent",
+ "merged_at": "2026-12-07T12:29:05Z",
+ "files": [
+  {
+   "filename": "src/backend/routers/agent_rename.py",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 3,
+   "patch": "@@ -65,7 +65,7 @@ async def rename_agent_endpoint(\n     - old_name: Previous agent name\n     - new_name: New agent name\n \n-    Note: The agent will be briefly stopped and restarted during rename.\n+    Note: The agent is left stopped after rename and must be started again.\n     \"\"\"\n     # trinity-enterprise#69 Part 2: rename is a human-only operation.\n     reject_agent_principal(current_user)\n@@ -98,7 +98,14 @@ async def rename_agent_endpoint(\n         raise HTTPException(status_code=400, detail=\"Agent name too long (max 63 characters)\")\n \n     if sanitized_name == agent_name:\n-        raise HTTPException(status_code=400, detail=\"New name is the same as current name\")\n+        if new_name != sanitized_name:\n+            detail = (\n+                f\"New name '{new_name}' sanitizes to '{sanitized_name}', \"\n+                \"which is the same as current name\"\n+            )\n+        else:\n+            detail = \"New name is the same as current name\"\n+        raise HTTPException(status_code=400, detail=detail)\n \n     # Check if new name is already taken\n     existing = get_agent_container(sanitized_name)\n@@ -172,6 +179,11 @@ async def rename_agent_endpoint(\n         \"message\": f\"Agent renamed from '{agent_name}' to '{sanitized_name}'\",\n         \"old_name\": agent_name,\n         \"new_name\": sanitized_name,\n+        \"status\": \"stopped\",\n         \"was_running\": result.was_running,\n-        \"note\": \"Agent needs to be restarted to apply all changes\" if result.was_running else None\n+        \"note\": (\n+            f\"Agent is now stopped; call start_agent with name '{sanitized_name}' to start it again\"\n+            if result.was_running\n+            else None\n+        ),\n     }"
+  },
+  {
+   "filename": "src/mcp-server/src/client.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -1200,13 +1200,15 @@ export class TrinityClient {\n     message: string;\n     old_name: string;\n     new_name: string;\n+    status: string;\n     was_running: boolean;\n     note?: string;\n   }> {\n     return this.request<{\n       message: string;\n       old_name: string;\n       new_name: string;\n+      status: string;\n       was_running: boolean;\n       note?: string;\n     }>(\"PUT\", `/api/agents/${encodeURIComponent(name)}/rename`, {"
+  },
+  {
+   "filename": "src/mcp-server/src/tools/agents.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -507,7 +507,7 @@ export function createAgentTools(\n         \"Rename an agent in the Trinity platform. \" +\n         \"Changes the agent name across all references (database, container, UI). \" +\n         \"System agents cannot be renamed. \" +\n-        \"The agent will be briefly stopped during the rename operation. \" +\n+        \"If the agent is running, it is stopped during the rename and left stopped afterwards; call start_agent with the new name to start it again. \" +\n         HUMAN_ONLY_WHO_MAY_CALL.person,\n       canAccess: humanOnlyToolAccess(\"person\"),\n       parameters: z.object({"
+  },
+  {
+   "filename": "tests/unit/test_ent1111_rename_agent_now.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -402,8 +402,9 @@ async def test_it_calls_the_primitive_with_the_sanitized_name(self, route):\n             \"message\": \"Agent renamed from 'staging' to 'prod-agent'\",\n             \"old_name\": \"staging\",\n             \"new_name\": \"prod-agent\",\n+            \"status\": \"stopped\",  # #4894\n             \"was_running\": True,\n-            \"note\": \"Agent needs to be restarted to apply all changes\",\n+            \"note\": \"Agent is now stopped; call start_agent with name 'prod-agent' to start it again\",\n         }\n \n     async def test_a_stopped_agent_gets_no_restart_note(self, route):\n@@ -412,6 +413,7 @@ async def test_a_stopped_agent_gets_no_restart_note(self, route):\n         out = await route.mod.rename_agent_endpoint(\n             \"staging\", MagicMock(new_name=\"prod\"), _request(), _person())\n \n+        assert out[\"status\"] == \"stopped\"\n         assert out[\"was_running\"] is False and out[\"note\"] is None\n \n     async def test_the_websocket_managers_are_handed_through(self, route, monkeypatch):\n@@ -457,6 +459,7 @@ async def test_permission_refusals_are_unchanged(self, route, is_system, detail)\n         (\"///\", \"Invalid agent name after sanitization\"),\n         (\"x\" * 64, \"Agent name too long (max 63 characters)\"),\n         (\"staging\", \"New name is the same as current name\"),\n+        (\"Staging!\", \"New name 'Staging!' sanitizes to 'staging', which is the same as current name\"),  # #4894\n     ])\n     async def test_the_name_400s_are_unchanged(self, route, new_name, detail):\n         with pytest.raises(HTTPException) as exc:"
+  }
+ ],
+ "test_files": [
+  "tests/unit/test_ent1111_rename_agent_now.py"
+ ]
+}

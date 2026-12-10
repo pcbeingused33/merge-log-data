@@ -1,0 +1,55 @@
+{
+ "repo": "DefGuard/defguard",
+ "number": 4069,
+ "url": "https://github.com/DefGuard/defguard/pull/4069",
+ "title": "fix(web): honor forward auth redirect after login",
+ "merged_at": "2026-12-10T07:40:42Z",
+ "files": [
+  {
+   "filename": "web/src/routes/auth.tsx",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -95,6 +95,12 @@ function RouteComponent() {\n           }\n           return;\n         }\n+        const forwardAuthRedirect = useAuth.getState().forwardAuthRedirect;\n+        if (isPresent(forwardAuthRedirect)) {\n+          useAuth.setState({ forwardAuthRedirect: undefined });\n+          window.location.replace(forwardAuthRedirect);\n+          return;\n+        }\n         if (isPresent(basicResponse.url)) {\n           window.location.replace(basicResponse.url);\n           return;"
+  },
+  {
+   "filename": "web/src/routes/auth/login.tsx",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -2,17 +2,22 @@ import { createFileRoute } from '@tanstack/react-router';\n import z from 'zod';\n import { LoginMainPage } from '../../pages/auth/LoginMain/LoginMainPage';\n import { useAuth } from '../../shared/hooks/useAuth';\n+import { sanitizeRedirectUrl } from '../../shared/utils/sanitizeRedirectUrl';\n \n const searchSchema = z.object({\n   authError: z.string().optional(),\n   authErrorDetail: z.string().optional(),\n   redirect: z.literal('/add-location').optional(),\n+  r: z.string().optional().catch(undefined),\n });\n \n export const Route = createFileRoute('/auth/login')({\n   validateSearch: searchSchema,\n   beforeLoad: ({ search }) => {\n-    useAuth.setState({ redirectAfterLogin: search.redirect });\n+    useAuth.setState({\n+      redirectAfterLogin: search.redirect,\n+      forwardAuthRedirect: sanitizeRedirectUrl(search.r),\n+    });\n   },\n   component: LoginMainPage,\n });"
+  },
+  {
+   "filename": "web/src/shared/hooks/useAuth.tsx",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -13,6 +13,7 @@ type Values = {\n   mfaLogin?: LoginMfaResponse;\n   consentData?: unknown;\n   redirectAfterLogin?: '/add-location';\n+  forwardAuthRedirect?: string;\n   authSubject: Subject<LoginResponse>;\n };\n \n@@ -29,6 +30,7 @@ const defaults: Values = {\n   authSubject: new Subject(),\n   consentData: undefined,\n   redirectAfterLogin: undefined,\n+  forwardAuthRedirect: undefined,\n };\n \n export const useAuth = create<Store>()("
+  },
+  {
+   "filename": "web/src/shared/utils/sanitizeRedirectUrl.ts",
+   "status": "added",
+   "additions": 14,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,14 @@\n+// Only absolute http(s) URLs without credentials are accepted, so the value\n+// from the `r` query parameter (forward auth) cannot be used for `javascript:`\n+// or similar schemes.\n+export const sanitizeRedirectUrl = (value?: string | null): string | undefined => {\n+  if (!value || /[\\\\\\s]/.test(value)) return undefined;\n+  try {\n+    const url = new URL(value);\n+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined;\n+    if (url.username || url.password) return undefined;\n+    return url.href;\n+  } catch {\n+    return undefined;\n+  }\n+};"
+  },
+  {
+   "filename": "web/tests/auth-user-switch.test.tsx",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 0,
+   "patch": "@@ -61,4 +61,35 @@ describe('switching users', () => {\n     ).toBeUndefined();\n     queryClient.clear();\n   });\n+\n+  it.each([\n+    ['login', { user: { username: 'admin', is_admin: true } as User }],\n+    [\n+      'the MFA step',\n+      { user: { username: 'admin', is_admin: true } as User, url: undefined },\n+    ],\n+  ])('redirects to the forward auth url after %s', async (_name, response) => {\n+    const replace = vi.fn();\n+    vi.stubGlobal('location', { ...window.location, replace });\n+    vi.spyOn(api, 'getSessionInfo').mockResolvedValue({\n+      data: { authorized: true, is_admin: true, active_wizard: null, username: 'admin' },\n+    } as Awaited<ReturnType<typeof api.getSessionInfo>>);\n+    const queryClient = new QueryClient();\n+    useAuth.setState({ forwardAuthRedirect: 'https://whoami.example.com/path' });\n+\n+    render(\n+      <QueryClientProvider client={queryClient}>\n+        {createElement(Route.options.component as ComponentType)}\n+      </QueryClientProvider>,\n+    );\n+\n+    await act(async () => {\n+      useAuth.getState().authSubject.next(response);\n+    });\n+\n+    expect(replace).toHaveBeenCalledWith('https://whoami.example.com/path');\n+    expect(useAuth.getState().forwardAuthRedirect).toBeUndefined();\n+    vi.unstubAllGlobals();\n+    queryClient.clear();\n+  });\n });"
+  },
+  {
+   "filename": "web/tests/sanitize-redirect-url.test.ts",
+   "status": "added",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,27 @@\n+import { describe, expect, it } from 'vitest';\n+import { sanitizeRedirectUrl } from '../src/shared/utils/sanitizeRedirectUrl';\n+\n+describe('sanitizeRedirectUrl', () => {\n+  it('accepts absolute http(s) urls', () => {\n+    expect(sanitizeRedirectUrl('https://whoami.example.com/path?a=1')).toBe(\n+      'https://whoami.example.com/path?a=1',\n+    );\n+    expect(sanitizeRedirectUrl('http://app.example.com/')).toBe(\n+      'http://app.example.com/',\n+    );\n+  });\n+\n+  it.each([\n+    undefined,\n+    '',\n+    'javascript:alert(1)',\n+    'data:text/html,hi',\n+    '/relative/path',\n+    '//evil.example.com',\n+    'https://user:pass@example.com/',\n+    'https:\\\\\\\\example.com',\n+    'https://example.com/a b',\n+  ])('rejects %s', (value) => {\n+    expect(sanitizeRedirectUrl(value)).toBeUndefined();\n+  });\n+});"
+  }
+ ],
+ "test_files": [
+  "web/tests/auth-user-switch.test.tsx",
+  "web/tests/sanitize-redirect-url.test.ts"
+ ]
+}

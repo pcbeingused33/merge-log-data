@@ -1,0 +1,41 @@
+{
+ "repo": "Abilityai/trinity",
+ "number": 4943,
+ "url": "https://github.com/Abilityai/trinity/pull/4943",
+ "title": "fix(deploy): pack a hard-linked file as a regular member",
+ "merged_at": "2026-12-07T12:29:20Z",
+ "files": [
+  {
+   "filename": "src/cli/trinity_cli/commands/deploy.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 1,
+   "patch": "@@ -115,7 +115,18 @@ def add(tar: tarfile.TarFile, full: Path, rel: str) -> None:\n         entry = _manifest_entry(full, rel)\n         if entry is None:\n             return\n-        tar.add(str(full), arcname=rel)\n+        info = tar.gettarinfo(str(full), arcname=rel)\n+        if info.islnk():\n+            # A second name of a file already in the archive: tarfile would\n+            # store it as a hard-link member, which the backend refuses\n+            # (#4939). Ship it as a regular file with its own content.\n+            info.type = tarfile.REGTYPE\n+            info.linkname = \"\"\n+            info.size = full.stat().st_size\n+            with open(full, \"rb\") as fh:\n+                tar.addfile(info, fh)\n+        else:\n+            tar.add(str(full), arcname=rel)\n         manifest.append(entry)\n \n     with tarfile.open(fileobj=buf, mode=\"w:gz\") as tar:"
+  },
+  {
+   "filename": "src/mcp-server/src/tools/agents.deploy.test.ts",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -153,4 +153,11 @@ describe(\"deploy_local_agent\", () => {\n     assert.ok(/trinity deploy/.test(desc), \"directs large agents at the CLI\");\n     assert.ok(/token-bound/.test(desc), \"states the honest token ceiling\");\n   });\n+\n+  it(\"tells the caller how to pack a hard-linked file (#4942)\", () => {\n+    const tools = makeTools([]);\n+    const archiveDesc = tools.deployLocalAgent.parameters.shape.archive.description ?? \"\";\n+    assert.ok(archiveDesc.includes(\"--hard-dereference\"), \"names the GNU tar option\");\n+    assert.ok(/copy of the file/.test(archiveDesc), \"names the fallback for a tar without it\");\n+  });\n });"
+  },
+  {
+   "filename": "src/mcp-server/src/tools/agents.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -1001,6 +1001,7 @@ export function createAgentTools(\n             \"(files carry sha256, symlinks carry link_target, dirs omitted; the manifest never lists itself). \" +\n             \"2. Create the archive with the SAME excludes: `COPYFILE_DISABLE=1 tar -czf agent.tar.gz --exclude='.git' --exclude='node_modules' --exclude='__pycache__' --exclude='.venv' -C /path/to agent-dir` \" +\n             \"(COPYFILE_DISABLE=1 prevents macOS '._*' AppleDouble pollution; such members are skipped server-side with a warning). \" +\n+            \"Hard links are refused (400 INVALID_ARCHIVE): if two names in the directory are the same file, add --hard-dereference with GNU tar; with a tar that has no such option (e.g. macOS bsdtar), replace the second name with a copy of the file first. \" +\n             \"3. Base64 encode: `base64 -i agent.tar.gz` (macOS) or `base64 agent.tar.gz` (Linux). \" +\n             \"4. Pass the base64 string here. \" +\n             \"Exclude .git, node_modules, __pycache__, and .venv from the archive.\""
+  },
+  {
+   "filename": "tests/unit/test_4942_deploy_hard_links.py",
+   "status": "added",
+   "additions": 71,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,71 @@\n+\"\"\"#4942: `trinity deploy` packaged hard links as hard-link members.\n+\n+The backend refuses every hard-link member before extraction (#4939), so an\n+agent directory with two names for one file could not deploy from the CLI.\n+`_create_archive` now writes the second name as a regular file with the same\n+content; symlinks are unchanged.\n+\"\"\"\n+\n+import io\n+import os\n+import sys\n+import tarfile\n+from pathlib import Path\n+\n+import pytest\n+\n+pytest.importorskip(\"click\")\n+pytest.importorskip(\"yaml\")\n+pytest.importorskip(\"httpx\")\n+\n+CLI = Path(__file__).resolve().parents[2] / \"src\" / \"cli\"\n+if str(CLI) not in sys.path:\n+    sys.path.insert(0, str(CLI))\n+\n+from trinity_cli.commands.deploy import _create_archive  # noqa: E402\n+\n+pytestmark = pytest.mark.unit\n+\n+\n+def _members(data: bytes) -> dict:\n+    with tarfile.open(fileobj=io.BytesIO(data), mode=\"r:gz\") as tar:\n+        return {\n+            m.name: (m, tar.extractfile(m).read() if m.isfile() else None)\n+            for m in tar.getmembers()\n+        }\n+\n+\n+def test_hard_link_is_archived_as_regular_file(tmp_path):\n+    (tmp_path / \"template.yaml\").write_text(\"name: a\\n\")\n+    (tmp_path / \"a.txt\").write_text(\"same content\\n\")\n+    os.link(tmp_path / \"a.txt\", tmp_path / \"b.txt\")\n+    os.symlink(\"a.txt\", tmp_path / \"c.txt\")\n+\n+    members = _members(_create_archive(tmp_path))\n+\n+    assert not any(m.islnk() for m, _ in members.values())\n+    for name in (\"a.txt\", \"b.txt\"):\n+        member, content = members[name]\n+        assert member.isreg()\n+        assert content == b\"same content\\n\"\n+    link, _ = members[\"c.txt\"]\n+    assert link.issym() and link.linkname == \"a.txt\"\n+\n+\n+def test_hard_linked_directory_passes_the_server_checks(tmp_path):\n+    from services.agent_service import deploy as server\n+\n+    src = tmp_path / \"agent\"\n+    src.mkdir()\n+    (src / \"template.yaml\").write_text(\"name: a\\n\")\n+    (src / \"a.txt\").write_text(\"same content\\n\")\n+    os.link(src / \"a.txt\", src / \"b.txt\")\n+\n+    dest = tmp_path / \"out\"\n+    dest.mkdir()\n+    with tarfile.open(fileobj=io.BytesIO(_create_archive(src)), mode=\"r:gz\") as tar:\n+        server._safe_extract_tar(tar, dest, max_files=100)\n+\n+    entries = server._load_manifest(dest)\n+    assert {e.path for e in entries} >= {\"a.txt\", \"b.txt\"}\n+    assert not server._verify_manifest(dest, entries, check_extras=True).any()"
+  }
+ ],
+ "test_files": [
+  "src/mcp-server/src/tools/agents.deploy.test.ts",
+  "tests/unit/test_4942_deploy_hard_links.py"
+ ]
+}

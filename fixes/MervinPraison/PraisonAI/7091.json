@@ -1,0 +1,26 @@
+{
+ "repo": "MervinPraison/PraisonAI",
+ "number": 7091,
+ "url": "https://github.com/MervinPraison/PraisonAI/pull/7091",
+ "title": "fix(ts): forward reasoning_content in the tool loop assistant turn",
+ "merged_at": "2026-12-07T11:01:15Z",
+ "files": [
+  {
+   "filename": "src/praisonai-ts/src/llm/index.ts",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 2,
+   "patch": "@@ -925,6 +925,12 @@ export class BaseLLM implements LLM {\n     }\n   }\n \n+  /** Preserve reasoning alongside assistant history for compatible providers such as DeepSeek. */\n+  private static assistantReasoning(message?: { reasoning_content?: unknown }): { reasoning_content?: string } {\n+    const reasoning = message?.reasoning_content;\n+    return typeof reasoning === 'string' && reasoning ? { reasoning_content: reasoning } : {};\n+  }\n+\n   /**\n    * Python parity: `_finalise_on_limit`. One extra call with tools disabled\n    * and the wrap-up nudge; falls back to the last text, then to the fixed\n@@ -999,7 +1005,8 @@ export class BaseLLM implements LLM {\n         role: 'assistant',\n         content: message.content ?? null,\n         tool_calls: toolCalls,\n-      } as ChatCompletionMessageParam);\n+        ...BaseLLM.assistantReasoning(message),\n+      });\n \n       for (const call of toolCalls) {\n         const id: string = call.id ?? `call_${records.length}`;\n@@ -1049,7 +1056,11 @@ export class BaseLLM implements LLM {\n \n     const response = this.toResponse(finalCompletion);\n     const finalMessage = finalCompletion?.choices?.[0]?.message;\n-    history.push({ role: 'assistant', content: finalMessage?.content ?? '' });\n+    history.push({\n+      role: 'assistant',\n+      content: finalMessage?.content ?? '',\n+      ...BaseLLM.assistantReasoning(finalMessage),\n+    });\n     return {\n       ...response,\n       ...(sawUsage ? { usage } : {}),"
+  },
+  {
+   "filename": "src/praisonai-ts/tests/unit/llm/llm-tool-loop.test.ts",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -211,6 +211,39 @@ describe('BaseLLM tool loop', () => {\n     });\n   });\n \n+  it('echoes reasoning_content on the assistant tool-call turn (DeepSeek thinking mode)', async () => {\n+    const reply = toolReply([{ id: 'c1', name: 'add', args: '{\"a\": 1, \"b\": 1}' }]);\n+    const final = textReply('2');\n+    Object.assign(reply.choices[0].message, { reasoning_content: 'I should call add.' });\n+    Object.assign(final.choices[0].message, { reasoning_content: 'The tool returned 2.' });\n+    mockCreate.mockResolvedValueOnce(reply).mockResolvedValueOnce(final).mockResolvedValueOnce(textReply('4'));\n+    const llm = new BaseLLM({ model: 'deepseek-reasoner' });\n+\n+    const result = await llm.generateWithTools([{ role: 'user', content: 'add 1 and 1' }], [add]);\n+    await llm.generateWithTools([...result.messages, { role: 'user', content: 'double it' }], [add]);\n+\n+    const [second] = mockCreate.mock.calls[1] as [any];\n+    const assistant = second.messages.find((m: any) => m.role === 'assistant');\n+    expect(assistant.reasoning_content).toBe('I should call add.');\n+    const [third] = mockCreate.mock.calls[2] as [any];\n+    expect(third.messages.at(-2)).toMatchObject({\n+      role: 'assistant', content: '2', reasoning_content: 'The tool returned 2.',\n+    });\n+  });\n+\n+  it('control: omits reasoning_content when the response has none', async () => {\n+    mockCreate\n+      .mockResolvedValueOnce(toolReply([{ id: 'c1', name: 'add', args: '{\"a\": 1, \"b\": 1}' }]))\n+      .mockResolvedValueOnce(textReply('2'));\n+    const llm = new BaseLLM({ model: 'gpt-4o-mini' });\n+\n+    await llm.generateWithTools([{ role: 'user', content: 'add 1 and 1' }], [add]);\n+\n+    const [second] = mockCreate.mock.calls[1] as [any];\n+    const assistant = second.messages.find((m: any) => m.role === 'assistant');\n+    expect(assistant).not.toHaveProperty('reasoning_content');\n+  });\n+\n   it('accumulates usage across iterations', async () => {\n     mockCreate\n       .mockResolvedValueOnce({ ...toolReply([{ id: 'c1', name: 'add', args: '{\"a\":1,\"b\":2}' }]), usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } })"
+  }
+ ],
+ "test_files": [
+  "src/praisonai-ts/tests/unit/llm/llm-tool-loop.test.ts"
+ ]
+}

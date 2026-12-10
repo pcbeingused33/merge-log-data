@@ -1,0 +1,38 @@
+{
+ "repo": "DefGuard/defguard",
+ "number": 4119,
+ "url": "https://github.com/DefGuard/defguard/pull/4119",
+ "title": "fix: keep network devices awaiting setup in firewall rules",
+ "merged_at": "2026-12-10T14:23:36Z",
+ "files": [
+  {
+   "filename": ".sqlx/query-ebce5ce65aa03987f9204ba81ec0e8e040deade5a0d9c0ad84b4a3bd2e82face.json",
+   "status": "renamed",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -1,6 +1,6 @@\n {\n   \"db_name\": \"PostgreSQL\",\n-  \"query\": \"SELECT d.id, name, wireguard_pubkey, user_id, created, description, device_type \\\"device_type: DeviceType\\\", configured FROM aclruledevice r JOIN device d ON d.id = r.device_id WHERE r.rule_id = $1 AND r.allow AND d.configured\",\n+  \"query\": \"SELECT d.id, name, wireguard_pubkey, user_id, created, description, device_type \\\"device_type: DeviceType\\\", configured FROM aclruledevice r JOIN device d ON d.id = r.device_id WHERE r.rule_id = $1 AND r.allow = false\",\n   \"describe\": {\n     \"columns\": [\n       {\n@@ -118,5 +118,5 @@\n       false\n     ]\n   },\n-  \"hash\": \"21a3c5d3ea54a1b78bb6012e59c49216864fb05871f92a87110e99a05ace14ee\"\n+  \"hash\": \"ebce5ce65aa03987f9204ba81ec0e8e040deade5a0d9c0ad84b4a3bd2e82face\"\n }"
+  },
+  {
+   "filename": ".sqlx/query-fd65f9119cc9be38d76fb813285e615031990b170b000152ab44938807aaa869.json",
+   "status": "renamed",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -1,6 +1,6 @@\n {\n   \"db_name\": \"PostgreSQL\",\n-  \"query\": \"SELECT d.id, name, wireguard_pubkey, user_id, created, description, device_type \\\"device_type: DeviceType\\\", configured FROM aclruledevice r JOIN device d ON d.id = r.device_id WHERE r.rule_id = $1 AND r.allow = false AND d.configured\",\n+  \"query\": \"SELECT d.id, name, wireguard_pubkey, user_id, created, description, device_type \\\"device_type: DeviceType\\\", configured FROM aclruledevice r JOIN device d ON d.id = r.device_id WHERE r.rule_id = $1 AND r.allow\",\n   \"describe\": {\n     \"columns\": [\n       {\n@@ -118,5 +118,5 @@\n       false\n     ]\n   },\n-  \"hash\": \"660bd0146db2168c27775429cd3557040f57dae496d43dea49289f9a5d907129\"\n+  \"hash\": \"fd65f9119cc9be38d76fb813285e615031990b170b000152ab44938807aaa869\"\n }"
+  },
+  {
+   "filename": "crates/defguard_core/src/enterprise/db/models/acl.rs",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 6,
+   "patch": "@@ -1159,7 +1159,7 @@ impl AclRule<Id> {\n             device_type \\\"device_type: DeviceType\\\", configured \\\n             FROM aclruledevice r \\\n             JOIN device d ON d.id = r.device_id \\\n-            WHERE r.rule_id = $1 AND r.allow AND d.configured\",\n+            WHERE r.rule_id = $1 AND r.allow\",\n             self.id,\n         )\n         .fetch_all(executor)\n@@ -1179,7 +1179,7 @@ impl AclRule<Id> {\n             device_type \\\"device_type: DeviceType\\\", configured \\\n             FROM aclruledevice r \\\n             JOIN device d ON d.id = r.device_id \\\n-            WHERE r.rule_id = $1 AND r.allow = false AND d.configured\",\n+            WHERE r.rule_id = $1 AND r.allow = false\",\n             self.id,\n         )\n         .fetch_all(executor)\n@@ -1534,8 +1534,14 @@ impl AclRuleInfo<Id> {\n             .fetch_all(executor)\n             .await\n         } else {\n-            // return explicitly configured allowed devices otherwise\n-            Ok(self.allowed_network_devices.clone())\n+            // return explicitly selected allowed devices otherwise,\n+            // skipping those which are still awaiting setup\n+            Ok(self\n+                .allowed_network_devices\n+                .iter()\n+                .filter(|device| device.configured)\n+                .cloned()\n+                .collect())\n         }\n     }\n \n@@ -1566,8 +1572,14 @@ impl AclRuleInfo<Id> {\n             .fetch_all(executor)\n             .await\n         } else {\n-            // return explicitly configured denied devices otherwise\n-            Ok(self.denied_network_devices.clone())\n+            // return explicitly selected denied devices otherwise,\n+            // skipping those which are still awaiting setup\n+            Ok(self\n+                .denied_network_devices\n+                .iter()\n+                .filter(|device| device.configured)\n+                .cloned()\n+                .collect())\n         }\n     }\n }"
+  },
+  {
+   "filename": "crates/defguard_core/src/enterprise/db/models/acl/tests.rs",
+   "status": "modified",
+   "additions": 66,
+   "deletions": 0,
+   "patch": "@@ -796,3 +796,69 @@ fn test_format_destination_address_round_trips_through_parsing() {\n         assert_eq!(parsed.addrs, [addr]);\n     }\n }\n+\n+#[sqlx::test]\n+async fn test_unconfigured_network_devices_are_kept_in_rule(\n+    _: PgPoolOptions,\n+    options: PgConnectOptions,\n+) {\n+    let pool = setup_pool(options).await;\n+\n+    let user = User::new(\n+        \"user1\".to_owned(),\n+        None,\n+        \"Testowski\".to_owned(),\n+        \"Tester\".to_owned(),\n+        \"test@test.com\".to_owned(),\n+        None,\n+    )\n+    .save(&pool)\n+    .await\n+    .unwrap();\n+    let rule = AclRule {\n+        name: \"rule\".to_owned(),\n+        ..Default::default()\n+    }\n+    .save(&pool)\n+    .await\n+    .unwrap();\n+\n+    // two network devices which are still awaiting setup\n+    for (name, pubkey, allow) in [(\"allowed\", \"key1\", true), (\"denied\", \"key2\", false)] {\n+        let device = Device::new(\n+            name.to_owned(),\n+            pubkey.to_owned(),\n+            user.id,\n+            DeviceType::Network,\n+            None,\n+            false,\n+        );\n+        let device = device.save(&pool).await.unwrap();\n+        AclRuleDevice::new(rule.id, device.id, allow)\n+            .save(&pool)\n+            .await\n+            .unwrap();\n+    }\n+\n+    // selected devices are still part of the rule\n+    let info = rule\n+        .to_info(&mut *pool.acquire().await.unwrap())\n+        .await\n+        .unwrap();\n+    assert_eq!(info.allowed_network_devices.len(), 1);\n+    assert_eq!(info.denied_network_devices.len(), 1);\n+\n+    // but they are not used when generating firewall rules\n+    assert!(\n+        info.get_all_allowed_devices(&pool, 1)\n+            .await\n+            .unwrap()\n+            .is_empty()\n+    );\n+    assert!(\n+        info.get_all_denied_devices(&pool, 1)\n+            .await\n+            .unwrap()\n+            .is_empty()\n+    );\n+}"
+  }
+ ],
+ "test_files": []
+}

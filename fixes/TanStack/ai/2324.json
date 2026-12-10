@@ -1,0 +1,33 @@
+{
+ "repo": "TanStack/ai",
+ "number": 2324,
+ "url": "https://github.com/TanStack/ai/pull/2324",
+ "title": "fix(ai-mistral): keep embedding timeout when the caller passes a signal",
+ "merged_at": "2026-12-09T22:03:37Z",
+ "files": [
+  {
+   "filename": ".changeset/mistral-embedding-timeout-signal.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+'@tanstack/ai-mistral': patch\n+---\n+\n+The Mistral embedding adapter keeps its `timeoutMs` (30 s by default) when the caller passes an `abortSignal`. Before, the signal replaced the timeout, so a request that never answered could hang."
+  },
+  {
+   "filename": "packages/ai-mistral/src/client/index.ts",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 5,
+   "patch": "@@ -47,8 +47,8 @@ export interface MistralClient {\n }\n \n /**\n- * The part of the SDK `RequestOptions` that the adapters pass. Same as the\n- * SDK: a signal replaces the default timeout.\n+ * The part of the SDK `RequestOptions` that the adapters pass. A caller\n+ * signal is combined with the timeout. It does not replace it.\n  */\n export interface MistralRequestOptions {\n   signal?: AbortSignal | null\n@@ -483,14 +483,17 @@ export function createMistralClient(\n       const isBearer = apiKey.slice(0, 7).toLowerCase() === 'bearer '\n       headers.set('Authorization', isBearer ? apiKey : `Bearer ${apiKey}`)\n     }\n+    const callerSignal =\n+      requestOptions?.signal ?? requestOptions?.fetchOptions?.signal\n     const init: RequestInit = {\n       method: 'POST',\n       headers,\n       body: JSON.stringify(body),\n       signal:\n-        requestOptions?.signal ??\n-        requestOptions?.fetchOptions?.signal ??\n-        (timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined),\n+        callerSignal && timeoutMs > 0\n+          ? AbortSignal.any([callerSignal, AbortSignal.timeout(timeoutMs)])\n+          : (callerSignal ??\n+            (timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined)),\n     }\n     const send =\n       fetcher ??"
+  },
+  {
+   "filename": "packages/ai-mistral/tests/abort-signal-wire.test.ts",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -1,6 +1,7 @@\n import { afterEach, describe, expect, it, vi } from 'vitest'\n import { EventType } from '@tanstack/ai'\n import { resolveDebugOption } from '@tanstack/ai/adapter-internals'\n+import { createMistralEmbedding } from '../src/adapters/embedding'\n import { createMistralText } from '../src/adapters/text'\n \n const logger = resolveDebugOption(false)\n@@ -111,3 +112,35 @@ describe('Mistral text adapter aborts the provider request', () => {\n     expect(wire.signals.at(-1)?.aborted).toBe(true)\n   })\n })\n+\n+describe('Mistral embedding adapter aborts the provider request', () => {\n+  it('createEmbeddings', async () => {\n+    const wire = hangingFetch()\n+    vi.stubGlobal('fetch', wire.fetch)\n+    const adapter = createMistralEmbedding('mistral-embed', 'test-key')\n+    await expectAbortReachesFetch(wire, (signal) =>\n+      adapter.createEmbeddings({\n+        model: 'mistral-embed',\n+        input: ['hello'],\n+        logger,\n+        abortSignal: signal,\n+      }),\n+    )\n+  })\n+\n+  it('createEmbeddings keeps timeoutMs when the caller passes a signal', async () => {\n+    const wire = hangingFetch()\n+    vi.stubGlobal('fetch', wire.fetch)\n+    const adapter = createMistralEmbedding('mistral-embed', 'test-key', {\n+      timeoutMs: 50,\n+    })\n+    const run = adapter.createEmbeddings({\n+      model: 'mistral-embed',\n+      input: ['hello'],\n+      logger,\n+      abortSignal: new AbortController().signal,\n+    })\n+    await expect(run).rejects.toBeDefined()\n+    expect(wire.signals.at(-1)?.aborted).toBe(true)\n+  })\n+})"
+  }
+ ],
+ "test_files": [
+  "packages/ai-mistral/tests/abort-signal-wire.test.ts"
+ ]
+}

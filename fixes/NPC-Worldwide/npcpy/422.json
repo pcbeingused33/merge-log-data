@@ -1,0 +1,33 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 422,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/422",
+ "title": "fix(video): pass api_key through to Veo 3 generation",
+ "merged_at": "2026-12-06T05:58:02Z",
+ "files": [
+  {
+   "filename": "npcpy/gen/video_gen.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -149,6 +149,7 @@ def generate_video_veo3(\n     model: str, \n     negative_prompt: str = \"\",\n     output_path: str = \"\",\n+    api_key: str = None,\n ):\n     \"\"\"\n     Generate video using Google's Veo 3 API with synchronized audio.\n@@ -157,7 +158,8 @@ def generate_video_veo3(\n     import os\n     from google import genai\n     from google.genai import types\n-    api_key =os.environ.get('GEMINI_API_KEY')\n+    if api_key is None:\n+        api_key = os.environ.get('GEMINI_API_KEY')\n \n     client = genai.Client(        api_key=api_key)\n     "
+  },
+  {
+   "filename": "npcpy/llm_funcs.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -134,6 +134,7 @@ def gen_video(\n                 model=model,\n                 negative_prompt=negative_prompt,\n                 output_path=output_path,\n+                api_key=api_key,\n             )\n             return {\n                 \"output\": f\"High-fidelity video with synchronized audio generated at {output_path}\","
+  },
+  {
+   "filename": "tests/test_veo3_video_gen.py",
+   "status": "added",
+   "additions": 73,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,73 @@\n+import sys\n+from types import ModuleType, SimpleNamespace\n+\n+from npcpy import llm_funcs\n+from npcpy.gen import video_gen\n+\n+\n+def _install_fake_genai(monkeypatch, created):\n+    class FakeVideo:\n+        def save(self, path):\n+            with open(path, \"wb\") as handle:\n+                handle.write(b\"mp4\")\n+\n+    class FakeModels:\n+        def generate_videos(self, **kwargs):\n+            return SimpleNamespace(\n+                done=True,\n+                result=SimpleNamespace(\n+                    generated_videos=[SimpleNamespace(video=FakeVideo())]\n+                ),\n+            )\n+\n+    class FakeClient:\n+        def __init__(self, api_key=None):\n+            created.append(api_key)\n+            self.models = FakeModels()\n+            self.files = SimpleNamespace(download=lambda file: None)\n+\n+    types_module = ModuleType(\"google.genai.types\")\n+    types_module.GenerateVideosConfig = lambda: SimpleNamespace(negative_prompt=None)\n+    genai_module = ModuleType(\"google.genai\")\n+    genai_module.Client = FakeClient\n+    genai_module.types = types_module\n+    google_module = ModuleType(\"google\")\n+    google_module.genai = genai_module\n+    monkeypatch.setitem(sys.modules, \"google\", google_module)\n+    monkeypatch.setitem(sys.modules, \"google.genai\", genai_module)\n+    monkeypatch.setitem(sys.modules, \"google.genai.types\", types_module)\n+\n+\n+def test_generate_video_veo3_uses_explicit_api_key(monkeypatch, tmp_path):\n+    created = []\n+    _install_fake_genai(monkeypatch, created)\n+    monkeypatch.setenv(\"GEMINI_API_KEY\", \"env-key\")\n+    output = tmp_path / \"video.mp4\"\n+\n+    result = video_gen.generate_video_veo3(\n+        \"A cat runs\",\n+        model=\"veo-3.0-generate-preview\",\n+        output_path=str(output),\n+        api_key=\"explicit-key\",\n+    )\n+\n+    assert result == str(output)\n+    assert created == [\"explicit-key\"]\n+\n+\n+def test_gen_video_gemini_forwards_api_key(monkeypatch, tmp_path):\n+    created = []\n+    _install_fake_genai(monkeypatch, created)\n+    monkeypatch.delenv(\"GEMINI_API_KEY\", raising=False)\n+    output = tmp_path / \"video.mp4\"\n+\n+    result = llm_funcs.gen_video(\n+        \"A cat runs\",\n+        model=\"veo-3.0-generate-preview\",\n+        provider=\"gemini\",\n+        output_path=str(output),\n+        api_key=\"explicit-key\",\n+    )\n+\n+    assert created == [\"explicit-key\"]\n+    assert str(output) in result[\"output\"]"
+  }
+ ],
+ "test_files": [
+  "tests/test_veo3_video_gen.py"
+ ]
+}

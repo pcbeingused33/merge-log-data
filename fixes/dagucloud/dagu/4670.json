@@ -1,0 +1,26 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 4670,
+ "url": "https://github.com/dagucloud/dagu/pull/4670",
+ "title": "fix(llm/anthropic): classify stream error events by type",
+ "merged_at": "2026-12-05T17:46:59Z",
+ "files": [
+  {
+   "filename": "internal/llm/providers/anthropic/anthropic.go",
+   "status": "modified",
+   "additions": 36,
+   "deletions": 2,
+   "patch": "@@ -8,10 +8,10 @@ import (\n \t\"bufio\"\n \t\"context\"\n \t\"encoding/json\"\n-\t\"errors\"\n \t\"fmt\"\n \t\"io\"\n \t\"maps\"\n+\t\"net/http\"\n \t\"strings\"\n \n \t\"github.com/dagucloud/dagu/v2/internal/llm\"\n@@ -531,11 +531,13 @@ func (p *Provider) streamResponse(ctx context.Context, body io.ReadCloser, event\n \n \t\tcase \"error\":\n \t\t\terrMsg := \"unknown streaming error\"\n+\t\t\tstatus := 0\n \t\t\tif event.Error != nil {\n \t\t\t\terrMsg = event.Error.Message\n+\t\t\t\tstatus = streamErrorStatus(event.Error.Type)\n \t\t\t}\n \t\t\tevents <- llm.StreamEvent{\n-\t\t\t\tError: llm.WrapError(providerName, errors.New(errMsg)),\n+\t\t\t\tError: llm.NewAPIError(providerName, status, errMsg),\n \t\t\t\tDone:  true,\n \t\t\t}\n \t\t\treturn\n@@ -551,6 +553,38 @@ func (p *Provider) streamResponse(ctx context.Context, body io.ReadCloser, event\n \tevents <- done()\n }\n \n+// streamErrorStatus returns the HTTP status the API uses for an error type,\n+// so an error event sent after the 200 status is classified like a failed\n+// response. It returns 0 for a type it does not know.\n+func streamErrorStatus(errType string) int {\n+\tswitch errType {\n+\tcase \"invalid_request_error\":\n+\t\treturn http.StatusBadRequest\n+\tcase \"authentication_error\":\n+\t\treturn http.StatusUnauthorized\n+\tcase \"billing_error\":\n+\t\treturn http.StatusPaymentRequired\n+\tcase \"permission_error\":\n+\t\treturn http.StatusForbidden\n+\tcase \"not_found_error\":\n+\t\treturn http.StatusNotFound\n+\tcase \"conflict_error\":\n+\t\treturn http.StatusConflict\n+\tcase \"request_too_large\":\n+\t\treturn http.StatusRequestEntityTooLarge\n+\tcase \"rate_limit_error\":\n+\t\treturn http.StatusTooManyRequests\n+\tcase \"api_error\":\n+\t\treturn http.StatusInternalServerError\n+\tcase \"timeout_error\":\n+\t\treturn http.StatusGatewayTimeout\n+\tcase \"overloaded_error\":\n+\t\treturn 529\n+\tdefault:\n+\t\treturn 0\n+\t}\n+}\n+\n // API request/response types\n \n type message struct {"
+  },
+  {
+   "filename": "internal/llm/providers/anthropic/anthropic_test.go",
+   "status": "modified",
+   "additions": 45,
+   "deletions": 0,
+   "patch": "@@ -6,6 +6,7 @@ package anthropic\n import (\n \t\"context\"\n \t\"encoding/json\"\n+\t\"errors\"\n \t\"io\"\n \t\"strings\"\n \t\"testing\"\n@@ -576,3 +577,47 @@ func TestBuildRequestBody_Sampling(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+// An error event sent after the 200 status keeps the API's error type, so an\n+// overloaded or rate-limited stream is retried and a bad request is not.\n+func TestStreamResponse_ErrorEventType(t *testing.T) {\n+\tt.Parallel()\n+\n+\ttests := []struct {\n+\t\terrType       string\n+\t\twantStatus    int\n+\t\twantRetryable bool\n+\t}{\n+\t\t{errType: \"overloaded_error\", wantStatus: 529, wantRetryable: true},\n+\t\t{errType: \"rate_limit_error\", wantStatus: 429, wantRetryable: true},\n+\t\t{errType: \"api_error\", wantStatus: 500, wantRetryable: true},\n+\t\t{errType: \"timeout_error\", wantStatus: 504, wantRetryable: true},\n+\t\t{errType: \"invalid_request_error\", wantStatus: 400},\n+\t\t{errType: \"unknown_error\"},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.errType, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\n+\t\t\tstream := \"data: {\\\"type\\\":\\\"error\\\",\\\"error\\\":{\\\"type\\\":\\\"\" + tt.errType + \"\\\",\\\"message\\\":\\\"Overloaded\\\"}}\\n\\n\"\n+\n+\t\t\tprovider := &Provider{}\n+\t\t\tevents := make(chan llm.StreamEvent)\n+\t\t\tgo provider.streamResponse(context.Background(), io.NopCloser(strings.NewReader(stream)), events)\n+\n+\t\t\tvar streamErr error\n+\t\t\tfor event := range events {\n+\t\t\t\tif event.Error != nil {\n+\t\t\t\t\tstreamErr = event.Error\n+\t\t\t\t}\n+\t\t\t}\n+\t\t\trequire.Error(t, streamErr)\n+\t\t\tapiErr, ok := errors.AsType[*llm.APIError](streamErr)\n+\t\t\trequire.True(t, ok)\n+\t\t\tassert.Equal(t, tt.wantStatus, apiErr.StatusCode)\n+\t\t\tassert.Contains(t, apiErr.Message, \"Overloaded\")\n+\t\t\tassert.Equal(t, tt.wantRetryable, llm.IsRetryable(streamErr))\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/llm/providers/anthropic/anthropic_test.go"
+ ]
+}

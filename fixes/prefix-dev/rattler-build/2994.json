@@ -1,0 +1,52 @@
+{
+ "repo": "prefix-dev/rattler-build",
+ "number": 2994,
+ "url": "https://github.com/prefix-dev/rattler-build/pull/2994",
+ "title": "fix: map PyPI requirements to conda-forge names with parselmouth",
+ "merged_at": "2026-12-04T06:31:26Z",
+ "files": [
+  {
+   "filename": "Cargo.lock",
+   "status": "modified",
+   "additions": 0,
+   "deletions": 1,
+   "patch": "@@ -5082,7 +5082,6 @@ dependencies = [\n name = \"rattler_build_recipe_generator\"\n version = \"0.1.25\"\n dependencies = [\n- \"async-once-cell\",\n  \"async-recursion\",\n  \"clap\",\n  \"flate2\","
+  },
+  {
+   "filename": "crates/rattler_build_recipe_generator/Cargo.toml",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 2,
+   "patch": "@@ -15,12 +15,11 @@ native-tls = [\"reqwest/native-tls\"]\n rustls = [\"reqwest/rustls\"]\n \n [dependencies]\n-async-once-cell = { workspace = true }\n async-recursion = { workspace = true }\n clap = { workspace = true, optional = true }\n flate2 = { workspace = true }\n hex = { workspace = true }\n-indexmap = { workspace = true }\n+indexmap = { workspace = true, features = [\"serde\"] }\n itertools = { workspace = true }\n miette = { workspace = true }\n rattler_conda_types = { workspace = true }"
+  },
+  {
+   "filename": "crates/rattler_build_recipe_generator/src/pypi.rs",
+   "status": "modified",
+   "additions": 96,
+   "deletions": 40,
+   "patch": "@@ -1,4 +1,3 @@\n-use async_once_cell::OnceCell;\n #[cfg(feature = \"cli\")]\n use clap::Parser;\n use miette::{IntoDiagnostic, WrapErr};\n@@ -13,10 +12,14 @@ use zip::ZipArchive;\n use super::write_recipe;\n use crate::serialize::{self, PythonTest, PythonTestInner, Test, UrlSourceElement};\n \n+/// The parselmouth PyPI to conda-forge name mapping, one JSON file per\n+/// normalized PyPI name.\n+const PYPI_TO_CONDA_URL: &str = \"https://conda-mapping.prefix.dev/pypi-to-conda-v1/conda-forge\";\n+\n+/// A parselmouth mapping file: the conda package name for each PyPI version.\n #[derive(Deserialize)]\n-struct CondaPyPiNameMapping {\n-    conda_name: String,\n-    pypi_name: String,\n+struct PyPiToConda {\n+    conda_versions: indexmap::IndexMap<String, String>,\n }\n \n /// Options for generating a Python (PyPI) recipe.\n@@ -216,22 +219,6 @@ async fn extract_build_requirements(\n     })\n }\n \n-/// Fetch and cache the conda-forge mapping from conda package names to PyPI names.\n-pub async fn conda_pypi_name_mapping() -> miette::Result<&'static HashMap<String, String>> {\n-    static MAPPING: OnceCell<HashMap<String, String>> = OnceCell::new();\n-    MAPPING.get_or_try_init(async {\n-        let response = reqwest::get(\"https://raw.githubusercontent.com/conda-forge/conda-forge-bot-data/main/mappings/pypi/name_mapping.json\").await\n-            .into_diagnostic()\n-            .context(\"failed to download pypi name mapping\")?;\n-        let mapping: Vec<CondaPyPiNameMapping> = response\n-            .json()\n-            .await\n-            .into_diagnostic()\n-            .context(\"failed to parse pypi name mapping\")?;\n-        Ok(mapping.into_iter().map(|m| (m.conda_name, m.pypi_name)).collect())\n-    }).await\n-}\n-\n fn split_requirement(req: &str) -> (&str, &str) {\n     let req = req.trim();\n     let end = req\n@@ -417,20 +404,48 @@ async fn fetch_pypi_metadata(\n     Err(miette::miette!(error_message))\n }\n \n-async fn map_requirement(\n-    req: &str,\n-    mapping: &HashMap<String, String>,\n-    use_mapping: bool,\n-) -> String {\n-    if !use_mapping {\n-        return req.to_string();\n-    }\n-    // Get base package name without markers/version\n-    if let Some(base_name) = req.split([' ', ';']).next()\n-        && let Some(mapped_name) = mapping.get(base_name)\n+/// Look up the conda-forge name of a PyPI package in the parselmouth mapping\n+/// at `mapping_url`. Returns `None` when the package is not mapped or the\n+/// lookup fails.\n+async fn conda_name(\n+    client: &reqwest::Client,\n+    mapping_url: &str,\n+    pypi_name: &str,\n+) -> Option<String> {\n+    // Normalize the name as in PEP 503, which the mapping files are named by.\n+    let normalized = pypi_name\n+        .to_lowercase()\n+        .split(['-', '_', '.'])\n+        .filter(|part| !part.is_empty())\n+        .collect::<Vec<_>>()\n+        .join(\"-\");\n+    let url = format!(\"{mapping_url}/{normalized}.json\");\n+    let response = client\n+        .get(&url)\n+        .send()\n+        .await\n+        .ok()?\n+        .error_for_status()\n+        .ok()?;\n+    let mapping: PyPiToConda = response\n+        .json()\n+        .await\n+        .inspect_err(|e| tracing::warn!(\"failed to parse conda name mapping {url}: {e}\"))\n+        .ok()?;\n+    // The latest PyPI version comes last.\n+    mapping.conda_versions.into_values().next_back()\n+}\n+\n+/// Replace the PyPI name in `req` with its conda-forge name, keeping the\n+/// version constraint and markers. `mapping_url` is `None` when mapping is\n+/// disabled.\n+async fn map_requirement(req: &str, client: &reqwest::Client, mapping_url: Option<&str>) -> String {\n+    let (name, suffix) = split_requirement(req);\n+    if let Some(mapping_url) = mapping_url\n+        && !name.is_empty()\n+        && let Some(conda_name) = conda_name(client, mapping_url, name).await\n     {\n-        // Replace the package name but keep version and markers\n-        return req.replacen(base_name, mapped_name, 1).to_string();\n+        return format!(\"{conda_name}{suffix}\");\n     }\n     req.to_string()\n }\n@@ -896,17 +911,13 @@ pub async fn create_recipe(\n         recipe.requirements.host.push(\"python\".into());\n     }\n \n-    let mapping = if opts.use_mapping {\n-        conda_pypi_name_mapping().await?\n-    } else {\n-        &HashMap::new()\n-    };\n+    let mapping_url = opts.use_mapping.then_some(PYPI_TO_CONDA_URL);\n \n     // Check for build requirements — best-effort, fall back to just pip.\n     match extract_build_requirements(&metadata.release.url, client).await {\n         Ok(build_reqs) => {\n             for req in build_reqs {\n-                let mapped_req = map_requirement(&req, mapping, opts.use_mapping).await;\n+                let mapped_req = map_requirement(&req, client, mapping_url).await;\n                 recipe\n                     .requirements\n                     .host\n@@ -926,7 +937,7 @@ pub async fn create_recipe(\n     // Process runtime dependencies\n     if let Some(deps) = &metadata.info.requires_dist {\n         for req in deps {\n-            let mapped_req = map_requirement(req, mapping, opts.use_mapping).await;\n+            let mapped_req = map_requirement(req, client, mapping_url).await;\n             let formatted_req = format_requirement(&mapped_req);\n             recipe\n                 .requirements\n@@ -1061,6 +1072,51 @@ mod tests {\n         (base_url, requested)\n     }\n \n+    #[tokio::test]\n+    async fn test_map_pypi_requirement_to_conda_name() {\n+        let (base_url, requested) = serve_http(|path| match path {\n+            // Older versions were packaged under another name; the latest wins.\n+            \"/conda-forge/torch.json\" => (\n+                \"200 OK\",\n+                r#\"{\"conda_versions\": {\"1.0.0\": \"pytorch-cpu\", \"2.5.0\": \"pytorch\"}}\"#.into(),\n+            ),\n+            \"/conda-forge/pdfminer-six.json\" => (\n+                \"200 OK\",\n+                r#\"{\"conda_versions\": {\"20240706\": \"pdfminer.six\"}}\"#.into(),\n+            ),\n+            _ => (\"404 Not Found\", String::new()),\n+        })\n+        .await;\n+        let client = reqwest::Client::builder().no_proxy().build().unwrap();\n+        let mapping_url = format!(\"{base_url}/conda-forge\");\n+        let map = |req: &'static str| {\n+            let (client, mapping_url) = (client.clone(), mapping_url.clone());\n+            async move { map_requirement(req, &client, Some(&mapping_url)).await }\n+        };\n+\n+        assert_eq!(format_requirement(&map(\"torch>=2\").await), \"pytorch >=2\");\n+        assert_eq!(\n+            map(\"torch>=2; python_version >= '3.10'\").await,\n+            \"pytorch>=2; python_version >= '3.10'\"\n+        );\n+        // The lookup uses the normalized PyPI name.\n+        assert_eq!(map(\"PDFMiner.six>=2024\").await, \"pdfminer.six>=2024\");\n+        // Unmapped packages keep their PyPI name.\n+        assert_eq!(map(\"numpy>=2\").await, \"numpy>=2\");\n+        assert_eq!(\n+            *requested.lock().unwrap(),\n+            [\n+                \"/conda-forge/torch.json\",\n+                \"/conda-forge/torch.json\",\n+                \"/conda-forge/pdfminer-six.json\",\n+                \"/conda-forge/numpy.json\"\n+            ]\n+        );\n+        // Disabled mapping makes no request.\n+        assert_eq!(map_requirement(\"torch>=2\", &client, None).await, \"torch>=2\");\n+        assert_eq!(requested.lock().unwrap().len(), 4);\n+    }\n+\n     #[test]\n     fn test_format_requirement_no_trailing_space() {\n         assert_eq!(format_requirement(\"docopt\"), \"docopt\");"
+  },
+  {
+   "filename": "crates/rattler_build_recipe_generator/src/snapshots/rattler_build_recipe_generator__pypi__tests__flask_noarch_recipe_generation.snap",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -22,7 +22,7 @@ build:\n requirements:\n   host:\n     - python >=3.9\n-    - flit_core <4\n+    - flit-core <4\n     - pip\n   run:\n     - python >=3.9"
+  },
+  {
+   "filename": "crates/rattler_build_recipe_generator/src/snapshots/rattler_build_recipe_generator__pypi__tests__flask_noarch_rendered.snap",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -27,7 +27,7 @@ build:\n requirements:\n   host:\n     - python >=3.9\n-    - flit_core <4\n+    - flit-core <4\n     - pip\n   run:\n     - python >=3.9"
+  },
+  {
+   "filename": "py-rattler-build/rust/Cargo.lock",
+   "status": "modified",
+   "additions": 0,
+   "deletions": 1,
+   "patch": "@@ -5000,7 +5000,6 @@ dependencies = [\n name = \"rattler_build_recipe_generator\"\n version = \"0.1.25\"\n dependencies = [\n- \"async-once-cell\",\n  \"async-recursion\",\n  \"clap\",\n  \"flate2\","
+  }
+ ],
+ "test_files": []
+}

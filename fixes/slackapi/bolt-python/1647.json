@@ -1,0 +1,55 @@
+{
+ "repo": "slackapi/bolt-python",
+ "number": 1647,
+ "url": "https://github.com/slackapi/bolt-python/pull/1647",
+ "title": "fix: use the app's client for token rotation with oauth_settings and OAuthFlow.sqlite3()",
+ "merged_at": "2026-12-08T19:25:43Z",
+ "files": [
+  {
+   "filename": "slack_bolt/app/app.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -316,6 +316,9 @@ def message_hello(message, say):\n                 self._oauth_flow._client = self._client\n             if self._authorize is None:\n                 self._authorize = self._oauth_flow.settings.authorize\n+                if isinstance(self._authorize, InstallationStoreAuthorize) and self._authorize.token_rotator is not None:\n+                    # OAuthSettings builds its authorize without a client; share the app's one for proxy use cases etc.\n+                    self._authorize.token_rotator.client = self._client\n         elif oauth_settings is not None:\n             installation_store = select_consistent_installation_store(\n                 client_id=oauth_settings.client_id,\n@@ -329,6 +332,9 @@ def message_hello(message, say):\n             self._oauth_flow = OAuthFlow(client=self.client, logger=self.logger, settings=oauth_settings)\n             if self._authorize is None:\n                 self._authorize = self._oauth_flow.settings.authorize\n+                if isinstance(self._authorize, InstallationStoreAuthorize) and self._authorize.token_rotator is not None:\n+                    # OAuthSettings builds its authorize without a client; share the app's one for proxy use cases etc.\n+                    self._authorize.token_rotator.client = self._client\n             self._authorize.token_rotation_expiration_minutes = oauth_settings.token_rotation_expiration_minutes  # type: ignore[attr-defined] # noqa: E501\n \n         if (self._installation_store is not None or self._authorize is not None) and self._token is not None:"
+  },
+  {
+   "filename": "slack_bolt/app/async_app.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 0,
+   "patch": "@@ -324,6 +324,12 @@ async def message_hello(message, say):  # async function\n                 self._async_oauth_flow._async_client = self._async_client\n             if self._async_authorize is None:\n                 self._async_authorize = self._async_oauth_flow.settings.authorize\n+                if (\n+                    isinstance(self._async_authorize, AsyncInstallationStoreAuthorize)\n+                    and self._async_authorize.token_rotator is not None\n+                ):\n+                    # AsyncOAuthSettings builds its authorize without a client; share the app's one for proxy use cases etc.\n+                    self._async_authorize.token_rotator.client = self._async_client\n         elif oauth_settings is not None:\n             if not isinstance(oauth_settings, AsyncOAuthSettings):\n                 raise BoltError(error_oauth_settings_invalid_type_async())\n@@ -341,6 +347,12 @@ async def message_hello(message, say):  # async function\n             self._async_oauth_flow = AsyncOAuthFlow(client=self._async_client, logger=self.logger, settings=oauth_settings)\n             if self._async_authorize is None:\n                 self._async_authorize = self._async_oauth_flow.settings.authorize\n+                if (\n+                    isinstance(self._async_authorize, AsyncInstallationStoreAuthorize)\n+                    and self._async_authorize.token_rotator is not None\n+                ):\n+                    # AsyncOAuthSettings builds its authorize without a client; share the app's one for proxy use cases etc.\n+                    self._async_authorize.token_rotator.client = self._async_client\n             self._async_authorize.token_rotation_expiration_minutes = oauth_settings.token_rotation_expiration_minutes  # type: ignore[attr-defined] # noqa: E501\n \n         if (self._async_installation_store is not None or self._async_authorize is not None) and self._token is not None:"
+  },
+  {
+   "filename": "slack_bolt/oauth/async_oauth_flow.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -134,7 +134,7 @@ def sqlite3(\n             else SQLite3OAuthStateStore(database=database, expiration_seconds=state_expiration_seconds, logger=logger)\n         )\n         return AsyncOAuthFlow(\n-            client=client or AsyncWebClient(),\n+            client=client,\n             logger=logger,\n             settings=AsyncOAuthSettings(\n                 # OAuth flow parameters/credentials"
+  },
+  {
+   "filename": "slack_bolt/oauth/oauth_flow.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -129,7 +129,7 @@ def sqlite3(\n             else SQLite3OAuthStateStore(database=database, expiration_seconds=state_expiration_seconds, logger=logger)\n         )\n         return OAuthFlow(\n-            client=client or WebClient(),\n+            client=client,\n             logger=logger,\n             settings=OAuthSettings(\n                 # OAuth flow parameters/credentials"
+  },
+  {
+   "filename": "tests/scenario_tests/test_app_oauth_client.py",
+   "status": "added",
+   "additions": 55,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,55 @@\n+from slack_sdk import WebClient\n+from slack_sdk.oauth.installation_store import FileInstallationStore\n+from slack_sdk.oauth.state_store import FileOAuthStateStore\n+\n+from slack_bolt import App\n+from slack_bolt.oauth import OAuthFlow\n+from slack_bolt.oauth.oauth_settings import OAuthSettings\n+from tests.utils import remove_os_env_temporarily, restore_os_env\n+\n+\n+class TestAppOAuthClient:\n+    signing_secret = \"secret\"\n+\n+    def setup_method(self):\n+        self.old_os_env = remove_os_env_temporarily()\n+\n+    def teardown_method(self):\n+        restore_os_env(self.old_os_env)\n+\n+    def test_oauth_settings_token_rotator_uses_app_client(self, tmp_path):\n+        client = WebClient(base_url=\"http://localhost:8888/api/\")\n+        app = App(\n+            signing_secret=self.signing_secret,\n+            client=client,\n+            oauth_settings=OAuthSettings(\n+                client_id=\"111.222\",\n+                client_secret=\"secret\",\n+                installation_store=FileInstallationStore(base_dir=str(tmp_path / \"installations\")),\n+                state_store=FileOAuthStateStore(expiration_seconds=120, base_dir=str(tmp_path / \"states\")),\n+            ),\n+        )\n+        assert app.oauth_flow.client is client\n+        assert app._authorize.token_rotator.client is client\n+\n+    def test_oauth_flow_sqlite3_uses_app_client(self, tmp_path):\n+        client = WebClient(base_url=\"http://localhost:8888/api/\")\n+        app = App(\n+            signing_secret=self.signing_secret,\n+            client=client,\n+            oauth_flow=OAuthFlow.sqlite3(\n+                database=str(tmp_path / \"bolt.db\"),\n+                client_id=\"111.222\",\n+                client_secret=\"secret\",\n+            ),\n+        )\n+        assert app.oauth_flow.client is client\n+        assert app._authorize.token_rotator.client is client\n+\n+    def test_oauth_flow_sqlite3_without_app_has_client(self, tmp_path):\n+        flow = OAuthFlow.sqlite3(\n+            database=str(tmp_path / \"bolt.db\"),\n+            client_id=\"111.222\",\n+            client_secret=\"secret\",\n+        )\n+        assert flow.client is not None"
+  },
+  {
+   "filename": "tests/scenario_tests_async/test_app_oauth_client.py",
+   "status": "added",
+   "additions": 61,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,61 @@\n+import pytest\n+from slack_sdk.web.async_client import AsyncWebClient\n+from slack_sdk.oauth.installation_store import FileInstallationStore\n+from slack_sdk.oauth.state_store import FileOAuthStateStore\n+\n+from slack_bolt.app.async_app import AsyncApp\n+from slack_bolt.oauth.async_oauth_flow import AsyncOAuthFlow\n+from slack_bolt.oauth.async_oauth_settings import AsyncOAuthSettings\n+from tests.utils import remove_os_env_temporarily, restore_os_env\n+\n+\n+class TestAsyncAppOAuthClient:\n+    signing_secret = \"secret\"\n+\n+    @pytest.fixture(scope=\"function\", autouse=True)\n+    def setup_teardown(self):\n+        old_os_env = remove_os_env_temporarily()\n+        try:\n+            yield\n+        finally:\n+            restore_os_env(old_os_env)\n+\n+    @pytest.mark.asyncio\n+    async def test_oauth_settings_token_rotator_uses_app_client(self, tmp_path):\n+        client = AsyncWebClient(base_url=\"http://localhost:8888/api/\")\n+        app = AsyncApp(\n+            signing_secret=self.signing_secret,\n+            client=client,\n+            oauth_settings=AsyncOAuthSettings(\n+                client_id=\"111.222\",\n+                client_secret=\"secret\",\n+                installation_store=FileInstallationStore(base_dir=str(tmp_path / \"installations\")),\n+                state_store=FileOAuthStateStore(expiration_seconds=120, base_dir=str(tmp_path / \"states\")),\n+            ),\n+        )\n+        assert app.oauth_flow.client is client\n+        assert app._async_authorize.token_rotator.client is client\n+\n+    @pytest.mark.asyncio\n+    async def test_oauth_flow_sqlite3_uses_app_client(self, tmp_path):\n+        client = AsyncWebClient(base_url=\"http://localhost:8888/api/\")\n+        app = AsyncApp(\n+            signing_secret=self.signing_secret,\n+            client=client,\n+            oauth_flow=AsyncOAuthFlow.sqlite3(\n+                database=str(tmp_path / \"bolt.db\"),\n+                client_id=\"111.222\",\n+                client_secret=\"secret\",\n+            ),\n+        )\n+        assert app.oauth_flow.client is client\n+        assert app._async_authorize.token_rotator.client is client\n+\n+    @pytest.mark.asyncio\n+    async def test_oauth_flow_sqlite3_without_app_has_client(self, tmp_path):\n+        flow = AsyncOAuthFlow.sqlite3(\n+            database=str(tmp_path / \"bolt.db\"),\n+            client_id=\"111.222\",\n+            client_secret=\"secret\",\n+        )\n+        assert flow.client is not None"
+  }
+ ],
+ "test_files": [
+  "tests/scenario_tests/test_app_oauth_client.py",
+  "tests/scenario_tests_async/test_app_oauth_client.py"
+ ]
+}

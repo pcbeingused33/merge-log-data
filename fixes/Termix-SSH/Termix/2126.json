@@ -1,0 +1,48 @@
+{
+ "repo": "Termix-SSH/Termix",
+ "number": 2126,
+ "url": "https://github.com/Termix-SSH/Termix/pull/2126",
+ "title": "fix: keep sub-host nesting through host export and import",
+ "merged_at": "2026-12-06T12:52:37Z",
+ "files": [
+  {
+   "filename": "src/backend/database/routes/host-import-order.ts",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -29,6 +29,9 @@ export function prepareHostImports(input: Record<string, unknown>[]) {\n     if (visiting.has(entry.index))\n       throw new Error(\"Jump-host dependency cycle in import\");\n     visiting.add(entry.index);\n+    // A parent outside the export (a partial one) just isn't nested on import.\n+    const parent = byId.get(jumpHostId(entry.host.parentHostId));\n+    if (parent) visit(parent);\n     const jumps = entry.host.jumpHosts ?? [];\n     if (!Array.isArray(jumps))\n       throw new Error(`Host ${entry.index + 1}: jumpHosts must be an array`);\n@@ -60,3 +63,16 @@ export function remapImportedJumpHosts(\n     return { hostId };\n   });\n }\n+\n+/**\n+ * The new id of an exported parent host. Undefined when the row names no\n+ * parent that was imported, so the host keeps its current placement.\n+ */\n+export function remapImportedParentHost(\n+  parentHostId: unknown,\n+  importedIds: Map<unknown, number>,\n+): number | null | undefined {\n+  if (parentHostId === null) return null;\n+  if (parentHostId === undefined) return undefined;\n+  return importedIds.get(jumpHostId(parentHostId));\n+}"
+  },
+  {
+   "filename": "src/backend/hosts/import/host-export.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -74,6 +74,8 @@ async function exportRow(\n     username: resolvedHost.username,\n     password: shareMode ? null : resolvedHost.password || null,\n     folder: resolvedHost.folder,\n+    // Export ids, like jumpHosts: import maps it back to the new parent.\n+    parentHostId: resolvedHost.parentHostId ?? null,\n     tags:\n       typeof resolvedHost.tags === \"string\"\n         ? resolvedHost.tags.split(\",\").filter(Boolean)"
+  },
+  {
+   "filename": "src/backend/hosts/import/host-import.ts",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -1,6 +1,7 @@\n import {\n   prepareHostImports,\n   remapImportedJumpHosts,\n+  remapImportedParentHost,\n } from \"../../database/routes/host-import-order.js\";\n import { sshOptionsForWrite } from \"../ssh-options.js\";\n import {\n@@ -595,6 +596,13 @@ export async function runBulkImport(\n         enableSsh: hostData.enableSsh ?? effectiveConnectionType === \"ssh\",\n         updatedAt: new Date().toISOString(),\n       };\n+      const parentHostId = remapImportedParentHost(\n+        hostData.parentHostId,\n+        importedIds,\n+      );\n+      if (parentHostId !== undefined) sshDataObj.parentHostId = parentHostId;\n+      // Nested under a parent or in a folder, never both.\n+      if (parentHostId) sshDataObj.folder = null;\n \n       if (effectiveConnectionType !== \"ssh\") {\n         if ("
+  },
+  {
+   "filename": "src/backend/tests/hosts/import/host-export.test.ts",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -217,6 +217,21 @@ describe(\"exportAllHosts\", () => {\n   });\n });\n \n+describe(\"exportAllHosts sub-hosts\", () => {\n+  it.each([\"ssh\", \"rdp\"])(\n+    \"keeps the parent host of a %s sub-host\",\n+    async (connectionType) => {\n+      state.hosts = [\n+        { ...sshHost, parentHostId: null },\n+        { ...sshHost, id: 2, connectionType, folder: null, parentHostId: 1 },\n+      ];\n+      const result = await exportAllHosts(\"u1\", false);\n+      expect(result.hosts[0]).toHaveProperty(\"parentHostId\", null);\n+      expect(result.hosts[1]).toMatchObject({ exportId: 2, parentHostId: 1 });\n+    },\n+  );\n+});\n+\n describe(\"exportAllHosts with hostIds\", () => {\n   it(\"exports only the asked hosts the user owns\", async () => {\n     state.hosts = ["
+  },
+  {
+   "filename": "src/backend/tests/hosts/import/host-import.test.ts",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 0,
+   "patch": "@@ -252,6 +252,32 @@ describe(\"runBulkImport\", () => {\n     }\n   });\n \n+  it(\"nests a sub-host under its imported parent\", async () => {\n+    mocks.create.mockReset();\n+    let nextId = 31;\n+    mocks.create.mockImplementation(async () => ({ id: nextId++ }));\n+    try {\n+      const result = await runBulkImport(\"u1\", {\n+        hosts: [\n+          { ...good, exportId: 5, ip: \"192.0.2.5\", parentHostId: 4 },\n+          { ...good, exportId: 4, ip: \"192.0.2.4\", folder: \"Prod\" },\n+          { ...good, exportId: 6, ip: \"192.0.2.6\", parentHostId: 99 },\n+        ],\n+      });\n+      expect(result).toMatchObject({ success: 3, failed: 0 });\n+      const byIp = (ip: string) =>\n+        mocks.create.mock.calls.find((call) => call[1].ip === ip)![1];\n+      expect(byIp(\"192.0.2.4\")).toMatchObject({ folder: \"Prod\" });\n+      expect(byIp(\"192.0.2.5\")).toMatchObject({\n+        parentHostId: 31,\n+        folder: null,\n+      });\n+      expect(byIp(\"192.0.2.6\")).not.toHaveProperty(\"parentHostId\");\n+    } finally {\n+      mocks.create.mockReset();\n+    }\n+  });\n+\n   it(\"imports hosts from a share export that has no passwords or keys\", async () => {\n     mocks.create\n       .mockResolvedValueOnce({ id: 11 })"
+  }
+ ],
+ "test_files": [
+  "src/backend/tests/hosts/import/host-export.test.ts",
+  "src/backend/tests/hosts/import/host-import.test.ts"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "Twigpine/openclaude",
+ "number": 2602,
+ "url": "https://github.com/Twigpine/openclaude/pull/2602",
+ "title": "fix(ollama): keep streamed tool call indexes unique across chunks",
+ "merged_at": "2026-12-07T15:39:17Z",
+ "files": [
+  {
+   "filename": "src/services/api/openaiShim/ollamaAdapter.test.ts",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -214,6 +214,34 @@ test('converts native NDJSON streams to OpenAI SSE with tool finish and usage',\n   expect(body).toContain('\"total_tokens\":5')\n })\n \n+test('keeps tool call indexes unique across Ollama stream chunks', async () => {\n+  const native = [\n+    JSON.stringify({\n+      model: 'llama3',\n+      message: { tool_calls: [{ function: { name: 'read_file', arguments: { path: 'a.txt' } } }] },\n+      done: false,\n+    }),\n+    JSON.stringify({\n+      model: 'llama3',\n+      message: { tool_calls: [{ function: { name: 'read_file', arguments: { path: 'b.txt' } } }] },\n+      done: false,\n+    }),\n+    JSON.stringify({ model: 'llama3', message: { content: '' }, done: true, done_reason: 'stop' }),\n+  ].join('\\n')\n+  const converted = convertOllamaStreamingResponse(\n+    new Response(native),\n+    'fallback',\n+    () => 'chatcmpl-stream',\n+  )\n+  const body = await converted.text()\n+  const indexes = body\n+    .split('\\n')\n+    .filter(line => line.startsWith('data: {'))\n+    .flatMap(line => JSON.parse(line.slice(6)).choices?.[0]?.delta?.tool_calls ?? [])\n+    .map((toolCall: { index: number }) => toolCall.index)\n+  expect(indexes).toEqual([0, 1])\n+})\n+\n test('uses native Ollama chat endpoint when local base URL omits /v1', async () => {\n   process.env.OPENAI_BASE_URL = 'http://localhost:11434'\n   const requestUrls: string[] = []"
+  },
+  {
+   "filename": "src/services/api/openaiShim/ollamaAdapter.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -219,6 +219,7 @@ export function convertOllamaStreamingResponse(response: Response, fallbackModel\n   let buffer = ''\n   let hasEmittedRole = false\n   let hasEmittedToolCall = false\n+  let nextToolCallIndex = 0\n   const stream = new ReadableStream<Uint8Array>({\n     async pull(controller) {\n       while (true) {\n@@ -250,7 +251,7 @@ export function convertOllamaStreamingResponse(response: Response, fallbackModel\n     const toolCalls = normalizeOllamaToolCalls(data.message?.tool_calls)\n     if (toolCalls) {\n       hasEmittedToolCall = true\n-      delta.tool_calls = toolCalls.map((toolCall, index) => ({ index, id: toolCall.id, type: toolCall.type, function: toolCall.function }))\n+      delta.tool_calls = toolCalls.map(toolCall => ({ index: nextToolCallIndex++, id: toolCall.id, type: toolCall.type, function: toolCall.function }))\n     }\n     if (Object.keys(delta).length > 0) chunks.push(openAIStreamChunk(streamId, model, delta))\n     if (data.done) {"
+  }
+ ],
+ "test_files": [
+  "src/services/api/openaiShim/ollamaAdapter.test.ts"
+ ]
+}

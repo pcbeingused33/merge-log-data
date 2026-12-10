@@ -1,0 +1,33 @@
+{
+ "repo": "PostHog/posthog-elixir",
+ "number": 277,
+ "url": "https://github.com/PostHog/posthog-elixir/pull/277",
+ "title": "fix(llm-analytics): report Gemini cached input tokens",
+ "merged_at": "2026-12-04T10:09:35Z",
+ "files": [
+  {
+   "filename": ".sampo/changesets/gemini-cache-tokens.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+hex/posthog: patch\n+---\n+\n+Report Gemini cached prompt tokens in Req LLM analytics while preserving the inclusive input token total."
+  },
+  {
+   "filename": "lib/posthog/integrations/llm_analytics/req.ex",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 18,
+   "patch": "@@ -355,12 +355,14 @@ defmodule PostHog.Integrations.LLMAnalytics.Req do\n     tool_use_tokens =\n       if gemini_url_context?(output), do: usage[\"toolUsePromptTokenCount\"] || 0, else: 0\n \n-    successful_response_properties(\n-      model,\n+    model\n+    |> successful_response_properties(\n       output,\n       input_tokens + tool_use_tokens,\n       candidates_tokens + reasoning_tokens\n     )\n+    |> put_cache_read(usage[\"cachedContentTokenCount\"])\n+    |> flag_inclusive_cache()\n   end\n \n   # Anthropic Create Message\n@@ -384,30 +386,29 @@ defmodule PostHog.Integrations.LLMAnalytics.Req do\n \n   defp response_properties(_), do: %{}\n \n-  # OpenAI-style usage counts cached tokens inside the input total. Flag it as\n-  # non-exclusive so the backend does not infer Anthropic-style exclusive\n-  # reporting from a claude model name served through OpenAI-compatible APIs.\n   defp put_openai_cache(properties, details) when is_map(details) do\n     properties\n     |> put_cache_read(details[\"cached_tokens\"])\n     |> put_cache_creation(details[\"cache_write_tokens\"])\n-    |> then(fn props ->\n-      cache_total =\n-        Map.get(props, :\"$ai_cache_read_input_tokens\", 0) +\n-          Map.get(props, :\"$ai_cache_creation_input_tokens\", 0)\n-\n-      # Only flag inclusive reporting when input tokens can actually contain\n-      # the cache tokens; otherwise let the backend infer exclusivity.\n-      input_tokens = Map.get(props, :\"$ai_input_tokens\")\n-\n-      if cache_total > 0 and is_integer(input_tokens) and input_tokens >= cache_total,\n-        do: Map.put(props, :\"$ai_cache_reporting_exclusive\", false),\n-        else: props\n-    end)\n+    |> flag_inclusive_cache()\n   end\n \n   defp put_openai_cache(properties, _), do: properties\n \n+  # Only flag inclusive reporting when input tokens can actually contain\n+  # the cache tokens; otherwise let the backend infer exclusivity.\n+  defp flag_inclusive_cache(properties) do\n+    cache_total =\n+      Map.get(properties, :\"$ai_cache_read_input_tokens\", 0) +\n+        Map.get(properties, :\"$ai_cache_creation_input_tokens\", 0)\n+\n+    input_tokens = Map.get(properties, :\"$ai_input_tokens\")\n+\n+    if cache_total > 0 and is_integer(input_tokens) and input_tokens >= cache_total,\n+      do: Map.put(properties, :\"$ai_cache_reporting_exclusive\", false),\n+      else: properties\n+  end\n+\n   defp put_cache_read(properties, tokens) when is_integer(tokens) and tokens > 0,\n     do: Map.put(properties, :\"$ai_cache_read_input_tokens\", tokens)\n "
+  },
+  {
+   "filename": "test/posthog/integrations/llm_analytics/req_test.exs",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 4,
+   "patch": "@@ -660,10 +660,11 @@ defmodule PostHog.Integrations.LLMAnalytics.ReqTest do\n         \"responseId\" => \"ukoeaZ6wG8aM_PUPlbuE-A8\",\n         \"usageMetadata\" => %{\n           \"candidatesTokenCount\" => 238,\n-          \"promptTokenCount\" => 12,\n-          \"promptTokensDetails\" => [%{\"modality\" => \"TEXT\", \"tokenCount\" => 12}],\n+          \"promptTokenCount\" => 1200,\n+          \"cachedContentTokenCount\" => 1000,\n+          \"promptTokensDetails\" => [%{\"modality\" => \"TEXT\", \"tokenCount\" => 1200}],\n           \"thoughtsTokenCount\" => 1169,\n-          \"totalTokenCount\" => 1419\n+          \"totalTokenCount\" => 2607\n         }\n       })\n     end)\n@@ -694,7 +695,9 @@ defmodule PostHog.Integrations.LLMAnalytics.ReqTest do\n                      %{text: \"Cite me the greatest opening line in the history of cyberpunk.\"}\n                    ]\n                  },\n-                 \"$ai_input_tokens\": 12,\n+                 \"$ai_input_tokens\": 1200,\n+                 \"$ai_cache_read_input_tokens\": 1000,\n+                 \"$ai_cache_reporting_exclusive\": false,\n                  \"$ai_model\": \"gemini-2.5-flash\",\n                  \"$ai_output_choices\": [\n                    %{"
+  }
+ ],
+ "test_files": [
+  "test/posthog/integrations/llm_analytics/req_test.exs"
+ ]
+}

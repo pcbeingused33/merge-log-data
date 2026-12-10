@@ -1,0 +1,26 @@
+{
+ "repo": "OpenCSGs/csghub-sdk",
+ "number": 150,
+ "url": "https://github.com/OpenCSGs/csghub-sdk/pull/150",
+ "title": "fix: restart downloads when a retry ignores Range",
+ "merged_at": "2026-12-04T02:07:45Z",
+ "files": [
+  {
+   "filename": "pycsghub/file_download.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 7,
+   "patch": "@@ -210,16 +210,12 @@ def http_get(*,\n                 r = requests.get(url, headers=get_headers, stream=True,\n                                  cookies=cookies, timeout=API_FILE_DOWNLOAD_TIMEOUT)\n                 r.raise_for_status()\n-                accept_ranges = r.headers.get('Accept-Ranges')\n-                content_length = r.headers.get('Content-Length')\n-                if accept_ranges == 'bytes':\n-                    if downloaded_size == 0:\n-                        total_content_length = int(content_length) if content_length is not None else None\n-                else:\n+                if downloaded_size == 0 or r.status_code != 206:\n                     if downloaded_size > 0:\n                         temp_file.truncate(0)\n                         temp_file.seek(0)\n-                        downloaded_size = temp_file.tell()\n+                        downloaded_size = 0\n+                    content_length = r.headers.get(\"Content-Length\")\n                     total_content_length = int(content_length) if content_length is not None else None\n \n                 progress = None"
+  },
+  {
+   "filename": "tests/test_http_get.py",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 0,
+   "patch": "@@ -59,6 +59,26 @@ def test_restart_without_range_support_has_no_hole(tmp_path):\n     assert (tmp_path / \"f\").read_bytes() == b\"ABCDEF\"\n \n \n+@pytest.mark.parametrize(\n+    \"retry_response\",\n+    [\n+        FakeResponse(200, [b\"ABCDEF\"], {\"Accept-Ranges\": \"bytes\", \"Content-Length\": \"6\"}),\n+        FakeResponse(206, [b\"EF\"], {\"Content-Range\": \"bytes 4-5/6\", \"Content-Length\": \"2\"}),\n+    ],\n+    ids=[\"range-ignored\", \"partial-content\"],\n+)\n+def test_retry_uses_response_status_to_resume(tmp_path, retry_response):\n+    initial_response = FakeResponse(\n+        200, [b\"ABCD\", b\"EF\"], {\"Accept-Ranges\": \"bytes\", \"Content-Length\": \"6\"}, fail_after=1\n+    )\n+    with mock.patch.object(file_download.requests, \"get\", side_effect=[initial_response, retry_response]) as get:\n+        file_download.http_get(url=\"http://x/f\", local_dir=str(tmp_path), file_name=\"f\", quiet=True)\n+\n+    assert get.call_count == 2\n+    assert get.call_args.kwargs[\"headers\"][\"Range\"] == \"bytes=4-\"\n+    assert (tmp_path / \"f\").read_bytes() == b\"ABCDEF\"\n+\n+\n def test_client_error_survives_temp_file_removal_failure(tmp_path):\n     response = FakeResponse(401)\n     with mock.patch.object(file_download.requests, \"get\", return_value=response) as get:"
+  }
+ ],
+ "test_files": [
+  "tests/test_http_get.py"
+ ]
+}

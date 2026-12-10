@@ -1,0 +1,26 @@
+{
+ "repo": "rabbitmq/rabbitmq-stream-dotnet-client",
+ "number": 502,
+ "url": "https://github.com/rabbitmq/rabbitmq-stream-dotnet-client/pull/502",
+ "title": "Preserve broker errors when querying super stream publishing IDs",
+ "merged_at": "2026-12-07T13:07:15Z",
+ "files": [
+  {
+   "filename": "RabbitMQ.Stream.Client/RawSuperStreamProducer.cs",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 2,
+   "patch": "@@ -318,9 +318,14 @@ public async Task<ulong> GetLastPublishingId()\n             await MaybeAddAndGetProducer(stream).ConfigureAwait(false);\n         }\n \n-        var v = _producers.Values.Min(p => p.GetLastPublishingId().Result);\n+        var producers = _producers.Values;\n+        var publishingIds = new List<ulong>(producers.Count);\n+        foreach (var producer in producers)\n+        {\n+            publishingIds.Add(await producer.GetLastPublishingId().ConfigureAwait(false));\n+        }\n \n-        return v;\n+        return publishingIds.Min();\n     }\n \n     public bool IsOpen()"
+  },
+  {
+   "filename": "Tests/SuperStreamPublishingIdTests.cs",
+   "status": "added",
+   "additions": 77,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,77 @@\n+﻿// This source code is dual-licensed under the Apache License, version\n+// 2.0, and the Mozilla Public License, version 2.0.\n+// Copyright (c) 2017-2023 Broadcom. All Rights Reserved. The term \"Broadcom\" refers to Broadcom Inc. and/or its subsidiaries.\n+\n+using System;\n+using System.Collections.Concurrent;\n+using System.Collections.Generic;\n+using System.Reflection;\n+using System.Threading.Tasks;\n+using RabbitMQ.Stream.Client;\n+using Xunit;\n+\n+namespace Tests;\n+\n+public class SuperStreamPublishingIdTests\n+{\n+    [Fact]\n+    public async Task PropagatesPartitionProtocolException()\n+    {\n+        var error = new GenericProtocolException(ResponseCode.StreamDoesNotExist, \"super-1\");\n+        var producer = CreateProducer(Task.FromResult(12UL), Task.FromException<ulong>(error));\n+\n+        var thrown = await Assert.ThrowsAsync<GenericProtocolException>(producer.GetLastPublishingId);\n+        Assert.Same(error, thrown);\n+    }\n+\n+    [Fact]\n+    public async Task ReturnsLowestPartitionPublishingId()\n+    {\n+        var producer = CreateProducer(Task.FromResult(12UL), Task.FromResult(3UL), Task.FromResult(8UL));\n+\n+        Assert.Equal(3UL, await producer.GetLastPublishingId());\n+    }\n+\n+    private static ISuperStreamProducer CreateProducer(params Task<ulong>[] publishingIds)\n+    {\n+        var partitions = new Dictionary<string, StreamInfo>();\n+        for (var i = 0; i < publishingIds.Length; i++)\n+        {\n+            partitions.Add($\"super-{i}\", default);\n+        }\n+\n+        var producer = RawSuperStreamProducer.Create(new RawSuperStreamProducerConfig(\"super\"),\n+            partitions, new ClientParameters());\n+\n+        // Seed the partition producers so the test can exercise the query without a broker.\n+        var producers = (ConcurrentDictionary<string, IProducer>)typeof(RawSuperStreamProducer)\n+            .GetField(\"_producers\", BindingFlags.Instance | BindingFlags.NonPublic)!\n+            .GetValue(producer)!;\n+        for (var i = 0; i < publishingIds.Length; i++)\n+        {\n+            producers[$\"super-{i}\"] = new PartitionProducer(publishingIds[i]);\n+        }\n+\n+        return producer;\n+    }\n+\n+    private sealed class PartitionProducer(Task<ulong> publishingId) : IProducer\n+    {\n+        public Task<ulong> GetLastPublishingId() => publishingId;\n+\n+        public ValueTask Send(ulong id, Message message) => throw new NotSupportedException();\n+        public ValueTask Send(List<(ulong, Message)> messages) => throw new NotSupportedException();\n+        public ValueTask Send(ulong id, List<Message> messages, CompressionType compressionType) =>\n+            throw new NotSupportedException();\n+\n+        public Task<ResponseCode> Close() => throw new NotSupportedException();\n+        public bool IsOpen() => throw new NotSupportedException();\n+        public void Dispose() { }\n+        public int MessagesSent => throw new NotSupportedException();\n+        public int ConfirmFrames => throw new NotSupportedException();\n+        public int IncomingFrames => throw new NotSupportedException();\n+        public int PublishCommandsSent => throw new NotSupportedException();\n+        public int PendingCount => throw new NotSupportedException();\n+        public ProducerInfo Info => throw new NotSupportedException();\n+    }\n+}"
+  }
+ ],
+ "test_files": [
+  "Tests/SuperStreamPublishingIdTests.cs"
+ ]
+}

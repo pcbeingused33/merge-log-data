@@ -1,0 +1,41 @@
+{
+ "repo": "heymrun/heym",
+ "number": 1184,
+ "url": "https://github.com/heymrun/heym/pull/1184",
+ "title": "fix(guardrails): drop temperature/max_tokens for reasoning models",
+ "merged_at": "2026-12-06T21:02:28Z",
+ "files": [
+  {
+   "filename": "backend/app/api/skill_builder.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -26,6 +26,7 @@\n from app.db.models import LLM_CREDENTIAL_TYPES, User\n from app.db.session import get_db\n from app.services.encryption import decrypt_config\n+from app.services.llm_provider import is_reasoning_model\n from app.services.llm_trace import LLMTraceContext, record_llm_trace\n \n logger = logging.getLogger(__name__)\n@@ -955,8 +956,8 @@ async def run_skill_builder(\n                 model=request.model,\n                 messages=all_messages,\n                 tools=SKILL_BUILDER_TOOLS,\n-                temperature=0.3,\n                 stream=False,\n+                **({} if is_reasoning_model(request.model) else {\"temperature\": 0.3}),\n             )\n \n             choice = response.choices[0] if response.choices else None"
+  },
+  {
+   "filename": "backend/app/services/guardrails_service.py",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 2,
+   "patch": "@@ -7,6 +7,7 @@\n from enum import Enum\n from typing import TYPE_CHECKING\n \n+from app.services.llm_provider import is_reasoning_model\n from app.services.openai_client import create_guarded_openai_client, create_openai_client\n \n if TYPE_CHECKING:\n@@ -256,14 +257,21 @@ def _record_trace(\n             client = create_openai_client(\n                 api_key=api_key, session_id=trace_context.session_id if trace_context else None\n             )\n+        # Reasoning models (o-series, gpt-5*) reject temperature/max_tokens, and a\n+        # 200-token cap would be spent on reasoning before any JSON is produced.\n+        # `-chat` variants (e.g. gpt-5-chat-latest) reject reasoning_effort too, so\n+        # send no sampling or effort parameters for them.\n+        if is_reasoning_model(model):\n+            sampling_kwargs: dict = {} if \"-chat\" in model.lower() else {\"reasoning_effort\": \"low\"}\n+        else:\n+            sampling_kwargs = {\"temperature\": 0, \"max_tokens\": 200}\n         response = client.chat.completions.create(\n             model=model,\n             messages=[\n                 {\"role\": \"system\", \"content\": system_prompt},\n                 {\"role\": \"user\", \"content\": f\"Classify this message:\\n{text[:2000]}\"},\n             ],\n-            temperature=0,\n-            max_tokens=200,\n+            **sampling_kwargs,\n         )\n \n         content, prompt_tokens, completion_tokens = _extract_llm_content(response)"
+  },
+  {
+   "filename": "backend/tests/test_guardrails_service.py",
+   "status": "modified",
+   "additions": 41,
+   "deletions": 0,
+   "patch": "@@ -110,6 +110,47 @@ def test_violation_raises_with_human_readable_category(self) -> None:\n                 check_guardrails(\"hello\", config, \"openai\", \"key\", model=\"gpt-4o-mini\")\n         self.assertEqual(ctx.exception.categories, [CATEGORY_LABELS[GuardrailCategory.NSFW]])\n \n+    def test_reasoning_model_omits_temperature_and_max_tokens(self) -> None:\n+        config = GuardrailConfig(enabled=True, categories=[GuardrailCategory.NSFW])\n+        client = _mock_client('{\"violated\": []}')\n+        with patch(\"app.services.guardrails_service.create_openai_client\", return_value=client):\n+            result = check_guardrails(\"hello\", config, \"openai\", \"key\", model=\"gpt-5-mini\")\n+        self.assertIsNone(result)\n+        kwargs = client.chat.completions.create.call_args.kwargs\n+        self.assertNotIn(\"temperature\", kwargs)\n+        self.assertNotIn(\"max_tokens\", kwargs)\n+        self.assertEqual(kwargs[\"reasoning_effort\"], \"low\")\n+\n+    def test_chat_latest_model_omits_all_sampling_and_effort_params(self) -> None:\n+        config = GuardrailConfig(enabled=True, categories=[GuardrailCategory.NSFW])\n+        client = _mock_client('{\"violated\": []}')\n+        with patch(\"app.services.guardrails_service.create_openai_client\", return_value=client):\n+            result = check_guardrails(\"hello\", config, \"openai\", \"key\", model=\"gpt-5-chat-latest\")\n+        self.assertIsNone(result)\n+        kwargs = client.chat.completions.create.call_args.kwargs\n+        for name in (\"temperature\", \"max_tokens\", \"reasoning_effort\"):\n+            self.assertNotIn(name, kwargs)\n+\n+    def test_non_reasoning_chat_model_keeps_deterministic_sampling(self) -> None:\n+        config = GuardrailConfig(enabled=True, categories=[GuardrailCategory.NSFW])\n+        client = _mock_client('{\"violated\": []}')\n+        with patch(\"app.services.guardrails_service.create_openai_client\", return_value=client):\n+            check_guardrails(\"hello\", config, \"openai\", \"key\", model=\"deepseek-chat\")\n+        kwargs = client.chat.completions.create.call_args.kwargs\n+        self.assertEqual(kwargs[\"temperature\"], 0)\n+        self.assertEqual(kwargs[\"max_tokens\"], 200)\n+        self.assertNotIn(\"reasoning_effort\", kwargs)\n+\n+    def test_non_reasoning_model_keeps_deterministic_sampling(self) -> None:\n+        config = GuardrailConfig(enabled=True, categories=[GuardrailCategory.NSFW])\n+        client = _mock_client('{\"violated\": []}')\n+        with patch(\"app.services.guardrails_service.create_openai_client\", return_value=client):\n+            check_guardrails(\"hello\", config, \"openai\", \"key\", model=\"gpt-4o-mini\")\n+        kwargs = client.chat.completions.create.call_args.kwargs\n+        self.assertEqual(kwargs[\"temperature\"], 0)\n+        self.assertEqual(kwargs[\"max_tokens\"], 200)\n+        self.assertNotIn(\"reasoning_effort\", kwargs)\n+\n     def test_missing_model_raises_guardrail_violation_not_value_error(self) -> None:\n         config = GuardrailConfig(enabled=True, categories=[GuardrailCategory.NSFW])\n         with patch(\"app.services.guardrails_service.create_openai_client\") as mock_create:"
+  },
+  {
+   "filename": "backend/tests/test_skill_builder.py",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 0,
+   "patch": "@@ -393,6 +393,24 @@ async def test_ignores_non_markdown_and_non_python_tool_files(self) -> None:\n         self.assertEqual(second_call_messages[-1][\"role\"], \"tool\")\n         self.assertIn(\"only accepts `.md` and `.py` files\", second_call_messages[-1][\"content\"])\n \n+    async def test_reasoning_model_omits_temperature(self) -> None:\n+        response = SimpleNamespace(\n+            choices=[SimpleNamespace(message=SimpleNamespace(content=\"Done.\", tool_calls=None))],\n+            usage=SimpleNamespace(prompt_tokens=5, completion_tokens=5, total_tokens=10),\n+        )\n+        for model, expect_temperature in ((\"gpt-5-mini\", False), (\"gpt-4o\", True)):\n+            fake_client = MagicMock()\n+            fake_client.chat.completions.create.return_value = response\n+            request = SkillBuilderRequest(\n+                credential_id=uuid.uuid4(), model=model, message=\"Build a hello skill.\"\n+            )\n+            with patch(\"app.api.skill_builder.record_llm_trace\"):\n+                await self._collect_events(\n+                    run_skill_builder(fake_client, request, self._make_trace_context(), \"OpenAI\")\n+                )\n+            kwargs = fake_client.chat.completions.create.call_args.kwargs\n+            self.assertEqual(\"temperature\" in kwargs, expect_temperature, model)\n+\n     async def test_ignores_macos_metadata_tool_files(self) -> None:\n         files_payload = [\n             {\"path\": \"SKILL.md\", \"content\": \"---\\nname: hello-skill\\n---\"},"
+  }
+ ],
+ "test_files": [
+  "backend/tests/test_guardrails_service.py",
+  "backend/tests/test_skill_builder.py"
+ ]
+}

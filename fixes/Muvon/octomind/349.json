@@ -1,0 +1,24 @@
+{
+ "repo": "Muvon/octomind",
+ "number": 349,
+ "url": "https://github.com/Muvon/octomind/pull/349",
+ "title": "fix(workflow): count failed parallel attempts toward totals",
+ "merged_at": "2026-12-06T05:34:21Z",
+ "files": [
+  {
+   "filename": "src/workflow/run.rs",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 2,
+   "patch": "@@ -517,6 +517,9 @@ impl Executor {\n \t\t\t\t};\n \t\t\t\tlet max_attempts = r.seq.retries + 1;\n \t\t\t\tlet mut last_err: Option<String> = None;\n+\t\t\t\t// Attempts that ended Empty/NonZero were still billed; carry\n+\t\t\t\t// their stats out so the block's spend reaches totals/max_cost.\n+\t\t\t\tlet mut failed_attempts: Vec<StepStats> = Vec::new();\n \t\t\t\tfor attempt in 1..=max_attempts {\n \t\t\t\t\tlet args = RunStepArgs {\n \t\t\t\t\t\trole: r.seq.role.clone(),\n@@ -541,12 +544,19 @@ impl Executor {\n \t\t\t\t\t\t\t\tbase: r.base,\n \t\t\t\t\t\t\t\tlabel: r.label,\n \t\t\t\t\t\t\t\toutcome: Ok(stats),\n+\t\t\t\t\t\t\t\tfailed_attempts,\n \t\t\t\t\t\t\t}\n \t\t\t\t\t\t}\n-\t\t\t\t\t\tRunOutcome::Empty(_) => {\n+\t\t\t\t\t\tRunOutcome::Empty(stats) => {\n+\t\t\t\t\t\t\tfailed_attempts.push(stats);\n \t\t\t\t\t\t\tlast_err = Some(format!(\"empty output (attempt {attempt}/{max_attempts})\"));\n \t\t\t\t\t\t}\n-\t\t\t\t\t\tRunOutcome::NonZero { code, stderr_tail, .. } => {\n+\t\t\t\t\t\tRunOutcome::NonZero {\n+\t\t\t\t\t\t\tstats,\n+\t\t\t\t\t\t\tcode,\n+\t\t\t\t\t\t\tstderr_tail,\n+\t\t\t\t\t\t} => {\n+\t\t\t\t\t\t\tfailed_attempts.push(stats);\n \t\t\t\t\t\t\tlast_err = Some(with_stderr(\n \t\t\t\t\t\t\t\tformat!(\"non-zero exit {code:?} (attempt {attempt}/{max_attempts})\"),\n \t\t\t\t\t\t\t\t&stderr_tail,\n@@ -567,6 +577,7 @@ impl Executor {\n \t\t\t\t\tbase: r.base,\n \t\t\t\t\tlabel: r.label,\n \t\t\t\t\toutcome: Err(last_err.unwrap_or_default()),\n+\t\t\t\t\tfailed_attempts,\n \t\t\t\t}\n \t\t\t}));\n \t\t}\n@@ -596,6 +607,9 @@ impl Executor {\n \t\t\t\tOk(r) => r,\n \t\t\t\tErr(e) => bail!(\"parallel step '{}' panicked: {}\", p.name, e),\n \t\t\t};\n+\t\t\tfor stats in &res.failed_attempts {\n+\t\t\t\tself.totals.add(stats);\n+\t\t\t}\n \t\t\tmatch res.outcome {\n \t\t\t\tOk(stats) => {\n \t\t\t\t\tbox_line(&format!(\n@@ -877,6 +891,8 @@ struct ParallelResult {\n \tbase: String,\n \tlabel: String,\n \toutcome: std::result::Result<StepStats, String>,\n+\t/// Stats of attempts that ended Empty/NonZero before the final outcome.\n+\tfailed_attempts: Vec<StepStats>,\n }\n \n /// Expand a parallel sub-step into its replicas:"
+  },
+  {
+   "filename": "src/workflow/run_tests.rs",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -1539,6 +1539,39 @@ async fn exec_parallel_min_success_allows_partial_failure() {\n \tassert_eq!(ex.outputs.get(\"bad\"), Some(&String::new()));\n }\n \n+#[cfg(unix)]\n+#[tokio::test]\n+async fn exec_parallel_counts_cost_of_failed_attempts() {\n+\tinstall_step_fixture();\n+\tlet wf: WorkflowDef = toml::from_str(\n+\t\tr#\"\n+\t\tname = \"wf\"\n+\t\t[[steps]]\n+\t\tparallel = true\n+\t\tname = \"fan\"\n+\t\tmin_success = 1\n+\t\t[[steps.run]]\n+\t\tname = \"good\"\n+\t\trole = \"developer:general\"\n+\t\tprompt = \"SUCCEED: alpha\"\n+\t\t[[steps.run]]\n+\t\tname = \"empty\"\n+\t\trole = \"developer:general\"\n+\t\tprompt = \"EMPTY: beta\"\n+\t\tretries = 1\n+\t\t\"#,\n+\t)\n+\t.expect(\"workflow parses\");\n+\tlet mut ex = executor_for(\"wf\", false);\n+\tex.exec_node(&wf.steps[0], \"DO\")\n+\t\t.await\n+\t\t.expect(\"one success meets min_success\");\n+\t// The successful branch costs $0.01; each of the two empty attempts was\n+\t// still billed $0.001 and must count toward the totals (and max_cost).\n+\tassert!((ex.totals.cost - 0.012).abs() < 1e-9, \"got {}\", ex.totals.cost);\n+\tassert_eq!(ex.totals.input_tokens, 60);\n+}\n+\n #[cfg(unix)]\n #[tokio::test]\n async fn exec_conditional_matched_branch_succeeds_and_skips_the_rest() {"
+  }
+ ],
+ "test_files": []
+}
