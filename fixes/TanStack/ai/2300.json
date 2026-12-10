@@ -1,0 +1,69 @@
+{
+ "repo": "TanStack/ai",
+ "number": 2300,
+ "url": "https://github.com/TanStack/ai/pull/2300",
+ "title": "fix(ai): omit subagent text from non-streaming chat results",
+ "merged_at": "2026-12-04T03:19:29Z",
+ "files": [
+  {
+   "filename": ".changeset/omit-subagent-text-from-parent.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+'@tanstack/ai': patch\n+---\n+\n+`chat({ stream: false }).text` and `streamToText` no longer include the text of a subagent that a tool call started. That text stays in `chunks`, on events that have `subagentRunId`. The text of a subagent that the router picked is still in `text`."
+  },
+  {
+   "filename": "docs/chat/subagents-advanced.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -248,6 +248,8 @@ What happens to the result:\n - `run` can return a promise of any value. The value arrives on `SUBAGENT_FINISHED.result`, and the parent model gets it as the tool result.\n - A string result also streams as the text of the child, so the card shows it. The parent model gets the full string.\n - The result of `ctx.chat({ stream: false })` streams like the chat stream. Its text, usage, and interrupts reach the parent.\n+- With `stream: false`, the `text` of the parent does not include the text of a child that a tool call started. That text stays in `chunks`, on events that have `subagentRunId`.\n+- The text of a child that the router picked is in the `text` of the parent.\n - A very long string in the result (for example a base64 image) reaches the parent model as a short note, `[omitted 5000 characters]`. The full value stays on `SUBAGENT_FINISHED.result`.\n \n `produces` says what the agent makes (`'image'`, `'text'`, and more). It does not change how the agent runs."
+  },
+  {
+   "filename": "docs/config.json",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -261,7 +261,7 @@\n           \"label\": \"Subagents: Advanced\",\n           \"to\": \"chat/subagents-advanced\",\n           \"addedAt\": \"2026-10-21\",\n-          \"updatedAt\": \"2026-10-22\"\n+          \"updatedAt\": \"2026-12-04\"\n         },\n         {\n           \"label\": \"Agentic Cycle\","
+  },
+  {
+   "filename": "docs/reference/functions/streamToText.md",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 2,
+   "patch": "@@ -13,8 +13,10 @@ Defined in: [packages/ai/src/stream-to-response.ts:60](https://github.com/TanSta\n \n Read a StreamChunk async iterable to the end and return its text and chunks.\n \n-`text` joins the deltas of every TEXT_MESSAGE_CONTENT event. `chunks` keeps\n-every chunk in order, so tool calls and interrupt outcomes are not lost.\n+`text` joins the TEXT_MESSAGE_CONTENT deltas of the run, and of a subagent\n+that the router picked. The text of a subagent that a tool call started is\n+left out. `chunks` keeps every chunk in order, so subagent text, tool calls\n+and interrupt outcomes are not lost.\n \n ## Parameters\n "
+  },
+  {
+   "filename": "docs/reference/interfaces/ChatResult.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -31,4 +31,4 @@ text: string;\n \n Defined in: [packages/ai/src/stream-to-response.ts:35](https://github.com/TanStack/ai/blob/main/packages/ai/src/stream-to-response.ts#L35)\n \n-Concatenated TEXT_MESSAGE_CONTENT deltas.\n+The text of the run. The text of a subagent that a tool call started is left out."
+  },
+  {
+   "filename": "packages/ai/src/stream-to-response.ts",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 4,
+   "patch": "@@ -32,7 +32,7 @@ export { resolveResumeRunId } from './stream-durability'\n  * The result of a run that was read to the end, such as `chat({ stream: false })`.\n  */\n export interface ChatResult {\n-  /** Concatenated TEXT_MESSAGE_CONTENT deltas. */\n+  /** The text of the run. The text of a subagent that a tool call started is left out. */\n   text: string\n   /** Every chunk the run produced, in order. */\n   chunks: Array<StreamChunk>\n@@ -41,8 +41,10 @@ export interface ChatResult {\n /**\n  * Read a StreamChunk async iterable to the end and return its text and chunks.\n  *\n- * `text` joins the deltas of every TEXT_MESSAGE_CONTENT event. `chunks` keeps\n- * every chunk in order, so tool calls and interrupt outcomes are not lost.\n+ * `text` joins the TEXT_MESSAGE_CONTENT deltas of the run, and of a subagent\n+ * that the router picked. The text of a subagent that a tool call started is\n+ * left out. `chunks` keeps every chunk in order, so subagent text, tool calls\n+ * and interrupt outcomes are not lost.\n  *\n  * @param stream - AsyncIterable of StreamChunks from chat()\n  * @returns A {@link ChatResult} with the joined text and every chunk.\n@@ -61,14 +63,29 @@ export interface ChatResult {\n export async function streamToText(stream: AsyncIterable<StreamChunk>) {\n   let text = ''\n   const chunks: Array<StreamChunk> = []\n+  // The subagents that the router picked. They answer the turn.\n+  const routed = new Set<string>()\n \n   for await (const chunk of stream) {\n     if (chunk.type === 'RUN_ERROR') {\n       throw runErrorEventToError(chunk)\n     }\n \n     chunks.push(chunk)\n-    if (chunk.type === 'TEXT_MESSAGE_CONTENT' && chunk.delta) {\n+    if (chunk.type === 'SUBAGENT_STARTED') {\n+      // A pick of a routed child answers for that child.\n+      if (\n+        chunk.parentToolCallId === undefined &&\n+        (chunk.parentSubagentRunId === undefined ||\n+          routed.has(chunk.parentSubagentRunId))\n+      ) {\n+        routed.add(chunk.subagentRunId)\n+      }\n+    } else if (\n+      chunk.type === 'TEXT_MESSAGE_CONTENT' &&\n+      chunk.delta &&\n+      (!chunk.subagentRunId || routed.has(chunk.subagentRunId))\n+    ) {\n       text += chunk.delta\n     }\n   }"
+  },
+  {
+   "filename": "packages/ai/tests/define-agent-results.test.ts",
+   "status": "modified",
+   "additions": 67,
+   "deletions": 0,
+   "patch": "@@ -256,6 +256,73 @@ describe('defineAgent promise results', () => {\n     expect(error).toMatchObject({ message: 'provider down' })\n     expect(toolResult(chunks)).toMatchObject({ error: 'provider down' })\n   })\n+\n+  it('leaves the text of tool-call children out of the parent text', async () => {\n+    const { adapter } = createMockAdapter({\n+      iterations: [\n+        [\n+          ev.runStarted(),\n+          ev.textStart(),\n+          ev.textContent('Delegating. '),\n+          ev.textEnd(),\n+          ev.toolStart('call_1', 'titler'),\n+          ev.toolArgs('call_1', '{}'),\n+          ev.toolStart('call_2', 'titler'),\n+          ev.toolArgs('call_2', '{}'),\n+          ev.runFinished('tool_calls'),\n+        ],\n+        [\n+          ev.runStarted(),\n+          ev.textStart(),\n+          ev.textContent('All done.'),\n+          ev.textEnd(),\n+          ev.runFinished('stop'),\n+        ],\n+      ],\n+    })\n+    const agent = defineAgent({\n+      name: 'titler',\n+      description: 'Writes a title',\n+      run: () => Promise.resolve('A short title'),\n+    })\n+\n+    const result = await chat({\n+      adapter,\n+      messages: [{ role: 'user', content: 'Go' }],\n+      threadId: 'thread-p',\n+      subagents: { agents: [agent] },\n+      stream: false,\n+    })\n+\n+    expect(result.text).toBe('Delegating. All done.')\n+    expect(\n+      result.chunks.filter(\n+        (entry) =>\n+          entry.type === 'TEXT_MESSAGE_CONTENT' &&\n+          entry.delta === 'A short title' &&\n+          entry.subagentRunId !== undefined,\n+      ),\n+    ).toHaveLength(2)\n+  })\n+\n+  it('keeps the text of a routed child in the parent text', async () => {\n+    const { adapter } = createMockAdapter({ iterations: [] })\n+    const agent = defineAgent({\n+      name: 'titler',\n+      description: 'Writes a title',\n+      run: () => Promise.resolve('A short title'),\n+    })\n+\n+    const result = await chat({\n+      adapter,\n+      messages: [{ role: 'user', content: 'Go' }],\n+      threadId: 'thread-p',\n+      subagents: { agents: [agent], router: () => 'titler' },\n+      stream: false,\n+    })\n+\n+    expect(result.text).toBe('A short title')\n+  })\n })\n \n describe('agent run context', () => {"
+  },
+  {
+   "filename": "packages/ai/tests/stream-to-response.test.ts",
+   "status": "modified",
+   "additions": 49,
+   "deletions": 0,
+   "patch": "@@ -103,6 +103,55 @@ describe('streamToText', () => {\n     ])\n   })\n \n+  it('leaves out the text of a child that a tool call started', async () => {\n+    const chunks: Array<StreamChunk> = [\n+      {\n+        type: EventType.SUBAGENT_STARTED,\n+        subagentRunId: 'tool-child',\n+        name: 'researcher',\n+        parentToolCallId: 'call-1',\n+        timestamp: 1,\n+      },\n+      {\n+        type: EventType.SUBAGENT_STARTED,\n+        subagentRunId: 'routed-child',\n+        name: 'writer',\n+        timestamp: 2,\n+      },\n+      {\n+        type: EventType.SUBAGENT_STARTED,\n+        subagentRunId: 'nested-routed-child',\n+        name: 'editor',\n+        parentSubagentRunId: 'routed-child',\n+        timestamp: 3,\n+      },\n+      {\n+        type: EventType.SUBAGENT_STARTED,\n+        subagentRunId: 'nested-tool-child',\n+        name: 'researcher',\n+        parentSubagentRunId: 'routed-child',\n+        parentToolCallId: 'call-2',\n+        timestamp: 4,\n+      },\n+      ev.textContent('Parent. '),\n+      { ...ev.textContent('Tool child. '), subagentRunId: 'tool-child' },\n+      { ...ev.textContent('Routed child. '), subagentRunId: 'routed-child' },\n+      {\n+        ...ev.textContent('Nested routed child.'),\n+        subagentRunId: 'nested-routed-child',\n+      },\n+      {\n+        ...ev.textContent('Nested tool child.'),\n+        subagentRunId: 'nested-tool-child',\n+      },\n+    ]\n+\n+    const result = await streamToText(streamOf(chunks))\n+\n+    expect(result.text).toBe('Parent. Routed child. Nested routed child.')\n+    expect(result.chunks).toEqual(chunks)\n+  })\n+\n   it('keeps an interrupt RUN_FINISHED in chunks', async () => {\n     const result = await streamToText(\n       streamOf(["
+  }
+ ],
+ "test_files": [
+  "packages/ai/tests/define-agent-results.test.ts",
+  "packages/ai/tests/stream-to-response.test.ts"
+ ]
+}

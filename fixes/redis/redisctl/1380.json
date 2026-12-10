@@ -1,0 +1,26 @@
+{
+ "repo": "redis/redisctl",
+ "number": 1380,
+ "url": "https://github.com/redis/redisctl/pull/1380",
+ "title": "fix(mcp): reject count 0 in redis_lpop and redis_rpop",
+ "merged_at": "2026-12-03T19:26:56Z",
+ "files": [
+  {
+   "filename": "crates/redisctl-mcp/src/tools/redis/structures.rs",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 2,
+   "patch": "@@ -1118,13 +1118,17 @@ database_tool!(write, lpop, \"redis_lpop\",\n     {\n         /// List key\n         pub key: String,\n-        /// Number of elements to pop (default: 1)\n+        /// Number of elements to pop (default: 1, must be at least 1 when set)\n         #[serde(default, deserialize_with = \"serde_helpers::string_or_opt_u64::deserialize\")]\n         pub count: Option<u64>,\n     } => |conn, input| {\n         let mut cmd = redis::cmd(\"LPOP\");\n         cmd.arg(&input.key);\n         if let Some(count) = input.count {\n+            // LPOP with count 0 returns an empty array, reported as an empty list,\n+            // even when the list still has elements.\n+            super::require_positive_param(\"count\", usize::try_from(count).unwrap_or(usize::MAX))\n+                .map_err(tower_mcp::Error::tool)?;\n             cmd.arg(count);\n         }\n \n@@ -1146,13 +1150,17 @@ database_tool!(write, rpop, \"redis_rpop\",\n     {\n         /// List key\n         pub key: String,\n-        /// Number of elements to pop (default: 1)\n+        /// Number of elements to pop (default: 1, must be at least 1 when set)\n         #[serde(default, deserialize_with = \"serde_helpers::string_or_opt_u64::deserialize\")]\n         pub count: Option<u64>,\n     } => |conn, input| {\n         let mut cmd = redis::cmd(\"RPOP\");\n         cmd.arg(&input.key);\n         if let Some(count) = input.count {\n+            // RPOP with count 0 returns an empty array, reported as an empty list,\n+            // even when the list still has elements.\n+            super::require_positive_param(\"count\", usize::try_from(count).unwrap_or(usize::MAX))\n+                .map_err(tower_mcp::Error::tool)?;\n             cmd.arg(count);\n         }\n "
+  },
+  {
+   "filename": "crates/redisctl-mcp/tests/keys_limit_guard.rs",
+   "status": "modified",
+   "additions": 73,
+   "deletions": 1,
+   "patch": "@@ -1,7 +1,8 @@\n #![cfg(feature = \"database\")]\n //! Synthetic RESP regressions: `limit: 0` on `redis_keys`/`redis_scan` must be\n //! refused up front instead of scanning and reporting \"No keys found\"; same for\n-//! `sample_size: 0` on `redis_hotkeys`.\n+//! `sample_size: 0` on `redis_hotkeys`, and `count: 0` on `redis_lpop`/`redis_rpop`\n+//! (an empty pop must not be reported as an empty list).\n \n mod support;\n \n@@ -256,3 +257,74 @@ async fn xrange_and_slowlog_refuse_zero_count_without_querying() {\n         );\n     }\n }\n+\n+#[tokio::test]\n+async fn lpop_and_rpop_refuse_zero_count_without_popping() {\n+    for (make_tool, name, input) in [\n+        (\n+            redis::lpop as fn(_) -> Tool,\n+            \"redis_lpop\",\n+            json!({\"key\": \"list\", \"count\": 0}),\n+        ),\n+        (\n+            redis::lpop as fn(_) -> Tool,\n+            \"redis_lpop\",\n+            json!({\"key\": \"list\", \"count\": \"0\"}),\n+        ),\n+        (\n+            redis::rpop as fn(_) -> Tool,\n+            \"redis_rpop\",\n+            json!({\"key\": \"list\", \"count\": 0}),\n+        ),\n+        (\n+            redis::rpop as fn(_) -> Tool,\n+            \"redis_rpop\",\n+            json!({\"key\": \"list\", \"count\": \"0\"}),\n+        ),\n+    ] {\n+        let result = run(make_tool, input, None).await;\n+        assert!(result.is_error, \"{name}: expected tool error: {result:?}\");\n+        let message = text(&result);\n+        assert!(\n+            message.contains(\"count must be at least 1\"),\n+            \"{name}: {message}\"\n+        );\n+    }\n+}\n+\n+#[tokio::test]\n+async fn lpop_and_rpop_positive_count_still_pops() {\n+    for (make_tool, name, count, command, expected) in [\n+        (\n+            redis::lpop as fn(_) -> Tool,\n+            \"redis_lpop\",\n+            1,\n+            &[\"LPOP\", \"list\", \"1\"][..],\n+            \"LPOP 'list': [a]\",\n+        ),\n+        (\n+            redis::rpop as fn(_) -> Tool,\n+            \"redis_rpop\",\n+            2,\n+            &[\"RPOP\", \"list\", \"2\"][..],\n+            \"RPOP 'list': [a, b]\",\n+        ),\n+    ] {\n+        let reply = if count == 1 {\n+            \"*1\\r\\n$1\\r\\na\\r\\n\"\n+        } else {\n+            \"*2\\r\\n$1\\r\\na\\r\\n$1\\r\\nb\\r\\n\"\n+        };\n+        let result = run(\n+            make_tool,\n+            json!({\"key\": \"list\", \"count\": count}),\n+            Some((command, reply)),\n+        )\n+        .await;\n+        assert!(\n+            !result.is_error,\n+            \"{name}: unexpected tool error: {result:?}\"\n+        );\n+        assert_eq!(text(&result), expected, \"{name}\");\n+    }\n+}"
+  }
+ ],
+ "test_files": [
+  "crates/redisctl-mcp/tests/keys_limit_guard.rs"
+ ]
+}

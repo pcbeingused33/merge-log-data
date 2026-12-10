@@ -1,0 +1,58 @@
+{
+ "repo": "redis/redis-vl-python",
+ "number": 891,
+ "url": "https://github.com/redis/redis-vl-python/pull/891",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-04T11:28:27Z",
+   "body": ""
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-09T09:48:17Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "collaborator",
+   "path": "redisvl/utils/redis_protocol.py",
+   "created_at": "2026-12-04T11:28:26Z",
+   "body": "On redis-py 6.3 to 8.0.x, which `pyproject.toml` still allows, this keeps the crash from #880. With redis-py 7.4.1 and a `protocol=3, decode_responses=True` client, it returns `{}`, so `batch_query` with a vector in `return_fields` still raises `UnicodeDecodeError`, and so does every `query()` on a cluster. Sending `NEVER_DECODE` works there. Against Redis 8 on 6.3.0, 7.4.1 and 8.1.0, `batch_query` then returns the document with `str` ids and text, because `to_search_result` already reads a bytes-keyed RESP3 reply. On 7.4.1 and 8.1.0, every other combination of protocol and `decode_responses` returned identical values with and without the flag.\n\nMatching the installed redis-py was my suggestion in #880, and it was wrong. redis-py makes that choice for its own parser, but redisvl's path handles raw bytes on every version. Requesting them unconditionally also removes the version parsing:\n\n```suggestion\ndef get_search_options() -> dict:\n    \"\"\"Options for a hand-built ``execute_command(FT.SEARCH, ...)`` call.\n\n    Search replies can hold binary values such as vectors, so the connection\n    must not decode them. The result parsers decode the text fields\n    themselves, on every protocol and redis-py version.\n    \"\"\"\n    from redis.client import NEVER_DECODE\n\n    return {NEVER_DECODE: True}\n```\n\nThe four call sites would then drop their argument. The title and the Release Notes would lose \"on redis-py 8.1+\" and \"when using redis-py 8.1 or later\". The Release Notes could also say that `query()` on a cluster raised `RedisSearchError` wrapping the decode error, not a bare `UnicodeDecodeError`. `test_protocol_version_affects_never_decode` in `tests/unit/test_redis_protocol_wrapper.py` still repeats the deleted protocol check and could test this helper instead."
+  },
+  {
+   "role": "collaborator",
+   "path": "tests/unit/test_search_resp3.py",
+   "created_at": "2026-12-04T11:28:27Z",
+   "body": "On the redis-py 6.x and 7.x CI jobs, this assertion and the ones at lines 93, 123 and 140 fail with `assert None is True`, because `get_search_options` returns `{}` for RESP3 below 8.1. I ran this file against redis-py 6.4.0 and 7.4.1 and got four failures on each. Without the version check (see the comment on `redis_protocol.py`), all six pass on both."
+  },
+  {
+   "role": "collaborator",
+   "path": "tests/unit/test_search_resp3.py",
+   "created_at": "2026-12-04T11:28:27Z",
+   "body": "These two tests build the same index and run the same `FilterQuery` as `test_cluster_query_on_resp3` and its async twin above them, then add one assertion. Putting that assertion at the end of the existing pair also covers the `CountQuery` call, without a second copy of the setup:\n\n```python\n    for call in index._redis_client.execute_command.call_args_list:\n        assert call.kwargs.get(NEVER_DECODE) is True\n```\n\nIt has to loop over `call_args_list`, because `call_args` only holds the last call, which is the `CountQuery` one."
+  },
+  {
+   "role": "collaborator",
+   "path": "tests/unit/test_search_resp3.py",
+   "created_at": "2026-12-04T11:28:27Z",
+   "body": "These two tests mock a pipeline whose `execute()` returns the same str-keyed reply whatever options it receives. So they show that the flag reaches the pipeline, but not that a document with vector bytes comes back, which is the bug in #880. The module docstring also says that the integration suite covers standalone clients. A test in `tests/integration/test_search_index.py` covers the bug end to end:\n\n```python\n@pytest.mark.parametrize(\"protocol\", [2, 3])\ndef test_batch_query_returns_vectors_with_decode_responses(\n    redis_url, redis_test_name, protocol\n):\n    name = redis_test_name(\"batch_decode\")\n    client = Redis.from_url(redis_url, protocol=protocol, decode_responses=True)\n    index = SearchIndex.from_dict(\n        {\n            \"index\": {\"name\": name, \"prefix\": f\"{name}:\"},\n            \"fields\": [\n                {\"name\": \"test\", \"type\": \"tag\"},\n                {\n                    \"name\": \"embedding\",\n                    \"type\": \"vector\",\n                    \"attrs\": {\n                        \"dims\": 3,\n                        \"distance_metric\": \"cosine\",\n                        \"algorithm\": \"flat\",\n                        \"datatype\": \"float32\",\n                    },\n                },\n            ],\n        },\n        redis_client=client,\n    )\n    index.create(overwrite=True, drop=True)\n    try:\n        # -0.1 encodes as 0xcd..., which is not valid UTF-8.\n        vector = array_to_buffer([-0.1, 0.2, 0.3], \"float32\")\n        index.load([{\"id\": \"1\", \"test\": \"foo\", \"embedding\": vector}], id_field=\"id\")\n\n        query = FilterQuery(\"@test:{foo}\", return_fields=[\"test\", \"embedding\"])\n        (results,) = index.batch_query([query])\n\n        assert [doc[\"test\"] for doc in results] == [\"foo\"]\n    finally:\n        index.delete(drop=True)\n        client.close()\n```\n\nI ran it against Redis 8. On `main`, the `protocol=3` case fails with `UnicodeDecodeError` on redis-py 6.3.0, 7.4.1 and 8.1.0. Without the version check, it passes on all three. It needs `array_to_buffer` from `redisvl.redis.utils`. An async copy in `tests/integration/test_async_search_index.py` would cover `AsyncSearchIndex.batch_search`, and then these two unit tests and `_resp3_standalone_index` aren't needed."
+  }
+ ],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-04T11:43:12Z",
+   "body": "Thanks for running this across redis-py versions. I dropped the version check: `get_search_options()` now always returns `NEVER_DECODE` and the four call sites take no argument. The `NEVER_DECODE` assertion now sits at the end of the existing cluster RESP3 tests and loops over `call_args_list`, the mocked `batch_search` tests and `_resp3_standalone_index` are gone, and your `batch_query` integration test is in `test_search_index.py` with an async copy in `test_async_search_index.py`. `test_protocol_version_affects_never_decode` became `test_get_search_options_never_decodes`. I've updated the title and Release Notes as suggested.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "none",
+   "created_at": "2026-12-09T09:32:57Z",
+   "body": "## [Codecov](https://app.codecov.io/gh/redis/redis-vl-python/pull/891?dropdown=coverage&src=pr&el=h1&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis) Report\n:white_check_mark: All modified and coverable lines are covered by tests.\n:white_check_mark: Project coverage is 82.07%. Comparing base ([`449dfc9`](https://app.codecov.io/gh/redis/redis-vl-python/commit/449dfc9111e759d966fef08a16e355421e8dfe06?dropdown=coverage&el=desc&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis)) to head ([`5cee36e`](https://app.codecov.io/gh/redis/redis-vl-python/commit/5cee36ea2134871e3e6b046e1144f0ff3d79bab0?dropdown=coverage&el=desc&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis)).\n:warning: Report is 13 commits behind head on main.\n\n<details><summary>Additional details and impacted files</summary>\n\n\n\n```diff\n@@            Coverage Diff             @@\n##             main     #891      +/-   ##\n==========================================\n+ Coverage   80.39%   82.07%   +1.68%     \n==========================================\n  Files         121      121              \n  Lines       15000    17015    +2015     \n  Branches     2632     3185     +553     \n==========================================\n+ Hits        12059    13965    +1906     \n- Misses       2219     2294      +75     \n- Partials      722      756      +34     \n```\n\n| [Flag](https://app.codecov.io/gh/redis/redis-vl-python/pull/891/flags?src=pr&el=flags&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis) | Coverage Δ | |\n|---|---|---|\n| [core](https://app.codecov.io/gh/redis/redis-vl-python/pull/891/flags?src=pr&el=flag&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis) | `79.99% <100.00%> (+0.57%)` | :arrow_up: |\n\nFlags with carried forward coverage won't be shown. [Click here](https://docs.codecov.io/docs/carryforward-flags?utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis#carryforward-flags-in-the-pull-request-comment) to find out more.\n</details>\n<details><summary> :rocket: New features to boost your workflow: </summary>\n\n- :snowflake: [Test Analytics](https://docs.codecov.com/docs/test-analytics): Detect flaky tests, report on failures, and find test suite problems.\n</details>"
+  }
+ ]
+}

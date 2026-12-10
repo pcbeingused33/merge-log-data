@@ -1,0 +1,26 @@
+{
+ "repo": "grafana/azure-data-explorer-datasource",
+ "number": 1879,
+ "url": "https://github.com/grafana/azure-data-explorer-datasource/pull/1879",
+ "title": "Fix ADX dynamic arrays in trace results",
+ "merged_at": "2026-12-09T19:23:14Z",
+ "files": [
+  {
+   "filename": "pkg/azuredx/models/table.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -135,6 +135,10 @@ func converterFrameForTable(t Table, executedQueryString string, format string)\n \t\t\t\tconverter = tagsConverter\n \t\t\tcase \"logs\":\n \t\t\t\tconverter = logsConverter\n+\t\t\tcase \"references\", \"warnings\", \"stackTraces\":\n+\t\t\t\tif col.ColumnType == \"dynamic\" {\n+\t\t\t\t\tconverter = traceDynamicConverter\n+\t\t\t\t}\n \t\t\t}\n \t\t}\n \t\tconverters = append(converters, converter)\n@@ -217,6 +221,17 @@ var dynamicConverter = data.FieldConverter{\n \t},\n }\n \n+var traceDynamicConverter = data.FieldConverter{\n+\tOutputFieldType: data.FieldTypeJSON,\n+\tConverter: func(v interface{}) (interface{}, error) {\n+\t\tb, err := jsoniter.Marshal(v)\n+\t\tif err != nil {\n+\t\t\treturn nil, fmt.Errorf(\"failed to marshal dynamic trace field: %w\", err)\n+\t\t}\n+\t\treturn json.RawMessage(b), nil\n+\t},\n+}\n+\n var stringConverter = data.FieldConverter{\n \tOutputFieldType: data.FieldTypeNullableString,\n \tConverter: func(v interface{}) (interface{}, error) {"
+  },
+  {
+   "filename": "pkg/azuredx/models/table_test.go",
+   "status": "modified",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -295,3 +295,43 @@ func TestTableResponse_ToADXTimeSeries(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestTraceDynamicFields(t *testing.T) {\n+\tresponse, err := TableFromJSON(strings.NewReader(`{\"Tables\":[{\n+\t\t\"Columns\":[\n+\t\t\t{\"ColumnName\":\"references\",\"ColumnType\":\"dynamic\"},\n+\t\t\t{\"ColumnName\":\"warnings\",\"ColumnType\":\"dynamic\"},\n+\t\t\t{\"ColumnName\":\"stackTraces\",\"ColumnType\":\"dynamic\"}\n+\t\t],\n+\t\t\"Rows\":[[[{\"refType\":\"EXTERNAL\",\"spanID\":\"span\",\"traceID\":\"trace\"}],[\"slow request\"],[\"frame 1\\nframe 2\"]]]\n+\t}]}`))\n+\trequire.NoError(t, err)\n+\n+\twant := []string{\n+\t\t`[{\"refType\":\"EXTERNAL\",\"spanID\":\"span\",\"traceID\":\"trace\"}]`,\n+\t\t`[\"slow request\"]`,\n+\t\t`[\"frame 1\\nframe 2\"]`,\n+\t}\n+\tt.Run(\"trace\", func(t *testing.T) {\n+\t\tframes, err := response.ToDataFrames(\"\", data.VisTypeTrace)\n+\t\trequire.NoError(t, err)\n+\t\trequire.Len(t, frames, 1)\n+\t\trequire.Len(t, frames[0].Fields, len(want))\n+\t\tfor i, field := range frames[0].Fields {\n+\t\t\tif assert.Equal(t, data.FieldTypeJSON, field.Type(), field.Name) {\n+\t\t\t\tassert.JSONEq(t, want[i], string(field.At(0).(json.RawMessage)), field.Name)\n+\t\t\t}\n+\t\t}\n+\t})\n+\tt.Run(\"table\", func(t *testing.T) {\n+\t\tframes, err := response.ToDataFrames(\"\", data.VisTypeTable)\n+\t\trequire.NoError(t, err)\n+\t\trequire.Len(t, frames, 1)\n+\t\trequire.Len(t, frames[0].Fields, len(want))\n+\t\tfor i, field := range frames[0].Fields {\n+\t\t\tif assert.Equal(t, data.FieldTypeString, field.Type(), field.Name) {\n+\t\t\t\tassert.JSONEq(t, want[i], field.At(0).(string), field.Name)\n+\t\t\t}\n+\t\t}\n+\t})\n+}"
+  }
+ ],
+ "test_files": [
+  "pkg/azuredx/models/table_test.go"
+ ]
+}

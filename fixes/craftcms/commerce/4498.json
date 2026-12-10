@@ -1,0 +1,33 @@
+{
+ "repo": "craftcms/commerce",
+ "number": 4498,
+ "url": "https://github.com/craftcms/commerce/pull/4498",
+ "title": "Fix line item rounding for orders from another store",
+ "merged_at": "2026-12-07T23:55:03Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -3,6 +3,7 @@\n ## Unreleased\n \n - Improved the performance of inventory level queries on MySQL. ([#4494](https://github.com/craftcms/commerce/issues/4494))\n+- Fixed a bug where line item prices, promotional amounts, and subtotals were rounded using the current store’s currency instead of the order’s currency.\n - Fixed a bug where per item discounts were rounded using the current store’s currency instead of the order’s currency.\n \n ## 5.7.9 - 2026-11-18"
+  },
+  {
+   "filename": "src/models/LineItem.php",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 5,
+   "patch": "@@ -18,7 +18,6 @@\n use craft\\commerce\\enums\\LineItemType;\n use craft\\commerce\\errors\\StoreNotFoundException;\n use craft\\commerce\\events\\LineItemEvent;\n-use craft\\commerce\\helpers\\Currency;\n use craft\\commerce\\helpers\\Currency as CurrencyHelper;\n use craft\\commerce\\helpers\\LineItem as LineItemHelper;\n use craft\\commerce\\Plugin;\n@@ -471,7 +470,7 @@ public function getOptionsSignature(): string\n      */\n     public function getPrice(): float\n     {\n-        return CurrencyHelper::round($this->_price);\n+        return $this->_roundAmount($this->_price);\n     }\n \n     /**\n@@ -494,7 +493,7 @@ public function getPromotionalPrice(): ?float\n             return null;\n         }\n \n-        return CurrencyHelper::round($this->_promotionalPrice);\n+        return $this->_roundAmount($this->_promotionalPrice);\n     }\n \n     /**\n@@ -542,7 +541,7 @@ public function getPromotionalAmount(): float\n             return 0;\n         }\n \n-        return Currency::round($this->getPrice() - $this->getPromotionalPrice());\n+        return $this->_roundAmount($this->getPrice() - $this->getPromotionalPrice());\n     }\n \n     /**\n@@ -711,7 +710,16 @@ public function getSubtotal(): float\n             $salePrice = $this->salePrice;\n         }\n \n-        return CurrencyHelper::round($this->qty * $salePrice);\n+        return $this->_roundAmount($this->qty * $salePrice);\n+    }\n+\n+    /**\n+     * Rounds in the order's currency. A line item with no order, or an order\n+     * with no currency yet, uses the current store's currency.\n+     */\n+    private function _roundAmount(float $amount): float\n+    {\n+        return CurrencyHelper::round($amount, $this->getOrder()?->currency);\n     }\n \n     /**"
+  },
+  {
+   "filename": "tests/unit/models/LineItemTest.php",
+   "status": "modified",
+   "additions": 60,
+   "deletions": 0,
+   "patch": "@@ -13,7 +13,9 @@\n use craft\\commerce\\elements\\Variant;\n use craft\\commerce\\enums\\LineItemType;\n use craft\\commerce\\models\\LineItem;\n+use craft\\commerce\\models\\Store;\n use craft\\commerce\\Plugin;\n+use craft\\commerce\\services\\Stores;\n use craft\\commerce\\test\\mockclasses\\Purchasable;\n use craft\\errors\\SiteNotFoundException;\n use craft\\helpers\\Json;\n@@ -60,6 +62,64 @@ public function testPriceRounding(): void\n         self::assertSame(2.22, $lineItem->getSubtotal());\n     }\n \n+    /**\n+     * Prices on an order from another store must round in the order's currency,\n+     * not the currency of the store for the current site.\n+     *\n+     * @dataProvider orderCurrencyCases\n+     */\n+    public function testAmountsUseOrderCurrency(\n+        string $orderCurrency,\n+        string $currentCurrency,\n+        float $price,\n+        float $promotionalPrice,\n+        int $qty,\n+        float $expectedPrice,\n+        float $expectedPromotionalPrice,\n+        float $expectedPromotionalAmount,\n+        float $expectedSubtotal,\n+    ): void {\n+        $plugin = Plugin::getInstance();\n+        $stores = $plugin->getStores();\n+\n+        $currentStore = new Store();\n+        $currentStore->setCurrency($currentCurrency);\n+\n+        $order = $this->make(Order::class, [\n+            'currency' => $orderCurrency,\n+        ]);\n+        $lineItem = new LineItem();\n+        $lineItem->setOrder($order);\n+        $lineItem->setPrice($price);\n+        $lineItem->setPromotionalPrice($promotionalPrice);\n+        $lineItem->qty = $qty;\n+\n+        try {\n+            $plugin->set('stores', $this->make(Stores::class, [\n+                'getCurrentStore' => $currentStore,\n+            ]));\n+\n+            self::assertSame($expectedPrice, $lineItem->getPrice());\n+            self::assertSame($expectedPromotionalPrice, $lineItem->getPromotionalPrice());\n+            self::assertSame($expectedPromotionalAmount, $lineItem->getPromotionalAmount());\n+            self::assertSame($expectedSubtotal, $lineItem->getSubtotal());\n+        } finally {\n+            $plugin->set('stores', $stores);\n+        }\n+    }\n+\n+    public static function orderCurrencyCases(): array\n+    {\n+        return [\n+            // Current site is JPY (0 decimals). A USD order must keep cents.\n+            'usd order while current store is jpy' => ['USD', 'JPY', 1.239, 1.114, 2, 1.24, 1.11, 0.13, 2.22],\n+            // Current site is USD (2 decimals). A yen order must not keep cents.\n+            'jpy order while current store is usd' => ['JPY', 'USD', 1.5, 0.5, 2, 2.0, 1.0, 1.0, 2.0],\n+            // Current site is USD. A 3-decimal currency must not collapse 1.234 to 1.23.\n+            'kwd order while current store is usd' => ['KWD', 'USD', 1.234, 1.111, 1, 1.234, 1.111, 0.123, 1.111],\n+        ];\n+    }\n+\n     /**\n      *\n      */"
+  }
+ ],
+ "test_files": [
+  "tests/unit/models/LineItemTest.php"
+ ]
+}

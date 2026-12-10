@@ -1,0 +1,26 @@
+{
+ "repo": "getsentry/sentry-elixir",
+ "number": 1283,
+ "url": "https://github.com/getsentry/sentry-elixir/pull/1283",
+ "title": "fix(logs): format non-ASCII binary formats in the error backend",
+ "merged_at": "2026-12-02T08:48:47Z",
+ "files": [
+  {
+   "filename": "lib/sentry/logger_handler/error_backend.ex",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 1,
+   "patch": "@@ -120,7 +120,21 @@ defmodule Sentry.LoggerHandler.ErrorBackend do\n          sentry_opts,\n          config\n        ) do\n-    string_message = format |> :io_lib.format(format_args) |> IO.chardata_to_string()\n+    # :io_lib.format/2 reads a UTF-8 binary byte by byte. Atoms and other\n+    # io:format() values (charlists, non-UTF-8 binaries) are left unchanged:\n+    # converting them raises, and the handler rescue drops the event.\n+    format =\n+      if is_binary(format) and String.valid?(format) do\n+        String.to_charlist(format)\n+      else\n+        format\n+      end\n+\n+    string_message =\n+      format\n+      |> :io_lib.format(format_args)\n+      |> IO.chardata_to_string()\n+\n     log_from_crash_reason(log_event.meta[:crash_reason], string_message, sentry_opts, config)\n   end\n "
+  },
+  {
+   "filename": "test/sentry/logger_handler_test.exs",
+   "status": "modified",
+   "additions": 35,
+   "deletions": 0,
+   "patch": "@@ -216,6 +216,41 @@ defmodule Sentry.LoggerHandlerTest do\n       refute_receive {^ref, _event}, 100\n     end\n \n+    @tag handler_config: %{capture_log_messages: true}\n+    test \"formats non-ASCII binary format strings\", %{sender_ref: ref, handler_name: handler_name} do\n+      :logger.error(\"café request failed: ~p\", [:timeout])\n+\n+      assert_receive {^ref, event}\n+      assert event.message.formatted == \"café request failed: timeout\"\n+\n+      :logger.error(~c\"café request failed: ~p\", [:timeout])\n+\n+      assert_receive {^ref, charlist_event}\n+      assert charlist_event.message.formatted == \"café request failed: timeout\"\n+\n+      # :logger turns an atom format into a charlist before handlers see it.\n+      # io:format() still allows an atom, so deliver that shape directly.\n+      {:ok, handler_config} = :logger.get_handler_config(handler_name)\n+\n+      :ok =\n+        Sentry.LoggerHandler.log(\n+          %{\n+            level: :error,\n+            msg: {:hello, []},\n+            meta: %{time: System.system_time(:microsecond)}\n+          },\n+          handler_config\n+        )\n+\n+      assert_receive {^ref, atom_event}\n+      assert atom_event.message.formatted == \"hello\"\n+\n+      :logger.error(<<0xE9, \" request failed: ~p\">>, [:timeout])\n+\n+      assert_receive {^ref, latin1_event}\n+      assert latin1_event.message.formatted == \"é request failed: timeout\"\n+    end\n+\n     @tag handler_config: %{capture_log_messages: true}\n     test \"support structured logs keyword\", %{sender_ref: ref} do\n       Logger.error(foo: \"bar\")"
+  }
+ ],
+ "test_files": [
+  "test/sentry/logger_handler_test.exs"
+ ]
+}

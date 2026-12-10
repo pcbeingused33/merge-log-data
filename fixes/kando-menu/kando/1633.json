@@ -1,0 +1,33 @@
+{
+ "repo": "kando-menu/kando",
+ "number": 1633,
+ "url": "https://github.com/kando-menu/kando/pull/1633",
+ "title": "Fix Linux system icon priority across reloads",
+ "merged_at": "2026-12-04T04:42:25Z",
+ "files": [
+  {
+   "filename": "docs/changelog.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -44,6 +44,7 @@ The [Unreleased] section contains changes which are not released yet. If you wan\n - Fixed an issue where the Kando menu-window would appear in the wrong position on certain Linux compositors by constraining a macOS resize/move fix to macOS only. Thanks to [@CoreParadox](https://github.com/CoreParadox) for the fix!\n - Fixed an issue on KDE Wayland where the remote-desktop permission dialog was shown on every login because the restore token returned by xdg-desktop-portal-kde was discarded. Thanks to [@rinaldosenofonte](https://github.com/rinaldosenofonte) for the fix!\n - Fixed an issue on macOS where opening a menu with the [AeroSpace](https://github.com/nikitabobko/AeroSpace) window manager switched to the workspace the menu was first opened on. The menu window is now truly borderless, so AeroSpace no longer manages it. Thanks to [@HarinKhakhi](https://github.com/HarinKhakhi) for the fix!\n+- Fixed inconsistent Linux icon selection when user and system pixmaps share a name or an icon theme spans multiple directories. Thanks to [@pcbeingused33](https://github.com/pcbeingused33) for the fix!\n \n ## [Kando 3.0.1](https://github.com/kando-menu/kando/releases/tag/v3.0.1)\n "
+  },
+  {
+   "filename": "src/main/backends/linux/backend.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -518,7 +518,7 @@ export abstract class LinuxBackend extends Backend {\n     // First look for icons in the special directories. These are usually used for\n     // application-specific icons. Iterate backwards to ensure that icons from the first\n     // directory overwrite icons from later directories.\n-    for (const dir of this.specialIconDirectories.reverse()) {\n+    for (const dir of [...this.specialIconDirectories].reverse()) {\n       if (!fs.existsSync(dir)) {\n         continue; // Skip if the directory does not exist.\n       }\n@@ -535,8 +535,9 @@ export abstract class LinuxBackend extends Backend {\n \n     // Iterate over all base paths backwards to ensure that icons from the first path\n     // overwrite icons from later paths.\n-    for (const basePath of basePaths.reverse()) {\n-      for (const size of sizes.reverse()) {\n+    const sizesInReversePriority = [...sizes].reverse();\n+    for (const basePath of [...basePaths].reverse()) {\n+      for (const size of sizesInReversePriority) {\n         for (const context of contexts) {\n           // Some themes sort first by size, some by context.\n           const directories = ["
+  },
+  {
+   "filename": "test/unit-tests/linux-icon-priority.spec.ts",
+   "status": "added",
+   "additions": 72,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,72 @@\n+//////////////////////////////////////////////////////////////////////////////////////////\n+//   _  _ ____ _  _ ___  ____                                                           //\n+//   |_/  |__| |\\ | |  \\ |  |    This file belongs to Kando, the cross-platform         //\n+//   | \\_ |  | | \\| |__/ |__|    pie menu. Read more on github.com/kando-menu/kando     //\n+//                                                                                      //\n+//////////////////////////////////////////////////////////////////////////////////////////\n+\n+// SPDX-FileCopyrightText: Simon Schneegans <code@simonschneegans.de>\n+// SPDX-License-Identifier: MIT\n+\n+// SPDX-FileCopyrightText: Alex <alex.castillog33@gmail.com>\n+// SPDX-License-Identifier: MIT\n+\n+import * as fs from 'node:fs';\n+import * as os from 'node:os';\n+import * as path from 'node:path';\n+import { expect } from 'chai';\n+\n+import { LinuxBackend } from '../../src/main/backends/linux/backend';\n+\n+describe('Linux system icon priority', () => {\n+  let directory: string;\n+  let backend: LinuxBackend;\n+\n+  function createIcon(...parts: string[]): string {\n+    const filename = path.join(directory, ...parts);\n+    fs.mkdirSync(path.dirname(filename), { recursive: true });\n+    fs.writeFileSync(filename, '');\n+    return 'file://' + filename;\n+  }\n+\n+  beforeEach(() => {\n+    directory = fs.mkdtempSync(path.join(os.tmpdir(), 'kando-icons-'));\n+    // Skip desktop discovery and point icon lookup at the test fixtures.\n+    backend = Object.create(LinuxBackend.prototype);\n+    backend['getCurrentIconTheme'] = async () => 'test-theme';\n+    backend['iconThemePaths'] = ['user', 'system'].map((scope) =>\n+      path.join(directory, scope, 'icons')\n+    );\n+    backend['specialIconDirectories'] = ['user', 'system'].map((scope) =>\n+      path.join(directory, scope, 'pixmaps')\n+    );\n+  });\n+\n+  afterEach(() => {\n+    fs.rmSync(directory, { recursive: true, force: true });\n+  });\n+\n+  it('keeps the user pixmap preferred across reloads', async () => {\n+    const userIcon = createIcon('user', 'pixmaps', 'test-icon.png');\n+    createIcon('system', 'pixmaps', 'test-icon.png');\n+\n+    const first = await backend.getSystemIcons();\n+    const second = await backend.getSystemIcons();\n+\n+    expect([first.get('test-icon'), second.get('test-icon')]).to.deep.equal([\n+      userIcon,\n+      userIcon,\n+    ]);\n+  });\n+\n+  it('prefers the scalable size in the highest-priority theme directory', async () => {\n+    const userTheme = ['user', 'icons', 'test-theme'];\n+    const scalableIcon = createIcon(...userTheme, 'scalable', 'apps', 'test-icon.svg');\n+    createIcon(...userTheme, '48x48', 'apps', 'test-icon.png');\n+    createIcon('system', 'icons', 'test-theme', 'scalable', 'apps', 'test-icon.svg');\n+\n+    const icons = await backend.getSystemIcons();\n+\n+    expect(icons.get('test-icon')).to.equal(scalableIcon);\n+  });\n+});"
+  }
+ ],
+ "test_files": [
+  "test/unit-tests/linux-icon-priority.spec.ts"
+ ]
+}

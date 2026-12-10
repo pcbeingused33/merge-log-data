@@ -1,0 +1,48 @@
+{
+ "repo": "rapidsai/quent",
+ "number": 998,
+ "url": "https://github.com/rapidsai/quent/pull/998",
+ "title": "fix(ui): validate blank entity window end against query duration",
+ "merged_at": "2026-12-09T17:58:28Z",
+ "files": [
+  {
+   "filename": "ui/src/components/entities-table/EntitiesTable.test.tsx",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 0,
+   "patch": "@@ -254,6 +254,25 @@ describe('EntitiesTable', () => {\n     expect(useEntities.mock.lastCall?.[1]).toEqual({ enabled: false });\n   });\n \n+  it('uses the query duration to validate a blank window end', () => {\n+    renderTable(<EntitiesTable engineId=\"engine-1\" queryId=\"query-1\" queryBundle={queryBundle} />);\n+\n+    const start = screen.getByLabelText('Window start (s)');\n+    fireEvent.change(screen.getByLabelText('Window end (s)'), { target: { value: '' } });\n+    fireEvent.change(start, { target: { value: '11' } });\n+\n+    expect(screen.getByRole('alert')).toHaveTextContent('Window start must not exceed window end.');\n+    act(() => vi.advanceTimersByTime(300));\n+    expect(useEntities.mock.lastCall?.[1]).toEqual({ enabled: false });\n+\n+    fireEvent.change(start, { target: { value: '9' } });\n+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();\n+    expect(useEntities.mock.lastCall?.[1]).toEqual({ enabled: false });\n+    act(() => vi.advanceTimersByTime(300));\n+    expect(useEntities.mock.lastCall?.[1]).toEqual({ enabled: true });\n+    expect(useEntities.mock.lastCall?.[0].request.entry.window).toEqual({ start: 9, end: 10 });\n+  });\n+\n   it('shows usage and state durations and supports keyboard row selection', () => {\n     renderTable(<EntitiesTable engineId=\"engine-1\" queryId=\"query-1\" queryBundle={queryBundle} />);\n "
+  },
+  {
+   "filename": "ui/src/components/entities-table/useEntityTable.ts",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 3,
+   "patch": "@@ -240,8 +240,8 @@ export function useEntityTable({ engineId, queryId, queryBundle }: UseEntityTabl\n     [entities.resources]\n   );\n   const { errors: validationErrors, invalidFields: invalidFilterFields } = useMemo(\n-    () => validateEntityFilters(filters),\n-    [filters]\n+    () => validateEntityFilters(filters, durationS),\n+    [filters, durationS]\n   );\n \n   // Only text inputs need debouncing. Dropdowns, page, and sort fire immediately.\n@@ -261,7 +261,15 @@ export function useEntityTable({ engineId, queryId, queryBundle }: UseEntityTabl\n     () => buildEntityRequest({ filters: effectiveFilters, operatorIds, page, queryId, durationS }),\n     [durationS, effectiveFilters, operatorIds, page, queryId]\n   );\n-  const query = useEntities({ engineId, request }, { enabled: validationErrors.length === 0 });\n+  // Keep fetching disabled while the debounced inputs still hold an invalid value.\n+  const query = useEntities(\n+    { engineId, request },\n+    {\n+      enabled:\n+        validationErrors.length === 0 &&\n+        validateEntityFilters(effectiveFilters, durationS).errors.length === 0,\n+    }\n+  );\n   const requestPending = query.isFetching;\n   const rows = useMemo(() => entityRows(query.data), [query.data]);\n   useEffect(() => {"
+  },
+  {
+   "filename": "ui/src/components/entities-table/utils.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 2,
+   "patch": "@@ -47,7 +47,10 @@ export interface EntityFilterValidation {\n   invalidFields: Set<EntityNumberFilterField>;\n }\n \n-export function validateEntityFilters(filters: EntityFilters): EntityFilterValidation {\n+export function validateEntityFilters(\n+  filters: EntityFilters,\n+  durationS: number\n+): EntityFilterValidation {\n   const windowStart = parseOptionalNumber(filters.windowStart);\n   const windowEnd = parseOptionalNumber(filters.windowEnd);\n   const minUsageS = parseOptionalNumber(filters.minUsageS);\n@@ -74,7 +77,8 @@ export function validateEntityFilters(filters: EntityFilters): EntityFilterValid\n     errors.push('Window end cannot be negative.');\n     invalidFields.add('windowEnd');\n   }\n-  if (windowStart !== null && windowEnd !== null && windowStart > windowEnd) {\n+  const effectiveWindowEnd = filters.windowEnd.trim() === '' ? durationS : windowEnd;\n+  if (windowStart !== null && effectiveWindowEnd !== null && windowStart > effectiveWindowEnd) {\n     errors.push('Window start must not exceed window end.');\n     invalidFields.add('windowStart');\n     invalidFields.add('windowEnd');"
+  },
+  {
+   "filename": "ui/src/features/view-state/ViewStateBoundary.test.tsx",
+   "status": "modified",
+   "additions": 42,
+   "deletions": 0,
+   "patch": "@@ -861,6 +861,48 @@ describe('ViewStateBoundary', () => {\n     });\n   });\n \n+  it('refuses to copy entity filters when a blank window end falls before the start', async () => {\n+    const writeText = vi.fn().mockResolvedValue(undefined);\n+    Object.defineProperty(navigator, 'clipboard', {\n+      configurable: true,\n+      value: { writeText },\n+    });\n+    const toastSpy = vi.spyOn(toast, 'add');\n+    const tableState: EntitiesTableState = {\n+      filters: {\n+        entityType: null,\n+        resourceId: null,\n+        minUsageS: '',\n+        windowStart: String(BOUNDARY_PROPS.durationSeconds + 1),\n+        windowEnd: '',\n+        sortDir: 'Desc',\n+        pageSize: 50,\n+      },\n+      page: 0,\n+      selected: null,\n+      selectedEntityId: null,\n+    };\n+\n+    render(\n+      <JotaiProvider>\n+        <ViewStateBoundary {...BOUNDARY_PROPS} activeTab=\"entities\">\n+          <SeedEntitiesState state={tableState} />\n+          <CopyLinkButton />\n+        </ViewStateBoundary>\n+      </JotaiProvider>\n+    );\n+\n+    await userEvent.click(screen.getByRole('button', { name: 'Copy Link' }));\n+\n+    expect(toastSpy).toHaveBeenCalledWith(\n+      expect.objectContaining({\n+        type: 'error',\n+        description: 'Fix the entity filters before capturing view state.',\n+      })\n+    );\n+    expect(writeText).not.toHaveBeenCalled();\n+  });\n+\n   it('shows an error toast when copying fails', async () => {\n     Object.defineProperty(navigator, 'clipboard', {\n       configurable: true,"
+  },
+  {
+   "filename": "ui/src/features/view-state/viewState.capture.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -113,7 +113,7 @@ export function captureEntitiesState(\n   durationSeconds: number\n ): ViewStateEntitiesState | null {\n   const filters = tableState.filters ?? defaultEntityFilters(durationSeconds);\n-  if (validateEntityFilters(filters).errors.length > 0) {\n+  if (validateEntityFilters(filters, durationSeconds).errors.length > 0) {\n     return null;\n   }\n   const minUsageS = parseOptionalNumber(filters.minUsageS);"
+  }
+ ],
+ "test_files": [
+  "ui/src/components/entities-table/EntitiesTable.test.tsx",
+  "ui/src/features/view-state/ViewStateBoundary.test.tsx"
+ ]
+}

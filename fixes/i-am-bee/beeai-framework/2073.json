@@ -1,0 +1,71 @@
+{
+ "repo": "i-am-bee/beeai-framework",
+ "number": 2073,
+ "url": "https://github.com/i-am-bee/beeai-framework/pull/2073",
+ "title": "fix(tools): ignore trailing slash in code interpreter URL",
+ "merged_at": "2026-12-03T17:25:03Z",
+ "files": [
+  {
+   "filename": "python/beeai_framework/tools/code/python.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -76,7 +76,7 @@ class PythonTool(Tool[PythonToolInput, ToolRunOptions, PythonToolOutput]):\n \n     def __init__(self, code_interpreter_url: str, storage: PythonStorage, preprocess: PreProcess | None = None) -> None:\n         super().__init__()\n-        self._code_interpreter_url = code_interpreter_url\n+        self._code_interpreter_url = code_interpreter_url.rstrip(\"/\")\n         self._storage = storage\n         self._preprocess = preprocess\n "
+  },
+  {
+   "filename": "python/beeai_framework/tools/code/sandbox.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -67,7 +67,7 @@ async def _run(\n     ) -> StringToolOutput:\n         try:\n             result = await PythonTool.call_code_interpreter(\n-                f\"{self._tool_options.code_interpreter_url}/v1/execute-custom-tool\",\n+                f\"{self._tool_options.code_interpreter_url.rstrip('/')}/v1/execute-custom-tool\",\n                 {\n                     \"tool_source_code\": self._tool_options.source_code,\n                     \"tool_input_json\": tool_input.model_dump_json()\n@@ -88,7 +88,7 @@ async def _run(\n     async def from_source_code(cls, /, url: str, source_code: str, env: dict[str, Any] | None = None) -> Self:\n         try:\n             result = await PythonTool.call_code_interpreter(\n-                f\"{url}/v1/parse-custom-tool\", {\"tool_source_code\": source_code}\n+                f\"{url.rstrip('/')}/v1/parse-custom-tool\", {\"tool_source_code\": source_code}\n             )\n \n             if result.get(\"error_messages\"):"
+  },
+  {
+   "filename": "python/tests/tools/code/test_sandbox.py",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 0,
+   "patch": "@@ -26,3 +26,28 @@ async def test_sandbox_error_messages_joined_correctly() -> None:\n         )\n \n     assert \"SyntaxError on line 1\\nMissing return statement\" in str(exc_info.value)\n+\n+\n+@pytest.mark.unit\n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\"url\", [\"http://fake-url\", \"http://fake-url/\"])\n+async def test_sandbox_urls_ignore_trailing_slash(url: str) -> None:\n+    with patch(\n+        \"beeai_framework.tools.code.sandbox.PythonTool.call_code_interpreter\",\n+        new_callable=AsyncMock,\n+        return_value={\n+            \"tool_name\": \"test\",\n+            \"tool_description\": \"A test tool\",\n+            \"tool_input_schema_json\": '{\"type\": \"object\", \"properties\": {}}',\n+        },\n+    ) as call_code_interpreter:\n+        tool = await SandboxTool.from_source_code(url=url, source_code=\"def test() -> None: ...\")\n+    assert call_code_interpreter.call_args.args[0] == \"http://fake-url/v1/parse-custom-tool\"\n+\n+    with patch(\n+        \"beeai_framework.tools.code.sandbox.PythonTool.call_code_interpreter\",\n+        new_callable=AsyncMock,\n+        return_value={\"tool_output_json\": \"null\"},\n+    ) as call_code_interpreter:\n+        await tool.run({})\n+    assert call_code_interpreter.call_args.args[0] == \"http://fake-url/v1/execute-custom-tool\""
+  },
+  {
+   "filename": "python/tests/tools/test_python.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -108,3 +108,19 @@ async def test_with_file(tool: PythonTool) -> None:\n         )\n     assert result.stdout\n     assert \"4\" in result.stdout\n+\n+\n+@pytest.mark.unit\n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\"url\", [\"http://localhost:50081\", \"http://localhost:50081/\"])\n+async def test_execute_url_ignores_trailing_slash(test_dirs: tuple[str, str], url: str) -> None:\n+    tool = PythonTool(\n+        code_interpreter_url=url,\n+        storage=LocalPythonStorage(local_working_dir=test_dirs[0], interpreter_working_dir=test_dirs[1]),\n+    )\n+    with patch(\n+        \"beeai_framework.tools.code.PythonTool.call_code_interpreter\",\n+        return_value={\"stdout\": \"\", \"stderr\": \"\", \"exit_code\": 0, \"files\": {}},\n+    ) as call:\n+        await tool.run({\"language\": \"python\", \"code\": \"pass\", \"input_files\": []})\n+    assert call.call_args.kwargs[\"url\"] == \"http://localhost:50081/v1/execute\""
+  },
+  {
+   "filename": "typescript/src/tools/custom.test.ts",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 0,
+   "patch": "@@ -143,6 +143,29 @@ describe(\"CustomTool\", () => {\n     ).rejects.toThrow('Tool \"test\" has occurred an error!');\n   });\n \n+  it(\"should ignore a trailing slash in the code interpreter URL\", async () => {\n+    mocks.fetch.mockResolvedValueOnce({\n+      ok: true,\n+      json: () =>\n+        Promise.resolve({\n+          tool_name: \"test\",\n+          tool_description: \"A test tool\",\n+          tool_input_schema_json: JSON.stringify({ type: \"object\", properties: {} }),\n+        }),\n+    });\n+\n+    const customTool = await CustomTool.fromSourceCode({ url: \"http://localhost/\" }, \"source code\");\n+    expect(mocks.fetch.mock.lastCall?.[0]).toBe(\"http://localhost/v1/parse-custom-tool\");\n+\n+    mocks.fetch.mockResolvedValueOnce({\n+      ok: true,\n+      json: () => Promise.resolve({ tool_output_json: \"null\" }),\n+    });\n+\n+    await customTool.run({}, { signal: new AbortController().signal });\n+    expect(mocks.fetch.mock.lastCall?.[0]).toBe(\"http://localhost/v1/execute-custom-tool\");\n+  });\n+\n   it(\"should handle HTTP error responses\", async () => {\n     mocks.fetch.mockResolvedValueOnce({\n       ok: false,"
+  },
+  {
+   "filename": "typescript/src/tools/custom.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -75,7 +75,7 @@ export class CustomTool extends Tool<StringToolOutput, CustomToolOptions, Custom\n   ) {\n     try {\n       const result = await callCodeInterpreter({\n-        url: `${this.options.codeInterpreter.url}/v1/execute-custom-tool`,\n+        url: `${this.options.codeInterpreter.url.replace(/\\/+$/, \"\")}/v1/execute-custom-tool`,\n         body: {\n           tool_source_code: this.options.sourceCode,\n           tool_input_json: JSON.stringify(input),\n@@ -108,7 +108,7 @@ export class CustomTool extends Tool<StringToolOutput, CustomToolOptions, Custom\n   ) {\n     try {\n       const result = await callCodeInterpreter({\n-        url: `${codeInterpreter.url}/v1/parse-custom-tool`,\n+        url: `${codeInterpreter.url.replace(/\\/+$/, \"\")}/v1/parse-custom-tool`,\n         body: {\n           tool_source_code: sourceCode,\n         },"
+  },
+  {
+   "filename": "typescript/src/tools/python/python.test.ts",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 1,
+   "patch": "@@ -3,7 +3,7 @@\n  * SPDX-License-Identifier: Apache-2.0\n  */\n \n-import { describe, it, expect } from \"vitest\";\n+import { describe, it, expect, vi } from \"vitest\";\n import { PythonTool } from \"@/tools/python/python.js\";\n import { verifyDeserialization } from \"@tests/e2e/utils.js\";\n import { LocalPythonStorage } from \"@/tools/python/storage.js\";\n@@ -55,6 +55,26 @@ describe(\"PythonTool\", () => {\n     ).rejects.toThrow(\"The received tool input does not match the expected schema.\");\n   });\n \n+  it(\"Ignores a trailing slash in the code interpreter URL\", async () => {\n+    const fetchMock = vi.spyOn(globalThis, \"fetch\").mockResolvedValueOnce({\n+      ok: true,\n+      json: () => Promise.resolve({ stdout: \"\", stderr: \"\", exit_code: 0, files: {} }),\n+    } as Response);\n+    try {\n+      const tool = new PythonTool({\n+        codeInterpreter: { url: \"http://localhost:50081/\" },\n+        storage: new LocalPythonStorage({\n+          interpreterWorkingDir: \"/tmp/code-interpreter-storage\",\n+          localWorkingDir: \"./test_dir/\",\n+        }),\n+      });\n+      await tool.run({ language: \"python\", code: \"pass\" });\n+      expect(fetchMock.mock.lastCall?.[0]).toBe(\"http://localhost:50081/v1/execute\");\n+    } finally {\n+      fetchMock.mockRestore();\n+    }\n+  });\n+\n   it(\"serializes\", async () => {\n     const tool = getPythonTool();\n     const serialized = await tool.serialize();"
+  },
+  {
+   "filename": "typescript/src/tools/python/python.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -136,7 +136,7 @@ export class PythonTool extends Tool<PythonToolOutput, PythonToolOptions> {\n     const prefix = \"/workspace/\";\n \n     const result = await callCodeInterpreter({\n-      url: `${this.options.codeInterpreter.url}/v1/execute`,\n+      url: `${this.options.codeInterpreter.url.replace(/\\/+$/, \"\")}/v1/execute`,\n       body: {\n         source_code: await getSourceCode(),\n         files: Object.fromEntries("
+  }
+ ],
+ "test_files": [
+  "python/tests/tools/code/test_sandbox.py",
+  "python/tests/tools/test_python.py",
+  "typescript/src/tools/custom.test.ts",
+  "typescript/src/tools/python/python.test.ts"
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "StarTrail-org/LEANN",
+ "number": 507,
+ "url": "https://github.com/StarTrail-org/LEANN/pull/507",
+ "title": "fix(chat): replace retired gemini-2.5-flash default with gemini-3.5-flash-lite",
+ "merged_at": "2026-12-03T02:10:29Z",
+ "files": [
+  {
+   "filename": "docs/configuration-guide.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -343,7 +343,7 @@ leann build my-docs \\\n **LiteLLM** (`--llm litellm`)\n - **Pros**: One provider for 100+ backends (OpenAI, Anthropic, Gemini, Bedrock, Vertex, Azure, Groq, OpenRouter, ...) via a single interface; the model prefix picks the backend\n - **Cons**: Requires the optional dependency (`pip install \"leann-core[litellm]\"`)\n-- **Models**: prefix the model with its provider, e.g. `gpt-4o` (OpenAI), `anthropic/claude-haiku-4-5`, `gemini/gemini-2.5-flash`, `openrouter/meta-llama/llama-3.1-70b-instruct`\n+- **Models**: prefix the model with its provider, e.g. `gpt-4o` (OpenAI), `anthropic/claude-haiku-4-5`, `gemini/gemini-3.5-flash-lite`, `openrouter/meta-llama/llama-3.1-70b-instruct`\n - **Credentials**: reads each provider's own env var automatically (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, ...). To route through a self-hosted LiteLLM proxy instead, pass `--api-base http://localhost:4000 --api-key <virtual-key>` (or set `LITELLM_BASE_URL` / `LITELLM_API_KEY`)\n - **Thinking Budget**: `--thinking-budget low/medium/high` maps to LiteLLM's unified `reasoning_effort` and is dropped for models that don't reason\n "
+  },
+  {
+   "filename": "packages/leann-core/src/leann/chat.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -740,7 +740,7 @@ def ask(self, prompt: str, **kwargs) -> str:\n class GeminiChat(LLMInterface):\n     \"\"\"LLM interface for Google Gemini models.\"\"\"\n \n-    def __init__(self, model: str = \"gemini-2.5-flash\", api_key: Optional[str] = None):\n+    def __init__(self, model: str = \"gemini-3.5-flash-lite\", api_key: Optional[str] = None):\n         self.model = model\n         self.api_key = api_key or os.getenv(\"GEMINI_API_KEY\")\n \n@@ -1160,7 +1160,7 @@ class LiteLLMChat(LLMInterface):\n     Azure, Groq, OpenRouter, and many more:\n         - ``gpt-4o`` -> OpenAI\n         - ``anthropic/claude-haiku-4-5`` -> Anthropic\n-        - ``gemini/gemini-2.5-flash`` -> Google Gemini\n+        - ``gemini/gemini-3.5-flash-lite`` -> Google Gemini\n         - ``openrouter/meta-llama/llama-3.1-70b-instruct`` -> OpenRouter\n         - ``bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0`` -> AWS Bedrock\n \n@@ -1308,7 +1308,7 @@ def get_llm(llm_config: Optional[dict[str, Any]] = None) -> LLMInterface:\n             base_url=llm_config.get(\"base_url\"),\n         )\n     elif llm_type == \"gemini\":\n-        return GeminiChat(model=model or \"gemini-2.5-flash\", api_key=llm_config.get(\"api_key\"))\n+        return GeminiChat(model=model or \"gemini-3.5-flash-lite\", api_key=llm_config.get(\"api_key\"))\n     elif llm_type == \"anthropic\":\n         # The default model is AnthropicChat's signature default and nothing else.\n         # Naming it here as well is what let the two drift apart: the factory went on"
+  },
+  {
+   "filename": "tests/test_gemini_default_model.py",
+   "status": "added",
+   "additions": 72,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,72 @@\n+\"\"\"\n+Tests for the default model of the Gemini provider.\n+\n+These tests build the LLM through ``get_llm`` without triggering LEANN's compiled\n+backend imports, and without any network access.\n+\"\"\"\n+\n+import os\n+import sys\n+from unittest.mock import patch\n+\n+import pytest\n+\n+_LEANN_SRC = os.path.join(os.path.dirname(__file__), \"..\", \"packages\", \"leann-core\", \"src\")\n+if _LEANN_SRC not in sys.path:\n+    sys.path.insert(0, os.path.abspath(_LEANN_SRC))\n+\n+if \"leann\" not in sys.modules:\n+    import types\n+\n+    _stub = types.ModuleType(\"leann\")\n+    _stub.__path__ = [os.path.join(os.path.abspath(_LEANN_SRC), \"leann\")]\n+    sys.modules[\"leann\"] = _stub\n+\n+pytest.importorskip(\"google.genai\")\n+\n+# Google retired gemini-2.5-flash on the Gemini API on 2026-12-01.\n+_RETIRED = \"gemini-2.5-flash\"\n+\n+\n+class TestGeminiDefaultModel:\n+    @patch(\"google.genai.Client\")\n+    def test_class_default_is_not_retired(self, mock_client_cls):\n+        from leann.chat import GeminiChat\n+\n+        llm = GeminiChat(api_key=\"test-key\")\n+\n+        assert llm.model != _RETIRED\n+\n+    @patch(\"google.genai.Client\")\n+    def test_factory_default_matches_the_chat_class_default(self, mock_client_cls):\n+        from leann.chat import GeminiChat, get_llm\n+\n+        llm = get_llm({\"type\": \"gemini\", \"api_key\": \"test-key\"})\n+\n+        assert isinstance(llm, GeminiChat)\n+        assert llm.model == GeminiChat(api_key=\"test-key\").model\n+        assert llm.model != _RETIRED\n+\n+    @patch(\"google.genai.Client\")\n+    def test_factory_keeps_an_explicit_model(self, mock_client_cls):\n+        from leann.chat import GeminiChat, get_llm\n+\n+        llm = get_llm({\"type\": \"gemini\", \"model\": \"gemini-3.8-flash\", \"api_key\": \"test-key\"})\n+\n+        assert isinstance(llm, GeminiChat)\n+        assert llm.model == \"gemini-3.8-flash\"\n+\n+    @patch(\"google.genai.Client\")\n+    def test_ask_sends_the_default_model(self, mock_client_cls):\n+        from types import SimpleNamespace\n+\n+        from leann.chat import GeminiChat\n+\n+        generate = mock_client_cls.return_value.models.generate_content\n+        generate.return_value = SimpleNamespace(text=\" the answer \")\n+\n+        llm = GeminiChat(api_key=\"test-key\")\n+\n+        assert llm.ask(\"hi\") == \"the answer\"\n+        assert generate.call_args.kwargs[\"model\"] == llm.model\n+        assert generate.call_args.kwargs[\"model\"] != _RETIRED"
+  }
+ ],
+ "test_files": [
+  "tests/test_gemini_default_model.py"
+ ]
+}

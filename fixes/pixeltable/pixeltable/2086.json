@@ -1,0 +1,33 @@
+{
+ "repo": "pixeltable/pixeltable",
+ "number": 2086,
+ "url": "https://github.com/pixeltable/pixeltable/pull/2086",
+ "title": "fix: match Python semantics in String.replace",
+ "merged_at": "2026-12-09T04:19:00Z",
+ "files": [
+  {
+   "filename": "pixeltable/agent_guides/expressions.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -44,6 +44,9 @@ parsed = trips.select(\n ```\n \n - Numeric expressions support arithmetic, and String expressions support `+`.\n+- With an empty pattern and no limit, `String.replace()` inserts the replacement at every character boundary,\n+  including both ends of a nonempty string and the single boundary of an empty string.\n+- `String.replace(..., n=0)` leaves the string unchanged.\n - Conditions combine with `&`, `|` and `~`.\n - `x == None` and `x != None` test for null.\n - `x.isin(['a', 'b'])` tests membership."
+  },
+  {
+   "filename": "pixeltable/functions/string.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 4,
+   "patch": "@@ -538,21 +538,24 @@ def replace(self: str, substr: str, repl: str, n: int | None = None) -> str:\n     Equivalent to [`str.replace()`](https://docs.python.org/3/library/stdtypes.html#str.replace).\n \n     Args:\n-        substr: string literal\n+        substr: substring to replace\n         repl: replacement string\n         n: number of replacements to make (if `None`, replace all occurrences)\n     \"\"\"\n-    return self.replace(substr, repl, n or -1)\n+    return self.replace(substr, repl, -1 if n is None else n)\n \n \n @replace.to_sql\n def _(\n     self: sql.ColumnElement, substr: sql.ColumnElement, repl: sql.ColumnElement, n: sql.ColumnElement | None = None\n-) -> sql.ColumnElement:\n+) -> sql.ColumnElement | None:\n     if n is not None:\n         return None  # SQL does not support bounding the number of replacements\n \n-    return sql.func.replace(self, substr, repl)\n+    # A NULL delimiter splits into characters. Concatenation preserves NULL inputs.\n+    between_chars = sql.func.array_to_string(sql.func.string_to_array(self, sql.null()), repl)\n+    empty_pattern = sql.case((self == '', repl), else_=repl.concat(between_chars).concat(repl))\n+    return sql.case((substr == '', empty_pattern), else_=sql.func.replace(self, substr, repl))\n \n \n @pxt.udf(is_method=True)"
+  },
+  {
+   "filename": "tests/functions/test_string.py",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 0,
+   "patch": "@@ -204,6 +204,31 @@ def test_replace(self, uses_db: None) -> None:\n         o = len(t.where(t.s3.contains('Mohan')).collect())\n         assert n == o\n \n+    @pytest.mark.parametrize('n', [None, 0, 1, -1])\n+    def test_replace_count_and_empty_pattern(self, uses_db: None, n: int | None) -> None:\n+        t = pxt.create_table(\n+            'test_tbl', {'s': pxt.String | None, 'substr': pxt.String | None, 'repl': pxt.String | None}\n+        )\n+        rows = [\n+            ('aba', '', '-'),\n+            ('aba', 'a', '-'),\n+            ('', '', '-'),\n+            ('é🙂', '', r'\\1'),\n+            ('aba', '', ''),\n+            (None, '', '-'),\n+            ('aba', None, '-'),\n+            ('', '', None),\n+            ('aba', '', None),\n+        ]\n+        t.insert({'s': s, 'substr': substr, 'repl': repl} for s, substr, repl in rows)\n+\n+        replaced = t.s.replace(t.substr, t.repl) if n is None else t.s.replace(t.substr, t.repl, n)\n+        result = t.select(t.s, t.substr, t.repl, replaced=replaced).collect()\n+        for row in result:\n+            s, substr, repl = row['s'], row['substr'], row['repl']\n+            expected = None if None in (s, substr, repl) else s.replace(substr, repl, -1 if n is None else n)\n+            assert row['replaced'] == expected\n+\n     def test_slice_replace(self, uses_db: None) -> None:\n         t = pxt.create_table('test_tbl', {'s': pxt.String | None})\n         validate_update_status(t.insert({'s': s} for s in self.TEST_STRS), expected_rows=len(self.TEST_STRS))"
+  }
+ ],
+ "test_files": [
+  "tests/functions/test_string.py"
+ ]
+}

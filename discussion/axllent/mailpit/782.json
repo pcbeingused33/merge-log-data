@@ -1,0 +1,25 @@
+{
+ "repo": "axllent/mailpit",
+ "number": 782,
+ "url": "https://github.com/axllent/mailpit/pull/782",
+ "state": "merged",
+ "reviews": [],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "owner",
+   "created_at": "2026-12-01T21:37:58Z",
+   "body": "Thanks for tracking this down. The fix is correct for the failure you describe, and the regression test is good. I ran it with and without your change: it passes with the fix and fails without it, as you say.\n\nThere is one more path in `loadMessages()` that leaves the debounce timer stuck in the same way, so it would be good to cover it here.\n\nThe recursive retry on an empty page does not pass `onComplete` through:\n\nhttps://github.com/axllent/mailpit/blob/develop/server/ui-src/mixins/MessagesMixins.js#L65\n\n```js\nif (response.data.count === 0 && response.data.start > 0) {\n    pagination.start = 0;\n    return this.loadMessages();\n}\n```\n\nHow it can happen in `SearchView`:\n\n1. A new-message event schedules a refresh while on page 1 (`handleWSNew` only schedules when `pagination.start` is 0).\n2. Within the 3 second debounce, the user moves to page 2. `pagination.start` is shared, so the timer fires with `start > 0`.\n3. That page comes back empty, for example because messages were deleted in the meantime. The API returns `count: 0` with the requested `start`, so the branch above runs.\n4. The retry has no `onComplete`, so `newMessageTimer` is never cleared and live search updates stop until a reload. That is the same end state as the bug in this PR.\n\nIt is a narrow race, but I reproduced it with a scratch test. Passing the callback through fixes it:\n\n```js\nreturn this.loadMessages(onComplete);\n```\n\nWith that change the timer is released and the next event schedules a refresh.\n\nCould you please:\n\n1. Make that one-line change.\n2. Add a second test for it. Page 1 schedules a refresh, `pagination.start` is set above 0 before the timer fires, the first response is empty, and the test then checks that the next `handleWSNew` still schedules a refresh. A matched control where the response is not empty would help guard against a refactor making both paths behave the same.\n\nOptional: the `!this.apiURI` and `!mailbox.autoPaginating` early returns also skip `onComplete`. I could not find a way to reach them from search today, so I would not block on this. It would still be tidy to make \"`onComplete` is always called\" the contract for the whole function.\n\nPlease note that I will be away on holiday until next week, so my responses may be delayed."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-02T03:03:22Z",
+   "body": "Thanks. The empty-page retry now passes the completion callback through (`return this.loadMessages(onComplete)`).\n\n`SearchView.test.js` covers that path: a refresh is scheduled on page 1, `pagination.start` is set above 0 before the timer fires, the first response is empty, and the next new-message event schedules another refresh. A matched test uses a non-empty later page: one request, the page stays where it is, and the debounce is still released, so the two paths do not collapse into each other.\n\nThe early returns for a missing `apiURI` and for `autoPaginating` are unchanged. They are not reachable from search today.\n\nThis reply was drafted with AI assistance.\n\n"
+  },
+  {
+   "role": "owner",
+   "created_at": "2026-12-02T08:47:45Z",
+   "body": "Thank you. I have merged this in and it will be included in the next release."
+  }
+ ]
+}

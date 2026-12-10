@@ -1,0 +1,33 @@
+{
+ "repo": "influxdata/influxdb-client-python",
+ "number": 741,
+ "url": "https://github.com/influxdata/influxdb-client-python/pull/741",
+ "title": "fix(tasks): escape task name and cron in generated Flux task option",
+ "merged_at": "2026-12-04T09:53:19Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -18,6 +18,7 @@\n 1. [#733](https://github.com/influxdata/influxdb-client-python/pull/733): Write the last batch when the batching `WriteApi` is closed in an `atexit` handler instead of dropping it with \"cannot schedule new futures after interpreter shutdown\".\n 1. [#734](https://github.com/influxdata/influxdb-client-python/pull/734): Match `data_frame_timestamp_column` by exact column name, so a field whose name is part of the timestamp column name (e.g. `Open` with `OpenTime`) is no longer dropped.\n 1. [#739](https://github.com/influxdata/influxdb-client-python/pull/739): Async CSV query cancellation no longer raises `AttributeError` with pre 3.11 release Python platforms.\n+1. [#741](https://github.com/influxdata/influxdb-client-python/pull/741): Escape `\\`, `\"` and `${` in the task name and cron of `TasksApi.create_task_every`/`create_task_cron`, so the generated Flux `option task` stays a valid string literal.\n \n ## 1.50.0 [2026-01-23]\n "
+  },
+  {
+   "filename": "influxdb_client/client/tasks_api.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 2,
+   "patch": "@@ -64,6 +64,11 @@ def create_task(self, task: Task = None, task_create_request: TaskCreateRequest\n \n         raise ValueError(\"task or task_create_request must be not None\")\n \n+    @staticmethod\n+    def _escape_flux_string(value: str) -> str:\n+        \"\"\"Escape a value to be used inside a Flux string literal.\"\"\"\n+        return value.replace('\\\\', '\\\\\\\\').replace('\"', '\\\\\"').replace('${', '\\\\${')\n+\n     @staticmethod\n     def _create_task(name: str, flux: str, every, cron, org_id: str) -> Task:\n \n@@ -76,9 +81,10 @@ def _create_task(name: str, flux: str, every, cron, org_id: str) -> Task:\n \n         if cron is not None:\n             repetition += \"cron: \"\n-            repetition += '\"' + cron + '\"'\n+            repetition += '\"' + TasksApi._escape_flux_string(cron) + '\"'\n \n-        flux_with_options = '{} \\n\\noption task = {{name: \"{}\", {}}}'.format(flux, name, repetition)\n+        escaped_name = TasksApi._escape_flux_string(name)\n+        flux_with_options = '{} \\n\\noption task = {{name: \"{}\", {}}}'.format(flux, escaped_name, repetition)\n         task.flux = flux_with_options\n \n         return task"
+  },
+  {
+   "filename": "tests/test_TasksApi.py",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 1,
+   "patch": "@@ -1,15 +1,31 @@\n import datetime\n import time\n+import unittest\n \n import pytest\n \n-from influxdb_client import PermissionResource, Permission, Task, InfluxDBClient\n+from influxdb_client import PermissionResource, Permission, Task, InfluxDBClient, TasksApi\n from influxdb_client.rest import ApiException\n from tests.base_test import BaseTest\n \n TASK_FLUX = 'from(bucket: \"my-bucket\") |> range(start: -2m) |> last()'\n \n \n+class TasksApiFluxOptionTest(unittest.TestCase):\n+\n+    def test_create_task_escapes_name_and_cron(self):\n+        task = TasksApi._create_task(name='my \"task\" \\\\ ${x}', flux=TASK_FLUX, every=None,\n+                                     cron='0 2 * * * \"', org_id=\"org\")\n+\n+        self.assertEqual(TASK_FLUX + ' \\n\\noption task = {name: \"my \\\\\"task\\\\\" \\\\\\\\ \\\\${x}\", '\n+                                     'cron: \"0 2 * * * \\\\\"\"}', task.flux)\n+\n+    def test_create_task_every_escapes_name(self):\n+        task = TasksApi._create_task(name='a\"b', flux=TASK_FLUX, every=\"1h\", cron=None, org_id=\"org\")\n+\n+        self.assertEqual(TASK_FLUX + ' \\n\\noption task = {name: \"a\\\\\"b\", every: 1h}', task.flux)\n+\n+\n class TasksApiTest(BaseTest):\n \n     def setUp(self) -> None:"
+  }
+ ],
+ "test_files": [
+  "tests/test_TasksApi.py"
+ ]
+}

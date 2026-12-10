@@ -1,0 +1,33 @@
+{
+ "repo": "Agent-Field/pr-af",
+ "number": 86,
+ "url": "https://github.com/Agent-Field/pr-af/pull/86",
+ "title": "fix(go): handle --help/--version and reject unknown args before starting the node",
+ "merged_at": "2026-12-07T16:38:41Z",
+ "files": [
+  {
+   "filename": "go/cmd/pr-af/main.go",
+   "status": "modified",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -27,12 +27,55 @@ package main\n \n import (\n \t\"context\"\n+\t\"fmt\"\n+\t\"io\"\n \t\"log\"\n+\t\"os\"\n \n \t\"github.com/Agent-Field/pr-af/go/internal/node\"\n )\n \n+const usage = `Usage: pr-af [-h | --help | --version]\n+\n+Starts the PR-AF review node: registers with the AgentField control plane\n+(AGENTFIELD_SERVER, default http://localhost:8080) and serves on PORT\n+(default 8007) until SIGINT/SIGTERM. All configuration is read from the\n+environment (NODE_ID, PORT, AGENTFIELD_SERVER, AGENTFIELD_API_KEY,\n+AGENT_CALLBACK_URL, PR_AF_PROVIDER, PR_AF_MODEL, PR_AF_HARNESS_BIN,\n+OPENROUTER_API_KEY, GH_TOKEN, GITHUB_WEBHOOK_SECRET, PR_AF_BOT_MENTION).\n+\n+Options:\n+  -h, --help   print this help and exit\n+  --version    print the version and exit\n+`\n+\n+// handleArgs processes the command-line arguments before anything is started.\n+// It reports exit=true (with the exit code) when the process must stop without\n+// building or serving the node: help and version requests, and any argument the\n+// node does not understand. No arguments returns exit=false.\n+func handleArgs(args []string, stdout, stderr io.Writer) (code int, exit bool) {\n+\tfor _, arg := range args {\n+\t\tswitch arg {\n+\t\tcase \"-h\", \"-help\", \"--help\":\n+\t\t\tfmt.Fprint(stdout, usage)\n+\t\t\treturn 0, true\n+\t\tcase \"-version\", \"--version\":\n+\t\t\tfmt.Fprintf(stdout, \"pr-af %s\\n\", node.Version)\n+\t\t\treturn 0, true\n+\t\t}\n+\t}\n+\tif len(args) > 0 {\n+\t\tfmt.Fprintf(stderr, \"pr-af: unknown argument %q\\n\\n%s\", args[0], usage)\n+\t\treturn 2, true\n+\t}\n+\treturn 0, false\n+}\n+\n func main() {\n+\tif code, exit := handleArgs(os.Args[1:], os.Stdout, os.Stderr); exit {\n+\t\tos.Exit(code)\n+\t}\n+\n \tn, err := node.BuildAgent(\n \t\t\"pr-af\",\n \t\t\"8007\","
+  },
+  {
+   "filename": "go/cmd/pr-af/main_test.go",
+   "status": "added",
+   "additions": 48,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,48 @@\n+package main\n+\n+import (\n+\t\"bytes\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/Agent-Field/pr-af/go/internal/node\"\n+)\n+\n+func TestHandleArgs(t *testing.T) {\n+\tcases := []struct {\n+\t\tname   string\n+\t\targs   []string\n+\t\texit   bool\n+\t\tcode   int\n+\t\tstdout string\n+\t\tstderr string\n+\t}{\n+\t\t{name: \"no args starts the node\", args: nil, exit: false},\n+\t\t{name: \"--help\", args: []string{\"--help\"}, exit: true, code: 0, stdout: \"Usage: pr-af\"},\n+\t\t{name: \"-h\", args: []string{\"-h\"}, exit: true, code: 0, stdout: \"Usage: pr-af\"},\n+\t\t{name: \"--version\", args: []string{\"--version\"}, exit: true, code: 0, stdout: \"pr-af \" + node.Version},\n+\t\t{name: \"unknown flag\", args: []string{\"--port=9000\"}, exit: true, code: 2, stderr: `unknown argument \"--port=9000\"`},\n+\t\t{name: \"unknown positional\", args: []string{\"serve\"}, exit: true, code: 2, stderr: `unknown argument \"serve\"`},\n+\t}\n+\tfor _, tc := range cases {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tvar stdout, stderr bytes.Buffer\n+\t\t\tcode, exit := handleArgs(tc.args, &stdout, &stderr)\n+\t\t\tif exit != tc.exit || code != tc.code {\n+\t\t\t\tt.Fatalf(\"handleArgs(%q) = (%d, %v), want (%d, %v)\", tc.args, code, exit, tc.code, tc.exit)\n+\t\t\t}\n+\t\t\tif !strings.Contains(stdout.String(), tc.stdout) {\n+\t\t\t\tt.Errorf(\"stdout = %q, want it to contain %q\", stdout.String(), tc.stdout)\n+\t\t\t}\n+\t\t\tif !strings.Contains(stderr.String(), tc.stderr) {\n+\t\t\t\tt.Errorf(\"stderr = %q, want it to contain %q\", stderr.String(), tc.stderr)\n+\t\t\t}\n+\t\t\tif tc.stdout == \"\" && stdout.Len() != 0 {\n+\t\t\t\tt.Errorf(\"unexpected stdout %q\", stdout.String())\n+\t\t\t}\n+\t\t\tif tc.stderr == \"\" && stderr.Len() != 0 {\n+\t\t\t\tt.Errorf(\"unexpected stderr %q\", stderr.String())\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "go/internal/node/node.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -130,6 +130,10 @@ func resolvedHarnessBin(c config.AIIntegrationConfig) string {\n \treturn \"\"\n }\n \n+// Version is the node version reported to the control plane and printed by\n+// `pr-af --version`.\n+const Version = \"0.1.0\"\n+\n // BuildAgent constructs the PR-AF agent from the environment exactly as the\n // Python entry point does (app.py:26-50):\n //\n@@ -165,7 +169,7 @@ func BuildAgent(defaultNodeID, defaultPort, description string) (*Node, error) {\n \n \tcfg := agent.Config{\n \t\tNodeID:        nodeID,\n-\t\tVersion:       \"0.1.0\",\n+\t\tVersion:       Version,\n \t\tAgentFieldURL: server,\n \t\tToken:         token,\n \t\tListenAddress: \":\" + port,"
+  }
+ ],
+ "test_files": [
+  "go/cmd/pr-af/main_test.go"
+ ]
+}

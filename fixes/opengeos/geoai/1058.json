@@ -1,0 +1,26 @@
+{
+ "repo": "opengeos/geoai",
+ "number": 1058,
+ "url": "https://github.com/opengeos/geoai/pull/1058",
+ "title": "fix(embeddings): publish AlphaEarth GeoTIFFs atomically",
+ "merged_at": "2026-12-02T19:39:16Z",
+ "files": [
+  {
+   "filename": "geoai/embeddings.py",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 5,
+   "patch": "@@ -1538,11 +1538,19 @@ def download_google_satellite_embedding(\n         else:\n             out_profile[\"nodata\"] = -128\n \n-        with rasterio.open(output_path, \"w\", **out_profile) as dst:\n-            dst.write(mosaic)\n-            out_band_names = [all_band_names[i - 1] for i in band_indices]\n-            for i, name in enumerate(out_band_names, start=1):\n-                dst.set_band_description(i, name)\n+        # Publish only after GDAL has finished writing and closed the dataset.\n+        tmp_path = f\"{output_path}.{uuid.uuid4().hex}.part\"\n+        try:\n+            with rasterio.open(tmp_path, \"w\", **out_profile) as dst:\n+                dst.write(mosaic)\n+                out_band_names = [all_band_names[i - 1] for i in band_indices]\n+                for i, name in enumerate(out_band_names, start=1):\n+                    dst.set_band_description(i, name)\n+            os.replace(tmp_path, output_path)\n+        except BaseException:\n+            if os.path.exists(tmp_path):\n+                os.remove(tmp_path)\n+            raise\n \n         logger.info(f\"Saved {output_path} ({mosaic.shape})\")\n         output_files.append(output_path)"
+  },
+  {
+   "filename": "tests/test_embeddings_aef.py",
+   "status": "modified",
+   "additions": 84,
+   "deletions": 2,
+   "patch": "@@ -2,8 +2,7 @@\n \n \"\"\"Tests for the Google/AlphaEarth embedding download metadata.\n \n-These are offline: the year guard runs before any network access, so the\n-available-year set can be checked without touching Source Cooperative.\n+The year checks and local GeoTIFF fixture run without network access.\n \"\"\"\n \n import pytest\n@@ -42,3 +41,86 @@ def test_unavailable_year_is_rejected(year):\n     \"\"\"Years outside the published range still fail fast, before any download.\"\"\"\n     with pytest.raises(ValueError, match=\"not available\"):\n         download_google_satellite_embedding(bbox=(0.0, 0.0, 0.01, 0.01), years=year)\n+\n+\n+@pytest.mark.parametrize(\"failure\", [\"write\", \"close\"])\n+def test_interrupted_geotiff_can_be_retried(tmp_path, monkeypatch, failure):\n+    from contextlib import contextmanager\n+    from pathlib import Path\n+    from unittest.mock import Mock\n+\n+    import geopandas as gpd\n+    import numpy as np\n+    import rasterio\n+    from rasterio.transform import Affine\n+    from shapely.geometry import box\n+\n+    cache = tmp_path / \".cache\" / \"geoai\"\n+    cache.mkdir(parents=True)\n+    (cache / \"aef_index.parquet\").touch()\n+    # expanduser(\"~\") reads HOME on POSIX and USERPROFILE on Windows.\n+    monkeypatch.setenv(\"HOME\", str(tmp_path))\n+    monkeypatch.setenv(\"USERPROFILE\", str(tmp_path))\n+\n+    bbox = (1, 1, 3, 3)\n+    tile_url = \"https://example.com/tile.tif\"\n+    index = gpd.GeoDataFrame(\n+        {\"year\": [2024], \"path\": [tile_url], \"crs\": [\"EPSG:4326\"]},\n+        geometry=[box(*bbox)],\n+    )\n+    monkeypatch.setattr(gpd, \"read_parquet\", lambda _: index)\n+\n+    rasterio_open = rasterio.open\n+    tile = tmp_path / \"tile.tif\"\n+    pixels = np.array([[1, 2], [3, 4]], dtype=\"int8\")\n+    with rasterio_open(\n+        tile,\n+        \"w\",\n+        driver=\"GTiff\",\n+        width=2,\n+        height=2,\n+        count=1,\n+        dtype=\"int8\",\n+        crs=\"EPSG:4326\",\n+        transform=Affine(1, 0, 1, 0, 1, 1),\n+    ) as dst:\n+        dst.write(pixels, 1)\n+\n+    def local_open(path, mode=\"r\", **kwargs):\n+        if path == f\"/vsicurl/{tile_url}\":\n+            path = tile\n+        return rasterio_open(path, mode, **kwargs)\n+\n+    @contextmanager\n+    def interrupted_open(path, mode=\"r\", **kwargs):\n+        if mode == \"w\":\n+            Path(path).write_bytes(b\"partial TIFF\")\n+            writer = Mock()\n+            if failure == \"write\":\n+                writer.write.side_effect = OSError(\"interrupted\")\n+            yield writer\n+            raise OSError(\"interrupted\")\n+        with local_open(path, mode, **kwargs) as dataset:\n+            yield dataset\n+\n+    output_dir = tmp_path / \"output\"\n+    output = output_dir / \"aef_2024.tif\"\n+    kwargs = dict(\n+        bbox=bbox,\n+        output_dir=str(output_dir),\n+        years=2024,\n+        bands=[\"A00\"],\n+        crs=None,\n+        dequantize=False,\n+    )\n+    with monkeypatch.context() as patch:\n+        patch.setattr(rasterio, \"open\", interrupted_open)\n+        with pytest.raises(OSError, match=\"interrupted\"):\n+            download_google_satellite_embedding(**kwargs)\n+\n+    monkeypatch.setattr(rasterio, \"open\", local_open)\n+    assert download_google_satellite_embedding(**kwargs) == [str(output)]\n+    with rasterio_open(output) as dataset:\n+        np.testing.assert_array_equal(dataset.read(1), np.flipud(pixels))\n+        assert dataset.descriptions == (\"A00\",)\n+    assert list(output_dir.iterdir()) == [output]"
+  }
+ ],
+ "test_files": [
+  "tests/test_embeddings_aef.py"
+ ]
+}

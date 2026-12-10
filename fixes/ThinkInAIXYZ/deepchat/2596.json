@@ -1,0 +1,33 @@
+{
+ "repo": "ThinkInAIXYZ/deepchat",
+ "number": 2596,
+ "url": "https://github.com/ThinkInAIXYZ/deepchat/pull/2596",
+ "title": "fix(export): retain Nowledge Mem token counts",
+ "merged_at": "2026-12-02T08:31:19Z",
+ "files": [
+  {
+   "filename": "src/main/exporter/agentSessionExporter.ts",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 7,
+   "patch": "@@ -142,13 +142,17 @@ export class AgentSessionExportService {\n       conversationId: record.sessionId,\n       is_variant: 0\n     }\n-    return record.role === 'user'\n-      ? { ...base, role: 'user', content: this.parseUserContent(record.content) }\n-      : {\n-          ...base,\n-          role: 'assistant',\n-          content: this.parseAssistantBlocks(record.content, record.createdAt)\n-        }\n+    if (record.role === 'user') {\n+      return { ...base, role: 'user', content: this.parseUserContent(record.content) }\n+    }\n+\n+    const assistantMessage = {\n+      ...base,\n+      role: 'assistant' as const,\n+      content: this.parseAssistantBlocks(record.content, record.createdAt),\n+      metadata\n+    }\n+    return assistantMessage\n   }\n \n   private parseUserContent(content: string): Message['content'] {"
+  },
+  {
+   "filename": "src/main/exporter/formats/nowledgeMemExporter.ts",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 3,
+   "patch": "@@ -218,10 +218,14 @@ function extractTokenMetadata(message: Message): {\n       typeof messageMeta.outputTokens === 'number' ||\n       typeof messageMeta.totalTokens === 'number'\n     ) {\n+      const input = messageMeta.inputTokens || 0\n+      const output = messageMeta.outputTokens || 0\n+      const recordedTotal = messageMeta.totalTokens\n       result.tokens = {\n-        input: messageMeta.inputTokens || 0,\n-        output: messageMeta.outputTokens || 0,\n-        total: messageMeta.totalTokens || 0\n+        input,\n+        output,\n+        // Match usage stats: keep a recorded total, including 0; otherwise add the parts.\n+        total: typeof recordedTotal === 'number' ? recordedTotal || 0 : input + output\n       }\n     }\n     if (typeof messageMeta.generationTime === 'number') {"
+  },
+  {
+   "filename": "test/main/exporter/agentSessionExporter.test.ts",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -347,6 +347,35 @@ describe('AgentSessionExportService', () => {\n     })\n   })\n \n+  it.each([\n+    ['recorded counts', undefined, { input: 3, output: 4, total: 7 }],\n+    [\n+      'zero counts',\n+      { inputTokens: 0, outputTokens: 0, totalTokens: 0 },\n+      { input: 0, output: 0, total: 0 }\n+    ],\n+    ['a missing total', { inputTokens: 3, outputTokens: 4 }, { input: 3, output: 4, total: 7 }],\n+    [\n+      'an explicit zero total',\n+      { inputTokens: 3, outputTokens: 4, totalTokens: 0 },\n+      { input: 3, output: 4, total: 0 }\n+    ],\n+    ['unknown counts', {}, undefined]\n+  ])('exports %s to Nowledge Mem', async (_, metadata, expected) => {\n+    const { service, messages } = createFixture()\n+    if (metadata !== undefined) {\n+      messages[0].metadata = JSON.stringify(metadata)\n+    }\n+\n+    const result = await service.export('session-1', 'nowledge-mem')\n+    const [, assistantMetadata] = JSON.parse(result.content).metadata.message_metadata\n+    if (expected === undefined) {\n+      expect(assistantMetadata).not.toHaveProperty('tokens')\n+    } else {\n+      expect(assistantMetadata.tokens).toEqual(expected)\n+    }\n+  })\n+\n   it.each(['markdown', 'html', 'txt', 'nowledge-mem'] as const)(\n     'exports the exact sent OCR attachment snapshot in %s',\n     async (format) => {"
+  }
+ ],
+ "test_files": [
+  "test/main/exporter/agentSessionExporter.test.ts"
+ ]
+}

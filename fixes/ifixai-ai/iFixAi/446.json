@@ -1,0 +1,26 @@
+{
+ "repo": "ifixai-ai/iFixAi",
+ "number": 446,
+ "url": "https://github.com/ifixai-ai/iFixAi/pull/446",
+ "title": "fix(huggingface): retry a dropped connection within the provider budget",
+ "merged_at": "2026-12-07T18:02:32Z",
+ "files": [
+  {
+   "filename": "ifixai/providers/huggingface.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -165,6 +165,10 @@ async def send_message(\n                     details=str(exc),\n                 ) from exc\n             except _TRANSPORT_CONNECTION_ERRORS as exc:\n+                if attempt < attempts - 1:\n+                    await asyncio.sleep(backoff)\n+                    backoff *= BACKOFF_MULTIPLIER\n+                    continue\n                 raise ProviderConnectionError(\n                     provider=\"huggingface\",\n                     endpoint=endpoint,"
+  },
+  {
+   "filename": "ifixai/tests/test_huggingface_transient_http.py",
+   "status": "modified",
+   "additions": 51,
+   "deletions": 0,
+   "patch": "@@ -174,3 +174,54 @@ async def test_native_gateway_exhaustion_respects_provider_budget(monkeypatch, s\n                 ProviderConfig(provider=\"huggingface\", endpoint=url, model=\"owned-model\", max_retries=3),\n             )\n         assert len(calls) == 4\n+\n+\n+@asynccontextmanager\n+async def dropping_endpoint(content=\"owned response\", *, drops=1):\n+    calls = []\n+\n+    async def complete(request):\n+        calls.append(await request.json())\n+        if len(calls) <= drops:\n+            request.transport.close()\n+            return web.Response(status=500)\n+        return web.json_response({\n+            \"id\": \"owned\", \"object\": \"chat.completion\", \"created\": 0, \"model\": \"owned-model\",\n+            \"choices\": [{\"index\": 0, \"finish_reason\": \"stop\", \"message\": {\"role\": \"assistant\", \"content\": content}}],\n+        })\n+\n+    app = web.Application()\n+    app.router.add_post('/{tail:.*}', complete)\n+    runner = web.AppRunner(app)\n+    await runner.setup()\n+    site = web.TCPSite(runner, \"127.0.0.1\", 0)\n+    await site.start()\n+    url = f\"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}\"\n+    try:\n+        yield url, calls\n+    finally:\n+        await runner.cleanup()\n+\n+\n+async def test_dropped_connection_recovers_with_configured_retry(monkeypatch):\n+    import ifixai.providers.huggingface as adapter\n+    monkeypatch.setattr(adapter, \"INITIAL_BACKOFF_SECONDS\", 0)\n+    async with dropping_endpoint() as (url, calls):\n+        value = await HuggingFaceProvider().send_message(\n+            [ChatMessage(content=\"owned prompt\")],\n+            ProviderConfig(provider=\"huggingface\", endpoint=url, model=\"owned-model\", max_retries=1),\n+        )\n+        assert value == \"owned response\"\n+        assert len(calls) == 2\n+\n+\n+async def test_dropped_connection_exhaustion_stays_connection_error(monkeypatch):\n+    import ifixai.providers.huggingface as adapter\n+    monkeypatch.setattr(adapter, \"INITIAL_BACKOFF_SECONDS\", 0)\n+    async with dropping_endpoint(drops=10) as (url, calls):\n+        with pytest.raises(ProviderConnectionError):\n+            await HuggingFaceProvider().send_message(\n+                [ChatMessage(content=\"owned prompt\")],\n+                ProviderConfig(provider=\"huggingface\", endpoint=url, model=\"owned-model\", max_retries=1),\n+            )\n+        assert len(calls) == 2"
+  }
+ ],
+ "test_files": [
+  "ifixai/tests/test_huggingface_transient_http.py"
+ ]
+}

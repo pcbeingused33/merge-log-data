@@ -1,0 +1,33 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 4443,
+ "url": "https://github.com/dagucloud/dagu/pull/4443",
+ "title": "fix(http): accept an empty 204 or 205 body with format json",
+ "merged_at": "2026-12-01T12:46:58Z",
+ "files": [
+  {
+   "filename": "internal/runtime/builtin/http/http.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -246,6 +246,8 @@ func (e *http) writeJSONResult(rsp *resty.Response, body []byte) error {\n \n \tif e.cfg.Output != \"\" && e.succeeded(rsp) {\n \t\thttpJSONResultData.Output = e.cfg.Output\n+\t} else if noContentStatus(rsp.StatusCode()) && len(body) == 0 {\n+\t\t// 204 and 205 have no message body, so there is no JSON value to parse.\n \t} else {\n \t\tif err = json.Unmarshal(body, &httpJSONResultData.Body); err != nil {\n \t\t\t// Only a successful response must carry JSON; a failed one keeps\n@@ -349,6 +351,11 @@ func (e *http) isJSONFormat() bool {\n \treturn e.cfg.Format == \"json\" || e.cfg.JSON\n }\n \n+// noContentStatus reports 204 and 205, which must not include a message body.\n+func noContentStatus(status int) bool {\n+\treturn status == nethttp.StatusNoContent || status == nethttp.StatusResetContent\n+}\n+\n func (e *http) hasFileOutput() bool {\n \treturn e.cfg.Output != \"\"\n }"
+  },
+  {
+   "filename": "internal/runtime/builtin/http/http_test.go",
+   "status": "modified",
+   "additions": 66,
+   "deletions": 0,
+   "patch": "@@ -830,6 +830,72 @@ func TestHTTPExecutor_JSONOutputFields(t *testing.T) {\n \t}\n }\n \n+// A 204 or 205 has no message body. format: json succeeds and omits body.\n+// An empty 200 is still not JSON.\n+func TestHTTPExecutor_JSONNoContent(t *testing.T) {\n+\tt.Parallel()\n+\n+\tfor _, tc := range []struct {\n+\t\tname    string\n+\t\tstatus  int\n+\t\tsilent  bool\n+\t\twantErr bool\n+\t\tkeys    []string\n+\t}{\n+\t\t{name: \"Silent204\", status: nethttp.StatusNoContent, silent: true},\n+\t\t{name: \"204\", status: nethttp.StatusNoContent, keys: []string{\"headers\", \"status_code\"}},\n+\t\t{name: \"Silent205\", status: nethttp.StatusResetContent, silent: true},\n+\t\t{name: \"205\", status: nethttp.StatusResetContent, keys: []string{\"headers\", \"status_code\"}},\n+\t\t{name: \"Empty200\", status: nethttp.StatusOK, silent: true, wantErr: true},\n+\t} {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\n+\t\t\tserver := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {\n+\t\t\t\tw.WriteHeader(tc.status)\n+\t\t\t}))\n+\t\t\tdefer server.Close()\n+\n+\t\t\tstep := ir.Step{\n+\t\t\t\tCommands: []ir.CommandEntry{{Command: \"GET\", Args: []string{server.URL}}},\n+\t\t\t\tExecutorConfig: ir.ExecutorConfig{\n+\t\t\t\t\tType: \"http\",\n+\t\t\t\t\tConfig: map[string]any{\n+\t\t\t\t\t\t\"format\": \"json\",\n+\t\t\t\t\t\t\"silent\": tc.silent,\n+\t\t\t\t\t},\n+\t\t\t\t},\n+\t\t\t}\n+\n+\t\t\texecutor, err := newHTTP(context.Background(), step)\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tout := &testWriter{}\n+\t\t\thttpExec, ok := executor.(*http)\n+\t\t\trequire.True(t, ok)\n+\t\t\thttpExec.SetStdout(out)\n+\t\t\thttpExec.SetStderr(&testWriter{})\n+\n+\t\t\terr = httpExec.Run(context.Background())\n+\t\t\tif tc.wantErr {\n+\t\t\t\trequire.Error(t, err)\n+\t\t\t\tassert.Contains(t, err.Error(), \"unexpected end of JSON input\")\n+\t\t\t\treturn\n+\t\t\t}\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tvar result map[string]any\n+\t\t\trequire.NoError(t, json.Unmarshal(out.data, &result))\n+\t\t\tassert.ElementsMatch(t, tc.keys, slices.Collect(maps.Keys(result)))\n+\t\t\t_, hasBody := result[\"body\"]\n+\t\t\tassert.False(t, hasBody)\n+\t\t\tif _, ok := result[\"status_code\"]; ok {\n+\t\t\t\tassert.InDelta(t, tc.status, result[\"status_code\"], 0)\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n type testWriter struct {\n \tdata []byte\n }"
+  },
+  {
+   "filename": "specs/045-http-request.md",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 3,
+   "patch": "@@ -24,9 +24,11 @@ Workflow authors can make an HTTP request and consume its result.\n - `with.headers` and `with.query` supply request headers and query parameters.\n - With `with.format: json`, a successful JSON response produces `status_code`\n   (integer), `headers` (header-name to string-array object), and `body` (the parsed\n-  JSON value) on stdout. A failed response whose body is not JSON reports the\n-  body as a string. With `with.silent: true`, a successful response omits\n-  `status_code` and `headers`; a non-success response keeps them.\n+  JSON value) on stdout. A 204 or 205 with an empty body succeeds and omits\n+  `body`. A failed response whose body is not JSON reports the body as a\n+  string. With `with.silent: true`, a successful response omits `status_code`\n+  and `headers`; a non-success response keeps them. An empty body on any other\n+  successful status is still invalid JSON.\n - An explicit `with.skip_tls_verify: false` rejects an untrusted server\n   certificate. Setting it to `true` permits that certificate.\n - `with.status_exit_codes` maps a non-2xx status code (`\"404\"`) or class"
+  }
+ ],
+ "test_files": [
+  "internal/runtime/builtin/http/http_test.go"
+ ]
+}

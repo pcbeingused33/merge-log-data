@@ -1,0 +1,42 @@
+{
+ "repo": "Redocly/redocly-cli",
+ "number": 3545,
+ "url": "https://github.com/Redocly/redocly-cli/pull/3545",
+ "title": "fix(cli): report the cause of generate-arazzo failures",
+ "merged_at": "2026-12-02T08:57:10Z",
+ "files": [
+  {
+   "filename": "packages/cli/src/__tests__/commands/generate-arazzo.test.ts",
+   "status": "modified",
+   "additions": 0,
+   "deletions": 19,
+   "patch": "@@ -96,25 +96,6 @@ describe('handleGenerateArazzo', () => {\n     expect(writeFileSync).toHaveBeenCalledWith('custom.arazzo.yaml', 'mocked yaml');\n   });\n \n-  it('should throw an error if the openapi file is not valid', async () => {\n-    const mockConfig = await openapiCore.createConfig({});\n-    const commandArgs = {\n-      argv: {\n-        descriptionPath: 'openapi.yaml',\n-      } as GenerateArazzoCommandArgv,\n-      config: mockConfig,\n-      version: '1.0.0',\n-      collectSpecData: vi.fn(),\n-    };\n-\n-    vi.mocked(generate).mockRejectedValueOnce(new Error('Invalid OpenAPI file'));\n-\n-    await expect(handleGenerateArazzo(commandArgs)).rejects.toThrow(\n-      '❌  Failed to generate Arazzo description. Check the output file path you provided, or the OpenAPI file content.'\n-    );\n-    expect(writeFileSync).not.toHaveBeenCalled();\n-  });\n-\n   it('should write the AI-designed workflows when --with-ai succeeds', async () => {\n     const mockConfig = await openapiCore.createConfig({});\n     vi.mocked(generateWorkflowsWithAi).mockResolvedValueOnce({"
+  },
+  {
+   "filename": "packages/cli/src/commands/generate-arazzo/index.ts",
+   "status": "modified",
+   "additions": 43,
+   "deletions": 35,
+   "patch": "@@ -4,12 +4,15 @@ import {\n   isPlainObject,\n   logger,\n   parseYaml,\n+  ResolveError,\n   stringifyYaml,\n+  YamlParseError,\n } from '@redocly/openapi-core';\n import { blue, gray, yellow } from 'colorette';\n import { writeFileSync } from 'node:fs';\n \n import { type AiProvider } from '../../utils/ai/providers.js';\n+import { handleError } from '../../utils/miscellaneous.js';\n import { type CommandArgs } from '../../wrapper.js';\n import { generateWorkflowsWithAi } from './ai/generate-workflows.js';\n \n@@ -100,51 +103,56 @@ export async function handleGenerateArazzo({\n     config,\n   };\n \n-  try {\n-    const { generate } = await import('@redocly/respect-core');\n+  const { generate } = await import('@redocly/respect-core');\n \n-    logger.info(gray('\\n  Generating Arazzo description... \\n'));\n+  logger.info(gray('\\n  Generating Arazzo description... \\n'));\n \n-    const generatedArazzo = await generate(options);\n-    let resultYaml = stringifyYaml(generatedArazzo);\n+  const generatedArazzo = await generate(options).catch((error) => {\n+    if (error instanceof ResolveError || error instanceof YamlParseError) {\n+      handleError(error, argv.descriptionPath);\n+    }\n+    throw error;\n+  });\n+  let resultYaml = stringifyYaml(generatedArazzo);\n+\n+  if (argv['with-ai']) {\n+    const provider = argv['ai-provider'];\n+    logger.info(gray(`\\n  Designing workflows with AI provider \"${provider}\"... \\n`));\n+    logger.warn(\n+      'Note: --with-ai sends the resolved OpenAPI description to the selected AI provider. Make sure it contains no secrets or personal data you are not allowed to share.\\n'\n+    );\n \n-    if (argv['with-ai']) {\n-      const provider = argv['ai-provider'];\n-      logger.info(gray(`\\n  Designing workflows with AI provider \"${provider}\"... \\n`));\n+    try {\n+      const redesigned = await generateWorkflowsWithAi({\n+        provider,\n+        model: argv['ai-model'],\n+        baseline: generatedArazzo,\n+        description: bundledDescription,\n+        maxWorkflows: argv['max-workflows'],\n+        concurrency: argv['ai-concurrency'],\n+      });\n+      resultYaml = INFERRED_NOTE + redesigned.yaml;\n+      logger.info(`AI designed ${redesigned.workflows} workflow(s) (${provider}).\\n`);\n+    } catch (error) {\n       logger.warn(\n-        'Note: --with-ai sends the resolved OpenAPI description to the selected AI provider. Make sure it contains no secrets or personal data you are not allowed to share.\\n'\n+        `AI workflow design failed, keeping the auto-generated workflows (one workflow per operation): ${\n+          error instanceof Error ? error.message : String(error)\n+        }\\n`\n       );\n-\n-      try {\n-        const redesigned = await generateWorkflowsWithAi({\n-          provider,\n-          model: argv['ai-model'],\n-          baseline: generatedArazzo,\n-          description: bundledDescription,\n-          maxWorkflows: argv['max-workflows'],\n-          concurrency: argv['ai-concurrency'],\n-        });\n-        resultYaml = INFERRED_NOTE + redesigned.yaml;\n-        logger.info(`AI designed ${redesigned.workflows} workflow(s) (${provider}).\\n`);\n-      } catch (error) {\n-        logger.warn(\n-          `AI workflow design failed, keeping the auto-generated workflows (one workflow per operation): ${\n-            error instanceof Error ? error.message : String(error)\n-          }\\n`\n-        );\n-      }\n     }\n+  }\n \n+  try {\n     writeFileSync(outputFile, resultYaml);\n-\n-    logger.info(\n-      '\\n' + blue(`Arazzo description ${yellow(outputFile)} successfully generated.`) + '\\n'\n-    );\n-    logger.info(buildRespectHint(resultYaml, outputFile));\n   } catch (error) {\n+    const reason = error instanceof Error ? error.message : String(error);\n     throw new HandledError(\n-      '\\n' +\n-        '❌  Failed to generate Arazzo description. Check the output file path you provided, or the OpenAPI file content.'\n+      `Cannot write the Arazzo description to ${outputFile}:\\n\\n  - ${reason}`\n     );\n   }\n+\n+  logger.info(\n+    '\\n' + blue(`Arazzo description ${yellow(outputFile)} successfully generated.`) + '\\n'\n+  );\n+  logger.info(buildRespectHint(resultYaml, outputFile));\n }"
+  },
+  {
+   "filename": "tests/e2e/generate-arazzo/generate-arazzo.test.ts",
+   "status": "added",
+   "additions": 18,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,18 @@\n+import { dirname, join } from 'node:path';\n+import { fileURLToPath } from 'node:url';\n+\n+import { cleanupOutput, getCommandOutput, getParams } from '../helpers.js';\n+\n+const __dirname = dirname(fileURLToPath(import.meta.url));\n+const indexEntryPoint = join(process.cwd(), 'packages/cli/lib/index.js');\n+\n+describe('generate-arazzo', () => {\n+  const folderPath = __dirname;\n+\n+  test('reports a missing description file without a stack trace', async () => {\n+    const testPath = join(folderPath, 'missing-description');\n+    const args = getParams(indexEntryPoint, ['generate-arazzo', 'missing.yaml']);\n+    const result = getCommandOutput(args, { testPath });\n+    await expect(cleanupOutput(result)).toMatchFileSnapshot(join(testPath, 'snapshot.txt'));\n+  });\n+});"
+  },
+  {
+   "filename": "tests/e2e/generate-arazzo/missing-description/snapshot.txt",
+   "status": "added",
+   "additions": 9,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,9 @@\n+\n+\n+  Generating Arazzo description... \n+Failed to resolve API description at missing.yaml:\n+\n+  - ENOENT: no such file or directory './tests/e2e/generate-arazzo/missing-description/missing.yaml'\n+\n+\n+Exit code: 1\n\\ No newline at end of file"
+  }
+ ],
+ "test_files": [
+  "packages/cli/src/__tests__/commands/generate-arazzo.test.ts",
+  "tests/e2e/generate-arazzo/generate-arazzo.test.ts",
+  "tests/e2e/generate-arazzo/missing-description/snapshot.txt"
+ ]
+}

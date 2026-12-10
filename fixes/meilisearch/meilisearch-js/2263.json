@@ -1,0 +1,26 @@
+{
+ "repo": "meilisearch/meilisearch-js",
+ "number": 2263,
+ "url": "https://github.com/meilisearch/meilisearch-js/pull/2263",
+ "title": "fix(http-requests): apply the timeout when the caller provides an AbortSignal",
+ "merged_at": "2026-12-09T14:26:38Z",
+ "files": [
+  {
+   "filename": "src/http-requests.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 2,
+   "patch": "@@ -98,6 +98,7 @@ function getTimeoutFn(\n ): () => (() => void) | void {\n   const { signal } = requestInit;\n   const ac = new AbortController();\n+  requestInit.signal = ac.signal;\n \n   if (signal != null) {\n     let acSignalFn: (() => void) | null = null;\n@@ -136,8 +137,6 @@ function getTimeoutFn(\n     };\n   }\n \n-  requestInit.signal = ac.signal;\n-\n   return () => {\n     const to = setTimeout(() => ac.abort(TIMEOUT_ID), ms);\n     return () => clearTimeout(to);"
+  },
+  {
+   "filename": "tests/http-requests.test.ts",
+   "status": "modified",
+   "additions": 68,
+   "deletions": 0,
+   "patch": "@@ -15,6 +15,7 @@ import {\n   MeilisearchError,\n   MeilisearchRequestError,\n   MeilisearchApiError,\n+  MeilisearchRequestTimeOutError,\n } from \"../src/errors/index.js\";\n \n describe(\"HttpRequests\", () => {\n@@ -225,6 +226,73 @@ describe(\"HttpRequests\", () => {\n     expect(init.credentials).toBe(\"omit\");\n   });\n \n+  test(\"timeout aborts the request when the caller provides its own signal\", async () => {\n+    // A `fetch` that only settles once the signal it receives is aborted,\n+    // like the real one.\n+    fetchSpy.mockImplementation(\n+      (_input, init) =>\n+        new Promise((_resolve, reject) => {\n+          init?.signal?.addEventListener(\n+            \"abort\",\n+            // oxlint-disable-next-line prefer-promise-reject-errors\n+            () => reject(init.signal?.reason),\n+            { once: true },\n+          );\n+        }),\n+    );\n+\n+    const userController = new AbortController();\n+    const httpRequests = new HttpRequests({\n+      host: \"http://localhost:7700\",\n+      timeout: 10,\n+    });\n+\n+    const error = await httpRequests\n+      .get({\n+        path: \"health\",\n+        extraRequestInit: { signal: userController.signal },\n+      })\n+      .catch((e: unknown) => e);\n+\n+    expect(error).toBeInstanceOf(MeilisearchRequestError);\n+    expect((error as MeilisearchRequestError).cause).toBeInstanceOf(\n+      MeilisearchRequestTimeOutError,\n+    );\n+    expect(userController.signal.aborted).toBe(false);\n+  }, 2000);\n+\n+  test(\"the caller's own signal still aborts the request when a timeout is set\", async () => {\n+    fetchSpy.mockImplementation(\n+      (_input, init) =>\n+        new Promise((_resolve, reject) => {\n+          init?.signal?.addEventListener(\n+            \"abort\",\n+            // oxlint-disable-next-line prefer-promise-reject-errors\n+            () => reject(init.signal?.reason),\n+            { once: true },\n+          );\n+        }),\n+    );\n+\n+    const userController = new AbortController();\n+    const httpRequests = new HttpRequests({\n+      host: \"http://localhost:7700\",\n+      timeout: 60_000,\n+    });\n+\n+    const pending = httpRequests\n+      .get({\n+        path: \"health\",\n+        extraRequestInit: { signal: userController.signal },\n+      })\n+      .catch((e: unknown) => e);\n+    userController.abort(\"stop\");\n+\n+    const error = await pending;\n+    expect(error).toBeInstanceOf(MeilisearchRequestError);\n+    expect((error as MeilisearchRequestError).cause).toBe(\"stop\");\n+  });\n+\n   describe(\"Index#searchGet\", () => {\n     let client: Meilisearch;\n "
+  }
+ ],
+ "test_files": [
+  "tests/http-requests.test.ts"
+ ]
+}

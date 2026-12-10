@@ -1,0 +1,26 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 407,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/407",
+ "title": "fix(gen): honor format after auto-processed tool calls",
+ "merged_at": "2026-12-03T04:07:43Z",
+ "files": [
+  {
+   "filename": "npcpy/gen/response.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -788,6 +788,9 @@ def get_ollama_response(\n             \"messages\": clean_messages,\n             \"stream\": stream,\n         }\n+        for key in (\"think\", \"format\"):\n+            if key in api_params:\n+                final_api_params[key] = api_params[key]\n \n         if stream:\n             final_stream = client.chat(**final_api_params, options=options)\n@@ -807,6 +810,8 @@ def get_ollama_response(\n             if final_content:\n                 processed_result[\"response\"] = final_content\n                 processed_result[\"messages\"].append({\"role\": \"assistant\", \"content\": final_content})\n+                parse_as = \"json\" if isinstance(format, type) and issubclass(format, BaseModel) else format\n+                _parse_response_format(processed_result, final_content, parse_as)\n             elif tool_results_summary:\n                 processed_result[\"response\"] = \"\\n\\n\".join(tool_results_summary)\n             else:\n@@ -3187,6 +3192,7 @@ def _usage_aware_stream():\n                 final_content = final_resp.choices[0].message.content\n                 processed_result[\"response\"] = final_content\n                 processed_result[\"messages\"].append({\"role\": \"assistant\", \"content\": final_content})\n+                _parse_response_format(processed_result, final_content, format)\n             else:\n                 if tool_results_summary:\n                     fallback_content = \"\\n\\n\".join(tool_results_summary)"
+  },
+  {
+   "filename": "tests/test_auto_tools_format.py",
+   "status": "modified",
+   "additions": 69,
+   "deletions": 0,
+   "patch": "@@ -86,3 +86,72 @@ def test_ollama_parses_format_without_auto_tools(fmt, text):\n \n     assert result[\"response\"] == {\"answer\": 3}\n     assert \"error\" not in result\n+\n+\n+def _ollama_tool_call():\n+    return {\"message\": {\"role\": \"assistant\", \"content\": \"\", \"tool_calls\": [\n+        {\"function\": {\"name\": \"add\", \"arguments\": {\"a\": 1, \"b\": 2}}},\n+    ]}}\n+\n+\n+@pytest.mark.parametrize(\"fmt,text,sent_format\", [\n+    (\"json\", '```json\\n{\"answer\": 3}\\n```', \"json\"),\n+    (\"yaml\", \"```yaml\\nanswer: 3\\n```\", None),\n+    (Answer, '{\"answer\": 3}', Answer.model_json_schema()),\n+])\n+def test_ollama_auto_tools_parses_format_after_tool_call(fmt, text, sent_format):\n+    pytest.importorskip(\"ollama\")\n+    client = MagicMock()\n+    client.chat.side_effect = [\n+        _ollama_tool_call(),\n+        {\"message\": {\"role\": \"assistant\", \"content\": text}},\n+    ]\n+    with patch(\"ollama.Client\", return_value=client), patch(\"ollama.chat\", client.chat):\n+        result = get_ollama_response(\n+            prompt=\"what is 1 + 2?\",\n+            model=\"llama3.2\",\n+            tools=TOOLS,\n+            tool_map={\"add\": add},\n+            format=fmt,\n+            think=False,\n+            auto_process_tool_calls=True,\n+        )\n+\n+    assert client.chat.call_count == 2\n+    final_call = client.chat.call_args_list[1].kwargs\n+    assert final_call.get(\"format\") == sent_format\n+    assert final_call.get(\"think\") is False\n+    assert result[\"tool_results\"][0][\"result\"] == 3\n+    assert result[\"response\"] == {\"answer\": 3}\n+\n+\n+@pytest.mark.parametrize(\"fmt,text\", CASES)\n+def test_litellm_auto_tools_parses_format_after_tool_call(fmt, text):\n+    tool_call = SimpleNamespace(\n+        id=\"call_1\",\n+        type=\"function\",\n+        function=SimpleNamespace(name=\"add\", arguments='{\"a\": 1, \"b\": 2}'),\n+    )\n+    first = SimpleNamespace(\n+        choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[tool_call]))],\n+        usage=None,\n+    )\n+    final = SimpleNamespace(\n+        choices=[SimpleNamespace(message=SimpleNamespace(content=text, tool_calls=None))],\n+        usage=None,\n+    )\n+    with patch(\"npcpy.gen.response.completion\", side_effect=[first, final]):\n+        result = get_litellm_response(\n+            prompt=\"what is 1 + 2?\",\n+            model=\"gpt-test\",\n+            provider=\"openai\",\n+            tools=TOOLS,\n+            tool_map={\"add\": add},\n+            format=fmt,\n+            api_key=\"sk-test\",\n+            auto_process_tool_calls=True,\n+        )\n+\n+    assert result[\"tool_results\"][0][\"result\"] == 3\n+    assert result[\"response\"] == {\"answer\": 3}\n+    assert result[\"messages\"][-1] == {\"role\": \"assistant\", \"content\": text}"
+  }
+ ],
+ "test_files": [
+  "tests/test_auto_tools_format.py"
+ ]
+}

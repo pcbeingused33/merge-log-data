@@ -1,0 +1,17 @@
+{
+ "repo": "Dolibarr/dolibarr",
+ "number": 43813,
+ "url": "https://github.com/Dolibarr/dolibarr/pull/43813",
+ "title": "FIX #43717 API: atomic increment of API_COUNT_CALL for parallel calls",
+ "merged_at": "2026-12-03T11:51:00Z",
+ "files": [
+  {
+   "filename": "htdocs/api/index.php",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 39,
+   "patch": "@@ -487,48 +487,33 @@ static function () {\n }\n \n if ((getDolGlobalInt(\"API_ENABLE_COUNT_CALLS\") || !empty($dolibarr_api_count_always_enabled)) && $api->r->responseCode == 200) {\n-\t$error = 0;\n-\t$db->begin();\n \t$userid = DolibarrApiAccess::$user->id;\n \n-\t$sql = \"SELECT up.value\";\n-\t$sql .= \" FROM \".MAIN_DB_PREFIX.\"user_param as up\";\n-\t$sql .= \" WHERE up.param = 'API_COUNT_CALL'\";\n-\t$sql .= \" AND up.fk_user = \".((int) $userid);\n-\t$sql .= \" AND up.entity = \".((int) $conf->entity);\n-\n-\t$result = $db->query($sql);\n-\tif ($result) {\n-\t\t$updateapi = false;\n-\t\t$nbrows = $db->num_rows($result);\n-\t\tif ($nbrows == 0) {\n-\t\t\t$sql2 = \"INSERT INTO \".MAIN_DB_PREFIX.\"user_param\";\n-\t\t\t$sql2 .= \" (fk_user, entity, param, value)\";\n-\t\t\t$sql2 .= \" VALUES (\".((int) $userid).\", \".((int) $conf->entity).\", 'API_COUNT_CALL', 1)\";\n-\t\t} else {\n-\t\t\t$updateapi = true;\n-\t\t\t$sql2 = \"UPDATE \".MAIN_DB_PREFIX.\"user_param as up\";\n-\t\t\t$sql2 .= \" SET up.value = up.value + 1\";\n-\t\t\t$sql2 .= \" WHERE up.param = 'API_COUNT_CALL'\";\n-\t\t\t$sql2 .= \" AND up.fk_user = \".((int) $userid);\n-\t\t\t$sql2 .= \" AND up.entity = \".((int) $conf->entity);\n-\t\t}\n-\n-\t\t$result2 = $db->query($sql2);\n-\t\tif (!$result2) {\n-\t\t\t$modeapicall = $updateapi ? 'updating' : 'inserting';\n-\t\t\tdol_syslog('Error while '.$modeapicall. ' API_COUNT_CALL for user '.$userid, LOG_ERR);\n-\t\t\t$error++;\n+\t// Increment the counter with a single atomic UPDATE (no prior SELECT in a transaction), so that\n+\t// parallel calls of the same user do not lose increments nor fail with \"Record has changed since last read\".\n+\t$sqlupdate = \"UPDATE \".MAIN_DB_PREFIX.\"user_param\";\n+\t$sqlupdate .= \" SET value = value + 1\";\n+\t$sqlupdate .= \" WHERE param = 'API_COUNT_CALL'\";\n+\t$sqlupdate .= \" AND fk_user = \".((int) $userid);\n+\t$sqlupdate .= \" AND entity = \".((int) $conf->entity);\n+\n+\t$result = $db->query($sqlupdate);\n+\tif (!$result) {\n+\t\tdol_syslog('Error while updating API_COUNT_CALL for user '.$userid, LOG_ERR);\n+\t} elseif ($db->affected_rows($result) == 0) {\n+\t\t// First call of this user: create the counter\n+\t\t$sqlinsert = \"INSERT INTO \".MAIN_DB_PREFIX.\"user_param\";\n+\t\t$sqlinsert .= \" (fk_user, entity, param, value)\";\n+\t\t$sqlinsert .= \" VALUES (\".((int) $userid).\", \".((int) $conf->entity).\", 'API_COUNT_CALL', 1)\";\n+\n+\t\t$result = $db->query($sqlinsert);\n+\t\tif (!$result) {\n+\t\t\t// The row may have been created by a parallel call in the meantime: increment it\n+\t\t\t$result = $db->query($sqlupdate);\n+\t\t\tif (!$result) {\n+\t\t\t\tdol_syslog('Error while inserting API_COUNT_CALL for user '.$userid, LOG_ERR);\n+\t\t\t}\n \t\t}\n-\t} else {\n-\t\tdol_syslog('Error on select API_COUNT_CALL for user '.$userid, LOG_ERR);\n-\t\t$error++;\n-\t}\n-\n-\tif ($error) {\n-\t\t$db->rollback();\n-\t} else {\n-\t\t$db->commit();\n \t}\n }\n "
+  }
+ ],
+ "test_files": []
+}

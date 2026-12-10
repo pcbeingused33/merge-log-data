@@ -1,0 +1,33 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 780,
+ "url": "https://github.com/labring/aiproxy/pull/780",
+ "title": "fix(rerank): bill upstream usage when rerank response has no meta tokens",
+ "merged_at": "2026-12-03T17:30:59Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/openai/rerank.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -185,6 +185,21 @@ func RerankHandler(\n \t}\n \n \tif rerankResponse.Meta.Tokens == nil {\n+\t\t// Some OpenAI-compatible rerank APIs (e.g. Zhipu, Baidu v2) report\n+\t\t// usage in an OpenAI-style \"usage\" object instead of \"meta.tokens\".\n+\t\tif usage := rerankResponse.Usage; usage != nil &&\n+\t\t\t(usage.PromptTokens > 0 || usage.TotalTokens > 0) {\n+\t\t\tinputTokens := usage.PromptTokens\n+\t\t\tif inputTokens <= 0 {\n+\t\t\t\tinputTokens = usage.TotalTokens\n+\t\t\t}\n+\n+\t\t\treturn adaptor.DoResponseResult{Usage: model.Usage{\n+\t\t\t\tInputTokens: model.ZeroNullInt64(inputTokens),\n+\t\t\t\tTotalTokens: model.ZeroNullInt64(max(usage.TotalTokens, inputTokens)),\n+\t\t\t}}, nil\n+\t\t}\n+\n \t\treturn adaptor.DoResponseResult{Usage: model.Usage{\n \t\t\tInputTokens: meta.RequestUsage.InputTokens,\n \t\t\tTotalTokens: meta.RequestUsage.InputTokens,"
+  },
+  {
+   "filename": "core/relay/adaptor/openai/rerank_test.go",
+   "status": "modified",
+   "additions": 91,
+   "deletions": 0,
+   "patch": "@@ -9,6 +9,7 @@ import (\n \t\"testing\"\n \n \t\"github.com/bytedance/sonic\"\n+\t\"github.com/gin-gonic/gin\"\n \t\"github.com/labring/aiproxy/core/model\"\n \t\"github.com/labring/aiproxy/core/relay/meta\"\n \t\"github.com/labring/aiproxy/core/relay/mode\"\n@@ -127,3 +128,93 @@ func assertRerankObject(t *testing.T, got any, want map[string]string) {\n \t\t}\n \t}\n }\n+\n+func TestRerankHandlerUsesUpstreamUsageWithoutMeta(t *testing.T) {\n+\tt.Parallel()\n+\n+\ttests := []struct {\n+\t\tname      string\n+\t\tbody      string\n+\t\twantInput int64\n+\t\twantTotal int64\n+\t}{\n+\t\t{\n+\t\t\tname:      \"prompt and total tokens\",\n+\t\t\tbody:      `{\"id\":\"r1\",\"results\":[{\"index\":0,\"relevance_score\":0.9}],\"usage\":{\"prompt_tokens\":42,\"total_tokens\":42}}`,\n+\t\t\twantInput: 42,\n+\t\t\twantTotal: 42,\n+\t\t},\n+\t\t{\n+\t\t\tname:      \"total tokens only\",\n+\t\t\tbody:      `{\"id\":\"r2\",\"results\":[{\"index\":0,\"relevance_score\":0.9}],\"usage\":{\"total_tokens\":17}}`,\n+\t\t\twantInput: 17,\n+\t\t\twantTotal: 17,\n+\t\t},\n+\t\t{\n+\t\t\tname:      \"total above prompt tokens\",\n+\t\t\tbody:      `{\"id\":\"r4\",\"results\":[{\"index\":0,\"relevance_score\":0.9}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":2,\"total_tokens\":42}}`,\n+\t\t\twantInput: 40,\n+\t\t\twantTotal: 42,\n+\t\t},\n+\t\t{\n+\t\t\tname:      \"prompt tokens without total\",\n+\t\t\tbody:      `{\"id\":\"r5\",\"results\":[{\"index\":0,\"relevance_score\":0.9}],\"usage\":{\"prompt_tokens\":9}}`,\n+\t\t\twantInput: 9,\n+\t\t\twantTotal: 9,\n+\t\t},\n+\t\t{\n+\t\t\tname:      \"meta tokens win over usage\",\n+\t\t\tbody:      `{\"id\":\"r6\",\"results\":[{\"index\":0,\"relevance_score\":0.9}],\"meta\":{\"tokens\":{\"input_tokens\":11,\"output_tokens\":0}},\"usage\":{\"prompt_tokens\":42,\"total_tokens\":42}}`,\n+\t\t\twantInput: 11,\n+\t\t\twantTotal: 11,\n+\t\t},\n+\t\t{\n+\t\t\tname:      \"zero usage falls back to estimate\",\n+\t\t\tbody:      `{\"id\":\"r7\",\"results\":[{\"index\":0,\"relevance_score\":0.9}],\"usage\":{\"prompt_tokens\":0,\"total_tokens\":0}}`,\n+\t\t\twantInput: 7,\n+\t\t\twantTotal: 7,\n+\t\t},\n+\t\t{\n+\t\t\tname:      \"no usage falls back to estimate\",\n+\t\t\tbody:      `{\"id\":\"r3\",\"results\":[{\"index\":0,\"relevance_score\":0.9}]}`,\n+\t\t\twantInput: 7,\n+\t\t\twantTotal: 7,\n+\t\t},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\n+\t\t\tc, _ := gin.CreateTestContext(httptest.NewRecorder())\n+\t\t\tc.Request = httptest.NewRequestWithContext(\n+\t\t\t\tt.Context(),\n+\t\t\t\thttp.MethodPost,\n+\t\t\t\t\"/v1/rerank\",\n+\t\t\t\tnil,\n+\t\t\t)\n+\n+\t\t\tm := meta.NewMeta(nil, mode.Rerank, \"rerank\", model.ModelConfig{})\n+\t\t\tm.RequestUsage.InputTokens = 7\n+\n+\t\t\tresp := &http.Response{\n+\t\t\t\tStatusCode: http.StatusOK,\n+\t\t\t\tHeader:     http.Header{\"Content-Type\": []string{\"application/json\"}},\n+\t\t\t\tBody:       io.NopCloser(bytes.NewBufferString(tt.body)),\n+\t\t\t}\n+\n+\t\t\tresult, err := RerankHandler(m, c, resp)\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatalf(\"RerankHandler returned error: %v\", err)\n+\t\t\t}\n+\n+\t\t\tif int64(result.Usage.InputTokens) != tt.wantInput {\n+\t\t\t\tt.Fatalf(\"input tokens = %d, want %d\", result.Usage.InputTokens, tt.wantInput)\n+\t\t\t}\n+\n+\t\t\tif int64(result.Usage.TotalTokens) != tt.wantTotal {\n+\t\t\t\tt.Fatalf(\"total tokens = %d, want %d\", result.Usage.TotalTokens, tt.wantTotal)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "core/relay/model/rerank.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -37,5 +37,6 @@ type RerankResponse struct {\n }\n \n type SlimRerankResponse struct {\n-\tMeta RerankMeta `json:\"meta\"`\n+\tMeta  RerankMeta `json:\"meta\"`\n+\tUsage *ChatUsage `json:\"usage,omitempty\"`\n }"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/openai/rerank_test.go"
+ ]
+}

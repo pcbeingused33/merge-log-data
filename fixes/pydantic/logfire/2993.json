@@ -1,0 +1,26 @@
+{
+ "repo": "pydantic/logfire",
+ "number": 2993,
+ "url": "https://github.com/pydantic/logfire/pull/2993",
+ "title": "Preserve reasoning in Chat Completions input traces",
+ "merged_at": "2026-12-02T14:17:46Z",
+ "files": [
+  {
+   "filename": "logfire-sdk/logfire/_internal/integrations/llm_providers/openai.py",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 7,
+   "patch": "@@ -261,6 +261,14 @@ def common_attrs(operation: str = '') -> dict[str, Any]:\n         )\n \n \n+def _chat_reasoning_part(message: dict[str, Any]) -> ReasoningPart | None:\n+    for field in ('reasoning', 'reasoning_content'):\n+        reasoning = message.get(field)\n+        if isinstance(reasoning, str) and reasoning:\n+            return ReasoningPart(type='reasoning', content=reasoning)\n+    return None\n+\n+\n def convert_chat_completions_to_semconv(\n     messages: list[dict[str, Any]],\n ) -> InputMessages:\n@@ -294,7 +302,9 @@ def convert_chat_completions_to_semconv(\n                 )\n             )\n         else:\n-            # Regular messages: build parts from content and tool calls\n+            if role == 'assistant' and (reasoning_part := _chat_reasoning_part(msg)) is not None:\n+                parts.append(reasoning_part)\n+\n             # Add content parts\n             if content is not None:\n                 parts.extend(_convert_content_part_or_parts(content))\n@@ -488,12 +498,8 @@ def convert_openai_response_to_semconv(\n ) -> OutputMessage:\n     \"\"\"Convert an OpenAI ChatCompletionMessage to OTel Gen AI Semantic Convention format.\"\"\"\n     parts: list[MessagePart] = []\n-    extra = message.model_extra or {}\n-    for field in ('reasoning', 'reasoning_content'):\n-        reasoning = extra.get(field)\n-        if isinstance(reasoning, str) and reasoning:\n-            parts.append(ReasoningPart(type='reasoning', content=reasoning))\n-            break\n+    if (reasoning_part := _chat_reasoning_part(message.model_extra or {})) is not None:\n+        parts.append(reasoning_part)\n     parts.extend(_convert_content_part_or_parts(message.content))\n \n     # A refused request carries its text in `refusal` and leaves `content` empty."
+  },
+  {
+   "filename": "tests/otel_integrations/test_openai.py",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 0,
+   "patch": "@@ -996,6 +996,32 @@ class MockOptions:\n     ]\n \n \n+def test_chat_completions_input_reasoning() -> None:\n+    from logfire._internal.integrations.llm_providers.openai import get_endpoint_config\n+\n+    class MockOptions:\n+        url = '/chat/completions'\n+        json_data = {\n+            'model': 'deepseek-reasoner',\n+            'messages': [\n+                {'role': 'assistant', 'content': 'Eight'},\n+                {'role': 'assistant', 'content': 'Nine', 'reasoning_content': 'Four plus five is nine.'},\n+            ],\n+        }\n+\n+    config = get_endpoint_config(MockOptions())  # type: ignore\n+    assert config.span_data['gen_ai.input.messages'] == [\n+        {'role': 'assistant', 'parts': [{'type': 'text', 'content': 'Eight'}]},\n+        {\n+            'role': 'assistant',\n+            'parts': [\n+                {'type': 'reasoning', 'content': 'Four plus five is nine.'},\n+                {'type': 'text', 'content': 'Nine'},\n+            ],\n+        },\n+    ]\n+\n+\n async def test_async_chat_completions(instrumented_async_client: openai.AsyncClient, exporter: TestExporter) -> None:\n     response = await instrumented_async_client.chat.completions.create(\n         model='gpt-4',"
+  }
+ ],
+ "test_files": [
+  "tests/otel_integrations/test_openai.py"
+ ]
+}

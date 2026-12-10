@@ -1,0 +1,26 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1711,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1711",
+ "title": "fix(providers): forward image attachments to native Ollama chat requests",
+ "merged_at": "2026-12-03T01:10:03Z",
+ "files": [
+  {
+   "filename": "internal/providers/ollama.go",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -2,6 +2,7 @@ package providers\n \n import (\n \t\"context\"\n+\t\"encoding/base64\"\n \t\"encoding/json\"\n \t\"fmt\"\n \t\"log/slog\"\n@@ -257,6 +258,18 @@ func (p *OllamaProvider) buildRequest(ctx context.Context, req ChatRequest, stre\n \t\t\tContent:    m.Content,\n \t\t\tToolCallID: m.ToolCallID,\n \t\t}\n+\t\t// Native /api/chat takes raw image bytes; URL-only images are not supported.\n+\t\tfor _, img := range m.Images {\n+\t\t\tif img.Data == \"\" {\n+\t\t\t\tcontinue\n+\t\t\t}\n+\t\t\tdata, err := base64.StdEncoding.DecodeString(img.Data)\n+\t\t\tif err != nil {\n+\t\t\t\tslog.Warn(\"ollama: skipping image with invalid base64 data\", \"mime_type\", img.MimeType, \"error\", err)\n+\t\t\t\tcontinue\n+\t\t\t}\n+\t\t\tmsg.Images = append(msg.Images, ollamaapi.ImageData(data))\n+\t\t}\n \t\t// Map outgoing tool calls on assistant messages.\n \t\tfor _, tc := range m.ToolCalls {\n \t\t\targs := ollamaapi.NewToolCallFunctionArguments()"
+  },
+  {
+   "filename": "internal/providers/ollama_test.go",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 0,
+   "patch": "@@ -2,6 +2,7 @@ package providers\n \n import (\n \t\"context\"\n+\t\"encoding/base64\"\n \t\"io\"\n \t\"net/http\"\n \t\"net/http/httptest\"\n@@ -27,6 +28,25 @@ func TestOllamaBuildRequest_ThinkDefaultsToFalse(t *testing.T) {\n \tassert.False(t, value)\n }\n \n+// TestOllamaBuildRequest_ForwardsImages verifies that base64 image\n+// attachments on user messages reach the native Ollama request as raw bytes.\n+func TestOllamaBuildRequest_ForwardsImages(t *testing.T) {\n+\tp := NewOllamaProvider(\"ollama\", \"http://localhost:11434\", \"llava\", nil, nil)\n+\treq := ChatRequest{Messages: []Message{{\n+\t\tRole:    \"user\",\n+\t\tContent: \"what is in this picture?\",\n+\t\tImages: []ImageContent{\n+\t\t\t{MimeType: \"image/png\", Data: base64.StdEncoding.EncodeToString([]byte(\"png-bytes\"))},\n+\t\t\t{MimeType: \"image/png\", Data: \"!!not-base64!!\"},\n+\t\t},\n+\t}}}\n+\tollamaReq := p.buildRequest(context.Background(), req, false)\n+\n+\trequire.Len(t, ollamaReq.Messages, 1)\n+\trequire.Len(t, ollamaReq.Messages[0].Images, 1)\n+\tassert.Equal(t, []byte(\"png-bytes\"), []byte(ollamaReq.Messages[0].Images[0]))\n+}\n+\n // TestOllamaBuildRequest_ThinkOverride verifies that WithThinkingEnabled\n // correctly sets ollamaReq.Think for both true and false overrides.\n func TestOllamaBuildRequest_ThinkOverride(t *testing.T) {"
+  }
+ ],
+ "test_files": [
+  "internal/providers/ollama_test.go"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "Nixtla/neuralforecast",
+ "number": 1776,
+ "url": "https://github.com/Nixtla/neuralforecast/pull/1776",
+ "title": "fix(core): ignore rows with available_mask=0 in local scalers and fill their NaNs",
+ "merged_at": "2026-12-09T17:13:50Z",
+ "files": [
+  {
+   "filename": "neuralforecast/core.py",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 2,
+   "patch": "@@ -666,11 +666,18 @@ def _encode_categoricals(self, df: DFType) -> DFType:\n     def _scalers_fit_transform(self, dataset: TimeSeriesDataset) -> None:\n         self.scalers_, self.static_scalers_ = {}, {}\n         if self.local_scaler_type is not None:\n+            # Fit on the available rows only, so masked rows don't move the stats.\n+            mask_idx = dataset.temporal_cols.get_loc(\"available_mask\")\n+            available = dataset.temporal[:, mask_idx].numpy().astype(bool)\n+            n_available = np.append(0, np.cumsum(available))\n+            available_indptr = n_available[dataset.indptr]\n             for i, col in enumerate(dataset.temporal_cols):\n                 if col in (\"available_mask\", \"sample_weight\") or col in self.categorical_vocab_:\n                     continue\n-                ga = GroupedArray(dataset.temporal[:, i].numpy(), dataset.indptr)\n-                self.scalers_[col] = _type2scaler[self.local_scaler_type]().fit(ga)\n+                values = dataset.temporal[:, i].numpy()\n+                fit_ga = GroupedArray(values[available], available_indptr)\n+                ga = GroupedArray(values, dataset.indptr)\n+                self.scalers_[col] = _type2scaler[self.local_scaler_type]().fit(fit_ga)\n                 dataset.temporal[:, i] = torch.from_numpy(self.scalers_[col].transform(ga))\n         if self.local_static_scaler_type is not None and dataset.static is not None:\n             for i, col in enumerate(dataset.static_cols):\n@@ -732,6 +739,8 @@ def _prepare_fit(self, df, static_df, id_col, time_col, target_col):\n             target_col=target_col,\n         )\n         self._scalers_fit_transform(dataset)\n+        # `_check_nan` only allows missing values in rows with available_mask == 0.\n+        dataset.temporal.masked_fill_(dataset.temporal.isnan(), 0.0)\n         return dataset, uids, last_dates, ds\n \n     @staticmethod"
+  },
+  {
+   "filename": "tests/test_core.py",
+   "status": "modified",
+   "additions": 53,
+   "deletions": 0,
+   "patch": "@@ -3253,3 +3253,56 @@ def test_predict_insample_uses_correct_static_per_series():\n     b = ins[ins[\"unique_id\"] == \"B\"][\"NHITS\"].to_numpy()\n     # Same history, different static -> predictions must differ once static is aligned.\n     assert not np.allclose(a, b), \"series B was predicted with series A's static features\"\n+\n+\n+def _masked_gap_panel(gap_rows=(50, 55)):\n+    df = AirPassengersPanel[[\"unique_id\", \"ds\", \"y\"]].copy()\n+    df[\"available_mask\"] = 1\n+    gap = df.groupby(\"unique_id\").cumcount().between(*gap_rows)\n+    df.loc[gap, \"y\"] = np.nan\n+    df.loc[gap, \"available_mask\"] = 0\n+    return df\n+\n+\n+def _fit_masked(df, scaler, freq=\"ME\"):\n+    model = NHITS(\n+        h=12,\n+        input_size=24,\n+        max_steps=2,\n+        accelerator=\"cpu\",\n+        enable_progress_bar=False,\n+        logger=False,\n+    )\n+    nf = NeuralForecast(models=[model], freq=freq, local_scaler_type=scaler)\n+    nf.fit(df)\n+    return nf\n+\n+\n+# NaNs in rows with available_mask = 0 pass the NaN check and must not reach\n+# the scalers or the loss\n+@pytest.mark.parametrize(\"scaler\", [None, \"standard\"])\n+@pytest.mark.parametrize(\"backend\", [\"pandas\", \"polars\"])\n+def test_masked_nans_are_filled(scaler, backend):\n+    df = _masked_gap_panel()\n+    if backend == \"polars\":\n+        nf = _fit_masked(polars.from_pandas(df), scaler, freq=\"1mo\")\n+    else:\n+        nf = _fit_masked(df, scaler)\n+    col = nf.dataset.temporal_cols.get_loc(\"y\")\n+    assert not torch.isnan(nf.dataset.temporal[:, col]).any()\n+\n+\n+def test_local_scaler_ignores_masked_rows():\n+    df = _masked_gap_panel()\n+    nf = _fit_masked(df, \"standard\")\n+    observed = df[df[\"available_mask\"] == 1].groupby(\"unique_id\")[\"y\"]\n+    expected = np.column_stack([observed.mean(), observed.std(ddof=0)])\n+    np.testing.assert_allclose(nf.scalers_[\"y\"].stats_, expected, rtol=1e-5)\n+\n+\n+def test_fully_masked_series_fits():\n+    df = _masked_gap_panel()\n+    first = df[\"unique_id\"] == df[\"unique_id\"].iloc[0]\n+    df.loc[first, \"available_mask\"] = 0\n+    nf = _fit_masked(df, \"standard\")\n+    assert not torch.isnan(nf.dataset.temporal).any()"
+  }
+ ],
+ "test_files": [
+  "tests/test_core.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "ENTERPILOT/GoModel",
+ "number": 1650,
+ "url": "https://github.com/ENTERPILOT/GoModel/pull/1650",
+ "title": "fix(gemini): reject incomplete native streams",
+ "merged_at": "2026-12-03T09:52:56Z",
+ "files": [
+  {
+   "filename": "internal/providers/gemini/native_stream.go",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 1,
+   "patch": "@@ -12,6 +12,7 @@ import (\n \t\"github.com/goccy/go-json\"\n \n \t\"github.com/enterpilot/gomodel/internal/core\"\n+\t\"github.com/enterpilot/gomodel/internal/streaming\"\n )\n \n // maxNativeStreamLineBytes caps one SSE line of a native stream. A generated\n@@ -242,11 +243,20 @@ func (s *geminiStreamState) writeChoiceChunk(out io.Writer, choice map[string]an\n // such as text followed by a malformed tool call, ends with its usage and a\n // 502 error instead of finish reasons, so the client retries rather than\n // taking the turn as finished, and the tokens Gemini billed are still\n-// recorded.\n+// recorded. A candidate that never reported a finish reason means the upstream\n+// closed early: the stream ends with its usage and an incomplete-stream error.\n func (s *geminiStreamState) writeStreamEnd(out io.Writer) error {\n \tif s.stopped {\n \t\treturn nil\n \t}\n+\tfor _, choice := range s.choices {\n+\t\tif choice.finishReason == \"\" {\n+\t\t\tif err := s.writeFinalUsage(out); err != nil {\n+\t\t\t\treturn err\n+\t\t\t}\n+\t\t\treturn streaming.IncompleteStreamError(io.EOF)\n+\t\t}\n+\t}\n \tif turnErr := unusableTurnError(s.turnEndings(), s.outputTokens, s.providerName); turnErr != nil {\n \t\tif err := s.writeFinalUsage(out); err != nil {\n \t\t\treturn err"
+  },
+  {
+   "filename": "internal/providers/gemini/native_unusable_turn_test.go",
+   "status": "modified",
+   "additions": 37,
+   "deletions": 0,
+   "patch": "@@ -11,6 +11,7 @@ import (\n \t\"github.com/stretchr/testify/require\"\n \n \t\"github.com/enterpilot/gomodel/internal/core\"\n+\t\"github.com/enterpilot/gomodel/internal/streaming\"\n )\n \n // Gemini 3.x sometimes ends a turn with MALFORMED_RESPONSE or\n@@ -341,3 +342,39 @@ func TestUnusableTurnError(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestNativeStreamRequiresFinishReason(t *testing.T) {\n+\tconst textEvent = \"data: {\\\"candidates\\\":[{\\\"content\\\":{\\\"parts\\\":[{\\\"text\\\":\\\"hello\\\"}]}}]}\\n\\n\"\n+\tconst stopEvent = \"data: {\\\"candidates\\\":[{\\\"finishReason\\\":\\\"STOP\\\"}]}\\n\\n\"\n+\n+\tt.Run(\"EOF before finish reason\", func(t *testing.T) {\n+\t\tstream := newGeminiNativeStream(io.NopCloser(strings.NewReader(textEvent)), \"gemini\", false, \"gemini\")\n+\t\tdefer stream.Close()\n+\n+\t\tbody, err := io.ReadAll(stream)\n+\t\trequire.ErrorIs(t, err, streaming.ErrStreamIncomplete)\n+\t\tassert.Contains(t, string(body), `\"content\":\"hello\"`)\n+\t\tassert.NotContains(t, string(body), \"data: [DONE]\")\n+\t})\n+\n+\tt.Run(\"EOF before finish reason keeps usage\", func(t *testing.T) {\n+\t\tconst usageEvent = \"data: {\\\"candidates\\\":[{\\\"content\\\":{\\\"parts\\\":[{\\\"text\\\":\\\"hello\\\"}]}}],\\\"usageMetadata\\\":{\\\"promptTokenCount\\\":7,\\\"candidatesTokenCount\\\":2,\\\"totalTokenCount\\\":9}}\\n\\n\"\n+\t\tstream := newGeminiNativeStream(io.NopCloser(strings.NewReader(usageEvent)), \"gemini\", true, \"gemini\")\n+\t\tdefer stream.Close()\n+\n+\t\tbody, err := io.ReadAll(stream)\n+\t\trequire.ErrorIs(t, err, streaming.ErrStreamIncomplete)\n+\t\tassert.Contains(t, string(body), `\"prompt_tokens\":7`)\n+\t\tassert.NotContains(t, string(body), \"data: [DONE]\")\n+\t})\n+\n+\tt.Run(\"STOP before EOF\", func(t *testing.T) {\n+\t\tstream := newGeminiNativeStream(io.NopCloser(strings.NewReader(textEvent+stopEvent)), \"gemini\", false, \"gemini\")\n+\t\tdefer stream.Close()\n+\n+\t\tbody, err := io.ReadAll(stream)\n+\t\trequire.NoError(t, err)\n+\t\tassert.Contains(t, string(body), `\"finish_reason\":\"stop\"`)\n+\t\tassert.Contains(t, string(body), \"data: [DONE]\")\n+\t})\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/providers/gemini/native_unusable_turn_test.go"
+ ]
+}

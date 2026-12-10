@@ -1,0 +1,26 @@
+{
+ "repo": "heymrun/heym",
+ "number": 1163,
+ "url": "https://github.com/heymrun/heym/pull/1163",
+ "title": "fix(rag): cap embedding batches at 2048 inputs",
+ "merged_at": "2026-12-03T14:21:13Z",
+ "files": [
+  {
+   "filename": "backend/app/services/embedding.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -10,6 +10,8 @@\n MAX_TOKENS_PER_REQUEST = 300000\n SAFETY_MARGIN = 50000\n BATCH_TOKEN_LIMIT = MAX_TOKENS_PER_REQUEST - SAFETY_MARGIN\n+# OpenAI rejects an embeddings request with more than 2048 inputs.\n+MAX_INPUTS_PER_REQUEST = 2048\n \n # Local embedding servers usually ignore the key but the OpenAI SDK still requires one.\n CUSTOM_ENDPOINT_API_KEY_PLACEHOLDER = \"not-needed\"\n@@ -149,7 +151,10 @@ def _batch_texts_by_tokens(\n                     batches.append([part])\n                 continue\n \n-            if current_tokens + text_tokens > max_tokens:\n+            if (\n+                current_tokens + text_tokens > max_tokens\n+                or len(current_batch) >= MAX_INPUTS_PER_REQUEST\n+            ):\n                 if current_batch:\n                     batches.append(current_batch)\n                 current_batch = [text]"
+  },
+  {
+   "filename": "backend/tests/test_embedding_batch_size.py",
+   "status": "added",
+   "additions": 68,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,68 @@\n+import unittest\n+from typing import Any\n+from unittest.mock import MagicMock, patch\n+\n+from app.services.embedding import BATCH_TOKEN_LIMIT, EmbeddingConfig, EmbeddingService\n+\n+\n+def _fake_create(**kwargs: Any) -> MagicMock:\n+    response = MagicMock()\n+    items = []\n+    for index, _ in enumerate(kwargs[\"input\"]):\n+        item = MagicMock()\n+        item.embedding = [0.0, 0.0, 0.0]\n+        item.index = index\n+        items.append(item)\n+    response.data = items\n+    return response\n+\n+\n+class TestEmbeddingBatchSize(unittest.TestCase):\n+    def _service(self) -> tuple[EmbeddingService, MagicMock]:\n+        with patch(\"app.services.embedding.create_openai_client\") as make_client:\n+            client = MagicMock()\n+            client.embeddings.create.side_effect = _fake_create\n+            make_client.return_value = client\n+            service = EmbeddingService(EmbeddingConfig(api_key=\"k\", dimensions=3))\n+        return service, client\n+\n+    def _request_sizes(self, texts: list[str]) -> list[int]:\n+        service, client = self._service()\n+        results = service.embed_texts(texts)\n+        self.assertEqual([r.text for r in results], texts)\n+        return [len(call.kwargs[\"input\"]) for call in client.embeddings.create.call_args_list]\n+\n+    def test_many_short_texts_are_split_into_requests_of_at_most_2048_inputs(self) -> None:\n+        \"\"\"OpenAI rejects an embeddings request with more than 2048 inputs.\n+\n+        A CSV upload makes one chunk per row, so short rows stay far below the\n+        token budget and used to end up in a single oversized request.\n+        \"\"\"\n+        texts = [f\"row {i}\" for i in range(3000)]\n+\n+        self.assertEqual(self._request_sizes(texts), [2048, 952])\n+\n+    def test_exactly_2048_short_texts_go_in_a_single_request(self) -> None:\n+        texts = [f\"row {i}\" for i in range(2048)]\n+\n+        self.assertEqual(self._request_sizes(texts), [2048])\n+\n+    def test_2049_short_texts_go_in_two_requests(self) -> None:\n+        texts = [f\"row {i}\" for i in range(2049)]\n+\n+        self.assertEqual(self._request_sizes(texts), [2048, 1])\n+\n+    def test_long_texts_still_split_on_the_token_budget(self) -> None:\n+        service, _ = self._service()\n+        text = \" \".join([\"word\"] * 180)\n+        texts = [text] * 1600\n+        per_request = BATCH_TOKEN_LIMIT // service._count_tokens(text)\n+\n+        sizes = self._request_sizes(texts)\n+\n+        self.assertLess(per_request, 2048)\n+        self.assertEqual(sizes, [per_request, 1600 - per_request])\n+\n+\n+if __name__ == \"__main__\":\n+    unittest.main()"
+  }
+ ],
+ "test_files": [
+  "backend/tests/test_embedding_batch_size.py"
+ ]
+}

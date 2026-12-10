@@ -1,0 +1,55 @@
+{
+ "repo": "LottieFiles/dotlottie-web",
+ "number": 1045,
+ "url": "https://github.com/LottieFiles/dotlottie-web/pull/1045",
+ "title": "fix(wc): keep animationId when src changes",
+ "merged_at": "2026-12-07T07:49:23Z",
+ "files": [
+  {
+   "filename": ".changeset/wc-src-keep-animation-id.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+'@lottiefiles/dotlottie-wc': patch\n+---\n+\n+fix: keep the declared `animationId` when `src` changes"
+  },
+  {
+   "filename": ".changeset/web-unknown-animation-id.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"@lottiefiles/dotlottie-web\": patch\n+---\n+\n+Fall back to the default animation when the `animationId` is not in the loaded dotLottie file, instead of failing the load."
+  },
+  {
+   "filename": "packages/wc/__tests__/dotlottie-wc.spec.ts",
+   "status": "modified",
+   "additions": 51,
+   "deletions": 0,
+   "patch": "@@ -593,6 +593,57 @@ describe.each([\n     expect(load).not.toHaveBeenCalled();\n   });\n \n+  test.each([\n+    { via: 'property', setSrc: (el: HTMLElement & { src?: string }, value: string) => (el.src = value) },\n+    { via: 'attribute', setSrc: (el: HTMLElement, value: string) => el.setAttribute('src', value) },\n+  ])('keeps the animationId when the src $via changes', async ({ setSrc }) => {\n+    // eslint-disable-next-line no-secrets/no-secrets\n+    const multiSrc = 'https://lottie.host/294b684d-d6b4-4116-ab35-85ef566d4379/VkGHcqcMUI.lottie';\n+    const { element } = render(elementName, { src: multiSrc });\n+\n+    await vi.waitFor(\n+      () => {\n+        expect(element.dotLottie?.isLoaded).toBe(true);\n+      },\n+      { timeout: 10000 },\n+    );\n+\n+    const dotLottie = element.dotLottie as DotLottie | DotLottieWorker;\n+    const animationId = dotLottie.manifest?.animations[1]?.id as string;\n+\n+    expect(animationId).toBeDefined();\n+\n+    element.animationId = animationId;\n+\n+    await vi.waitFor(\n+      () => {\n+        expect(dotLottie.activeAnimationId).toBe(animationId);\n+      },\n+      { timeout: 10000 },\n+    );\n+\n+    const load = vi.spyOn(dotLottie, 'load');\n+    const onLoad = vi.fn();\n+\n+    dotLottie.addEventListener('load', onLoad);\n+\n+    const newSrc = `${multiSrc}?reload`;\n+\n+    setSrc(element, newSrc);\n+\n+    expect(load).toHaveBeenCalledTimes(1);\n+    expect(load).toHaveBeenCalledWith(expect.objectContaining({ src: newSrc, animationId }));\n+\n+    await vi.waitFor(\n+      () => {\n+        expect(onLoad).toHaveBeenCalled();\n+      },\n+      { timeout: 10000 },\n+    );\n+\n+    expect(dotLottie.activeAnimationId).toBe(animationId);\n+  });\n+\n   test('calls dotLottie.setBackgroundColor when background-color attribute changes', async () => {\n     const { element, rerender } = render(elementName, {\n       src,"
+  },
+  {
+   "filename": "packages/wc/src/base-dotlottie-wc.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -91,6 +91,7 @@ export abstract class BaseDotLottieWC<T extends DotLottie | DotLottieWorker> ext\n         ...this._declaredConfig(),\n         src: value,\n         data: this._data,\n+        animationId: this._animationId,\n       });\n     }\n   }"
+  },
+  {
+   "filename": "packages/web/src/dotlottie.ts",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 2,
+   "patch": "@@ -599,8 +599,13 @@ export class DotLottie {\n       }\n       loaded = this._dotLottieCore.load_dotlottie_data(new Uint8Array(data));\n \n-      // The core always loads the default animation, so switch after.\n-      if (loaded && this._animationId && this._dotLottieCore.animation_id() !== this._animationId) {\n+      // The core always loads the default animation, so switch after. Keep the default when the id is not in this file.\n+      if (\n+        loaded &&\n+        this._animationId &&\n+        this._dotLottieCore.animation_id() !== this._animationId &&\n+        this.manifest?.animations.some((animation) => animation.id === this._animationId)\n+      ) {\n         this._discardPlayerEvents();\n         loaded = this._dotLottieCore.load_animation_from_id(this._animationId);\n       }"
+  },
+  {
+   "filename": "packages/web/tests/dotlottie.test.ts",
+   "status": "modified",
+   "additions": 39,
+   "deletions": 2,
+   "patch": "@@ -2993,20 +2993,57 @@ describe.each([\n       expect(dotLottie.activeAnimationId).toBe('yummy');\n     });\n \n-    test('emits loadError for an unknown animationId', async () => {\n+    test('falls back to the default animation for an unknown animationId', async () => {\n+      const onLoad = vi.fn();\n       const onLoadError = vi.fn();\n+      const onPlay = vi.fn();\n \n       dotLottie = new DotLottie({\n         canvas,\n         src: multiAnimationSrc,\n         animationId: 'invalid',\n+        autoplay: true,\n+      });\n+\n+      dotLottie.addEventListener('load', onLoad);\n+      dotLottie.addEventListener('play', onPlay);\n+      dotLottie.addEventListener('loadError', onLoadError);\n+\n+      await vi.waitFor(() => expect(onLoad).toHaveBeenCalledTimes(1), {\n+        timeout: 10000,\n+      });\n+\n+      expect(onPlay).toHaveBeenCalledTimes(1);\n+      expect(onLoadError).not.toHaveBeenCalled();\n+      expect(dotLottie.activeAnimationId).toBe('anger');\n+    });\n+\n+    test('loads the default animation when changing to a file without the animationId', async () => {\n+      const onLoad = vi.fn();\n+      const onLoadError = vi.fn();\n+\n+      dotLottie = new DotLottie({\n+        canvas,\n+        src: multiAnimationSrc,\n+        animationId: 'wink',\n       });\n \n+      dotLottie.addEventListener('load', onLoad);\n       dotLottie.addEventListener('loadError', onLoadError);\n \n-      await vi.waitFor(() => expect(onLoadError).toHaveBeenCalledTimes(1), {\n+      await vi.waitFor(() => expect(onLoad).toHaveBeenCalledTimes(1), {\n+        timeout: 10000,\n+      });\n+\n+      expect(dotLottie.activeAnimationId).toBe('wink');\n+\n+      dotLottie.load({ src, animationId: 'wink' });\n+\n+      await vi.waitFor(() => expect(onLoad).toHaveBeenCalledTimes(2), {\n         timeout: 10000,\n       });\n+\n+      expect(onLoadError).not.toHaveBeenCalled();\n     });\n   });\n "
+  }
+ ],
+ "test_files": [
+  "packages/wc/__tests__/dotlottie-wc.spec.ts",
+  "packages/web/tests/dotlottie.test.ts"
+ ]
+}

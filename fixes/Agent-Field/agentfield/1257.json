@@ -1,0 +1,26 @@
+{
+ "repo": "Agent-Field/agentfield",
+ "number": 1257,
+ "url": "https://github.com/Agent-Field/agentfield/pull/1257",
+ "title": "fix(sdk-go): raise on in-band error events in OpenRouter audio stream",
+ "merged_at": "2026-12-07T16:32:27Z",
+ "files": [
+  {
+   "filename": "sdk/go/ai/openrouter_media.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -687,6 +687,12 @@ func (p *OpenRouterMediaProvider) GenerateAudio(ctx context.Context, req AudioRe\n \t\t\tbreak\n \t\t}\n \n+\t\t// Mid-stream {\"error\":{...}} on HTTP 200 is a provider failure\n+\t\t// (same check as the chat SSE decoder), not an empty chunk.\n+\t\tif streamErr := parseStreamError([]byte(data)); streamErr != nil {\n+\t\t\treturn nil, fmt.Errorf(\"audio generation stream failed: %w\", streamErr)\n+\t\t}\n+\n \t\tvar chunk struct {\n \t\t\tChoices []struct {\n \t\t\t\tDelta struct {"
+  },
+  {
+   "filename": "sdk/go/ai/openrouter_media_audio_sse_test.go",
+   "status": "modified",
+   "additions": 45,
+   "deletions": 0,
+   "patch": "@@ -5,6 +5,7 @@ import (\n \t\"fmt\"\n \t\"net/http\"\n \t\"net/http/httptest\"\n+\t\"strings\"\n \t\"testing\"\n )\n \n@@ -28,3 +29,47 @@ func TestGenerateAudioSSEOptionalSpace(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+// An in-band {\"error\":{...}} SSE event on HTTP 200 is a provider failure.\n+// Without the check, GenerateAudio skips it (no choices) and returns empty\n+// or truncated audio.\n+func TestGenerateAudioInStreamError(t *testing.T) {\n+\tconst errEvent = `{\"error\":{\"code\":429,\"message\":\"upstream rate limited\"}}`\n+\tcases := []struct {\n+\t\tname string\n+\t\tbody string\n+\t}{\n+\t\t{\n+\t\t\tname: \"error only\",\n+\t\t\tbody: \"data: \" + errEvent + \"\\n\\ndata: [DONE]\\n\\n\",\n+\t\t},\n+\t\t{\n+\t\t\tname: \"error after partial audio\",\n+\t\t\tbody: \"data: {\\\"choices\\\":[{\\\"delta\\\":{\\\"audio\\\":{\\\"data\\\":\\\"QUJD\\\"}}}]}\\n\\n\" +\n+\t\t\t\t\"data: \" + errEvent + \"\\n\\ndata: [DONE]\\n\\n\",\n+\t\t},\n+\t}\n+\tfor _, tc := range cases {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\t\t\tw.Header().Set(\"Content-Type\", \"text/event-stream\")\n+\t\t\t\tfmt.Fprint(w, tc.body)\n+\t\t\t}))\n+\t\t\tdefer srv.Close()\n+\t\t\tp := &OpenRouterMediaProvider{APIKey: \"local\", BaseURL: srv.URL, Client: srv.Client()}\n+\t\t\tp.SeedModelMeta(\"openai/gpt-audio-mini\", []string{\"text\", \"audio\"}, []string{\"text\"})\n+\t\t\tgot, err := p.GenerateAudio(context.Background(), AudioRequest{\n+\t\t\t\tText: \"hi\", Model: \"openai/gpt-audio-mini\", Format: \"pcm16\",\n+\t\t\t})\n+\t\t\tif err == nil {\n+\t\t\t\tt.Fatalf(\"expected in-stream error, got response %+v\", got)\n+\t\t\t}\n+\t\t\tif !strings.Contains(err.Error(), \"upstream rate limited\") {\n+\t\t\t\tt.Fatalf(\"error should carry provider message, got %q\", err.Error())\n+\t\t\t}\n+\t\t\tif !strings.Contains(err.Error(), \"429\") {\n+\t\t\t\tt.Fatalf(\"error should carry provider code, got %q\", err.Error())\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "sdk/go/ai/openrouter_media_audio_sse_test.go"
+ ]
+}

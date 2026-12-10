@@ -1,0 +1,40 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 784,
+ "url": "https://github.com/labring/aiproxy/pull/784",
+ "title": "fix(coze): return and forward stream error events",
+ "merged_at": "2026-12-03T18:00:21Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/coze/error.go",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 3,
+   "patch": "@@ -37,11 +37,27 @@ func ErrorHandlerWithBody(statusCode int, respBody []byte) adaptor.Error {\n \t\treturn relaymodel.NewOpenAIError(statusCode, openAIError)\n \t}\n \n-\topenAIError.Message = errResponse.Msg\n-\topenAIError.Code = errResponse.Code\n+\treturn newUpstreamError(statusCode, &errResponse, respBody)\n+}\n+\n+// streamError converts an \"error\" event of a Coze stream. The HTTP status of\n+// the stream is already 200, so the failure is reported as a bad gateway.\n+func streamError(info *ErrorInformation, data []byte) adaptor.Error {\n+\tif info == nil {\n+\t\tinfo = &ErrorInformation{}\n+\t}\n+\n+\treturn newUpstreamError(http.StatusBadGateway, info, data)\n+}\n \n+func newUpstreamError(statusCode int, info *ErrorInformation, raw []byte) adaptor.Error {\n+\topenAIError := relaymodel.OpenAIError{\n+\t\tType:    relaymodel.ErrorTypeUpstream,\n+\t\tMessage: info.Msg,\n+\t\tCode:    info.Code,\n+\t}\n \tif openAIError.Message == \"\" {\n-\t\topenAIError.Message = string(respBody)\n+\t\topenAIError.Message = string(raw)\n \t}\n \n \treturn relaymodel.NewOpenAIError(statusCode, openAIError)"
+  },
+  {
+   "filename": "core/relay/adaptor/coze/main.go",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 1,
+   "patch": "@@ -96,6 +96,8 @@ func StreamHandler(\n \tresponseText := strings.Builder{}\n \tcreatedTime := time.Now().Unix()\n \n+\tvar writed, failed bool\n+\n \tscanner, cleanup := utils.NewScanner(resp.Body)\n \tdefer cleanup()\n \n@@ -118,6 +120,22 @@ func StreamHandler(\n \t\t\tcontinue\n \t\t}\n \n+\t\tif cozeResponse.Event == \"error\" {\n+\t\t\tstreamErr := streamError(cozeResponse.ErrorInformation, data)\n+\t\t\t// Before any output the error is returned so the relay can retry.\n+\t\t\tif !writed {\n+\t\t\t\treturn adaptor.DoResponseResult{}, streamErr\n+\t\t\t}\n+\n+\t\t\t// the upstream failed mid-stream: pass the error on\n+\t\t\t// instead of ending the stream as a success\n+\t\t\tlog.Errorf(\"response error: %+v\", streamErr)\n+\t\t\t_ = render.OpenaiObjectData(c, streamErr)\n+\t\t\tfailed = true\n+\n+\t\t\tbreak\n+\t\t}\n+\n \t\tresponse := StreamResponse2OpenAI(meta, &cozeResponse)\n \t\tif response == nil {\n \t\t\tcontinue\n@@ -131,13 +149,16 @@ func StreamHandler(\n \t\tresponse.Created = createdTime\n \n \t\t_ = render.OpenaiObjectData(c, response)\n+\t\twrited = true\n \t}\n \n \tif err := scanner.Err(); err != nil {\n \t\tlog.Error(\"error reading stream: \" + err.Error())\n \t}\n \n-\trender.OpenaiDone(c)\n+\tif !failed {\n+\t\trender.OpenaiDone(c)\n+\t}\n \n \treturn adaptor.DoResponseResult{Usage: openai.ResponseText2Usage(\n \t\tresponseText.String(),"
+  },
+  {
+   "filename": "core/relay/adaptor/coze/model.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 5,
+   "patch": "@@ -29,9 +29,10 @@ type Response struct {\n }\n \n type StreamResponse struct {\n-\tMessage        *Message `json:\"message,omitempty\"`\n-\tEvent          string   `json:\"event,omitempty\"`\n-\tConversationID string   `json:\"conversation_id,omitempty\"`\n-\tIndex          int      `json:\"index,omitempty\"`\n-\tIsFinish       bool     `json:\"is_finish,omitempty\"`\n+\tMessage          *Message          `json:\"message,omitempty\"`\n+\tErrorInformation *ErrorInformation `json:\"error_information,omitempty\"`\n+\tEvent            string            `json:\"event,omitempty\"`\n+\tConversationID   string            `json:\"conversation_id,omitempty\"`\n+\tIndex            int               `json:\"index,omitempty\"`\n+\tIsFinish         bool              `json:\"is_finish,omitempty\"`\n }"
+  },
+  {
+   "filename": "core/relay/adaptor/coze/stream_error_test.go",
+   "status": "added",
+   "additions": 101,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,101 @@\n+package coze_test\n+\n+import (\n+\t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/gin-gonic/gin\"\n+\t\"github.com/labring/aiproxy/core/relay/adaptor\"\n+\t\"github.com/labring/aiproxy/core/relay/adaptor/coze\"\n+\t\"github.com/labring/aiproxy/core/relay/meta\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+const cozeStreamErrorEvent = `data:{\"event\":\"error\",\"error_information\":{\"code\":700007,\"msg\":\"Bot quota exceeded\"}}\n+\n+`\n+\n+const cozeStreamTextEvent = `data:{\"event\":\"message\",\"message\":{\"role\":\"assistant\",\"type\":\"answer\",\"content\":\"Hel\",\"content_type\":\"text\"},\"is_finish\":false,\"index\":0,\"conversation_id\":\"c1\"}\n+\n+`\n+\n+const cozeStreamFunctionCallEvent = `data:{\"event\":\"message\",\"message\":{\"role\":\"assistant\",\"type\":\"function_call\",\"content\":\"{}\",\"content_type\":\"text\"},\"is_finish\":false,\"index\":0,\"conversation_id\":\"c1\"}\n+\n+`\n+\n+func runCozeStream(t *testing.T, body string) (*httptest.ResponseRecorder, adaptor.Error) {\n+\tt.Helper()\n+\n+\trecorder := httptest.NewRecorder()\n+\tc, _ := gin.CreateTestContext(recorder)\n+\tc.Request = httptest.NewRequestWithContext(\n+\t\tt.Context(),\n+\t\thttp.MethodPost,\n+\t\t\"/v1/chat/completions\",\n+\t\tnil,\n+\t)\n+\n+\t_, err := coze.StreamHandler(\n+\t\t&meta.Meta{OriginModel: \"coze-bot\", ActualModel: \"coze-bot\"},\n+\t\tc,\n+\t\t&http.Response{\n+\t\t\tStatusCode: http.StatusOK,\n+\t\t\tBody:       io.NopCloser(strings.NewReader(body)),\n+\t\t},\n+\t)\n+\n+\treturn recorder, err\n+}\n+\n+func TestStreamHandlerForwardsErrorAfterOutput(t *testing.T) {\n+\trecorder, err := runCozeStream(t, cozeStreamTextEvent+cozeStreamErrorEvent)\n+\n+\trequire.NoError(t, err)\n+\n+\toutput := recorder.Body.String()\n+\tassert.Contains(t, output, `\"content\":\"Hel\"`)\n+\tassert.Contains(\n+\t\tt,\n+\t\toutput,\n+\t\t`data: {\"error\":{\"code\":700007,\"message\":\"Bot quota exceeded\",\"type\":\"upstream_error\"}}`,\n+\t)\n+\tassert.NotContains(t, output, \"[DONE]\")\n+}\n+\n+func TestStreamHandlerReturnsErrorBeforeOutput(t *testing.T) {\n+\tfor name, body := range map[string]string{\n+\t\t\"error first\":      cozeStreamErrorEvent,\n+\t\t\"skipped messages\": cozeStreamFunctionCallEvent + cozeStreamErrorEvent,\n+\t} {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\trecorder, err := runCozeStream(t, body)\n+\n+\t\t\tvar apiErr adaptor.Error\n+\n+\t\t\trequire.ErrorAs(t, err, &apiErr)\n+\t\t\tassert.Equal(t, http.StatusBadGateway, apiErr.StatusCode())\n+\t\t\tassert.Contains(t, err.Error(), \"Bot quota exceeded\")\n+\t\t\tassert.Empty(t, recorder.Body.String())\n+\t\t})\n+\t}\n+}\n+\n+func TestStreamHandlerErrorWithoutInformation(t *testing.T) {\n+\trecorder, err := runCozeStream(\n+\t\tt, cozeStreamTextEvent+`data:{\"event\":\"error\"}`+\"\\n\\n\",\n+\t)\n+\n+\trequire.NoError(t, err)\n+\n+\toutput := recorder.Body.String()\n+\tassert.Contains(\n+\t\tt,\n+\t\toutput,\n+\t\t`\"error\":{\"code\":0,\"message\":\"{\\\"event\\\":\\\"error\\\"}\",\"type\":\"upstream_error\"}`,\n+\t)\n+\tassert.NotContains(t, output, \"[DONE]\")\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/coze/stream_error_test.go"
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "LottieFiles/dotlottie-web",
+ "number": 1040,
+ "url": "https://github.com/LottieFiles/dotlottie-web/pull/1040",
+ "title": "fix(web): ignore a pending image slot after a newer load",
+ "merged_at": "2026-12-06T12:55:55Z",
+ "files": [
+  {
+   "filename": ".changeset/stale-image-slot.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"@lottiefiles/dotlottie-web\": patch\n+---\n+\n+Ignore an image-slot download that finishes after a newer animation has loaded."
+  },
+  {
+   "filename": "packages/web/src/dotlottie.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -2081,16 +2081,19 @@ export class DotLottie {\n    * The WASM renderer can only decode embedded images, so `http(s)://` URLs are fetched\n    * and inlined as a `data:` URI before being handed to the core. `data:` URIs and\n    * package-relative file names are passed through unchanged.\n+   * A newer animation load or destroy supersedes a fetch that is still pending.\n    * @param slotId - The image slot ID to set\n    * @param src - The image source: a `data:` URI, an `http(s)://` URL, or a package `i/` file name\n    * @returns true if successful\n    */\n   public async setImageSlot(slotId: string, src: string): Promise<boolean> {\n     if (this._dotLottieCore === null) return false;\n \n+    const loadGeneration = this._loadGeneration;\n     const resolvedSrc = await resolveImageSlotSrc(src);\n \n-    if (this._dotLottieCore === null) return false;\n+    // load() replaces the animation without dropping the core, so a null check is not enough.\n+    if (this._dotLottieCore === null || loadGeneration !== this._loadGeneration) return false;\n \n     const result = this._dotLottieCore.set_image_slot(slotId, resolvedSrc);\n "
+  },
+  {
+   "filename": "packages/web/tests/image-slot-load.node.test.ts",
+   "status": "added",
+   "additions": 140,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,140 @@\n+import { Buffer } from 'node:buffer';\n+\n+import { afterEach, expect, test, vi } from 'vitest';\n+\n+import { DotLottie } from '../src/dotlottie';\n+\n+const canvas = { width: 48, height: 48 };\n+const logoUrl = 'https://example.test/logo.png';\n+const logoBytes = Uint8Array.from([1, 2, 3, 4]);\n+const replacementAnimation = '{\"v\":\"5.7.0\",\"fr\":30,\"ip\":0,\"op\":30,\"w\":48,\"h\":48,\"layers\":[]}';\n+\n+type SlotWrite = { slotId: string; src: string };\n+\n+afterEach(() => {\n+  vi.unstubAllGlobals();\n+});\n+\n+function deferredResponse(): {\n+  promise: Promise<Response>;\n+  resolve: (response: Response) => void;\n+} {\n+  const pending = Promise.withResolvers<Response>();\n+\n+  return { promise: pending.promise, resolve: pending.resolve };\n+}\n+\n+function logoResponse(): Response {\n+  return new Response(new Blob([logoBytes], { type: 'image/png' }));\n+}\n+\n+function installDeferredImageFetch(): ReturnType<typeof deferredResponse> {\n+  const image = deferredResponse();\n+\n+  // Node has no FileReader. The player converts a fetched blob with one, so the harness supplies it.\n+  vi.stubGlobal(\n+    'FileReader',\n+    class {\n+      public result: string | null = null;\n+\n+      public onload: (() => void) | null = null;\n+\n+      public onerror: (() => void) | null = null;\n+\n+      public readAsDataURL(blob: Blob): void {\n+        blob\n+          .arrayBuffer()\n+          .then((buffer) => {\n+            const type = blob.type || 'application/octet-stream';\n+\n+            this.result = `data:${type};base64,${Buffer.from(buffer).toString('base64')}`;\n+            this.onload?.();\n+          })\n+          .catch(() => {\n+            this.onerror?.();\n+          });\n+      }\n+    },\n+  );\n+  vi.stubGlobal(\n+    'fetch',\n+    vi.fn(() => image.promise),\n+  );\n+\n+  return image;\n+}\n+\n+class SimulatedDotLottie extends DotLottie {\n+  public readonly slotWrites: SlotWrite[] = [];\n+\n+  protected override _initWasm(): Promise<void> {\n+    return Promise.resolve();\n+  }\n+\n+  protected override _createCore(): ReturnType<DotLottie['_createCore']> {\n+    const writes = this.slotWrites;\n+    const methods: Record<string, (...args: unknown[]) => unknown> = {\n+      load_animation: () => true,\n+      poll_event: () => null,\n+      set_image_slot: (slotId: unknown, src: unknown) => {\n+        writes.push({ slotId: String(slotId), src: String(src) });\n+\n+        return true;\n+      },\n+      // CoreStatus.Idle. Anything other than Playing (1) keeps the animation loop stopped.\n+      status: () => 0,\n+    };\n+\n+    return new Proxy(methods, {\n+      get(target, property) {\n+        if (typeof property === 'string' && property in target) return target[property];\n+\n+        return () => undefined;\n+      },\n+    }) as unknown as ReturnType<DotLottie['_createCore']>;\n+  }\n+}\n+\n+async function createPlayer(): Promise<SimulatedDotLottie> {\n+  const player = new SimulatedDotLottie({ canvas });\n+\n+  await new Promise<void>((resolve) => {\n+    player.addEventListener('ready', () => resolve());\n+  });\n+\n+  return player;\n+}\n+\n+test('a pending image download does not apply after a newer animation load', async () => {\n+  const image = installDeferredImageFetch();\n+  const player = await createPlayer();\n+\n+  try {\n+    const applied = player.setImageSlot('logo', logoUrl);\n+\n+    player.load({ data: replacementAnimation });\n+    image.resolve(logoResponse());\n+\n+    await expect(applied).resolves.toBe(false);\n+    expect(player.slotWrites).toEqual([]);\n+  } finally {\n+    player.destroy();\n+  }\n+});\n+\n+test('an image download still applies when the animation is not replaced', async () => {\n+  const image = installDeferredImageFetch();\n+  const player = await createPlayer();\n+  const expectedSrc = `data:image/png;base64,${Buffer.from(logoBytes).toString('base64')}`;\n+\n+  try {\n+    const applied = player.setImageSlot('logo', logoUrl);\n+\n+    image.resolve(logoResponse());\n+\n+    await expect(applied).resolves.toBe(true);\n+    expect(player.slotWrites).toEqual([{ slotId: 'logo', src: expectedSrc }]);\n+  } finally {\n+    player.destroy();\n+  }\n+});"
+  }
+ ],
+ "test_files": [
+  "packages/web/tests/image-slot-load.node.test.ts"
+ ]
+}

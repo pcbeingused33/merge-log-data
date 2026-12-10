@@ -1,0 +1,26 @@
+{
+ "repo": "OpenCSGs/csghub-server",
+ "number": 1658,
+ "url": "https://github.com/OpenCSGs/csghub-server/pull/1658",
+ "title": "fix(aigateway): keep assistant text alongside tool calls in non-stream Responses",
+ "merged_at": "2026-12-04T02:24:50Z",
+ "files": [
+  {
+   "filename": "aigateway/handler/responses_adapter.go",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 0,
+   "patch": "@@ -1199,6 +1199,23 @@ func chatResponseToResponsesWithToolAliases(data []byte, publicModel string, too\n \t\tif resp.Status == \"incomplete\" {\n \t\t\ttoolCallStatus = \"incomplete\"\n \t\t}\n+\t\t// The stream writer emits commentary and the call together. A\n+\t\t// non-stream message can carry both; returning here used to drop\n+\t\t// Content, so output_text and the message item never appeared.\n+\t\tif text := msg.Content; text != \"\" {\n+\t\t\tresp.OutputText = text\n+\t\t\tresp.Output = append(resp.Output, types.ResponsesOutputItem{\n+\t\t\t\t// Same \"msg_<output index>\" shape as the stream writer.\n+\t\t\t\tID:     fmt.Sprintf(\"msg_%d\", len(resp.Output)),\n+\t\t\t\tType:   \"message\",\n+\t\t\t\tStatus: \"completed\",\n+\t\t\t\tRole:   \"assistant\",\n+\t\t\t\tContent: []types.ResponsesContentPart{{\n+\t\t\t\t\tType: \"output_text\",\n+\t\t\t\t\tText: text,\n+\t\t\t\t}},\n+\t\t\t})\n+\t\t}\n \t\tfor _, call := range msg.ToolCalls {\n \t\t\tidentity := toolAliases.identity(call.Function.Name)\n \t\t\titem := types.ResponsesOutputItem{"
+  },
+  {
+   "filename": "aigateway/handler/responses_adapter_test.go",
+   "status": "modified",
+   "additions": 71,
+   "deletions": 0,
+   "patch": "@@ -2891,6 +2891,77 @@ func TestChatResponseToResponsesKeepsUsageDetails(t *testing.T) {\n \trequire.Equal(t, int64(25), resp.Usage.OutputTokensDetails.ReasoningTokens)\n }\n \n+func TestChatResponseToResponsesKeepsTextAlongsideToolCalls(t *testing.T) {\n+\tresp, err := chatResponseToResponsesWithToolAliases([]byte(`{\n+\t\t\"id\":\"chatcmpl_1\",\n+\t\t\"created\":123,\n+\t\t\"model\":\"upstream-model\",\n+\t\t\"choices\":[{\n+\t\t\t\"message\":{\n+\t\t\t\t\"role\":\"assistant\",\n+\t\t\t\t\"content\":\"I'll check the weather.\",\n+\t\t\t\t\"reasoning_content\":\"need a tool\",\n+\t\t\t\t\"tool_calls\":[{\n+\t\t\t\t\t\"id\":\"call_1\",\n+\t\t\t\t\t\"type\":\"function\",\n+\t\t\t\t\t\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Tokyo\\\"}\"}\n+\t\t\t\t}]\n+\t\t\t},\n+\t\t\t\"finish_reason\":\"tool_calls\"\n+\t\t}]\n+\t}`), \"public-model\", nil)\n+\trequire.NoError(t, err)\n+\trequire.Equal(t, \"completed\", resp.Status)\n+\trequire.Equal(t, \"I'll check the weather.\", resp.OutputText)\n+\trequire.Len(t, resp.Output, 3)\n+\trequire.Equal(t, \"message\", resp.Output[0].Type)\n+\trequire.NotEmpty(t, resp.Output[0].ID)\n+\traw, err := json.Marshal(resp.Output[0])\n+\trequire.NoError(t, err)\n+\trequire.Contains(t, string(raw), `\"id\":\"`+resp.Output[0].ID+`\"`)\n+\trequire.Equal(t, \"completed\", resp.Output[0].Status)\n+\trequire.Equal(t, \"assistant\", resp.Output[0].Role)\n+\trequire.Equal(t, \"output_text\", resp.Output[0].Content[0].Type)\n+\trequire.Equal(t, \"I'll check the weather.\", resp.Output[0].Content[0].Text)\n+\trequire.Equal(t, \"function_call\", resp.Output[1].Type)\n+\trequire.Equal(t, \"completed\", resp.Output[1].Status)\n+\trequire.Equal(t, \"call_1\", resp.Output[1].CallID)\n+\trequire.Equal(t, \"get_weather\", resp.Output[1].Name)\n+\trequire.Equal(t, `{\"city\":\"Tokyo\"}`, resp.Output[1].Arguments)\n+\trequire.Equal(t, \"reasoning\", resp.Output[2].Type)\n+\trequire.Equal(t, \"need a tool\", resp.Output[2].Summary[0].Text)\n+}\n+\n+func TestChatResponseToResponsesKeepsTextOnTruncatedToolCall(t *testing.T) {\n+\tresp, err := chatResponseToResponsesWithToolAliases([]byte(`{\n+\t\t\"id\":\"chatcmpl_1\",\n+\t\t\"created\":123,\n+\t\t\"model\":\"upstream-model\",\n+\t\t\"choices\":[{\n+\t\t\t\"message\":{\n+\t\t\t\t\"role\":\"assistant\",\n+\t\t\t\t\"content\":\"Looking up\",\n+\t\t\t\t\"tool_calls\":[{\n+\t\t\t\t\t\"id\":\"call_1\",\n+\t\t\t\t\t\"type\":\"function\",\n+\t\t\t\t\t\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"To\"}\n+\t\t\t\t}]\n+\t\t\t},\n+\t\t\t\"finish_reason\":\"length\"\n+\t\t}]\n+\t}`), \"public-model\", nil)\n+\trequire.NoError(t, err)\n+\trequire.Equal(t, \"incomplete\", resp.Status)\n+\trequire.Equal(t, \"Looking up\", resp.OutputText)\n+\trequire.Len(t, resp.Output, 2)\n+\trequire.Equal(t, \"message\", resp.Output[0].Type)\n+\trequire.Equal(t, \"completed\", resp.Output[0].Status)\n+\trequire.Equal(t, \"Looking up\", resp.Output[0].Content[0].Text)\n+\trequire.Equal(t, \"function_call\", resp.Output[1].Type)\n+\trequire.Equal(t, \"incomplete\", resp.Output[1].Status)\n+\trequire.Equal(t, `{\"city\":\"To`, resp.Output[1].Arguments)\n+}\n+\n func TestChatResponseToResponsesTruncatedToolCallItemIsIncomplete(t *testing.T) {\n \tresp, err := chatResponseToResponsesWithToolAliases([]byte(`{\n \t\t\"id\":\"chatcmpl_1\","
+  }
+ ],
+ "test_files": [
+  "aigateway/handler/responses_adapter_test.go"
+ ]
+}

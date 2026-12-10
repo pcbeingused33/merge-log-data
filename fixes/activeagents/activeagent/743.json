@@ -1,0 +1,33 @@
+{
+ "repo": "activeagents/activeagent",
+ "number": 743,
+ "url": "https://github.com/activeagents/activeagent/pull/743",
+ "title": "fix(ollama): keep parallel tool results as separate messages",
+ "merged_at": "2026-12-03T00:44:58Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -28,6 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n \n ### Fixed\n \n+- **Ollama keeps parallel tool results apart** (`activeagent`). Before a\n+  request, consecutive same-role messages were merged, and parallel tool\n+  calls append one `tool` message per call, so their results were\n+  concatenated into a single message holding only the first\n+  `tool_call_id`. Tool results and assistant messages with `tool_calls` are\n+  no longer merged.\n+\n - **RubyLLM totals count cached tokens** (`activeagent`). ruby_llm reports\n   input apart from cache reads and writes, and the provider's\n   `usage.total_tokens` fell back to input plus output, so a prompt that"
+  },
+  {
+   "filename": "lib/active_agent/providers/ollama/chat/transforms.rb",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 2,
+   "patch": "@@ -104,7 +104,10 @@ def cleanup_serialized_request(openai_hash, ollama_params, defaults, gem_object)\n             # Groups consecutive same-role messages for Ollama\n             #\n             # Ollama requires consecutive messages with the same role to be merged\n-            # by concatenating their content.\n+            # by concatenating their content. Tool results and assistant messages\n+            # carrying tool calls are never merged: each tool result is tied to\n+            # its own tool_call_id (parallel calls produce consecutive tool\n+            # messages), and merging would drop ids and calls.\n             #\n             # @param messages [Array<Hash>] array of message hashes\n             # @return [Array<Hash>] grouped messages\n@@ -113,7 +116,8 @@ def group_same_role_messages(messages)\n \n               grouped = []\n               messages.each do |message|\n-                if grouped.empty? || grouped.last[:role] != message[:role]\n+                if grouped.empty? || grouped.last[:role] != message[:role] ||\n+                    tool_message?(grouped.last) || tool_message?(message)\n                   grouped << message.deep_dup\n                 else\n                   # Concatenate content for same-role messages\n@@ -133,6 +137,12 @@ def group_same_role_messages(messages)\n \n               grouped\n             end\n+\n+            # @param message [Hash]\n+            # @return [Boolean] true for tool results and assistant tool calls\n+            def tool_message?(message)\n+              message[:role].to_s == \"tool\" || message[:tool_calls].present? || message.key?(:tool_call_id)\n+            end\n           end\n         end\n       end"
+  },
+  {
+   "filename": "test/providers/ollama/chat/transforms_test.rb",
+   "status": "modified",
+   "additions": 34,
+   "deletions": 0,
+   "patch": "@@ -192,6 +192,40 @@ def obj.to_json\n           assert_equal 2, result[0][:content].size\n         end\n \n+        test \"group_same_role_messages keeps parallel tool results separate\" do\n+          messages = [\n+            { role: \"user\", content: \"weather in Paris and Rome?\" },\n+            {\n+              role: \"assistant\",\n+              content: nil,\n+              tool_calls: [\n+                { id: \"call_1\", type: \"function\", function: { name: \"weather\", arguments: '{\"city\":\"Paris\"}' } },\n+                { id: \"call_2\", type: \"function\", function: { name: \"weather\", arguments: '{\"city\":\"Rome\"}' } }\n+              ]\n+            },\n+            { role: \"tool\", tool_call_id: \"call_1\", content: '\"sunny\"' },\n+            { role: \"tool\", tool_call_id: \"call_2\", content: '\"rainy\"' }\n+          ]\n+\n+          result = transforms.group_same_role_messages(messages)\n+\n+          assert_equal 4, result.size\n+          assert_equal [ \"call_1\", \"call_2\" ], result.select { |m| m[:role] == \"tool\" }.map { |m| m[:tool_call_id] }\n+          assert_equal [ '\"sunny\"', '\"rainy\"' ], result.select { |m| m[:role] == \"tool\" }.map { |m| m[:content] }\n+        end\n+\n+        test \"group_same_role_messages does not merge assistant tool_calls messages\" do\n+          messages = [\n+            { role: \"assistant\", content: \"Let me check.\" },\n+            { role: \"assistant\", content: nil, tool_calls: [ { id: \"call_1\", type: \"function\", function: { name: \"weather\", arguments: \"{}\" } } ] }\n+          ]\n+\n+          result = transforms.group_same_role_messages(messages)\n+\n+          assert_equal 2, result.size\n+          assert_equal \"call_1\", result[1][:tool_calls][0][:id]\n+        end\n+\n         test \"group_same_role_messages returns empty array for nil\" do\n           assert_equal [], transforms.group_same_role_messages(nil)\n         end"
+  }
+ ],
+ "test_files": [
+  "test/providers/ollama/chat/transforms_test.rb"
+ ]
+}

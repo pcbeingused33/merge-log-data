@@ -1,0 +1,26 @@
+{
+ "repo": "opengeos/geoai",
+ "number": 1059,
+ "url": "https://github.com/opengeos/geoai/pull/1059",
+ "title": "Validate model output channels in sparse IoU evaluation",
+ "merged_at": "2026-12-02T19:39:16Z",
+ "files": [
+  {
+   "filename": "geoai/landcover_train.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -2159,7 +2159,7 @@ def evaluate_sparse_iou(\n         model: Trained segmentation model\n         images_dir: Directory containing validation images\n         labels_dir: Directory containing validation labels\n-        num_classes: Number of classes\n+        num_classes: Number of classes, matching the model output channels\n         num_channels: Number of input channels (default: 3)\n         batch_size: Batch size for evaluation (default: 8)\n         background_class: Class ID for background/unlabeled pixels (default: 0)\n@@ -2316,6 +2316,11 @@ def _collate_maybe_variable(batch):\n             for images, targets in chunks:\n                 images = images.to(device)\n                 outputs = model(images)\n+                if outputs.shape[1] != num_classes:\n+                    raise ValueError(\n+                        f\"Model output channels ({outputs.shape[1]}) do not match \"\n+                        f\"num_classes ({num_classes}).\"\n+                    )\n                 preds = torch.argmax(outputs, dim=1)\n                 targets = targets.to(preds.device)\n                 if tp.device != preds.device:"
+  },
+  {
+   "filename": "tests/test_landcover_train.py",
+   "status": "modified",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -4,14 +4,17 @@\n \n import unittest\n \n+import pytest\n import torch\n+from PIL import Image\n \n from geoai.landcover_train import (\n     DiceLoss,\n     FocalLoss,\n     LandcoverCrossEntropyLoss,\n     TverskyLoss,\n     UnifiedFocalLoss,\n+    evaluate_sparse_iou,\n     get_landcover_loss_function,\n     landcover_iou,\n )\n@@ -410,5 +413,42 @@ def test_ignore_index(self):\n         self.assertIsInstance(iou_ignore, float)\n \n \n+@pytest.mark.parametrize(\"num_classes\", [2, 3, 4])\n+def test_evaluate_sparse_iou_output_channels(tmp_path, num_classes):\n+    \"\"\"Reject mismatched class counts and preserve IoU for matching logits.\"\"\"\n+\n+    class FixedLogits(torch.nn.Module):\n+        def forward(self, images):\n+            return images.new_tensor([[[[0, 1]], [[1, 0]], [[0, 0]]]])\n+\n+    images_dir = tmp_path / \"images\"\n+    labels_dir = tmp_path / \"labels\"\n+    images_dir.mkdir()\n+    labels_dir.mkdir()\n+    Image.new(\"RGB\", (2, 1)).save(images_dir / \"tile.png\")\n+    labels = Image.new(\"L\", (2, 1))\n+    labels.putdata([1, 2])\n+    labels.save(labels_dir / \"tile.png\")\n+\n+    def evaluate():\n+        return evaluate_sparse_iou(\n+            FixedLogits(),\n+            str(images_dir),\n+            str(labels_dir),\n+            num_classes=num_classes,\n+            device=torch.device(\"cpu\"),\n+            verbose=False,\n+        )\n+\n+    if num_classes == 3:\n+        assert evaluate()[\"mean_sparse_iou\"] == pytest.approx(0.5000005)\n+    else:\n+        with pytest.raises(\n+            ValueError,\n+            match=rf\"Model output channels \\(3\\) do not match num_classes \\({num_classes}\\)\",\n+        ):\n+            evaluate()\n+\n+\n if __name__ == \"__main__\":\n     unittest.main()"
+  }
+ ],
+ "test_files": [
+  "tests/test_landcover_train.py"
+ ]
+}

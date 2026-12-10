@@ -1,0 +1,26 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 414,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/414",
+ "title": "fix(embeddings): use CLS token for nomic-embed-vision image embeddings",
+ "merged_at": "2026-12-04T03:57:51Z",
+ "files": [
+  {
+   "filename": "npcpy/gen/embeddings.py",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 4,
+   "patch": "@@ -175,8 +175,13 @@ def get_hf_image_embeddings(\n                 img = Image.open(path).convert(\"RGB\")\n                 inputs = processor(images=img, return_tensors=\"pt\").to(device)\n                 outputs = model(**inputs)\n-                # Mean-pool the final hidden state and L2-normalize.\n-                vec = outputs.last_hidden_state.mean(dim=1).squeeze().cpu().numpy()\n+                hidden = outputs.last_hidden_state\n+                if model_name == \"nomic-ai/nomic-embed-vision-v1.5\":\n+                    # Nomic vision embeddings are the CLS token (see the model card).\n+                    vec = hidden[:, 0].squeeze().cpu().numpy()\n+                else:\n+                    # Mean-pool the final hidden state and L2-normalize.\n+                    vec = hidden.mean(dim=1).squeeze().cpu().numpy()\n                 embeddings.append(_normalize_embedding(vec))\n     else:\n         session = backend\n@@ -186,8 +191,9 @@ def get_hf_image_embeddings(\n             pixel_values = inputs[\"pixel_values\"].astype(\"float32\")\n             outputs = session.run(None, {\"pixel_values\": pixel_values})\n             last_hidden_state = outputs[0]\n-            # Mean-pool the final hidden state and L2-normalize.\n-            vec = last_hidden_state.mean(axis=1).squeeze()\n+            # The ONNX path is only used for Nomic vision, whose embedding is\n+            # the CLS token of the final hidden state (see the model card).\n+            vec = last_hidden_state[:, 0].squeeze()\n             embeddings.append(_normalize_embedding(vec))\n     return embeddings\n "
+  },
+  {
+   "filename": "tests/test_hf_image_embeddings.py",
+   "status": "added",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,52 @@\n+import sys\n+from types import ModuleType, SimpleNamespace\n+\n+import numpy as np\n+import pytest\n+from PIL import Image\n+\n+from npcpy.gen import embeddings as embeddings_mod\n+\n+MODEL = \"nomic-ai/nomic-embed-vision-v1.5\"\n+\n+\n+@pytest.fixture\n+def image_path(tmp_path):\n+    path = tmp_path / \"img.png\"\n+    Image.new(\"RGB\", (4, 4), color=(10, 20, 30)).save(path)\n+    return str(path)\n+\n+\n+@pytest.fixture\n+def fake_torch(monkeypatch):\n+    \"\"\"Minimal torch stand-in so the ONNX path runs without torch installed.\"\"\"\n+    torch_mod = sys.modules.get(\"torch\")\n+    if torch_mod is None:\n+        torch_mod = ModuleType(\"torch\")\n+        torch_mod.nn = SimpleNamespace(Module=type(\"Module\", (), {}))\n+        monkeypatch.setitem(sys.modules, \"torch\", torch_mod)\n+    return torch_mod\n+\n+\n+def test_onnx_nomic_vision_uses_cls_token(monkeypatch, image_path, fake_torch):\n+    # last_hidden_state with shape (batch, tokens, dim): the CLS token differs\n+    # from the mean over tokens, so the pooling choice is observable.\n+    hidden = np.array([[[3.0, 4.0], [0.0, -10.0], [0.0, -10.0]]], dtype=\"float32\")\n+\n+    class FakeProcessor:\n+        def __call__(self, images, return_tensors):\n+            return {\"pixel_values\": np.zeros((1, 3, 4, 4), dtype=\"float64\")}\n+\n+    class FakeSession:\n+        def run(self, output_names, feeds):\n+            assert feeds[\"pixel_values\"].dtype == np.float32\n+            return [hidden]\n+\n+    cache_key = f\"_hf_image_embedder_{MODEL}_cpu\"\n+    monkeypatch.setitem(\n+        embeddings_mod.__dict__, cache_key, (FakeProcessor(), FakeSession())\n+    )\n+\n+    [vec] = embeddings_mod.get_hf_image_embeddings([image_path], model_name=MODEL)\n+\n+    assert vec == pytest.approx([0.6, 0.8])"
+  }
+ ],
+ "test_files": [
+  "tests/test_hf_image_embeddings.py"
+ ]
+}

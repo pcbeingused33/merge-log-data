@@ -1,0 +1,55 @@
+{
+ "repo": "activeagents/activeagent",
+ "number": 740,
+ "url": "https://github.com/activeagents/activeagent/pull/740",
+ "title": "fix(openrouter): send tool_choice required instead of any",
+ "merged_at": "2026-12-03T00:44:58Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n \n ### Fixed\n \n+- **Required tool choice works with OpenRouter** (`activeagent`). The\n+  adapter now sends `tool_choice: \"required\"` and clears it after the\n+  first tool call so the model can finish its response.\n - **RubyLLM totals count cached tokens** (`activeagent`). ruby_llm reports\n   input apart from cache reads and writes, and the provider's\n   `usage.total_tokens` fell back to input plus output, so a prompt that"
+  },
+  {
+   "filename": "lib/active_agent/providers/open_router/request.rb",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 3,
+   "patch": "@@ -150,7 +150,7 @@ def instructions=(*values)\n \n         # Gets tool_choice bypassing gem validation\n         #\n-        # OpenRouter supports \"any\" which isn't valid in OpenAI gem types.\n+        # Read the raw value so a cleared tool choice can be read as nil.\n         #\n         # @return [String, Hash, nil]\n         def tool_choice\n@@ -159,8 +159,7 @@ def tool_choice\n \n         # Sets tool_choice bypassing gem validation\n         #\n-        # OpenRouter supports \"any\" which isn't valid in OpenAI gem types,\n-        # so we bypass the gem's type validation by setting @data directly.\n+        # Write the raw value so the tool loop can clear it with nil.\n         #\n         # @param value [String, Hash, nil]\n         # @return [void]"
+  },
+  {
+   "filename": "lib/active_agent/providers/open_router/transforms.rb",
+   "status": "modified",
+   "additions": 0,
+   "deletions": 22,
+   "patch": "@@ -62,11 +62,6 @@ def normalize_params(params)\n             # Use OpenAI transforms for the base parameters\n             openai_params = OpenAI::Chat::Transforms.normalize_params(params)\n \n-            # Override tool_choice normalization for OpenRouter's \"any\" vs \"required\" difference\n-            if openai_params[:tool_choice]\n-              openai_params[:tool_choice] = normalize_tool_choice(openai_params[:tool_choice])\n-            end\n-\n             [ openai_params, openrouter_params ]\n           end\n \n@@ -78,23 +73,6 @@ def normalize_tools(tools)\n             OpenAI::Chat::Transforms.normalize_tools(tools)\n           end\n \n-          # Normalizes tool_choice for OpenRouter API differences\n-          #\n-          # OpenRouter uses \"any\" instead of OpenAI's \"required\" for forcing tool use.\n-          # Converts common format to OpenRouter-specific format:\n-          # - \"required\" (common) → \"any\" (OpenRouter)\n-          # - Everything else delegates to OpenAI transforms\n-          #\n-          # @param tool_choice [String, Hash, Symbol]\n-          # @return [String, Hash, Symbol]\n-          def normalize_tool_choice(tool_choice)\n-            # Convert \"required\" to OpenRouter's \"any\"\n-            return \"any\" if tool_choice.to_s == \"required\"\n-\n-            # For everything else, use OpenAI transforms\n-            OpenAI::Chat::Transforms.normalize_tool_choice(tool_choice)\n-          end\n-\n           # Normalizes messages using OpenAI transforms\n           #\n           # @param messages [Array, String, Hash, nil]"
+  },
+  {
+   "filename": "lib/active_agent/providers/open_router_provider.rb",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -53,11 +53,11 @@ def prepare_prompt_request\n         super\n       end\n \n-      # Returns true if tool_choice == \"any\" (OpenRouter's equivalent of \"required\").\n+      # Returns true if tool_choice == \"required\".\n       #\n       # @return [Boolean]\n       def tool_choice_forces_required?\n-        request.tool_choice == \"any\"\n+        request.tool_choice == \"required\"\n       end\n \n       # Merges streaming delta into the message with role cleanup."
+  },
+  {
+   "filename": "test/fixtures/vcr_cassettes/integration/open_router/common_format/tools_test/test_agent_common_format_tool_choice_required.yml",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -7,7 +7,7 @@ http_interactions:\n       encoding: UTF-8\n       string: '{\"model\":\"google/gemini-2.0-flash-001\",\"messages\":[{\"role\":\"user\",\"content\":\"What''s\n         the weather?\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get\n-        weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"location\":{\"type\":\"string\"}},\"required\":[\"location\"]}}}],\"tool_choice\":\"any\"}'\n+        weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"location\":{\"type\":\"string\"}},\"required\":[\"location\"]}}}],\"tool_choice\":\"required\"}'\n     headers:\n       Accept-Encoding:\n       - gzip;q=1.0,deflate;q=0.6,identity;q=0.3"
+  },
+  {
+   "filename": "test/integration/open_router/common_format/tools_test.rb",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 1,
+   "patch": "@@ -273,7 +273,7 @@ def common_format_tool_choice_auto\n                 }\n               }\n             ],\n-            tool_choice: \"any\"\n+            tool_choice: \"required\"\n           }\n           def common_format_tool_choice_required\n             prompt(\n@@ -348,6 +348,37 @@ def common_format_tool_choice_specific\n           end\n         end\n \n+        test \"required tool choice is cleared after the first tool call\" do\n+          tool_call = {\n+            id: \"call_weather\", type: \"function\",\n+            function: { name: \"get_weather\", arguments: { location: \"Boston\" }.to_json }\n+          }\n+          replies = [\n+            { message: { role: \"assistant\", tool_calls: [ tool_call ] }, finish_reason: \"tool_calls\" },\n+            { message: { role: \"assistant\", content: \"It's sunny in Boston.\" }, finish_reason: \"stop\" }\n+          ]\n+          responses = replies.map do |reply|\n+            body = {\n+              id: \"weather-completion\", object: \"chat.completion\", created: 1,\n+              model: \"google/gemini-2.0-flash-001\", choices: [ reply.merge(index: 0) ]\n+            }\n+            { headers: { \"Content-Type\" => \"application/json\" }, body: body.to_json }\n+          end\n+          requests = []\n+          stub_request(:post, \"https://openrouter.ai/api/v1/chat/completions\").to_return do |request|\n+            requests << JSON.parse(request.body)\n+            responses.fetch(requests.size - 1)\n+          end\n+\n+          response = TestAgent.common_format_tool_choice_required.generate_now\n+\n+          assert_equal \"It's sunny in Boston.\", response.message.content\n+          assert_equal 2, requests.size\n+          assert_equal \"required\", requests.first[\"tool_choice\"]\n+          assert_equal \"call_weather\", requests.last[\"messages\"].last[\"tool_call_id\"]\n+          assert_nil requests.last[\"tool_choice\"]\n+        end\n+\n         ################################################################################\n         # This automatically runs all the tests for the test actions\n         ################################################################################"
+  }
+ ],
+ "test_files": [
+  "test/fixtures/vcr_cassettes/integration/open_router/common_format/tools_test/test_agent_common_format_tool_choice_required.yml",
+  "test/integration/open_router/common_format/tools_test.rb"
+ ]
+}

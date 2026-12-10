@@ -1,0 +1,38 @@
+{
+ "repo": "buxuku/SmartSub",
+ "number": 610,
+ "url": "https://github.com/buxuku/SmartSub/pull/610",
+ "title": "fix: migrate the retired Gemini default model",
+ "merged_at": "2026-12-08T10:14:27Z",
+ "files": [
+  {
+   "filename": "main/helpers/providerManager.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -13,7 +13,8 @@ import {\n // v24：同 type 服务实例与任务内回退链\n // v25：AI 翻译默认批次与并发调优；AI 断句复用服务商并发配置\n // v26：新增有道免费翻译 youdaoFree；autoFree 未自定义的旧默认回退链改为有道在前\n-const CURRENT_PROVIDER_VERSION = 26;\n+// v27：Gemini 默认模型 gemini-2.0-flash 已下线，仍使用旧默认值的配置改为 gemini-3.6-flash\n+const CURRENT_PROVIDER_VERSION = 27;\n \n export async function getAndInitializeProviders(): Promise<Provider[]> {\n   try {"
+  },
+  {
+   "filename": "main/helpers/providerMigration.ts",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 1,
+   "patch": "@@ -60,6 +60,17 @@ function withYoudaoFreeFallbackChain(provider: any): any {\n   return { ...provider, fallbackChain: YOUDAO_FREE_FALLBACK_CHAIN };\n }\n \n+function withGeminiRetiredDefaultModel(provider: any): any {\n+  if (\n+    provider.type === 'Gemini' &&\n+    typeof provider.modelName === 'string' &&\n+    provider.modelName.trim() === 'gemini-2.0-flash'\n+  ) {\n+    return { ...provider, modelName: 'gemini-3.6-flash' };\n+  }\n+  return provider;\n+}\n+\n function withFreeRateLimitDefaults(provider: any): any {\n   if (!FREE_PROVIDER_IDS.includes(provider.type)) return provider;\n \n@@ -165,7 +176,10 @@ export function migrateProviders(oldProviders: any[]): Provider[] {\n       return withTencentRateLimitDefaults(\n         withFreeRateLimitDefaults(\n           withYoudaoFreeFallbackChain(\n-            withAiPerformanceDefaults(migrated, template),\n+            withAiPerformanceDefaults(\n+              withGeminiRetiredDefaultModel(migrated),\n+              template,\n+            ),\n           ),\n         ),\n       );"
+  },
+  {
+   "filename": "scripts/test-provider-fallback.ts",
+   "status": "modified",
+   "additions": 49,
+   "deletions": 0,
+   "patch": "@@ -374,6 +374,54 @@ function templateDefault(typeId: string, key: string): unknown {\n   )?.defaultValue;\n }\n \n+async function testGeminiDefaultModelMigration() {\n+  const retiredModel = 'gemini-2.0-flash';\n+  const currentModel = 'gemini-3.6-flash';\n+  const migrated = migrateProviders([\n+    provider({ id: 'Gemini', type: 'Gemini', modelName: retiredModel }),\n+    provider({ id: 'gemini-custom', type: 'Gemini', modelName: 'gemini-2.5-pro' }),\n+    provider({ id: 'custom-openai', type: 'openai', modelName: retiredModel }),\n+  ]);\n+  const gemini = migrated.find((candidate) => candidate.id === 'Gemini');\n+  assert(gemini, 'migration should retain the Gemini provider');\n+\n+  const runner = new ProviderFallbackRunner({\n+    primary: gemini,\n+    fallbacks: [],\n+    resolveTranslator: () => async (_text, candidate) => {\n+      assert(\n+        candidate.modelName === currentModel,\n+        `translation should use the supported Gemini model, got ${candidate.modelName}`,\n+      );\n+      return 'translated';\n+    },\n+    log: () => undefined,\n+  });\n+  await runner.run((candidate, translator) =>\n+    translator('text', candidate, 'en', 'zh'),\n+  );\n+\n+  assert(\n+    templateDefault('Gemini', 'modelName') === currentModel,\n+    'new Gemini providers should use the supported default model',\n+  );\n+  assert(\n+    migrated.find((candidate) => candidate.id === 'gemini-custom')?.modelName ===\n+      'gemini-2.5-pro',\n+    'migration should preserve other Gemini model selections',\n+  );\n+  assert(\n+    migrated.find((candidate) => candidate.id === 'custom-openai')?.modelName ===\n+      retiredModel,\n+    'migration should leave custom OpenAI providers alone',\n+  );\n+  assert(\n+    migrateProviders(migrated).find((candidate) => candidate.id === 'Gemini')\n+      ?.modelName === currentModel,\n+    'repeated migration should preserve the replacement model',\n+  );\n+}\n+\n function testYoudaoFreeProviderDefinition() {\n   const youdao = PROVIDER_TYPES.find((type) => type.id === 'youdaoFree');\n   assert(youdao, 'youdaoFree should be a provider type');\n@@ -856,6 +904,7 @@ export async function runProviderFallbackTests() {\n   testCloneClearsCredentials();\n   testFallbackConfigNormalization();\n   testMigrationPreservesProviderInstances();\n+  await testGeminiDefaultModelMigration();\n   testDeepLXGetsConservativeRateLimitDefault();\n   testYoudaoFreeProviderDefinition();\n   testProviderBrandIcons();"
+  },
+  {
+   "filename": "types/provider.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -960,8 +960,8 @@ export const PROVIDER_TYPES: ProviderType[] = [\n         label: 'modelName',\n         type: 'text',\n         required: true,\n-        placeholder: 'gemini-2.0-flash',\n-        defaultValue: 'gemini-2.0-flash',\n+        placeholder: 'gemini-3.6-flash',\n+        defaultValue: 'gemini-3.6-flash',\n       },\n       ...aiCommonFields({\n         batchSize: 20,"
+  }
+ ],
+ "test_files": []
+}

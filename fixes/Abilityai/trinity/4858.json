@@ -1,0 +1,48 @@
+{
+ "repo": "Abilityai/trinity",
+ "number": 4858,
+ "url": "https://github.com/Abilityai/trinity/pull/4858",
+ "title": "fix(agent-server): count chat session usage once",
+ "merged_at": "2026-12-03T15:52:00Z",
+ "files": [
+  {
+   "filename": "docker/base-image/agent_server/services/codex_runtime.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 4,
+   "patch": "@@ -1597,10 +1597,7 @@ async def execute(\n             self._chat_thread_id = session_id\n             agent_state.session_started = True\n \n-        # Update session rollups (mirrors the Gemini path).\n-        if metadata.cost_usd:\n-            agent_state.session_total_cost += metadata.cost_usd\n-        agent_state.session_total_output_tokens += metadata.output_tokens\n+        # Update context usage.\n         if metadata.input_tokens > agent_state.session_context_tokens:\n             agent_state.session_context_tokens = metadata.input_tokens\n         agent_state.session_context_window = metadata.context_window"
+  },
+  {
+   "filename": "docker/base-image/agent_server/services/gemini_runtime.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 4,
+   "patch": "@@ -628,10 +628,7 @@ def read_owned_subprocess_output():\n                     response_text = \"(No response from model)\"\n                     logger.warning(\"Gemini returned empty response with no tool calls\")\n \n-            # Update session stats\n-            if metadata.cost_usd:\n-                agent_state.session_total_cost += metadata.cost_usd\n-            agent_state.session_total_output_tokens += metadata.output_tokens\n+            # Update context usage\n             if metadata.input_tokens > agent_state.session_context_tokens:\n                 agent_state.session_context_tokens = metadata.input_tokens\n             agent_state.session_context_window = metadata.context_window"
+  },
+  {
+   "filename": "docker/base-image/agent_server/services/opencode_runtime.py",
+   "status": "modified",
+   "additions": 0,
+   "deletions": 3,
+   "patch": "@@ -1916,9 +1916,6 @@ async def execute(\n             agent_state.opencode_chat_session_model = effective_model\n             agent_state.session_started = True\n \n-        if metadata.cost_usd:\n-            agent_state.session_total_cost += metadata.cost_usd\n-        agent_state.session_total_output_tokens += metadata.output_tokens\n         if metadata.input_tokens > agent_state.session_context_tokens:\n             agent_state.session_context_tokens = metadata.input_tokens\n         agent_state.session_context_window = metadata.context_window"
+  },
+  {
+   "filename": "tests/unit/test_2971_gemini_runtime.py",
+   "status": "modified",
+   "additions": 66,
+   "deletions": 3,
+   "patch": "@@ -28,13 +28,18 @@\n import sys\n import textwrap\n import uuid\n+from asyncio import Lock\n from pathlib import Path\n-from unittest.mock import MagicMock\n+from unittest.mock import AsyncMock, MagicMock\n \n import pytest\n from fastapi import HTTPException\n \n+from agent_server.models import ChatRequest, ExecutionMetadata\n+from agent_server.routers import chat as chat_router\n from agent_server.services import gemini_cli_args, gemini_runtime  # noqa: E402\n+from agent_server.services.codex_runtime import CodexRuntime\n+from agent_server.services.opencode_runtime import OpenCodeRuntime\n from agent_server.state import agent_state  # noqa: E402\n \n pytestmark = pytest.mark.unit\n@@ -116,8 +121,9 @@ class FakeGemini:\n     session id with a non-zero code models a run that dies before `init`.\n     \"\"\"\n \n-    def __init__(self, script):\n+    def __init__(self, script, *, stats=None):\n         self.script = list(script)\n+        self.stats = stats or {}\n         self.calls = []  # (argv, stdin_text)\n \n     def popen(self, cmd, *a, **k):\n@@ -127,7 +133,7 @@ def popen(self, cmd, *a, **k):\n             lines += [\n                 json.dumps({\"type\": \"init\", \"session_id\": session_id}) + \"\\n\",\n                 json.dumps({\"type\": \"message\", \"role\": \"assistant\", \"content\": \"ok\"}) + \"\\n\",\n-                json.dumps({\"type\": \"result\", \"stats\": {}}) + \"\\n\",\n+                json.dumps({\"type\": \"result\", \"stats\": self.stats}) + \"\\n\",\n             ]\n         lines.append(\"\")\n         written = []\n@@ -507,3 +513,60 @@ def lines():\n     user_msgs = [m for m in raw if m.get(\"type\") == \"message\" and m.get(\"role\") == \"user\"]\n     assert user_msgs and [m[\"content\"] for m in user_msgs] == [\"hello\"]\n     assert \"PLATFORM SECRET-ISH CONTEXT\" not in json.dumps(raw)\n+\n+\n+@pytest.fixture(params=[\"gemini\", \"codex\", \"opencode\"])\n+def chat_runtime_4847(request, monkeypatch):\n+    if request.param == \"gemini\":\n+        runtime = gemini_runtime.GeminiRuntime()\n+        fake_cli = FakeGemini(\n+            [(\"12345678-1234-1234-1234-123456789abc\", 0, \"\")],\n+            stats={\"input_tokens\": 100, \"output_tokens\": 40},\n+        )\n+        monkeypatch.setattr(gemini_runtime.subprocess, \"Popen\", fake_cli.popen)\n+        monkeypatch.setattr(gemini_runtime, \"kill_cgroup_orphans\", lambda **kwargs: 0)\n+        monkeypatch.setattr(gemini_runtime.gemini_settings, \"ensure_usage_statistics_disabled\", lambda: None)\n+        monkeypatch.setenv(\"GEMINI_API_KEY\", \"fake-key-for-test\")\n+        monkeypatch.setenv(\"AGENT_RUNTIME_MODEL\", \"gemini-3-flash\")\n+    else:\n+        metadata = ExecutionMetadata(cost_usd=0.25, output_tokens=40)\n+        turn = AsyncMock(return_value=(\"ok\", [], metadata, [], None))\n+        if request.param == \"codex\":\n+            runtime = CodexRuntime()\n+            monkeypatch.setattr(runtime, \"_execute_codex\", turn)\n+        else:\n+            runtime = OpenCodeRuntime()\n+            monkeypatch.setattr(runtime, \"_execute_with_stall_retry\", turn)\n+\n+    monkeypatch.setattr(runtime, \"is_available\", lambda: True)\n+    return runtime\n+\n+\n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\"isolated\", [False, True], ids=[\"shared\", \"isolated\"])\n+async def test_4847_chat_session_totals(chat_runtime_4847, isolated, monkeypatch):\n+    monkeypatch.setattr(chat_router, \"get_runtime\", lambda: chat_runtime_4847)\n+    monkeypatch.setattr(chat_router, \"_retain_terminal\", lambda *args: None)\n+    monkeypatch.setattr(chat_router, \"get_execution_lock\", Lock)\n+    monkeypatch.setattr(agent_state, \"record_task_start\", lambda: None)\n+    monkeypatch.setattr(agent_state, \"record_task_finish\", lambda **kwargs: None)\n+    monkeypatch.setattr(agent_state, \"conversation_history\", [])\n+    monkeypatch.setattr(agent_state, \"current_model\", None)\n+    monkeypatch.setattr(agent_state, \"opencode_chat_session_id\", None)\n+    monkeypatch.setattr(agent_state, \"opencode_chat_session_model\", None)\n+    monkeypatch.setattr(agent_state, \"session_context_tokens\", 0)\n+    monkeypatch.setattr(agent_state, \"session_context_window\", 0)\n+    monkeypatch.setattr(agent_state, \"session_total_cost\", 2.0)\n+    monkeypatch.setattr(agent_state, \"session_total_output_tokens\", 100)\n+\n+    reply = await chat_router.chat(ChatRequest(\n+        message=\"hello\", execution_id=\"exec-4847\", isolated_session=isolated,\n+    ))\n+\n+    metadata = reply[\"metadata\"]\n+    assert metadata[\"cost_usd\"] > 0\n+    assert metadata[\"output_tokens\"] == 40\n+    expected_cost = 2.0 if isolated else 2.0 + metadata[\"cost_usd\"]\n+    expected_tokens = 100 if isolated else 140\n+    assert reply[\"session\"][\"total_cost_usd\"] == pytest.approx(expected_cost)\n+    assert agent_state.session_total_output_tokens == expected_tokens"
+  },
+  {
+   "filename": "tests/unit/test_codex_runtime.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 6,
+   "patch": "@@ -1238,8 +1238,8 @@ async def _fake(**kw):\n \n \n @pytest.mark.asyncio\n-async def test_execute_updates_session_rollups(available_runtime, monkeypatch):\n-    \"\"\"A successful chat turn folds cost/tokens/context into agent_state.\"\"\"\n+async def test_execute_updates_session_context(available_runtime, monkeypatch):\n+    \"\"\"The runtime tracks context and leaves cost and output totals to the chat router.\"\"\"\n     meta = ExecutionMetadata()\n     meta.cost_usd = 0.05\n     meta.output_tokens = 340\n@@ -1252,13 +1252,14 @@ async def _fake(**_kw):\n     monkeypatch.setattr(available_runtime, \"_execute_codex\", _fake)\n     # Force the context-tokens high-water comparison to take the update branch.\n     monkeypatch.setattr(codex_runtime.agent_state, \"session_context_tokens\", 0)\n-    before_cost = codex_runtime.agent_state.session_total_cost\n-    before_out = codex_runtime.agent_state.session_total_output_tokens\n+    monkeypatch.setattr(codex_runtime.agent_state, \"session_context_window\", 0)\n+    monkeypatch.setattr(codex_runtime.agent_state, \"session_total_cost\", 0.5)\n+    monkeypatch.setattr(codex_runtime.agent_state, \"session_total_output_tokens\", 100)\n \n     response, _, _, _ = await available_runtime.execute(\"hi\")\n     assert response == \"answer\"\n-    assert codex_runtime.agent_state.session_total_cost == pytest.approx(before_cost + 0.05)\n-    assert codex_runtime.agent_state.session_total_output_tokens == before_out + 340\n+    assert codex_runtime.agent_state.session_total_cost == 0.5\n+    assert codex_runtime.agent_state.session_total_output_tokens == 100\n     assert codex_runtime.agent_state.session_context_tokens == 9_000\n     assert codex_runtime.agent_state.session_context_window == codex_runtime.CODEX_CONTEXT_WINDOW\n "
+  }
+ ],
+ "test_files": [
+  "tests/unit/test_2971_gemini_runtime.py",
+  "tests/unit/test_codex_runtime.py"
+ ]
+}

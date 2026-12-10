@@ -1,0 +1,33 @@
+{
+ "repo": "StarTrail-org/LEANN",
+ "number": 506,
+ "url": "https://github.com/StarTrail-org/LEANN/pull/506",
+ "title": "fix(search): apply metadata filters during grep search",
+ "merged_at": "2026-12-03T02:10:13Z",
+ "files": [
+  {
+   "filename": "docs/grep_search.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -65,7 +65,8 @@ configs = searcher.search(\"server_port=\", use_grep=True)\n \n 1. Read each passage JSONL shard declared by the index.\n 2. Decode each JSON line and look for the query as a case-insensitive literal in the passage text.\n-3. Rank matching passages by occurrence count and return up to `top_k` results.\n+3. If `metadata_filters` is set, keep only passages that pass those filters. The operators are the same as for semantic search.\n+4. Rank the remaining passages by occurrence count and return up to `top_k`.\n \n ### Scoring Algorithm\n "
+  },
+  {
+   "filename": "packages/leann-core/src/leann/api.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 3,
+   "patch": "@@ -1468,9 +1468,10 @@ def search(\n             )\n             vector_weight = kwargs.pop(\"gemma\")\n \n-        # Handle grep search\n+        # Handle grep search. Grep scans every passage, so metadata filters\n+        # run before top_k instead of on a pre-truncated candidate list.\n         if use_grep:\n-            return self._grep_search(query, top_k)\n+            return self._grep_search(query, top_k, metadata_filters)\n \n         logger.info(\"🔍 LeannSearcher.search() called:\")\n         logger.info(f\"  Query: '{query}'\")\n@@ -1791,7 +1792,12 @@ def _passage_jsonl_files(self) -> list[str]:\n                 logger.warning(f\"Passage file missing: {passage_file}\")\n         return shards\n \n-    def _grep_search(self, query: str, top_k: int = 5) -> list[SearchResult]:\n+    def _grep_search(\n+        self,\n+        query: str,\n+        top_k: int = 5,\n+        metadata_filters: Optional[dict[str, dict[str, Union[str, int, float, bool, list]]]] = None,\n+    ) -> list[SearchResult]:\n         \"\"\"Search the decoded passage text for a case-insensitive literal query.\"\"\"\n         jsonl_files = self._passage_jsonl_files()\n         if not jsonl_files:\n@@ -1819,6 +1825,9 @@ def _grep_search(self, query: str, top_k: int = 5) -> list[SearchResult]:\n                             )\n                         )\n \n+        if metadata_filters:\n+            matches = self.passage_manager.filter_search_results(matches, metadata_filters)\n+\n         matches.sort(key=lambda x: x.score, reverse=True)\n         return matches[:top_k]\n "
+  },
+  {
+   "filename": "tests/test_grep_search_exact.py",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 1,
+   "patch": "@@ -2,7 +2,8 @@\n from types import SimpleNamespace\n \n import pytest\n-from leann.api import LeannSearcher\n+from leann.api import LeannSearcher, PassageManager\n+from leann.metadata_filter import MetadataFilterEngine\n \n \n @pytest.fixture\n@@ -31,3 +32,33 @@ def test_grep_search_matches_decoded_json_text(searcher):\n     results = searcher.search('\"--café\"', use_grep=True)\n \n     assert [(result.id, result.score) for result in results] == [(\"escaped\", 1.0)]\n+\n+\n+@pytest.fixture\n+def filtered_searcher(tmp_path):\n+    shard = tmp_path / \"passages.jsonl\"\n+    passages = [\n+        {\"id\": \"drop-high\", \"text\": \"harbor harbor harbor\", \"metadata\": {\"lane\": \"drop\"}},\n+        {\"id\": \"keep-low\", \"text\": \"harbor\", \"metadata\": {\"lane\": \"keep\"}},\n+        {\"id\": \"keep-miss\", \"text\": \"unrelated\", \"metadata\": {\"lane\": \"keep\"}},\n+    ]\n+    shard.write_text(\"\".join(json.dumps(passage) + \"\\n\" for passage in passages), encoding=\"utf-8\")\n+    searcher = LeannSearcher.__new__(LeannSearcher)\n+    manager = SimpleNamespace(\n+        passage_files={\"test\": str(shard)},\n+        filter_engine=MetadataFilterEngine(),\n+    )\n+    manager.filter_search_results = PassageManager.filter_search_results.__get__(manager)\n+    searcher.passage_manager = manager\n+    return searcher\n+\n+\n+def test_grep_search_applies_metadata_filters_before_top_k(filtered_searcher):\n+    results = filtered_searcher.search(\n+        \"harbor\",\n+        use_grep=True,\n+        top_k=1,\n+        metadata_filters={\"lane\": {\"==\": \"keep\"}},\n+    )\n+\n+    assert [(result.id, result.score) for result in results] == [(\"keep-low\", 1.0)]"
+  }
+ ],
+ "test_files": [
+  "tests/test_grep_search_exact.py"
+ ]
+}

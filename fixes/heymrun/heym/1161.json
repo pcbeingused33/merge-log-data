@@ -1,0 +1,33 @@
+{
+ "repo": "heymrun/heym",
+ "number": 1161,
+ "url": "https://github.com/heymrun/heym/pull/1161",
+ "title": "fix(llm): send output_format for every GPT Image model",
+ "merged_at": "2026-12-03T14:17:57Z",
+ "files": [
+  {
+   "filename": "backend/app/services/llm_service.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 2,
+   "patch": "@@ -405,6 +405,11 @@ def _parse_batch_output(\n     return ordered_items, aggregate_usage\n \n \n+def _is_gpt_image_model(model: str) -> bool:\n+    \"\"\"GPT Image models take ``output_format`` and reject the DALL-E ``response_format``.\"\"\"\n+    return model.startswith((\"gpt-image-\", \"chatgpt-image-\"))\n+\n+\n def _load_image_bytes(image_input: str) -> tuple[bytes, str]:\n     return load_image_bytes(image_input, subject=\"LLM image input URL\")\n \n@@ -2720,7 +2725,7 @@ async def execute_image_edit(\n         extension = mime_type.split(\"/\")[-1] or \"png\"\n         image_file.name = f\"input.{extension}\"\n \n-        is_gpt_image = model in (\"gpt-image-1\", \"chatgpt-image-latest\")\n+        is_gpt_image = _is_gpt_image_model(model)\n \n         kwargs: dict[str, Any] = {\n             \"model\": model,\n@@ -3003,7 +3008,7 @@ async def _execute_openai_image_generation(\n     ) -> dict[str, Any]:\n         client, provider = self._get_client()\n \n-        is_gpt_image = model in (\"gpt-image-1\", \"chatgpt-image-latest\")\n+        is_gpt_image = _is_gpt_image_model(model)\n \n         kwargs: dict[str, Any] = {\n             \"model\": model,"
+  },
+  {
+   "filename": "backend/app/services/workflow_dsl_prompt.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -753,7 +753,7 @@\n ```json\n {\n   \"outputType\": \"image\",\n-  \"model\": \"gpt-image-1\",\n+  \"model\": \"gpt-image-2.6-flare\",\n   \"userMessage\": \"Make the sky golden at sunset\",\n   \"imageInputEnabled\": true,\n   \"imageInput\": \"$userInput.body.imageUrl\"\n@@ -854,7 +854,7 @@\n       \"data\": {\n         \"label\": \"editImage\",\n         \"credentialId\": \"YOUR_CREDENTIAL_ID\",\n-        \"model\": \"gpt-image-1\",\n+        \"model\": \"gpt-image-2.6-flare\",\n         \"outputType\": \"image\",\n         \"userMessage\": \"$editInput.body.text\",\n         \"imageInputEnabled\": true,"
+  },
+  {
+   "filename": "backend/tests/test_llm_gpt_image_params.py",
+   "status": "added",
+   "additions": 73,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,73 @@\n+\"\"\"GPT Image models must get output_format, not the DALL-E-only response_format.\"\"\"\n+\n+import unittest\n+from unittest.mock import MagicMock\n+\n+from openai.types import Image, ImagesResponse\n+\n+from app.db.models import CredentialType\n+from app.services.llm_service import LLMService\n+\n+_SAMPLE_PIXEL_DATA_URL = (\n+    \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk\"\n+    \"+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\"\n+)\n+\n+_GPT_IMAGE_MODELS = (\n+    \"gpt-image-1\",\n+    \"gpt-image-1-mini\",\n+    \"gpt-image-1.5\",\n+    \"gpt-image-2\",\n+    \"gpt-image-2.5-sunburst\",\n+    \"chatgpt-image-latest\",\n+)\n+\n+\n+class TestGptImageRequestParams(unittest.IsolatedAsyncioTestCase):\n+    async def asyncSetUp(self) -> None:\n+        self.service = LLMService(CredentialType.openai, \"sk-test\", None)\n+        self.mock_client = MagicMock()\n+        response = ImagesResponse(created=1710000000, data=[Image(b64_json=\"aGVsbG8=\")])\n+        self.mock_client.images.generate.return_value = response\n+        self.mock_client.images.edit.return_value = response\n+        self.service._get_client = MagicMock(return_value=(self.mock_client, \"OpenAI\"))  # type: ignore[method-assign]\n+\n+    async def test_generation_uses_output_format_for_gpt_image_models(self) -> None:\n+        for model in _GPT_IMAGE_MODELS:\n+            with self.subTest(model=model):\n+                await self.service.execute_image_generation(model=model, prompt=\"a cat\")\n+                kwargs = self.mock_client.images.generate.call_args.kwargs\n+                self.assertEqual(kwargs[\"output_format\"], \"png\")\n+                self.assertNotIn(\"response_format\", kwargs)\n+\n+    async def test_edit_uses_output_format_for_gpt_image_models(self) -> None:\n+        for model in _GPT_IMAGE_MODELS:\n+            with self.subTest(model=model):\n+                await self.service.execute_image_edit(\n+                    model=model, prompt=\"add a hat\", image_input=_SAMPLE_PIXEL_DATA_URL\n+                )\n+                kwargs = self.mock_client.images.edit.call_args.kwargs\n+                self.assertEqual(kwargs[\"output_format\"], \"png\")\n+                self.assertNotIn(\"response_format\", kwargs)\n+\n+    async def test_generation_uses_response_format_for_other_models(self) -> None:\n+        for model in (\"dall-e-3\", \"stable-diffusion-xl\"):\n+            with self.subTest(model=model):\n+                await self.service.execute_image_generation(model=model, prompt=\"a cat\")\n+                kwargs = self.mock_client.images.generate.call_args.kwargs\n+                self.assertEqual(kwargs[\"response_format\"], \"b64_json\")\n+                self.assertNotIn(\"output_format\", kwargs)\n+\n+    async def test_edit_uses_response_format_for_other_models(self) -> None:\n+        for model in (\"dall-e-2\", \"stable-diffusion-xl\"):\n+            with self.subTest(model=model):\n+                await self.service.execute_image_edit(\n+                    model=model, prompt=\"add a hat\", image_input=_SAMPLE_PIXEL_DATA_URL\n+                )\n+                kwargs = self.mock_client.images.edit.call_args.kwargs\n+                self.assertEqual(kwargs[\"response_format\"], \"b64_json\")\n+                self.assertNotIn(\"output_format\", kwargs)\n+\n+\n+if __name__ == \"__main__\":\n+    unittest.main()"
+  }
+ ],
+ "test_files": [
+  "backend/tests/test_llm_gpt_image_params.py"
+ ]
+}

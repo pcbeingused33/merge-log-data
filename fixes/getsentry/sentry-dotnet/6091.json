@@ -1,0 +1,40 @@
+{
+ "repo": "getsentry/sentry-dotnet",
+ "number": 6091,
+ "url": "https://github.com/getsentry/sentry-dotnet/pull/6091",
+ "title": "fix: Stop GarbageCollectionMonitor from spinning after a full GC",
+ "merged_at": "2026-12-04T00:16:41Z",
+ "files": [
+  {
+   "filename": "src/Sentry/Internal/GarbageCollectionMonitor.cs",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 2,
+   "patch": "@@ -19,11 +19,29 @@ private static void MonitorGarbageCollection(Action onGarbageCollected, Cancella\n         try\n         {\n             gc.RegisterForFullGCNotification(MaxGenerationThreshold, LargeObjectHeapThreshold);\n+            var timeout = TimeSpan.FromSeconds(1);\n+            var gcApproached = false;\n             while (!cancellationToken.IsCancellationRequested)\n             {\n-                if (gc.WaitForFullGCComplete(TimeSpan.FromSeconds(1)) == GCNotificationStatus.Succeeded)\n+                // Wait for the approach notification before waiting for completion. Once a full GC has completed,\n+                // WaitForFullGCComplete keeps returning Succeeded until the next approach is signaled, so waiting\n+                // for completion alone would spin.\n+                var status = gcApproached ? gc.WaitForFullGCComplete(timeout) : gc.WaitForFullGCApproach(timeout);\n+                switch (status)\n                 {\n-                    onGarbageCollected?.Invoke();\n+                    case GCNotificationStatus.Succeeded when gcApproached:\n+                        gcApproached = false;\n+                        onGarbageCollected?.Invoke();\n+                        break;\n+                    case GCNotificationStatus.Succeeded:\n+                        gcApproached = true;\n+                        break;\n+                    case GCNotificationStatus.NotApplicable:\n+                        // The registration is per process, so it gets cancelled if another monitor stops (e.g. when\n+                        // the SDK is re-initialized). Register again instead of spinning on NotApplicable.\n+                        gcApproached = false;\n+                        gc.RegisterForFullGCNotification(MaxGenerationThreshold, LargeObjectHeapThreshold);\n+                        break;\n                 }\n             }\n         }"
+  },
+  {
+   "filename": "src/Sentry/Internal/IGCImplementation.cs",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -6,6 +6,7 @@ namespace Sentry.Internal;\n internal interface IGCImplementation\n {\n     public void RegisterForFullGCNotification(int maxGenerationThreshold, int largeObjectHeapThreshold);\n+    public GCNotificationStatus WaitForFullGCApproach(TimeSpan timeout);\n     public GCNotificationStatus WaitForFullGCComplete(TimeSpan timeout);\n     public void CancelFullGCNotification();\n     public long TotalAvailableMemoryBytes { get; }"
+  },
+  {
+   "filename": "src/Sentry/Internal/SystemGCImplementation.cs",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -12,6 +12,13 @@ internal class SystemGCImplementation : IGCImplementation\n     public void RegisterForFullGCNotification(int maxGenerationThreshold, int largeObjectHeapThreshold) =>\n         GC.RegisterForFullGCNotification(maxGenerationThreshold, largeObjectHeapThreshold);\n \n+    public GCNotificationStatus WaitForFullGCApproach(TimeSpan timeout) =>\n+#if NET8_0_OR_GREATER\n+        GC.WaitForFullGCApproach(timeout);\n+#else\n+    GC.WaitForFullGCApproach((int)timeout.TotalMilliseconds);\n+#endif\n+\n     public GCNotificationStatus WaitForFullGCComplete(TimeSpan timeout) =>\n #if NET8_0_OR_GREATER\n         GC.WaitForFullGCComplete(timeout);"
+  },
+  {
+   "filename": "test/Sentry.Tests/Internals/GarbageCollectionMonitorTests.cs",
+   "status": "modified",
+   "additions": 58,
+   "deletions": 1,
+   "patch": "@@ -1,3 +1,5 @@\n+using NSubstitute.Extensions;\n+\n namespace Sentry.Tests.Internals;\n \n public class GarbageCollectionMonitorTests\n@@ -34,6 +36,7 @@ public async Task MonitorGarbageCollection_WaitForFullGCCompleteSucceeds_Invokes\n         var gc = Substitute.For<IGCImplementation>();\n         gc.When(x => x.RegisterForFullGCNotification(Arg.Any<int>(), Arg.Any<int>()))\n           .Do(_ => reset.Set());\n+        gc.WaitForFullGCApproach(Arg.Any<TimeSpan>()).Returns(GCNotificationStatus.Succeeded, GCNotificationStatus.Timeout);\n         gc.WaitForFullGCComplete(Arg.Any<TimeSpan>()).Returns(GCNotificationStatus.Succeeded);\n \n         var cancellationTokenSource = new CancellationTokenSource();\n@@ -47,7 +50,61 @@ public async Task MonitorGarbageCollection_WaitForFullGCCompleteSucceeds_Invokes\n         await task;\n \n         // Assert\n-        onGarbageCollected.Received(1);\n+        onGarbageCollected.Received(1).Invoke();\n+    }\n+\n+    [SkippableFact]\n+    public async Task MonitorGarbageCollection_NoFullGCApproaching_DoesNotInvokeOnGarbageCollected()\n+    {\n+        // Arrange\n+        var reset = new ManualResetEventSlim(false);\n+        var onGarbageCollected = Substitute.For<Action>();\n+        var gc = Substitute.For<IGCImplementation>();\n+        gc.When(x => x.RegisterForFullGCNotification(Arg.Any<int>(), Arg.Any<int>()))\n+          .Do(_ => reset.Set());\n+        // No full GC is approaching...\n+        gc.ReturnsForAll(GCNotificationStatus.Timeout);\n+        // ... but WaitForFullGCComplete keeps returning Succeeded once a previous full GC has completed\n+        gc.WaitForFullGCComplete(Arg.Any<TimeSpan>()).Returns(GCNotificationStatus.Succeeded);\n+\n+        var cancellationTokenSource = new CancellationTokenSource();\n+\n+        // Act\n+        var task = GarbageCollectionMonitor.Start(onGarbageCollected, cancellationTokenSource.Token, gc);\n+        reset.Wait(); // Wait until the task is running\n+        await Task.Delay(100);\n+\n+        await cancellationTokenSource.CancelAsync();\n+        await task;\n+\n+        // Assert\n+        onGarbageCollected.DidNotReceive().Invoke();\n+    }\n+\n+    [SkippableFact]\n+    public async Task MonitorGarbageCollection_NotificationCancelledElsewhere_RegistersAgain()\n+    {\n+        // Arrange\n+        var registered = new SemaphoreSlim(0);\n+        var onGarbageCollected = Substitute.For<Action>();\n+        var gc = Substitute.For<IGCImplementation>();\n+        gc.When(x => x.RegisterForFullGCNotification(Arg.Any<int>(), Arg.Any<int>()))\n+          .Do(_ => registered.Release());\n+        // Another monitor called CancelFullGCNotification, which cancels the process wide registration\n+        gc.ReturnsForAll(GCNotificationStatus.NotApplicable);\n+\n+        var cancellationTokenSource = new CancellationTokenSource();\n+\n+        // Act\n+        var task = GarbageCollectionMonitor.Start(onGarbageCollected, cancellationTokenSource.Token, gc);\n+        var registeredAgain = await registered.WaitAsync(TimeSpan.FromSeconds(5))\n+                              && await registered.WaitAsync(TimeSpan.FromSeconds(5));\n+\n+        await cancellationTokenSource.CancelAsync();\n+        await task;\n+\n+        // Assert\n+        registeredAgain.Should().BeTrue();\n     }\n \n     [SkippableFact]"
+  }
+ ],
+ "test_files": [
+  "test/Sentry.Tests/Internals/GarbageCollectionMonitorTests.cs"
+ ]
+}

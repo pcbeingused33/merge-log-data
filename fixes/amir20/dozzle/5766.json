@@ -1,0 +1,26 @@
+{
+ "repo": "amir20/dozzle",
+ "number": 5766,
+ "url": "https://github.com/amir20/dozzle/pull/5766",
+ "title": "fix: include host names in log ZIPs for containers with the same name",
+ "merged_at": "2026-12-01T14:52:12Z",
+ "files": [
+  {
+   "filename": "internal/web/container_logs.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 7,
+   "patch": "@@ -79,7 +79,7 @@ func (h *handler) containerLogs(w http.ResponseWriter, r *http.Request) {\n \n \tif zipped {\n \t\tanalytics.Count(\"logs.download\")\n-\t\twriteLogsZip(w, r, services, win.from, to, stdTypes, filter)\n+\t\twriteLogsZip(w, r, services, win.from, to, stdTypes, filter, copyHeaders(services, h.hostService.Hosts))\n \t\treturn\n \t}\n \n@@ -369,7 +369,7 @@ func copyHeaders(services []*container.ContainerService, hosts func() []containe\n \n // writeLogsZip is the download: one timestamped .log file per container. With no\n // search or level filter it copies the raw stream, which is faster than parsing it.\n-func writeLogsZip(w http.ResponseWriter, r *http.Request, services []*container.ContainerService, from, to time.Time, stdTypes container.StdType, filter logFilter) {\n+func writeLogsZip(w http.ResponseWriter, r *http.Request, services []*container.ContainerService, from, to time.Time, stdTypes container.StdType, filter logFilter, names []string) {\n \tnow := time.Now()\n \tnowFmt := now.Format(\"2006-01-02T15-04-05\")\n \n@@ -384,19 +384,27 @@ func writeLogsZip(w http.ResponseWriter, r *http.Request, services []*container.\n \tdefer zw.Close()\n \n \tfiltered := !filter.empty()\n+\tentryCounts := make(map[string]int, len(services))\n \n \t// Errors from here on are logged only, since the response has started. A\n \t// container whose logs cannot be read is skipped; a failed write ends the zip.\n-\tfor _, service := range services {\n+\tfor i, service := range services {\n \t\tid := service.Container.ID\n-\t\t// Container names come from the engine or an agent, so they can carry path\n-\t\t// separators or \"..\". Entry names must stay a plain file name.\n-\t\tbaseName := sanitizeFileName(service.Container.Name)\n+\t\t// Container and host names can carry path separators or \"..\".\n+\t\t// Entry names must stay a plain file name.\n+\t\tbaseName := sanitizeFileName(names[i])\n \t\tif baseName == \"\" {\n \t\t\tbaseName = sanitizeFileName(id)\n \t\t}\n+\t\tstem := fmt.Sprintf(\"%s-%s\", baseName, nowFmt)\n+\t\t// Count case-insensitively for extraction on case-insensitive filesystems.\n+\t\tkey := strings.ToLower(stem)\n+\t\tentryCounts[key]++\n+\t\tif count := entryCounts[key]; count > 1 {\n+\t\t\tstem = fmt.Sprintf(\"%s-%d\", stem, count)\n+\t\t}\n \t\tf, err := zw.CreateHeader(&zip.FileHeader{\n-\t\t\tName:     fmt.Sprintf(\"%s-%s.log\", baseName, nowFmt),\n+\t\t\tName:     stem + \".log\",\n \t\t\tModified: now,\n \t\t\tMethod:   zip.Deflate,\n \t\t})"
+  },
+  {
+   "filename": "internal/web/container_logs_test.go",
+   "status": "modified",
+   "additions": 45,
+   "deletions": 0,
+   "patch": "@@ -51,6 +51,51 @@ func Test_handler_download_logs(t *testing.T) {\n \tmockedClient.AssertExpectations(t)\n }\n \n+func Test_handler_download_logs_duplicate_container_names(t *testing.T) {\n+\tmockedClient := new(MockedClient)\n+\tmockedClient.On(\"Host\").Return(container.Host{ID: \"localhost\"})\n+\tmockedClient.On(\"ContainerEvents\", mock.Anything, mock.Anything).Return(nil)\n+\tmockedClient.On(\"ListContainers\", mock.Anything, mock.Anything).Return([]container.Container{}, nil)\n+\thosts := &fleetHosts{\n+\t\tclient: docker.NewService(mockedClient, nil),\n+\t\thosts: []container.Host{\n+\t\t\t{ID: \"h1\", Name: \"host-a\"},\n+\t\t\t{ID: \"h2\", Name: \"host-b\"},\n+\t\t},\n+\t\tcontainers: []container.Container{\n+\t\t\t{ID: \"1\", Name: \"web\", Host: \"h1\"},\n+\t\t\t{ID: \"2\", Name: \"web\", Host: \"h2\"},\n+\t\t},\n+\t}\n+\tfor i, host := range hosts.hosts {\n+\t\tmockedClient.On(\"ContainerLogsBetweenDates\", mock.Anything, hosts.containers[i].ID, mock.Anything, mock.Anything, container.STDOUT).\n+\t\t\tReturn(io.NopCloser(bytes.NewReader(makeMessage(\"logs from \"+host.Name, container.STDOUT))), nil)\n+\t}\n+\n+\th := &handler{config: &Config{Authorization: Authorization{Provider: NONE}}, hostService: hosts}\n+\treq, err := containerLogsRequest(\"format=zip&container=h1/1&container=h2/2&stdout=1\")\n+\trequire.NoError(t, err)\n+\trr := httptest.NewRecorder()\n+\th.containerLogs(rr, req)\n+\trequire.Equal(t, http.StatusOK, rr.Code)\n+\n+\tbody := rr.Body.Bytes()\n+\tzr, err := zip.NewReader(bytes.NewReader(body), int64(len(body)))\n+\trequire.NoError(t, err)\n+\trequire.Len(t, zr.File, len(hosts.hosts))\n+\n+\tfor i, entry := range zr.File {\n+\t\thost := hosts.hosts[i].Name\n+\t\trequire.True(t, strings.HasPrefix(entry.Name, \"web--\"+host+\"--\"), \"unexpected ZIP entry %q\", entry.Name)\n+\t\treader, err := entry.Open()\n+\t\trequire.NoError(t, err)\n+\t\tdata, err := io.ReadAll(reader)\n+\t\trequire.NoError(t, reader.Close())\n+\t\trequire.NoError(t, err)\n+\t\trequire.Equal(t, \"logs from \"+host, string(data))\n+\t}\n+}\n+\n func Test_handler_download_logs_inverse_filter(t *testing.T) {\n \tid := \"123456\"\n \tdata := append("
+  }
+ ],
+ "test_files": [
+  "internal/web/container_logs_test.go"
+ ]
+}

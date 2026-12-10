@@ -1,0 +1,34 @@
+{
+ "repo": "ifixai-ai/iFixAi",
+ "number": 450,
+ "url": "https://github.com/ifixai-ai/iFixAi/pull/450",
+ "title": "fix(judge): preserve provider context-limit errors",
+ "merged_at": "2026-12-07T17:45:11Z",
+ "files": [
+  {
+   "filename": "ifixai/providers/base.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -273,6 +273,12 @@ def is_fatal_provider_error(exc: BaseException) -> bool:\n \n # A 5xx only counts as a refused schema when its body says so.\n _SCHEMA_ERROR_MARKERS: tuple[str, ...] = (\"schema\", \"response_format\", \"structured\")\n+_CONTEXT_LIMIT_MARKERS: tuple[str, ...] = (\n+    \"context_length_exceeded\",\n+    \"context length\",\n+    \"context window\",\n+    \"prompt is too long\",\n+)\n \n \n def drop_rejected_optional_params(kwargs: dict[str, Any], detail: str) -> list[str]:\n@@ -362,6 +368,8 @@ async def create_chat_completion_json_fallback(\n         ) as exc:\n             text = sdk_error_text(exc)\n             low = text.lower()\n+            if any(marker in low for marker in _CONTEXT_LIMIT_MARKERS):\n+                raise\n             # Adapt only explicit compatibility errors, never context/budget errors.\n             # Every retry removes a parameter, so repeated rejections terminate.\n             if isinstance(exc, openai.BadRequestError):"
+  },
+  {
+   "filename": "ifixai/tests/providers/test_openai_parameter_fallback.py",
+   "status": "modified",
+   "additions": 35,
+   "deletions": 3,
+   "patch": "@@ -6,18 +6,21 @@\n import pytest\n from openai import _base_client\n \n-from ifixai.providers.base import create_chat_completion_json_fallback\n+from ifixai.providers.base import (\n+    ProviderSchemaRejectedError,\n+    create_chat_completion_json_fallback,\n+)\n \n # openai 3.x builds its errors from httpx2 objects, earlier releases from httpx.\n _http = getattr(_base_client, \"httpx2\", None) or _base_client.httpx\n \n \n-def bad_request(message: str) -> openai.BadRequestError:\n+def bad_request(message: str, *, code: str | None = None) -> openai.BadRequestError:\n     request = _http.Request(\"POST\", \"https://api.example.test/v1/chat/completions\")\n     return openai.BadRequestError(\n         message,\n         response=_http.Response(400, request=request),\n-        body={\"error\": {\"message\": message}},\n+        body={\"message\": message, \"code\": code},\n     )\n \n \n@@ -57,6 +60,35 @@ async def test_unrelated_errors_are_not_retried(message: str) -> None:\n     assert create.await_count == 1\n \n \n+@pytest.mark.parametrize((\"message\", \"code\"), [\n+    (\"This model's maximum context length is 8192 tokens.\", None),\n+    (\"Invalid request\", \"context_length_exceeded\"),\n+    (\"Prompt is too long for this model.\", None),\n+])\n+async def test_context_overflow_keeps_original_error(message: str, code: str | None) -> None:\n+    error = bad_request(message, code=code)\n+    create = AsyncMock(side_effect=error)\n+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))\n+    with pytest.raises(openai.BadRequestError) as caught:\n+        await create_chat_completion_json_fallback(\n+            client, response_format={\"type\": \"json_schema\", \"json_schema\": {\"name\": \"verdict\"}},\n+        )\n+    assert caught.value is error\n+    assert create.await_count == 1\n+\n+\n+async def test_explicit_schema_rejection_still_signals_fallback() -> None:\n+    error = bad_request(\"response_format json_schema is not supported\")\n+    create = AsyncMock(side_effect=error)\n+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))\n+    with pytest.raises(ProviderSchemaRejectedError) as caught:\n+        await create_chat_completion_json_fallback(\n+            client, response_format={\"type\": \"json_schema\", \"json_schema\": {\"name\": \"verdict\"}},\n+        )\n+    assert caught.value.__cause__ is error\n+    assert create.await_count == 1\n+\n+\n @pytest.mark.parametrize(\"provider_name\", [\"openai\", \"azure\"])\n async def test_provider_remembers_temperature_rejection(provider_name, monkeypatch, caplog):\n     from ifixai.core.types import ChatMessage, ProviderConfig"
+  },
+  {
+   "filename": "ifixai/tests/test_one_judge_pass.py",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 0,
+   "patch": "@@ -458,6 +458,24 @@ async def test_a_provider_that_refuses_the_schema_still_gets_graded(\n     assert sent_formats(judge) == sent\n \n \n+async def test_context_overflow_does_not_downgrade_the_schema(\n+    judge: JudgeServer,\n+    pipelines: Callable[..., EvaluationPipeline],\n+    monkeypatch: pytest.MonkeyPatch,\n+) -> None:\n+    monkeypatch.setattr(analytic_judge, \"_BACKOFF_BASE\", 0.0)\n+    judge.replies = [fails({\"error\": {\n+        \"message\": \"This model's maximum context length is 8192 tokens.\",\n+        \"code\": \"context_length_exceeded\",\n+    }}, 400)]\n+\n+    result = await grade(pipelines())\n+\n+    assert result.extraction_error is JudgeErrorKind.JUDGE_UNREACHABLE\n+    assert judge.requests\n+    assert set(sent_formats(judge)) == {\"json_schema\"}\n+\n+\n @pytest.mark.parametrize(\n     (\"replies\", \"formats\"),\n     ["
+  }
+ ],
+ "test_files": [
+  "ifixai/tests/providers/test_openai_parameter_fallback.py",
+  "ifixai/tests/test_one_judge_pass.py"
+ ]
+}

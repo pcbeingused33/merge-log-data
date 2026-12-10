@@ -1,0 +1,26 @@
+{
+ "repo": "Nixtla/neuralforecast",
+ "number": 1775,
+ "url": "https://github.com/Nixtla/neuralforecast/pull/1775",
+ "title": "fix(core): accept polars string and categorical exogenous columns in fit",
+ "merged_at": "2026-12-09T17:02:10Z",
+ "files": [
+  {
+   "filename": "neuralforecast/core.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 2,
+   "patch": "@@ -734,6 +734,12 @@ def _prepare_fit(self, df, static_df, id_col, time_col, target_col):\n         self._scalers_fit_transform(dataset)\n         return dataset, uids, last_dates, ds\n \n+    @staticmethod\n+    def _has_missing(s) -> bool:\n+        if isinstance(s, pl_Series) and not s.dtype.is_numeric():\n+            return bool(s.is_null().any())\n+        return bool(ufp.is_nan_or_none(s).any())\n+\n     def _check_nan(self, df, static_df, id_col, time_col, target_col):\n         cols_with_nans = []\n \n@@ -757,12 +763,12 @@ def _check_nan(self, df, static_df, id_col, time_col, target_col):\n         for col in temporal_cols:\n             if col == \"sample_weight\":\n                 continue\n-            if ufp.is_nan_or_none(df_to_check[col]).any():\n+            if self._has_missing(df_to_check[col]):\n                 cols_with_nans.append(col)\n \n         if static_df is not None:\n             for col in [x for x in static_df.columns if x != id_col]:\n-                if ufp.is_nan_or_none(static_df[col]).any():\n+                if self._has_missing(static_df[col]):\n                     cols_with_nans.append(col)\n \n         if cols_with_nans:"
+  },
+  {
+   "filename": "tests/test_categorical.py",
+   "status": "modified",
+   "additions": 47,
+   "deletions": 0,
+   "patch": "@@ -957,3 +957,50 @@ def test_pandas_categorical_predictions_match_object(stream):\n         nf.fit(train, static_df=static)\n         predictions.append(nf.predict(futr_df=future))\n     pd.testing.assert_frame_equal(predictions[0], predictions[1], check_exact=True)\n+\n+\n+@pytest.mark.parametrize(\n+    \"dtype\", [pl.String, pl.Categorical], ids=[\"string\", \"categorical\"]\n+)\n+@pytest.mark.parametrize(\"stream\", [\"hist\", \"stat\"], ids=[\"historical\", \"static\"])\n+def test_polars_string_categorical_predictions_match_pandas(dtype, stream):\n+    df = _panel(cols=() if stream == \"stat\" else (\"city\",))\n+    static_df = (\n+        pd.DataFrame({\"unique_id\": [f\"s{u}\" for u in range(4)], \"city\": CITIES})\n+        if stream == \"stat\"\n+        else None\n+    )\n+    predictions = []\n+    for to_polars in (False, True):\n+        train, static = df, static_df\n+        if to_polars:\n+            cast = pl.col(\"city\").cast(dtype)\n+            if stream == \"stat\":\n+                train = pl.from_pandas(df)\n+                static = pl.from_pandas(static_df).with_columns(cast)\n+            else:\n+                train = pl.from_pandas(df).with_columns(cast)\n+        nf = NeuralForecast(models=[_city_model(stream)], freq=1)\n+        nf.fit(train, static_df=static)\n+        predictions.append(nf.predict())\n+    np.testing.assert_array_equal(\n+        predictions[0][\"MLP\"].to_numpy(), predictions[1][\"MLP\"].to_numpy()\n+    )\n+\n+\n+def test_polars_string_column_with_null_still_raises():\n+    df = pl.from_pandas(_panel(cols=(\"city\",))).with_columns(\n+        pl.when(pl.col(\"ds\") == 3).then(None).otherwise(pl.col(\"city\")).alias(\"city\")\n+    )\n+    nf = NeuralForecast(models=[_city_model(\"hist\")], freq=1)\n+    with pytest.raises(ValueError, match=\"missing values\"):\n+        nf.fit(df)\n+\n+\n+def _city_model(stream):\n+    return _model(\n+        MLP,\n+        **{f\"{stream}_exog_list\": [\"city\"]},\n+        cat_exog_list=[\"city\"],\n+        categorical_cardinalities={\"city\": len(CITIES)},\n+    )"
+  }
+ ],
+ "test_files": [
+  "tests/test_categorical.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 405,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/405",
+ "title": "fix(streaming): preserve llama.cpp tool call deltas",
+ "merged_at": "2026-12-03T04:14:08Z",
+ "files": [
+  {
+   "filename": "npcpy/streaming.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -144,7 +144,7 @@ def parse_stream_chunk(response_chunk, model: str = \"\", provider: str = \"\") -> T\n     Handles:\n       - OpenAI / litellm SDK objects (choices[].delta.content / .tool_calls)\n       - Ollama / HuggingFace dicts     (message.content / .tool_calls)\n-      - llamacpp dicts                  (choices[].delta.content)\n+      - llamacpp dicts                  (choices[].delta.content / .tool_calls)\n       - Plain dicts with 'content' key\n     \"\"\"\n     content = \"\"\n@@ -187,6 +187,7 @@ def parse_stream_chunk(response_chunk, model: str = \"\", provider: str = \"\") -> T\n             delta = response_chunk['choices'][0].get('delta', {})\n             content = delta.get('content', '') or ''\n             reasoning = delta.get('reasoning_content', '') or ''\n+            tool_call_deltas = delta.get('tool_calls') or []\n         return content, reasoning, tool_call_deltas\n \n     if hasattr(response_chunk, 'choices') and response_chunk.choices:"
+  },
+  {
+   "filename": "tests/test_stream_tool_call_deltas.py",
+   "status": "modified",
+   "additions": 45,
+   "deletions": 0,
+   "patch": "@@ -41,3 +41,48 @@ def test_chunked_call_without_index_continues_the_last_call():\n     assert [tc[\"id\"] for tc in collected] == [\"call_a\", \"call_b\"]\n     assert collected[0][\"function\"][\"arguments\"] == '{\"q\": \"x\"}'\n     assert collected[1][\"function\"][\"arguments\"] == \"{}\"\n+\n+\n+def test_agent_run_stream_executes_fragmented_llamacpp_tool_call(monkeypatch):\n+    import npcpy.llm_funcs as llm_funcs\n+    import npcpy.streaming as streaming\n+    from npcpy.npc_compiler import Agent\n+\n+    calls = []\n+\n+    def weather(city):\n+        calls.append(city)\n+        return \"sunny\"\n+\n+    tools = [{\"type\": \"function\", \"function\": {\n+        \"name\": \"weather\",\n+        \"description\": \"Look up the weather\",\n+        \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}},\n+    }}]\n+    executors = {\"weather\": {\"type\": \"python\", \"func\": weather}}\n+    chunks = [\n+        {\"choices\": [{\"delta\": {\"tool_calls\": [{\n+            \"index\": 0, \"id\": \"call_weather\", \"type\": \"function\",\n+            \"function\": {\"name\": \"weather\", \"arguments\": '{\"city\":'},\n+        }]}}]},\n+        {\"choices\": [{\"delta\": {\"tool_calls\": [{\n+            \"index\": 0, \"function\": {\"arguments\": '\"Paris\"}'},\n+        }]}}]},\n+    ]\n+    monkeypatch.setattr(llm_funcs, \"get_llm_response\",\n+                        lambda *args, **kwargs: {\"response\": iter(chunks)})\n+    monkeypatch.setattr(streaming, \"resolve_npc_tools\",\n+                        lambda *args, **kwargs: (tools, executors))\n+\n+    agent = Agent(name=\"a\", primary_directive=\"d\", model=\"m\", provider=\"llamacpp\")\n+    events = list(agent.run_stream(\"What's the weather in Paris?\", max_iterations=1))\n+\n+    assert calls == [\"Paris\"]\n+    assert {\n+        \"type\": \"tool_result\",\n+        \"name\": \"weather\",\n+        \"id\": \"call_weather\",\n+        \"args\": {\"city\": \"Paris\"},\n+        \"result\": \"sunny\",\n+        \"stop_requested\": False,\n+    } in events"
+  }
+ ],
+ "test_files": [
+  "tests/test_stream_tool_call_deltas.py"
+ ]
+}

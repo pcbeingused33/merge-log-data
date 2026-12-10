@@ -1,0 +1,33 @@
+{
+ "repo": "LottieFiles/dotlottie-web",
+ "number": 1033,
+ "url": "https://github.com/LottieFiles/dotlottie-web/pull/1033",
+ "title": "fix(svelte): apply state machine changes after loading",
+ "merged_at": "2026-12-03T04:56:45Z",
+ "files": [
+  {
+   "filename": ".changeset/svelte-pending-state-machine.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"@lottiefiles/dotlottie-svelte\": patch\n+---\n+\n+Apply updates to `stateMachineId` made while the animation is loading once the player emits its load event."
+  },
+  {
+   "filename": "packages/svelte/src/lib/Dotlottie.svelte",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 5,
+   "patch": "@@ -54,6 +54,7 @@\n \n \tlet canvas: HTMLCanvasElement;\n \tlet dotLottie: DotLottie | undefined = $state(undefined);\n+\tlet initialStateMachineId: Config['stateMachineId'];\n \tlet prevSrc: Config['src'];\n \tlet prevData: Config['data'];\n \n@@ -64,6 +65,7 @@\n \t\tconst currentCanvas = canvas;\n \t\tif (!currentCanvas) return;\n \n+\t\tinitialStateMachineId = untrack(() => stateMachineId);\n \t\tconst instance = new DotLottie(\n \t\t\tuntrack(() => ({\n \t\t\t\tcanvas: currentCanvas,\n@@ -83,7 +85,7 @@\n \t\t\t\tmode,\n \t\t\t\tanimationId,\n \t\t\t\tthemeId,\n-\t\t\t\tstateMachineId,\n+\t\t\t\tstateMachineId: initialStateMachineId,\n \t\t\t\tstateMachineConfig,\n \t\t\t\tassetResolver\n \t\t\t}))\n@@ -292,16 +294,36 @@\n \n \t$effect(() => {\n \t\tconst currentStateMachineId = stateMachineId;\n-\t\tif (dotLottie && dotLottie.isLoaded) {\n+\t\tconst instance = dotLottie;\n+\t\tif (!instance) return;\n+\n+\t\tconst applyStateMachine = () => {\n \t\t\tif (typeof currentStateMachineId === 'string' && currentStateMachineId) {\n-\t\t\t\tconst smLoaded = dotLottie.stateMachineLoad(currentStateMachineId);\n+\t\t\t\tconst smLoaded = instance.stateMachineLoad(currentStateMachineId);\n \t\t\t\tif (smLoaded) {\n-\t\t\t\t\tdotLottie.stateMachineStart();\n+\t\t\t\t\tinstance.stateMachineStart();\n \t\t\t\t}\n \t\t\t} else {\n-\t\t\t\tdotLottie.stateMachineStop();\n+\t\t\t\tinstance.stateMachineStop();\n \t\t\t}\n+\t\t};\n+\n+\t\tif (instance.isLoaded) {\n+\t\t\tapplyStateMachine();\n+\t\t\treturn;\n \t\t}\n+\n+\t\t// The player already applies the constructor's state machine on load.\n+\t\tif (currentStateMachineId === initialStateMachineId) return;\n+\n+\t\tconst onLoad = () => {\n+\t\t\tif (!instance.isLoaded) return;\n+\t\t\tinstance.removeEventListener('load', onLoad);\n+\t\t\tapplyStateMachine();\n+\t\t};\n+\t\tinstance.addEventListener('load', onLoad);\n+\n+\t\treturn () => instance.removeEventListener('load', onLoad);\n \t});\n \n \t$effect(() => {"
+  },
+  {
+   "filename": "packages/svelte/tests/dotlottie-svelte.spec.ts",
+   "status": "modified",
+   "additions": 41,
+   "deletions": 0,
+   "patch": "@@ -849,6 +849,47 @@ describe('DotLottieSvelte', () => {\n     });\n   });\n \n+  test('applies the latest stateMachineId after a pending animation load', async () => {\n+    const src = new URL('pending-sm.lottie', smSrc).href;\n+    const response = await fetch(smSrc);\n+    const pending = Promise.withResolvers<Response>();\n+    const originalFetch = globalThis.fetch;\n+    const fetchSpy = vi\n+      .spyOn(globalThis, 'fetch')\n+      .mockImplementation((input, init) =>\n+        input === src ? pending.promise.then((result) => result.clone()) : originalFetch(input, init),\n+      );\n+    const dotLottieRefCallback = vi.fn<(player: DotLottie) => void>();\n+\n+    try {\n+      const { rerender } = render(DotLottieSvelte, { src, dotLottieRefCallback });\n+      await vi.waitFor(() => {\n+        expect(dotLottieRefCallback).toHaveBeenCalledTimes(1);\n+        expect(fetchSpy).toHaveBeenCalledWith(src, expect.anything());\n+      });\n+      const dotLottie = dotLottieRefCallback.mock.calls[0][0];\n+      const onLoad = vi.fn();\n+      dotLottie.addEventListener('load', onLoad);\n+      const stateMachineLoad = vi.spyOn(dotLottie, 'stateMachineLoad').mockReturnValue(true);\n+      const stateMachineStart = vi.spyOn(dotLottie, 'stateMachineStart');\n+\n+      await rerender({ src, stateMachineId: 'superseded', dotLottieRefCallback });\n+      await rerender({ src, stateMachineId: 'testSM', dotLottieRefCallback });\n+      expect(dotLottie.isLoaded).toBe(false);\n+      expect(stateMachineLoad).not.toHaveBeenCalled();\n+\n+      pending.resolve(response);\n+      await vi.waitFor(() => {\n+        expect(onLoad).toHaveBeenCalledTimes(1);\n+        expect(stateMachineLoad).toHaveBeenCalledExactlyOnceWith('testSM');\n+        expect(stateMachineStart).toHaveBeenCalledTimes(1);\n+      });\n+    } finally {\n+      pending.resolve(response);\n+      fetchSpy.mockRestore();\n+    }\n+  });\n+\n   test('calls stateMachineSetConfig when stateMachineConfig prop changes', async () => {\n     const dotLottieRefCallback = vi.fn();\n "
+  }
+ ],
+ "test_files": [
+  "packages/svelte/tests/dotlottie-svelte.spec.ts"
+ ]
+}

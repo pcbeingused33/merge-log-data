@@ -1,0 +1,40 @@
+{
+ "repo": "LottieFiles/dotlottie-web",
+ "number": 1034,
+ "url": "https://github.com/LottieFiles/dotlottie-web/pull/1034",
+ "title": "fix(web): retain font registrations for new workers",
+ "merged_at": "2026-12-03T03:58:43Z",
+ "files": [
+  {
+   "filename": ".changeset/retain-worker-fonts.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"@lottiefiles/dotlottie-web\": patch\n+---\n+\n+Send previously registered custom fonts to new DotLottieWorker workers."
+  },
+  {
+   "filename": "packages/web/src/worker/dotlottie.ts",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 10,
+   "patch": "@@ -88,7 +88,15 @@ export interface DotLottieInstanceState {\n let workerManagerSingleton: WorkerManager | null = null;\n \n function workerManager(): WorkerManager {\n-  workerManagerSingleton ??= new WorkerManager();\n+  workerManagerSingleton ??= new WorkerManager((worker) => {\n+    if (workerWasmUrl) {\n+      worker.postMessage(createRpcRequest('setWasmUrl', { url: workerWasmUrl }));\n+    }\n+\n+    workerFonts?.forEach((fontSource, fontName) => {\n+      worker.postMessage(createRpcRequest('registerFont', { fontName, fontSource }));\n+    });\n+  });\n \n   return workerManagerSingleton;\n }\n@@ -102,6 +110,7 @@ function createRpcRequest<T extends keyof MethodParamsMap>(method: T, params: Me\n }\n \n let workerWasmUrl = '';\n+let workerFonts: Map<string, string | ArrayBuffer | Uint8Array> | undefined;\n \n const canvasRegistry = new Map<HTMLCanvasElement, CanvasRegistryEntry>();\n \n@@ -235,10 +244,6 @@ export class DotLottieWorker {\n \n     workerManager().assignAnimationToWorker(this._id, this._workerId);\n \n-    if (workerWasmUrl) {\n-      this._sendMessage('setWasmUrl', { url: workerWasmUrl });\n-    }\n-\n     const fullConfig = {\n       ...config,\n       renderConfig: {\n@@ -1198,7 +1203,7 @@ export class DotLottieWorker {\n \n     workerWasmUrl = resolveUrl(url);\n \n-    // The constructor only forwards this to workers created after the call.\n+    // New workers receive the current URL during initialization.\n     workerManager().broadcastMessage(createRpcRequest('setWasmUrl', { url: workerWasmUrl }));\n   }\n \n@@ -1228,17 +1233,19 @@ export class DotLottieWorker {\n   /**\n    * @experimental\n    *\n-   * Register a custom font for use in animations in worker contexts\n+   * Register a custom font for use in animations in current and future worker contexts.\n    * @param fontName - The name of the font to register\n    * @param fontSource - Either a URL string to fetch the font, or ArrayBuffer/Uint8Array of font data\n-   * @returns Promise<boolean> - true if registration message was sent successfully\n+   * @returns Promise<boolean> - true if the registration was saved and sent to any existing workers\n    */\n   public static async registerFont(fontName: string, fontSource: string | ArrayBuffer | Uint8Array): Promise<boolean> {\n     try {\n+      const savedSource = structuredClone(fontSource);\n+\n       workerManager().broadcastMessage(createRpcRequest('registerFont', { fontName, fontSource }));\n+      (workerFonts ??= new Map()).set(fontName, savedSource);\n \n-      // Note: we can't easily wait for responses from all workers in a broadcast,\n-      // so we return true if the broadcast was sent successfully\n+      // Broadcast replies do not report whether individual workers registered the font.\n       return true;\n     } catch (error) {\n       console.error(`Error broadcasting registerFont for \"${fontName}\":`, error);"
+  },
+  {
+   "filename": "packages/web/src/worker/worker-manager.ts",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -15,11 +15,14 @@ export class WorkerManager {\n   // RPC request id → handler for the matching reply\n   private readonly _rpcHandlers = new Map<string, WorkerMessageHandler>();\n \n+  public constructor(private readonly _initializeWorker: (worker: Worker) => void) {}\n+\n   public getWorker(workerId: string): Worker {\n     let worker = this._workers.get(workerId);\n \n     if (!worker) {\n       worker = new DotLottieWebWorker();\n+      this._initializeWorker(worker);\n       worker.addEventListener('message', this._routeMessage);\n       this._workers.set(workerId, worker);\n     }"
+  },
+  {
+   "filename": "packages/web/tests/worker-font-registration.node.test.ts",
+   "status": "added",
+   "additions": 64,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,64 @@\n+import { expect, test, vi } from 'vitest';\n+\n+import { DotLottieWorker } from '../src/worker/dotlottie';\n+import type { AnyRpcRequest } from '../src/worker/types';\n+\n+const { workerMessages } = vi.hoisted(() => ({ workerMessages: [] as AnyRpcRequest[][] }));\n+\n+vi.mock('../src/worker/dotlottie.worker?worker&inline', () => ({\n+  default: class {\n+    private readonly _messages: AnyRpcRequest[] = [];\n+\n+    public constructor() {\n+      workerMessages.push(this._messages);\n+    }\n+\n+    public addEventListener(): void {}\n+\n+    public postMessage(message: AnyRpcRequest): void {\n+      this._messages.push(structuredClone(message));\n+    }\n+  },\n+}));\n+\n+test('registers fonts on existing and future workers', async () => {\n+  const wasmUrl = 'https://example.com/dotlottie-player.wasm';\n+  const fontName = 'Example Sans';\n+  const fontSource = new Uint8Array([1, 2, 3]);\n+  const replacement = 'https://example.com/replacement.woff2';\n+\n+  DotLottieWorker.setWasmUrl(wasmUrl);\n+  expect(await DotLottieWorker.registerFont(fontName, fontSource)).toBe(true);\n+  expect(workerMessages).toHaveLength(0);\n+\n+  fontSource.fill(0);\n+\n+  new DotLottieWorker({ workerId: 'first' });\n+  new DotLottieWorker({ workerId: 'second' });\n+  new DotLottieWorker({ workerId: 'first' });\n+\n+  const wasm = expect.objectContaining({ method: 'setWasmUrl', params: { url: wasmUrl } });\n+  const initialFont = expect.objectContaining({\n+    method: 'registerFont',\n+    params: { fontName, fontSource: new Uint8Array([1, 2, 3]) },\n+  });\n+\n+  expect(workerMessages).toEqual([\n+    [wasm, initialFont],\n+    [wasm, initialFont],\n+  ]);\n+\n+  expect(await DotLottieWorker.registerFont(fontName, replacement)).toBe(true);\n+  new DotLottieWorker({ workerId: 'third' });\n+\n+  const updatedFont = expect.objectContaining({\n+    method: 'registerFont',\n+    params: { fontName, fontSource: replacement },\n+  });\n+\n+  expect(workerMessages).toEqual([\n+    [wasm, initialFont, updatedFont],\n+    [wasm, initialFont, updatedFont],\n+    [wasm, updatedFont],\n+  ]);\n+});"
+  }
+ ],
+ "test_files": [
+  "packages/web/tests/worker-font-registration.node.test.ts"
+ ]
+}

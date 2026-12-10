@@ -1,0 +1,33 @@
+{
+ "repo": "LottieFiles/dotlottie-web",
+ "number": 1047,
+ "url": "https://github.com/LottieFiles/dotlottie-web/pull/1047",
+ "title": "fix(vue): apply state machine changes after loading",
+ "merged_at": "2026-12-04T05:00:26Z",
+ "files": [
+  {
+   "filename": ".changeset/vue-pending-state-machine.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"@lottiefiles/dotlottie-vue\": patch\n+---\n+\n+Apply updates to `stateMachineId` made while the animation is loading once the player emits its load event."
+  },
+  {
+   "filename": "packages/vue/src/dotlottie.ts",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 5,
+   "patch": "@@ -81,6 +81,7 @@ export const DotLottieVue = defineComponent({\n       volume,\n     } = toRefs(props);\n     let dotLottie: DotLottie | null = null;\n+    let initialStateMachineId: string | undefined;\n     const shouldAutoplay = computed(() => {\n       let _shouldAutoplay = props.autoplay;\n \n@@ -294,18 +295,39 @@ export const DotLottieVue = defineComponent({\n \n     watch(\n       () => stateMachineId?.value,\n-      (newVal) => {\n-        if (dotLottie?.isLoaded) {\n+      (newVal, _oldVal, onCleanup) => {\n+        const instance = dotLottie;\n+\n+        if (!instance) return;\n+\n+        const applyStateMachine = (): void => {\n           if (typeof newVal === 'string' && newVal) {\n-            const smLoaded = dotLottie.stateMachineLoad(newVal);\n+            const smLoaded = instance.stateMachineLoad(newVal);\n \n             if (smLoaded) {\n-              dotLottie.stateMachineStart();\n+              instance.stateMachineStart();\n             }\n           } else {\n-            dotLottie.stateMachineStop();\n+            instance.stateMachineStop();\n           }\n+        };\n+\n+        if (instance.isLoaded) {\n+          applyStateMachine();\n+\n+          return;\n         }\n+\n+        // The player already applies the constructor's state machine on load.\n+        if (newVal === initialStateMachineId) return;\n+\n+        const onLoad = (): void => {\n+          instance.removeEventListener('load', onLoad);\n+          applyStateMachine();\n+        };\n+\n+        instance.addEventListener('load', onLoad);\n+        onCleanup(() => instance.removeEventListener('load', onLoad));\n       },\n     );\n \n@@ -322,6 +344,7 @@ export const DotLottieVue = defineComponent({\n     onMounted(() => {\n       if (!canvas.value) return;\n \n+      initialStateMachineId = stateMachineId?.value;\n       dotLottie = new DotLottie({\n         canvas: canvas.value,\n         ...props,"
+  },
+  {
+   "filename": "packages/vue/tests/dotlottie-vue.spec.ts",
+   "status": "modified",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -170,3 +170,46 @@ describe('DotLottieVue speed', () => {\n     expect(instance().speed).toBe(1);\n   });\n });\n+\n+describe('DotLottieVue stateMachineId', () => {\n+  test('applies the latest stateMachineId after the animation loads', async () => {\n+    // eslint-disable-next-line node/no-unsupported-features/node-builtins\n+    const smSrc = new URL('../../../fixtures/sm.lottie', import.meta.url).href;\n+    // eslint-disable-next-line node/no-unsupported-features/node-builtins\n+    const src = new URL('pending-sm.lottie', smSrc).href;\n+    const response = await fetch(smSrc);\n+    const pending = Promise.withResolvers<Response>();\n+    const originalFetch = globalThis.fetch;\n+    const fetchSpy = vi\n+      .spyOn(globalThis, 'fetch')\n+      .mockImplementation(async (input, init) => (input === src ? pending.promise : originalFetch(input, init)));\n+\n+    try {\n+      const props = reactive<{ src: string; stateMachineId?: string }>({ src });\n+      const { instance } = mount(props);\n+\n+      await vi.waitFor(() => {\n+        expect(fetchSpy).toHaveBeenCalledWith(src, expect.anything());\n+      });\n+\n+      const stateMachineLoad = vi.spyOn(instance(), 'stateMachineLoad');\n+      const stateMachineStart = vi.spyOn(instance(), 'stateMachineStart');\n+\n+      props.stateMachineId = 'superseded';\n+      await nextTick();\n+      props.stateMachineId = 'StateMachine1';\n+      await nextTick();\n+      expect(instance().isLoaded).toBe(false);\n+      expect(stateMachineLoad).not.toHaveBeenCalled();\n+\n+      pending.resolve(response);\n+      await vi.waitFor(() => {\n+        expect(stateMachineLoad).toHaveBeenCalledExactlyOnceWith('StateMachine1');\n+        expect(stateMachineStart).toHaveReturnedWith(true);\n+      });\n+    } finally {\n+      pending.resolve(response);\n+      fetchSpy.mockRestore();\n+    }\n+  });\n+});"
+  }
+ ],
+ "test_files": [
+  "packages/vue/tests/dotlottie-vue.spec.ts"
+ ]
+}

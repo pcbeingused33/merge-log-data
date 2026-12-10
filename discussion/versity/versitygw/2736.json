@@ -1,0 +1,132 @@
+{
+ "repo": "versity/versitygw",
+ "number": 2736,
+ "url": "https://github.com/versity/versitygw/pull/2736",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-03T11:18:46Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-03T13:32:12Z",
+   "body": "Please fix s3proxy `PutObject` in this PR too. It has the same cause: the SDK adds its default CRC32 for a client that sent no checksum, and the request body is unseekable. Through an s3 gateway in front of a plain-HTTP upstream, every PutObject without a checksum still fails with 500 (\"compute input header checksum failed, unseekable stream is not supported without TLS and trailing checksum\"). The PutObject controller sets `ChecksumAlgorithm` the same way UploadPart does, so the same guard applies to the `s.client.PutObject` call in `backend/s3proxy/s3.go`:\n\n```go\nif input.ChecksumAlgorithm == \"\" {\n\toptFns = append(optFns, func(o *s3.Options) {\n\t\to.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired\n\t})\n}\n```\n\nPlease add unit tests for it like `TestUploadPartNoClientChecksum` and `TestUploadPartForwardsClientChecksum`: TLS, plain HTTP, Content-MD5 only, and a client checksum still forwarded.\n\nThen please update the PR to match:\n- **Title:** it still says \"omit unsolicited checksums on s3proxy UploadPart\". The fix no longer omits anything and will cover PutObject too, e.g. \"fix: don't add the SDK default checksum on s3proxy UploadPart and PutObject\".\n- **Description:** cover PutObject, and call out the behavior change. On an upstream bucket with a default Object Lock retention rule, an upload without Content-MD5 or a checksum used to succeed, because the SDK's CRC32 met S3's requirement. It now gets S3's own 400 InvalidRequest (\"Content-MD5 OR x-amz-checksum- HTTP header is required for Put Part requests with Object Lock parameters\" for parts). That is what S3 returns to the client directly, and it matches posix, but clients that worked before will now see it.\n- **Commits:** please squash. The first commit's message describes the dropped response-filtering approach."
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-07T18:24:04Z",
+   "body": "**Regression: Content-MD5 is never forwarded upstream on PutObject.** The PutObject controller doesn't set `ContentMD5` on `s3response.PutObjectInput`; only UploadPart does (`s3api/controllers/object-put.go` L355). So s3proxy's `ContentMD5: input.ContentMD5` is always nil. The SDK's CRC32 used to hide that. Now a Content-MD5-only PUT goes upstream with no integrity header at all.\n\nMeasured against AWS, on a bucket with a default Object Lock retention rule, a PutObject with only Content-MD5:\n- AWS directly: 200\n- main: 200\n- this PR: 400 \"Content-MD5 OR x-amz-checksum- HTTP header is required for Put Object requests with Object Lock parameters\"\n\nSo the description's \"Both operations continue to forward client checksums and Content-MD5\" isn't true for PutObject. `TestPutObjectChecksums/content-md5` misses it because it sets `ContentMD5` on the backend input directly, bypassing the controller.\n\nPlease pass it in the PutObject controller (next to `ContentLength` at `object-put.go` L942), as UploadPart does:\n```go\nContentMD5: utils.GetStringPtr(ctx.Get(\"Content-MD5\")),\n```\nNo backend except s3proxy reads this field for PutObject. With this line, no checksum, Content-MD5 and CRC32C all match AWS on that bucket. Please also add a controller test in `object-put_test.go` that checks the `PutObjectFunc` mock receives `ContentMD5`."
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-08T14:26:13Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-08T18:58:42Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "backend/s3proxy/s3.go",
+   "created_at": "2026-12-03T11:14:38Z",
+   "body": "Filtering the response is the wrong layer. AWS's UploadPart response doesn't say whether an echoed checksum was added by our SDK or belongs to the upload's algorithm (there is no `x-amz-checksum-type` on UploadPart). So this also strips legitimate checksums. Measured against AWS:\n\n- Upload created with CRC32 / FULL_OBJECT, part sent with no checksum: AWS (and main) return `x-amz-checksum-crc32`; this PR returns none. That breaks `UploadPart_no_checksum_with_full_object_checksum_type` on the s3 backend. With a posix upstream the client then can't complete, because posix requires part checksums for full-object completes.\n- Upload created with CRC32 / COMPOSITE, part sent with no checksum: the SDK's CRC32 lets the part succeed, but the checksum is now hidden. Every CompleteMultipartUpload then fails with \"The complete request must include the checksum for each part\", so the upload can never be completed. On main, a minio-go-style replay completes. AWS rejects the part at UploadPart."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/s3proxy/s3.go",
+   "created_at": "2026-12-03T11:15:54Z",
+   "body": "Fixiing this on the request side instead (the issue's second option) makes more sense. When the client sent no checksum, don't let the SDK add its default CRC32, and return the upstream response unchanged:\n\n```go\noptFns := []func(*s3.Options){\n\t// streaming backend is not seekable,\n\t// use unsigned payload for streaming ops\n\ts3.WithAPIOptions(v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware),\n}\nif input.ChecksumAlgorithm == \"\" {\n\t// no client checksum: don't add the SDK's default CRC32, so the\n\t// upstream answers exactly as it would answer the client directly\n\toptFns = append(optFns, func(o *s3.Options) {\n\t\to.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired\n\t})\n}\noutput, err := s.client.UploadPart(ctx, input, optFns...)\n```\n\nVerified against AWS and against a posix upstream:\n- minio-go multipart uploads succeed, with default options and with SendContentMd5.\n- Every case matches AWS: no algorithm on the upload, FULL_OBJECT, and COMPOSITE.\n- It also fixes two bugs on main. CRC32C and CRC64NVME full-object uploads currently fail with a checksum type mismatch because of the SDK's CRC32. Plain-HTTP `--endpoint` upstreams currently return 500 for every UploadPart without a checksum (\"unseekable stream is not supported without TLS and trailing checksum\").\n\nClient checksums and Content-MD5 are still forwarded. The trade-off is no SDK CRC32 for parts the client didn't checksum, which is the same as when the client talks to S3 directly. Both helper functions go away."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/s3proxy/s3.go",
+   "created_at": "2026-12-03T11:16:18Z",
+   "body": "This rationale isn't accurate: the SDK doesn't write anything onto the input. With `WhenSupported` it puts the default algorithm in the request context (`SetupInputContext`), so no snapshot is needed."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/s3proxy/s3.go",
+   "created_at": "2026-12-03T11:16:50Z",
+   "body": "Even with output filtering, these two helpers (~80 lines: a map plus two 10-branch if-chains) are redundant. The controller's `ParseChecksumHeadersAndSdkAlgo` always sets `ChecksumAlgorithm` when any `x-amz-checksum-*` header or trailer is sent. It allows only one, and it rejects empty values with 400. So `input.ChecksumAlgorithm` alone already says whether, and which, checksum the client sent."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/s3proxy/s3_test.go",
+   "created_at": "2026-12-03T11:17:30Z",
+   "body": "These tests lock in the output-filtering behavior, so they'd keep passing while the FULL_OBJECT and COMPOSITE cases regress. Please rework them for a request-side fix. With `echoPartChecksumClient` (it already captures headers), assert:\n- the upstream request has no `x-amz-checksum-*`, `x-amz-trailer` or `x-amz-sdk-checksum-algorithm` when the client sent no checksum,\n- the client's checksum is still forwarded when it sent one,\n- the response is passed through untouched.\n\nAlso, `bytes.NewReader` is seekable, so the SDK puts the checksum in a header here. Production bodies are unseekable (a trailer over TLS, an error over HTTP), so this isn't the path the gateway actually runs."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/s3proxy/s3_test.go",
+   "created_at": "2026-12-03T11:18:40Z",
+   "body": "nit: this case can't reach the backend. The controller rejects an empty `x-amz-checksum-crc32` with 400 \"Value for x-amz-checksum-crc32 header is invalid\". Please drop it, and the \"An empty checksum header ... not a request\" wording in the test comment."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/s3proxy/s3_test.go",
+   "created_at": "2026-12-03T13:30:04Z",
+   "body": "This only covers a checksum the client sent as a header value. For a client that sends a trailing checksum, the controller sets only `ChecksumAlgorithm`, with no value, and the SDK has to compute it. Please add a case with `ChecksumAlgorithm: CRC32C` and no value over TLS. Assert that the upstream request carries `x-amz-trailer: x-amz-checksum-crc32c` and no CRC32."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/s3proxy/s3_test.go",
+   "created_at": "2026-12-03T13:31:27Z",
+   "body": "nit: this fake doesn't echo anything anymore. It records the request and answers with fixed headers. Please rename it and `newEchoPartProxy` (e.g. `recordingUpstream` / `newRecordingProxy`)."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/s3proxy/s3.go",
+   "created_at": "2026-12-07T18:22:56Z",
+   "body": "nit: this block is a copy of the one in UploadPart (L856–868), and this copy lost the comment explaining the guard. Please move it into one helper, e.g.:\n\n```go\n// upstreamUploadOptions streams the unseekable body with an unsigned payload.\n// When the client sent no checksum, it also keeps the SDK from adding its\n// default CRC32, so the upstream answers as it would answer the client directly.\nfunc upstreamUploadOptions(algo types.ChecksumAlgorithm) []func(*s3.Options) {\n\toptFns := []func(*s3.Options){\n\t\ts3.WithAPIOptions(v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware),\n\t}\n\tif algo == \"\" {\n\t\toptFns = append(optFns, func(o *s3.Options) {\n\t\t\to.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired\n\t\t})\n\t}\n\treturn optFns\n}\n```"
+  },
+  {
+   "role": "contributor",
+   "path": "backend/s3proxy/s3_test.go",
+   "created_at": "2026-12-07T18:23:56Z",
+   "body": "Still open. Neither this test nor `TestPutObjectChecksums/client crc32c` (L868) covers a trailing checksum, where `ChecksumAlgorithm` is set with no value and the SDK has to compute it. Please add that case for both operations over TLS: assert `x-amz-trailer: x-amz-checksum-crc32c` and no CRC32."
+  }
+ ],
+ "comments": [
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-01T13:02:10Z",
+   "body": "This won't automatically run in continuous integration without approval. A member of the Versity organization must allow it."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-03T12:28:48Z",
+   "body": "Thanks, that's clearer. I switched to the request-side fix you suggested, using your snippet as written: when `input.ChecksumAlgorithm` is empty, the upstream `UploadPart` uses `RequestChecksumCalculationWhenRequired`, and the response comes back unchanged. Both helpers and the response filtering are gone, and so is the wrong snapshot comment.\n\nThe tests are reworked around `echoPartChecksumClient` with an unseekable body. With no client checksum (over TLS, over plain HTTP, and with Content-MD5 only), the upstream request has no `x-amz-checksum-*`, `x-amz-trailer` or `x-amz-sdk-checksum-algorithm`. Content-MD5 and the body are forwarded, and an upstream `x-amz-checksum-crc32` (the FULL_OBJECT case) is passed through. A client CRC32C is still forwarded, and no SDK CRC32 is added next to it. Before the change, the TLS and Content-MD5 cases send `x-amz-trailer: x-amz-checksum-crc32`, and the plain-HTTP case fails with \"unseekable stream is not supported without TLS and trailing checksum\". The empty-header case is dropped.\n\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-03T22:46:01Z",
+   "body": "Thanks for pointing out the same failure in `PutObject`. It now uses the same request-side guard as `UploadPart`. The tests cover TLS, plain HTTP, Content-MD5 alone, and forwarding a client CRC32C. The PR title covers both operations, the description calls out the change for buckets with default Object Lock retention, and the fix is in one commit.\n\nThis reply was drafted with AI assistance.\n\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-04T02:48:59Z",
+   "body": "Merged the latest main to resolve the conflict in the S3 proxy tests. The S3 proxy package tests passed after the merge.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "contributor",
+   "created_at": "2026-12-07T18:24:44Z",
+   "body": "Since this PR is about PutObject checksum parity anyway: s3proxy `PutObject` never maps `output.ChecksumType`. So `x-amz-checksum-type` is missing from the response, while S3 returns `FULL_OBJECT` for a PutObject with no checksum. The fix is one line in the returned `s3response.PutObjectOutput`: `ChecksumType: output.ChecksumType`."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-07T20:20:20Z",
+   "body": "\nThanks for the review. I addressed all four points in one new commit:\n\n1. The `PutObject` controller now passes `ContentMD5: utils.GetStringPtr(ctx.Get(\"Content-MD5\"))`, as UploadPart does. `TestS3ApiController_PutObjectForwardsContentMD5` checks that the `PutObjectFunc` mock receives it.\n2. s3proxy `PutObject` now maps `ChecksumType: output.ChecksumType`. `TestPutObjectChecksums` checks that `FULL_OBJECT` from the upstream reaches the output.\n3. The duplicated options block in `UploadPart` and `PutObject` is now one helper, `upstreamUploadOptions(algo types.ChecksumAlgorithm)`, with the comment explaining the guard.\n4. Both operations now have a trailing-checksum case over TLS with an unseekable body (`ChecksumAlgorithm: CRC32C` with no value): `TestUploadPartForwardsClientChecksum/trailing_crc32c` and `TestPutObjectChecksums/trailing_crc32c`. They assert `x-amz-trailer: x-amz-checksum-crc32c` and no `x-amz-checksum-crc32`.\n\nThis reply was drafted with AI assistance.\n\n"
+  }
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "LottieFiles/dotlottie-web",
+ "number": 1035,
+ "url": "https://github.com/LottieFiles/dotlottie-web/pull/1035",
+ "title": "fix(react): apply state machine changes after loading",
+ "merged_at": "2026-12-03T04:41:39Z",
+ "files": [
+  {
+   "filename": ".changeset/react-pending-state-machine.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+'@lottiefiles/dotlottie-react': patch\n+---\n+\n+Apply the latest `stateMachineId` change when the animation finishes loading."
+  },
+  {
+   "filename": "packages/react/src/base-dotlottie-react.tsx",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 4,
+   "patch": "@@ -79,6 +79,7 @@ export const BaseDotLottieReact = <T extends DotLottie | DotLottieWorker>({\n   const canvasRef = useRef<HTMLCanvasElement | null>(null);\n   const previousSrcRef = useRef(src);\n   const previousDataRef = useRef(data);\n+  const initialStateMachineIdRef = useRef(stateMachineId);\n   const dotLottieRefCallbackRef = useRef<RefCallback<T | null> | undefined>(dotLottieRefCallback);\n   const pendingDestroyRef = useRef<{\n     canvas: HTMLCanvasElement;\n@@ -130,6 +131,7 @@ export const BaseDotLottieReact = <T extends DotLottie | DotLottieWorker>({\n         pendingDestroyRef.current = null;\n         dotLottieRef.current = pending.instance;\n       } else if (dotLottieRef.current?.canvas !== canvas) {\n+        initialStateMachineIdRef.current = configRef.current?.stateMachineId;\n         dotLottieRef.current = createDotLottie({\n           ...configRef.current,\n           canvas,\n@@ -292,17 +294,38 @@ export const BaseDotLottieReact = <T extends DotLottie | DotLottieWorker>({\n   }, [layout?.fit, layout?.align?.[0], layout?.align?.[1]]);\n \n   useEffect(() => {\n-    if (dotLottieRef.current?.isLoaded) {\n+    const instance = dotLottieRef.current;\n+    if (!instance) return;\n+\n+    const applyStateMachine = (): void => {\n       if (typeof stateMachineId === 'string' && stateMachineId) {\n-        const smLoaded = dotLottieRef.current.stateMachineLoad(stateMachineId);\n+        const smLoaded = instance.stateMachineLoad(stateMachineId);\n \n         if (smLoaded) {\n-          dotLottieRef.current.stateMachineStart();\n+          instance.stateMachineStart();\n         }\n       } else {\n-        dotLottieRef.current.stateMachineStop();\n+        instance.stateMachineStop();\n       }\n+    };\n+\n+    if (instance.isLoaded) {\n+      applyStateMachine();\n+\n+      return;\n     }\n+\n+    // The player already applies the constructor's selection on load.\n+    if (stateMachineId === initialStateMachineIdRef.current) return;\n+\n+    const onLoad = (): void => {\n+      instance.removeEventListener('load', onLoad);\n+      applyStateMachine();\n+    };\n+\n+    instance.addEventListener('load', onLoad);\n+\n+    return () => instance.removeEventListener('load', onLoad);\n   }, [stateMachineId]);\n \n   useEffect(() => {"
+  },
+  {
+   "filename": "packages/react/tests/dotlottie-react.spec.tsx",
+   "status": "modified",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -1163,6 +1163,49 @@ describe.each([\n     });\n   });\n \n+  test.skipIf(instanceType === DotLottieWorker)(\n+    'applies the latest stateMachineId after the animation loads',\n+    async () => {\n+      const src = new URL('pending-sm.lottie', smSrc).href;\n+      const response = await fetch(smSrc);\n+      const pending = Promise.withResolvers<Response>();\n+      const originalFetch = globalThis.fetch;\n+      const fetchSpy = vi\n+        .spyOn(globalThis, 'fetch')\n+        .mockImplementation((input, init) => (input === src ? pending.promise : originalFetch(input, init)));\n+      const dotLottieRefCallback = vi.fn();\n+\n+      try {\n+        const { rerender } = await render(<Component src={src} dotLottieRefCallback={dotLottieRefCallback} />);\n+\n+        await vi.waitFor(() => {\n+          expect(fetchSpy).toHaveBeenCalledWith(src, expect.anything());\n+        });\n+\n+        const dotLottie: unknown = dotLottieRefCallback.mock.calls[0]?.[0];\n+        if (!(dotLottie instanceof DotLottie)) throw new Error('Expected a DotLottie instance');\n+        const stateMachineLoad = vi.spyOn(dotLottie, 'stateMachineLoad');\n+        const stateMachineStart = vi.spyOn(dotLottie, 'stateMachineStart');\n+\n+        await rerender(<Component src={src} stateMachineId=\"superseded\" dotLottieRefCallback={dotLottieRefCallback} />);\n+        await rerender(\n+          <Component src={src} stateMachineId=\"StateMachine1\" dotLottieRefCallback={dotLottieRefCallback} />,\n+        );\n+        expect(dotLottie.isLoaded).toBe(false);\n+        expect(stateMachineLoad).not.toHaveBeenCalled();\n+\n+        pending.resolve(response);\n+        await vi.waitFor(() => {\n+          expect(stateMachineLoad).toHaveBeenCalledExactlyOnceWith('StateMachine1');\n+          expect(stateMachineStart).toHaveReturnedWith(true);\n+        });\n+      } finally {\n+        pending.resolve(response);\n+        fetchSpy.mockRestore();\n+      }\n+    },\n+  );\n+\n   test('calls stateMachineSetConfig when stateMachineConfig prop changes', async () => {\n     const dotLottieRefCallback = vi.fn();\n "
+  }
+ ],
+ "test_files": [
+  "packages/react/tests/dotlottie-react.spec.tsx"
+ ]
+}

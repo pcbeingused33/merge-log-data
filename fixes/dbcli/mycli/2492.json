@@ -1,0 +1,33 @@
+{
+ "repo": "dbcli/mycli",
+ "number": 2492,
+ "url": "https://github.com/dbcli/mycli/pull/2492",
+ "title": "fix(llm): build /llm schema without GROUP_CONCAT truncation",
+ "merged_at": "2026-12-03T08:34:40Z",
+ "files": [
+  {
+   "filename": "changelog.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -9,6 +9,7 @@ Features\n Bug Fixes\n --------\n * Display DATE and TIME scalars returned by `.|` transforms.\n+* Stop truncating `/llm` table schemas at MySQL's `group_concat_max_len`.\n \n \n Documentation"
+  },
+  {
+   "filename": "mycli/packages/special_commands/llm.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 4,
+   "patch": "@@ -332,15 +332,19 @@ def get_schema(cur: Cursor, dbname: str, prompt_section_truncate: int) -> str:\n     if dbname in SCHEMA_DATA_CACHE:\n         return SCHEMA_DATA_CACHE[dbname]\n     click.echo(\"Preparing schema information to feed the LLM\")\n+    # Group columns in Python rather than with GROUP_CONCAT, which MySQL\n+    # silently truncates at group_concat_max_len (1024 bytes by default).\n     schema_query = f\"\"\"\n-        SELECT CONCAT(table_name, '(', GROUP_CONCAT(column_name, ' ', COLUMN_TYPE SEPARATOR ', '),')') AS `schema`\n+        SELECT table_name, column_name, COLUMN_TYPE\n         FROM information_schema.columns\n         WHERE table_schema = '{dbname}'\n-        GROUP BY table_name\n-        ORDER BY table_name\n+        ORDER BY table_name, ordinal_position\n     \"\"\"\n     cur.execute(schema_query)\n-    db_schema = [row for (row,) in cur.fetchall()]\n+    table_columns: dict[str, list[str]] = {}\n+    for table_name, column_name, column_type in cur.fetchall():\n+        table_columns.setdefault(table_name, []).append(f\"{column_name} {column_type}\")\n+    db_schema = [f\"{table_name}({', '.join(columns)})\" for table_name, columns in table_columns.items()]\n     summary = '\\n'.join(truncate_table_lines(db_schema, prompt_section_truncate))\n     SCHEMA_DATA_CACHE[dbname] = summary\n     return summary"
+  },
+  {
+   "filename": "mycli_test/pytests/test_special_llm.py",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 5,
+   "patch": "@@ -433,13 +433,13 @@ class DummyCursor:\n         def __init__(self) -> None:\n             self.executed: list[str] = []\n             self.description: list[tuple[str, None]] = []\n-            self._rows: list[tuple[str]] = []\n+            self._rows: list[tuple[str, ...]] = []\n             self._row: tuple[int, str] | None = None\n \n         def execute(self, query: str) -> None:\n             self.executed.append(query)\n             if \"information_schema.columns\" in query:\n-                self._rows = [(\"orders(id int)\",), (\"users(name text)\",)]\n+                self._rows = [(\"orders\", \"id\", \"int\"), (\"users\", \"name\", \"text\")]\n                 return\n             if query == \"SHOW TABLES\":\n                 self._rows = [(\"orders\",), (\"broken\",), (\"empty\",)]\n@@ -456,7 +456,7 @@ def execute(self, query: str) -> None:\n                 return\n             raise AssertionError(f\"unexpected query: {query}\")\n \n-        def fetchall(self) -> list[tuple[str]]:\n+        def fetchall(self) -> list[tuple[str, ...]]:\n             return self._rows\n \n         def fetchone(self) -> tuple[int, str] | None:\n@@ -488,7 +488,7 @@ def __init__(self):\n         def execute(self, query):\n             self.executed.append(query)\n             if \"information_schema.columns\" in query:\n-                self._last = [(\"table1(col1 int,col2 text)\",), (\"table2(colA varchar(20))\",)]\n+                self._last = [(\"table1\", \"col1\", \"int\"), (\"table1\", \"col2\", \"text\"), (\"table2\", \"colA\", \"varchar(20)\")]\n             elif query.strip().upper().startswith(\"SHOW TABLES\"):\n                 self._last = [(\"table1\",), (\"table2\",)]\n             elif query.strip().upper().startswith(\"SELECT * FROM\"):\n@@ -517,7 +517,7 @@ def fetchone(self):\n         llm_module.LLM_TEMPLATE_NAME,\n         \"--param\",\n         \"db_schema\",\n-        \"table1(col1 int,col2 text)\\ntable2(colA varchar(20))\",\n+        \"table1(col1 int, col2 text)\\ntable2(colA varchar(20))\",\n         \"--param\",\n         \"sample_data\",\n         {\"table1\": [(\"col1\", 1), (\"col2\", \"abc\")], \"table2\": [(\"col1\", 1), (\"col2\", \"abc\")]},\n@@ -559,3 +559,30 @@ def test_handle_llm_registered_aliases_without_args(prefix, executor, monkeypatc\n     with pytest.raises(llm_module.FinishIteration) as exc_info:\n         handle_llm(prefix, executor, 'mysql', 0, 0)\n     assert exc_info.value.results == [SQLResult(preamble=USAGE)]\n+\n+\n+def test_get_schema_groups_columns_without_group_concat_truncation(monkeypatch) -> None:\n+    llm_module.SCHEMA_DATA_CACHE.clear()\n+    monkeypatch.setattr(llm_module.click, \"echo\", lambda message: None)\n+    columns = [f\"column_{i:03d}\" for i in range(100)]\n+\n+    class DummyCursor:\n+        def __init__(self) -> None:\n+            self.executed: list[str] = []\n+\n+        def execute(self, query: str) -> None:\n+            self.executed.append(query)\n+\n+        def fetchall(self) -> list[tuple[str, str, str]]:\n+            return [(\"wide\", column, \"varchar(255)\") for column in columns] + [(\"narrow\", \"id\", \"int\")]\n+\n+    cursor = DummyCursor()\n+\n+    schema = get_schema(cast(Any, cursor), \"wide_db\", 0)\n+\n+    assert \"GROUP_CONCAT\" not in cursor.executed[0]\n+    assert \"ordinal_position\" in cursor.executed[0]\n+    assert schema.splitlines() == [\n+        \"wide(\" + \", \".join(f\"{column} varchar(255)\" for column in columns) + \")\",\n+        \"narrow(id int)\",\n+    ]"
+  }
+ ],
+ "test_files": [
+  "mycli_test/pytests/test_special_llm.py"
+ ]
+}

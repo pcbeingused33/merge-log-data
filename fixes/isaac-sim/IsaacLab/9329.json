@@ -1,0 +1,33 @@
+{
+ "repo": "isaac-sim/IsaacLab",
+ "number": 9329,
+ "url": "https://github.com/isaac-sim/IsaacLab/pull/9329",
+ "title": "fix(app): keep caller physics settings when the selector names that backend",
+ "merged_at": "2026-12-08T00:47:41Z",
+ "files": [
+  {
+   "filename": "source/isaaclab/changelog.d/physics-selector-keeps-caller-fields.fixed.rst",
+   "status": "added",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,2 @@\n+* Fixed ``launch_simulation`` dropping caller-set solver and GPU buffer values when ``--physics``\n+  named the backend the config already used."
+  },
+  {
+   "filename": "source/isaaclab/isaaclab/app/sim_launcher.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 2,
+   "patch": "@@ -363,7 +363,15 @@ def validate_launch(  # noqa: C901\n         if scene_cfg is not None and _wants_rtx_viewer_camera(visualizer):\n             implicit_viewer_cameras.append(_declare_viewer_camera(scene_cfg, viewer_index, visualizer))\n     configs = _walk_runtime_configs(cfg)\n-    replacements = {id(node): physics for node in configs if isinstance(node, PhysicsCfg) and physics is not None}\n+    # A config already of the selected backend and solver keeps the caller's settings.\n+    selected = physics and (type(physics), type(getattr(physics, \"solver_cfg\", None)))\n+    replacements = {\n+        id(node): physics\n+        for node in configs\n+        if isinstance(node, PhysicsCfg)\n+        and selected\n+        and (type(node), type(getattr(node, \"solver_cfg\", None))) != selected\n+    }\n     configs = tuple(replacements.get(id(node), node) for node in configs)\n     # Decide whether the process needs Isaac Sim / Kit.\n     kit_sources = []\n@@ -438,7 +446,9 @@ def launch_simulation(\n             arguments added by :func:`add_launcher_args`, the following keys are read when a script\n             contributes them:\n \n-            * ``physics``: Backend selector applied to every physics config in *cfg*.\n+            * ``physics``: Backend selector applied to every physics config in *cfg*. A config\n+              already of that backend (and, for Newton, that solver) keeps the values the caller\n+              set. A different backend is replaced.\n             * ``require_kit``: Whether the caller needs Kit for a reason *cfg* cannot express, e.g.\n               a tool that reaches a Kit-only extension API. This is additive -- it can only turn a\n               kitless launch into a Kit one, never the reverse, so a config that already needs Kit"
+  },
+  {
+   "filename": "source/isaaclab/test/app/test_launcher_args.py",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 1,
+   "patch": "@@ -12,6 +12,7 @@\n \n import pytest\n from isaaclab_newton.physics import NewtonCfg, VBDSolverCfg\n+from isaaclab_ov.physics import OvPhysxCfg\n \n import isaaclab.app.sim_launcher as sim_launcher\n from isaaclab.app import add_launcher_args\n@@ -107,14 +108,27 @@ def test_visualizer_csv_does_not_swallow_hydra_overrides():\n     assert hydra_args == [\"presets=newton_mjwarp\", \"env.episode_length=10\"]\n \n \n-def test_physics_selector_selects_core_vbd():\n+def test_physics_selector_preserves_matching_configs_and_replaces_other_selections() -> None:\n+    \"\"\"Root and nested physics selections preserve matching settings and replace other backends or solvers.\"\"\"\n     configs, kit_sources = sim_launcher.validate_launch(PhysicsCfg(), {\"physics\": \"newton_vbd\"})\n \n     (physics_cfg,) = [cfg for cfg in configs if isinstance(cfg, PhysicsCfg)]\n     assert isinstance(physics_cfg, NewtonCfg)\n     assert isinstance(physics_cfg.solver_cfg, VBDSolverCfg)\n     assert not kit_sources\n \n+    for physics, selector, replacement in (\n+        (OvPhysxCfg(enable_enhanced_determinism=True, gpu_max_rigid_contact_count=123456), \"physx\", None),\n+        (NewtonCfg(num_substeps=4), \"newton_mjwarp\", None),\n+        (NewtonCfg(solver_cfg=VBDSolverCfg(), num_substeps=4), \"newton_vbd\", None),\n+        (NewtonCfg(), \"physx\", OvPhysxCfg()),\n+        (NewtonCfg(num_substeps=4), \"newton_vbd\", NewtonCfg(solver_cfg=VBDSolverCfg())),\n+    ):\n+        cfg = SimulationCfg(physics=physics, device=\"cpu\")\n+        expected = (physics if replacement is None else replacement).to_dict()\n+        sim_launcher.validate_launch(cfg, {\"physics\": selector})\n+        assert cfg.physics.to_dict() == expected\n+\n \n def test_livestream_rejects_invalid_environment_value(monkeypatch: pytest.MonkeyPatch):\n     monkeypatch.setenv(\"LIVESTREAM\", \"3\")"
+  }
+ ],
+ "test_files": [
+  "source/isaaclab/test/app/test_launcher_args.py"
+ ]
+}

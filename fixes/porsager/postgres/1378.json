@@ -1,0 +1,33 @@
+{
+ "repo": "porsager/postgres",
+ "number": 1378,
+ "url": "https://github.com/porsager/postgres/pull/1378",
+ "title": "A prepared query whose execution raises 26000 runs once - closes #1377",
+ "merged_at": "2026-12-03T18:48:35Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -13,6 +13,7 @@\n - **Closing a large object after an error frees its connection, and a failed read errors its readable** (#1371). A failed `close()`, as in a transaction aborted by an earlier error, left the transaction open and held its connection for good; it now rolls back. A failing read in `readable()` was an unhandled rejection and now destroys the stream with the error.\n - **A listener that joins a channel while it is listened to again gets `onlisten` once** (#1368). Listening again after a reconnect ran `onlisten` for every listener on the channel, including one added meanwhile, which then got it a second time from its own `sql.listen`. Only listeners that were there when it started get it now.\n - **`sql.listen` works with custom types given by name** (#1366). The listening connection doesn't fetch types, so with a type given by name, like `vector` or `citext`, every `sql.listen` threw `TYPE_NOT_FOUND`. It now leaves custom types out, as it neither sends parameters nor reads rows.\n+- **A prepared query whose execution raises `26000` runs once** (#1377). An `invalid_sql_statement_name` error raised while the query ran, such as from a function it calls, was taken for a missing prepared statement, so the query was prepared and executed again before rejecting, repeating side effects like `nextval`. Only a `26000` before the query is bound is retried now, as in 3.x.\n - **A helper in a `set` or select list is found after `case`, `and`, `is`, `in` and `left()`** (#1365). Reading back from a helper, these words ended the search, so in ``update x set c = case when d then 1 else 2 end, ${ sql({ a: 1 }) }`` or ``select a is not null, ${ sql({ b: 1 }) }`` the helper wasn't recognised as part of the list, and building the query threw. They are now read past as part of an expression, `left(`, `right(`, `filter (` and `over (` count as calls, and `in` only makes an `in` list when nothing comes between it and the helper. A helper right after an operator, as in `then ${ ... }` or `between 1 and ${ ... }`, or inside a `case` that isn't closed yet, is still not a list item.\n - **A `max_pipeline` below 1 is read as 1** (#1362). With `0`, queries waiting for a connection never ran.\n "
+  },
+  {
+   "filename": "src/connection.js",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -1229,14 +1229,14 @@ export function Connection(ready, options, events) {\n     if (entry.owner === x && entry.state === 'parsing')\n       return (drop(entry), settleError(x, x.error))\n \n+    if (x.bound)\n+      return settleError(x, x.error)\n+\n     if (x.error.code === '26000') {\n       drop(entry)\n       return retryable(x) ? again(x, null) : settleError(x, x.error)\n     }\n \n-    if (x.bound)\n-      return settleError(x, x.error)\n-\n     if (retryable(x))\n       return again(x, x.error)\n "
+  },
+  {
+   "filename": "tests/prepared.js",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -333,6 +333,22 @@ t('Does not retry a cancelled stale prepared statement', async() => {\n   return ['26000', (await query.catch(e => e)).code, await sql.end()]\n })\n \n+t('Does not retry a prepared statement whose execution raises 26000', async() => {\n+  const sql = postgres(options)\n+  await sql`create temp sequence calls`\n+  await sql`\n+    create function pg_temp.f() returns void language plpgsql as $$\n+    begin\n+      perform nextval('calls');\n+      raise invalid_sql_statement_name;\n+    end\n+    $$\n+  `\n+  const error = await sql`select pg_temp.f()`.catch(e => e)\n+  const [{ x }] = await sql`select last_value::int as x from calls`\n+  return ['26000,1', error.code + ',' + x, await sql.end()]\n+})\n+\n t('Stale prepared statements in a transaction returning an array of queries reject and release the connection', async() => {\n   const other = postgres(options)\n   await sql`create table test (id int, a int)`"
+  }
+ ],
+ "test_files": [
+  "tests/prepared.js"
+ ]
+}

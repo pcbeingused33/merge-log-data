@@ -1,0 +1,33 @@
+{
+ "repo": "LottieFiles/dotlottie-web",
+ "number": 1037,
+ "url": "https://github.com/LottieFiles/dotlottie-web/pull/1037",
+ "title": "fix(web): honor reentrant rendering loop changes",
+ "merged_at": "2026-12-01T19:31:22Z",
+ "files": [
+  {
+   "filename": ".changeset/quiet-frames-freeze.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"@lottiefiles/dotlottie-web\": patch\n+---\n+\n+Honor rendering loop changes made by event listeners during an animation frame. Freezing inside a state machine event stops scheduling frames, and resuming inside the same listener schedules only one frame."
+  },
+  {
+   "filename": "packages/web/src/dotlottie.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -1177,6 +1177,8 @@ export class DotLottie {\n       return;\n     }\n \n+    const frameId = this._animationFrameId;\n+\n     try {\n       const dt = this._lastFrameTime !== null ? time - this._lastFrameTime : 0;\n \n@@ -1194,7 +1196,10 @@ export class DotLottie {\n         this._draw();\n       }\n \n-      this._animationFrameId = this._frameManager.requestAnimationFrame(this._boundAnimationLoop);\n+      // Event listeners can stop or restart the loop during this frame.\n+      if (this._animationFrameId === frameId) {\n+        this._animationFrameId = this._frameManager.requestAnimationFrame(this._boundAnimationLoop);\n+      }\n     } catch (error) {\n       console.error('Error in animation frame:', error);\n "
+  },
+  {
+   "filename": "packages/web/tests/dotlottie.test.ts",
+   "status": "modified",
+   "additions": 50,
+   "deletions": 0,
+   "patch": "@@ -1927,6 +1927,56 @@ describe.each([\n       await vi.waitUntil(() => dotLottie.currentFrame > currentFrameAtFreeze);\n     });\n \n+    (isWorker ? test.skip : test)('freeze and unfreeze from a state machine custom event', async () => {\n+      const onLoad = vi.fn();\n+\n+      dotLottie = new DotLottie({ canvas, src });\n+      dotLottie.addEventListener('load', onLoad);\n+      await vi.waitFor(() => expect(onLoad).toHaveBeenCalledTimes(1));\n+\n+      const stateMachine = {\n+        initial: 'Idle',\n+        states: [\n+          {\n+            name: 'Idle',\n+            type: 'GlobalState',\n+            transitions: [{ type: 'Transition', toState: 'Playing', guards: [{ type: 'Event', inputName: 'play' }] }],\n+          },\n+          {\n+            name: 'Playing',\n+            type: 'PlaybackState',\n+            animation: '',\n+            autoplay: true,\n+            loop: true,\n+            transitions: [],\n+            entryActions: [{ type: 'FireCustomEvent', value: 'freeze' }],\n+          },\n+        ],\n+        inputs: [{ type: 'Event', name: 'play' }],\n+      };\n+\n+      expect(await dotLottie.stateMachineLoadData(JSON.stringify(stateMachine))).toBe(true);\n+      expect(await dotLottie.stateMachineStart()).toBe(true);\n+\n+      const onCustomEvent = vi.fn(() => dotLottie.freeze());\n+\n+      dotLottie.addEventListener('stateMachineCustomEvent', onCustomEvent);\n+      await dotLottie.stateMachineFireEvent('play');\n+      await vi.waitFor(() => expect(onCustomEvent).toHaveBeenCalledTimes(1));\n+      expect(dotLottie.isFrozen).toBe(true);\n+\n+      const frameAtFreeze = dotLottie.currentFrame;\n+\n+      for (let frame = 0; frame < 5; frame += 1) {\n+        await new Promise<number>((resolve) => requestAnimationFrame(resolve));\n+      }\n+\n+      expect.soft(dotLottie.currentFrame).toBe(frameAtFreeze);\n+      await dotLottie.unfreeze();\n+      expect(dotLottie.isFrozen).toBe(false);\n+      await vi.waitUntil(() => dotLottie.currentFrame > frameAtFreeze);\n+    });\n+\n     test('freeze while animation is frozen does nothing', async () => {\n       const onUnfreeze = vi.fn();\n       const onFreeze = vi.fn();"
+  }
+ ],
+ "test_files": [
+  "packages/web/tests/dotlottie.test.ts"
+ ]
+}

@@ -1,0 +1,40 @@
+{
+ "repo": "workos/workos-go",
+ "number": 657,
+ "url": "https://github.com/workos/workos-go/pull/657",
+ "title": "fix: keep WithTimeout as a deadline across retries",
+ "merged_at": "2026-12-09T16:29:07Z",
+ "files": [
+  {
+   "filename": "client.go",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 1,
+   "patch": "@@ -61,9 +61,20 @@ func (c *Client) request(\n \t}\n \n \tvar lastErr error\n+\t// WithTimeout is a deadline for the whole call. Retry-After is waited\n+\t// outside http.Client.Timeout, so a wait that would run past the deadline\n+\t// returns the previous attempt's error, and a later attempt only gets the\n+\t// time still left.\n+\tvar deadline time.Time\n+\tif cfg.timeout > 0 {\n+\t\tdeadline = time.Now().Add(cfg.timeout)\n+\t}\n \tfor attempt := 0; attempt <= maxRetries; attempt++ {\n \t\tif attempt > 0 {\n \t\t\twait := backoff(attempt, lastErr)\n+\t\t\tif !deadline.IsZero() && wait >= time.Until(deadline) {\n+\t\t\t\treturn nil, lastErr\n+\t\t\t}\n \t\t\tselect {\n \t\t\tcase <-ctx.Done():\n \t\t\t\treturn nil, ctx.Err()\n@@ -121,8 +132,15 @@ func (c *Client) request(\n \n \t\thttpClient := c.httpClient\n \t\tif cfg.timeout > 0 {\n+\t\t\tremaining := cfg.timeout\n+\t\t\tif attempt > 0 {\n+\t\t\t\tremaining = time.Until(deadline)\n+\t\t\t}\n+\t\t\tif remaining <= 0 {\n+\t\t\t\treturn nil, lastErr\n+\t\t\t}\n \t\t\tclonedClient := *httpClient\n-\t\t\tclonedClient.Timeout = cfg.timeout\n+\t\t\tclonedClient.Timeout = remaining\n \t\t\thttpClient = &clonedClient\n \t\t}\n "
+  },
+  {
+   "filename": "client_test.go",
+   "status": "modified",
+   "additions": 78,
+   "deletions": 0,
+   "patch": "@@ -128,3 +128,81 @@ func TestClient_IdempotencyKeyOnPOST(t *testing.T) {\n \t// Verify it looks like a UUID (36 chars with hyphens)\n \trequire.Len(t, capturedKey, 36)\n }\n+\n+func TestClient_WithTimeoutBoundsRetryAfterWait(t *testing.T) {\n+\tvar attempt atomic.Int32\n+\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tattempt.Add(1)\n+\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\tw.Header().Set(\"Retry-After\", \"30\")\n+\t\tw.WriteHeader(http.StatusTooManyRequests)\n+\t\tw.Write([]byte(`{\"code\":\"rate_limit_exceeded\",\"message\":\"Too Many Requests\"}`))\n+\t}))\n+\tdefer server.Close()\n+\n+\tclient := workos.NewClient(\"sk_test\", workos.WithBaseURL(server.URL), workos.WithMaxRetries(1))\n+\tstart := time.Now()\n+\t_, err := client.Organizations().Get(context.Background(), \"org_01\", workos.WithTimeout(500*time.Millisecond))\n+\telapsed := time.Since(start)\n+\n+\trequire.Error(t, err)\n+\trequire.Less(t, elapsed, 5*time.Second)\n+\trequire.Equal(t, int32(1), attempt.Load())\n+\tvar apiErr *workos.APIError\n+\trequire.ErrorAs(t, err, &apiErr)\n+\trequire.Equal(t, http.StatusTooManyRequests, apiErr.StatusCode)\n+}\n+\n+func TestClient_WithTimeoutAllowsRetryInsideBudget(t *testing.T) {\n+\tvar attempt atomic.Int32\n+\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tn := attempt.Add(1)\n+\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\tif n == 1 {\n+\t\t\tw.WriteHeader(http.StatusTooManyRequests)\n+\t\t\tw.Write([]byte(`{\"code\":\"rate_limit_exceeded\",\"message\":\"Too Many Requests\"}`))\n+\t\t\treturn\n+\t\t}\n+\t\tw.Write([]byte(`{\"id\":\"org_01\",\"name\":\"Test Org\"}`))\n+\t}))\n+\tdefer server.Close()\n+\n+\tclient := workos.NewClient(\"sk_test\", workos.WithBaseURL(server.URL), workos.WithMaxRetries(1))\n+\tresult, err := client.Organizations().Get(context.Background(), \"org_01\", workos.WithTimeout(5*time.Second))\n+\trequire.NoError(t, err)\n+\trequire.NotNil(t, result)\n+\trequire.Equal(t, \"org_01\", result.ID)\n+\trequire.Equal(t, int32(2), attempt.Load())\n+}\n+\n+func TestClient_WithTimeoutLimitsRetryToRemainingBudget(t *testing.T) {\n+\tvar attempt atomic.Int32\n+\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tif attempt.Add(1) == 1 {\n+\t\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\t\tw.Header().Set(\"Retry-After\", \"1\")\n+\t\t\tw.WriteHeader(http.StatusTooManyRequests)\n+\t\t\tw.Write([]byte(`{\"code\":\"rate_limit_exceeded\",\"message\":\"Too Many Requests\"}`))\n+\t\t\treturn\n+\t\t}\n+\t\t// The retry gets no response before the deadline.\n+\t\tselect {\n+\t\tcase <-r.Context().Done():\n+\t\tcase <-time.After(10 * time.Second):\n+\t\t}\n+\t}))\n+\tdefer server.Close()\n+\n+\tclient := workos.NewClient(\"sk_test\", workos.WithBaseURL(server.URL), workos.WithMaxRetries(1))\n+\tstart := time.Now()\n+\t_, err := client.Organizations().Get(context.Background(), \"org_01\", workos.WithTimeout(1500*time.Millisecond))\n+\telapsed := time.Since(start)\n+\n+\t// The 1s wait fits in the 1.5s budget, so the client sends a retry. The\n+\t// retry gets only the time that remains, and the call stops at 1.5s. With\n+\t// a new 1.5s timeout for the retry, the call stops at 2.5s.\n+\tvar netErr *workos.NetworkError\n+\trequire.ErrorAs(t, err, &netErr)\n+\trequire.Equal(t, int32(2), attempt.Load())\n+\trequire.Less(t, elapsed, 2*time.Second)\n+}"
+  },
+  {
+   "filename": "doc.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -68,4 +68,7 @@\n //\n // The client automatically retries on 429 and 5xx status codes with exponential\n // backoff and jitter. The Retry-After header is respected when present.\n+//\n+// WithTimeout sets a deadline for the full call, which includes the retries.\n+// The client does not start a retry wait that ends after the deadline.\n package workos"
+  },
+  {
+   "filename": "options.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -72,7 +72,10 @@ func WithExtraHeaders(h http.Header) RequestOption {\n \treturn func(r *requestConfig) { r.extraHeaders = h }\n }\n \n-// WithTimeout sets a timeout for the request.\n+// WithTimeout sets a deadline for the full call, not for each attempt. The\n+// deadline includes all attempts and the waits between them. If a retry wait\n+// does not fit in the time that remains, the call returns the error from the\n+// previous attempt. As a result, an attempt that times out gets no retry.\n func WithTimeout(d time.Duration) RequestOption {\n \treturn func(r *requestConfig) { r.timeout = d }\n }"
+  }
+ ],
+ "test_files": [
+  "client_test.go"
+ ]
+}

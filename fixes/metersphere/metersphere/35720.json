@@ -1,0 +1,40 @@
+{
+ "repo": "metersphere/metersphere",
+ "number": 35720,
+ "url": "https://github.com/metersphere/metersphere/pull/35720",
+ "title": "fix(测试计划): 修复全选批量操作时根模块下的接口用例和场景被遗漏的问题",
+ "merged_at": "2026-12-04T07:28:37Z",
+ "files": [
+  {
+   "filename": "backend/services/test-plan/pom.xml",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -51,6 +51,11 @@\n             <artifactId>metersphere-api-test</artifactId>\n             <version>${revision}</version>\n         </dependency>\n+        <dependency>\n+            <groupId>com.h2database</groupId>\n+            <artifactId>h2</artifactId>\n+            <scope>test</scope>\n+        </dependency>\n     </dependencies>\n \n "
+  },
+  {
+   "filename": "backend/services/test-plan/src/main/java/io/metersphere/plan/mapper/ExtTestPlanApiCaseMapper.xml",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -797,10 +797,15 @@\n             )\n         </if>\n         <if test=\"request.moduleIds != null and request.moduleIds.size() > 0\">\n-            and a.module_id in\n+            and (a.module_id in\n             <foreach collection=\"request.moduleIds\" item=\"nodeId\" separator=\",\" open=\"(\" close=\")\">\n                 #{nodeId}\n             </foreach>\n+            or (a.module_id = 'root' and concat(a.project_id, '_root') in\n+                <foreach collection=\"request.moduleIds\" item=\"nodeId\" separator=\",\" open=\"(\" close=\")\">\n+                    #{nodeId}\n+                </foreach>\n+            ))\n         </if>\n         <if test=\"request.collectionId != null and request.collectionId != ''\">\n             and t.test_plan_collection_id = #{request.collectionId}"
+  },
+  {
+   "filename": "backend/services/test-plan/src/main/java/io/metersphere/plan/mapper/ExtTestPlanApiScenarioMapper.xml",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -574,10 +574,15 @@\n             )\n         </if>\n         <if test=\"request.moduleIds != null and request.moduleIds.size() > 0\">\n-            and api_scenario.module_id in\n+            and (api_scenario.module_id in\n             <foreach collection=\"request.moduleIds\" item=\"nodeId\" separator=\",\" open=\"(\" close=\")\">\n                 #{nodeId}\n             </foreach>\n+            or (api_scenario.module_id = 'root' and concat(api_scenario.project_id, '_root') in\n+                <foreach collection=\"request.moduleIds\" item=\"nodeId\" separator=\",\" open=\"(\" close=\")\">\n+                    #{nodeId}\n+                </foreach>\n+            ))\n         </if>\n         <if test=\"request.collectionId != null and request.collectionId != ''\">\n             and test_plan_api_scenario.test_plan_collection_id = #{request.collectionId}"
+  },
+  {
+   "filename": "backend/services/test-plan/src/test/java/io/metersphere/plan/mapper/BatchModuleFilterTest.java",
+   "status": "added",
+   "additions": 87,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,87 @@\n+package io.metersphere.plan.mapper;\n+\n+import org.apache.ibatis.mapping.BoundSql;\n+import org.apache.ibatis.scripting.xmltags.XMLLanguageDriver;\n+import org.apache.ibatis.session.Configuration;\n+import org.junit.jupiter.params.ParameterizedTest;\n+import org.junit.jupiter.params.provider.CsvSource;\n+import org.w3c.dom.Node;\n+\n+import javax.xml.parsers.DocumentBuilderFactory;\n+import javax.xml.transform.OutputKeys;\n+import javax.xml.transform.TransformerFactory;\n+import javax.xml.transform.dom.DOMSource;\n+import javax.xml.transform.stream.StreamResult;\n+import javax.xml.xpath.XPathConstants;\n+import javax.xml.xpath.XPathFactory;\n+import java.io.InputStream;\n+import java.io.StringWriter;\n+import java.sql.DriverManager;\n+import java.util.ArrayList;\n+import java.util.List;\n+import java.util.Map;\n+\n+import static org.junit.jupiter.api.Assertions.assertEquals;\n+import static org.junit.jupiter.api.Assertions.assertNotNull;\n+\n+class BatchModuleFilterTest {\n+\n+    @ParameterizedTest\n+    @CsvSource({\n+            \"ExtTestPlanApiCaseMapper, a, project1_root, case-root\",\n+            \"ExtTestPlanApiScenarioMapper, api_scenario, project1_root, case-root\",\n+            \"ExtTestPlanApiCaseMapper, a, child, case-child\",\n+            \"ExtTestPlanApiScenarioMapper, api_scenario, child, case-child\"\n+    })\n+    void selectsResourcesFromTheRequestedModule(String mapper, String alias, String moduleId,\n+                                                String expectedId) throws Exception {\n+        String script = \"<script>SELECT id FROM resources \" + alias + \" WHERE 1 = 1 \"\n+                + readModuleFilter(mapper) + \"</script>\";\n+        BoundSql query = new XMLLanguageDriver().createSqlSource(new Configuration(), script, Map.class)\n+                .getBoundSql(Map.of(\"request\", Map.of(\"moduleIds\", List.of(moduleId))));\n+\n+        try (var connection = DriverManager.getConnection(\"jdbc:h2:mem:;MODE=MySQL\");\n+             var setup = connection.createStatement()) {\n+            setup.execute(\"CREATE TABLE resources (id VARCHAR(30), module_id VARCHAR(30), project_id VARCHAR(30))\");\n+            setup.execute(\"\"\"\n+                    INSERT INTO resources VALUES\n+                        ('case-root', 'root', 'project1'),\n+                        ('other-root', 'root', 'project2'),\n+                        ('case-child', 'child', 'project1')\n+                    \"\"\");\n+\n+            try (var statement = connection.prepareStatement(query.getSql())) {\n+                for (int index = 0; index < query.getParameterMappings().size(); index++) {\n+                    String property = query.getParameterMappings().get(index).getProperty();\n+                    statement.setObject(index + 1, query.getAdditionalParameter(property));\n+                }\n+                try (var rows = statement.executeQuery()) {\n+                    List<String> ids = new ArrayList<>();\n+                    while (rows.next()) {\n+                        ids.add(rows.getString(\"id\"));\n+                    }\n+                    assertEquals(List.of(expectedId), ids);\n+                }\n+            }\n+        }\n+    }\n+\n+    private String readModuleFilter(String mapper) throws Exception {\n+        var factory = DocumentBuilderFactory.newInstance();\n+        factory.setFeature(\"http://apache.org/xml/features/nonvalidating/load-external-dtd\", false);\n+        try (InputStream xml = getClass().getResourceAsStream(mapper + \".xml\")) {\n+            assertNotNull(xml, mapper);\n+            var document = factory.newDocumentBuilder().parse(xml);\n+            var xpath = XPathFactory.newInstance().newXPath();\n+            var filter = (Node) xpath.evaluate(\n+                    \"/mapper/sql[@id='queryWhereConditionByBatchQueryRequest']/if[starts-with(@test, 'request.moduleIds')]\",\n+                    document, XPathConstants.NODE);\n+            assertNotNull(filter, mapper);\n+            var output = new StringWriter();\n+            var transformer = TransformerFactory.newInstance().newTransformer();\n+            transformer.setOutputProperty(OutputKeys.OMIT_XML_DECLARATION, \"yes\");\n+            transformer.transform(new DOMSource(filter), new StreamResult(output));\n+            return output.toString();\n+        }\n+    }\n+}"
+  }
+ ],
+ "test_files": [
+  "backend/services/test-plan/src/test/java/io/metersphere/plan/mapper/BatchModuleFilterTest.java"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "open-multi-agent/open-multi-agent",
+ "number": 733,
+ "url": "https://github.com/open-multi-agent/open-multi-agent/pull/733",
+ "title": "fix(core): read the `reasoning` field from OpenAI-compatible responses",
+ "merged_at": "2026-12-03T11:08:00Z",
+ "files": [
+  {
+   "filename": "packages/core/src/llm/openai-common.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -102,7 +102,12 @@ function extractReasoningText(value: unknown): string {\n \n export function getOpenAIReasoningText(source: unknown): string {\n   if (source === null || typeof source !== 'object') return ''\n-  return extractReasoningText((source as Record<string, unknown>)['reasoning_content'])\n+  const record = source as Record<string, unknown>\n+  const reasoningContent = extractReasoningText(record['reasoning_content'])\n+  if (reasoningContent.length > 0) return reasoningContent\n+  // Ollama and some other OpenAI-compatible servers send it as `reasoning`.\n+  const reasoning = record['reasoning']\n+  return typeof reasoning === 'string' ? reasoning : ''\n }\n \n /**"
+  },
+  {
+   "filename": "packages/core/tests/openai-adapter.test.ts",
+   "status": "modified",
+   "additions": 50,
+   "deletions": 0,
+   "patch": "@@ -235,6 +235,28 @@ describe('OpenAIAdapter', () => {\n       ])\n     })\n \n+    it('retains the `reasoning` field used by Ollama and other OpenAI-compatible servers', async () => {\n+      mockCreate.mockResolvedValue(makeCompletion({\n+        choices: [{\n+          index: 0,\n+          message: {\n+            role: 'assistant',\n+            content: 'Final answer',\n+            reasoning: 'thinking it through',\n+            tool_calls: undefined,\n+          },\n+          finish_reason: 'stop',\n+        }],\n+      }))\n+\n+      const result = await adapter.chat([textMsg('user', 'Hi')], chatOpts())\n+\n+      expect(result.content).toEqual([\n+        { type: 'reasoning', text: 'thinking it through', provenance: 'openai' },\n+        { type: 'text', text: 'Final answer' },\n+      ])\n+    })\n+\n     it('extracts fallback text tool calls using the requested tool names', async () => {\n       // When native tool_calls is empty but text contains tool JSON, the adapter\n       // should invoke extractToolCallsFromText with known tool names.\n@@ -332,6 +354,34 @@ describe('OpenAIAdapter', () => {\n       ])\n     })\n \n+    it('yields reasoning events from `reasoning` deltas (Ollama and other OpenAI-compatible servers)', async () => {\n+      const ollamaReasoningChunk = (reasoning: string) => ({\n+        id: 'chatcmpl-123',\n+        model: 'qwen3',\n+        choices: [{ index: 0, delta: { reasoning }, finish_reason: null }],\n+        usage: null,\n+      })\n+      mockCreate.mockResolvedValue(makeChunks([\n+        ollamaReasoningChunk('first thought'),\n+        ollamaReasoningChunk(' then second thought'),\n+        textChunk('Answer', 'stop'),\n+        { id: 'chatcmpl-123', model: 'qwen3', choices: [], usage: { prompt_tokens: 8, completion_tokens: 5 } },\n+      ]))\n+\n+      const events = await collectEvents(adapter.stream([textMsg('user', 'Hi')], chatOpts()))\n+\n+      expect(events.filter(e => e.type === 'reasoning')).toEqual([\n+        { type: 'reasoning', data: 'first thought' },\n+        { type: 'reasoning', data: ' then second thought' },\n+      ])\n+\n+      const done = events.find(e => e.type === 'done')\n+      expect((done!.data as LLMResponse).content).toEqual([\n+        { type: 'reasoning', text: 'first thought then second thought', provenance: 'openai' },\n+        { type: 'text', text: 'Answer' },\n+      ])\n+    })\n+\n     it('accumulates tool_calls across chunks and emits tool_use after stream', async () => {\n       mockCreate.mockResolvedValue(makeChunks([\n         toolCallChunk(0, 'call_1', 'search', '{\"q\":'),"
+  }
+ ],
+ "test_files": [
+  "packages/core/tests/openai-adapter.test.ts"
+ ]
+}

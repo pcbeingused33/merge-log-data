@@ -1,0 +1,24 @@
+{
+ "repo": "agavra/tuicr",
+ "number": 1014,
+ "url": "https://github.com/agavra/tuicr/pull/1014",
+ "title": "fix(comment): make Vim Ctrl-W deletion undoable",
+ "merged_at": "2026-12-07T08:14:47Z",
+ "files": [
+  {
+   "filename": "e2e/scenarios/comments/vim_undo_ctrl_w_word_deletion.py",
+   "status": "added",
+   "additions": 24,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,24 @@\n+#!/usr/bin/env python3\n+# Follow-up to #951: one Normal-mode undo restores the word deleted by Insert-mode Ctrl-W.\n+from e2e import Scenario, repos, scenario\n+\n+\n+@scenario\n+def main(s: Scenario) -> None:\n+    repo = repos.git_repo(s.dir / \"repo\")\n+    repos.write(s.dir / \"config\" / \"tuicr\" / \"config.toml\", \"comment_vim = true\\n\")\n+    tui = s.start(\"-r\", \"HEAD~2..HEAD\", cwd=repo, keep=True)\n+    tui.wait_for(\"Files · 0/8\").keys(\"Escape\")\n+    tui.cursor_on(\"4 ▌ second line\")\n+    tui.keys(\"c\").wait_for(\"INSERT\")  # vim editor active\n+    tui.keys(\"keepme dropme\").wait_for(\"keepme dropme\")\n+    tui.keys(\"C-w\").wait_gone(\"dropme\")\n+    tui.wait_for(\"keepme\")\n+    tui.keys(\"Escape\").keys(\"u\")\n+    tui.keys(\"Enter\").keys(\"Enter\")  # Normal mode: Enter arms, a second Enter saves\n+    tui.keys(\"m\").wait_for(\"keepme\")  # jump to the saved comment\n+    tui.save()\n+    assert s.session_comments() == [\"keepme dropme\"], (\n+        f\"one undo should restore `keepme dropme` after Ctrl-W: {s.session_comments()}\"\n+    )\n+    tui.quit()"
+  },
+  {
+   "filename": "src/comment_vim.rs",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 3,
+   "patch": "@@ -6,6 +6,7 @@\n //! char-col), both UTF-8 aware.\n \n use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};\n+use edtui::actions::{DeleteChar, Execute};\n use edtui::{EditorEventHandler, EditorMode, EditorState, Index2, Lines};\n \n /// Key codes edtui can convert; anything else makes it panic.\n@@ -128,9 +129,8 @@ impl CommentVimEditor {\n                 }\n             }\n         }\n-        let new_text = format!(\"{}{}\", &text[..start], &text[cursor..]);\n-        self.state.lines = Lines::from(new_text.as_str());\n-        self.state.cursor = byte_to_index2(&new_text, start);\n+        // Delete the whole range as one undoable edit.\n+        DeleteChar(text[start..cursor].chars().count()).execute(&mut self.state);\n     }\n \n     /// Feed a bracketed-paste payload, returning the synced `(text, byte_cursor)`.\n@@ -242,6 +242,23 @@ mod tests {\n         assert_eq!(editor.label(), \"INSERT\");\n     }\n \n+    #[test]\n+    fn one_undo_restores_the_ctrl_w_deletion() {\n+        let ctrl_w = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL);\n+        for (original, cursor, expected) in [\n+            (\"keepme éclair\", \"keepme éclair\".len(), (\"keepme \", 7)),\n+            (\"first\\nsecond\", \"first\\n\".len(), (\"firstsecond\", 5)),\n+        ] {\n+            let mut editor = CommentVimEditor::from_buffer(original, cursor);\n+            assert_eq!(\n+                editor.feed_key(ctrl_w),\n+                (expected.0.to_string(), expected.1)\n+            );\n+            editor.feed_key(special(KeyCode::Esc));\n+            assert_eq!(editor.feed_key(key('u')).0, original);\n+        }\n+    }\n+\n     #[test]\n     fn insert_mode_ctrl_w_stops_at_punctuation() {\n         let mut editor = CommentVimEditor::from_buffer(\".word\", 5);"
+  }
+ ],
+ "test_files": []
+}

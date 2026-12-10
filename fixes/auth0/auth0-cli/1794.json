@@ -1,0 +1,26 @@
+{
+ "repo": "auth0/auth0-cli",
+ "number": 1794,
+ "url": "https://github.com/auth0/auth0-cli/pull/1794",
+ "title": "Fix duplicate and skipped results in paginated lists",
+ "merged_at": "2026-12-07T10:56:49Z",
+ "files": [
+  {
+   "filename": "internal/cli/apps_test.go",
+   "status": "modified",
+   "additions": 59,
+   "deletions": 0,
+   "patch": "@@ -9,13 +9,15 @@ import (\n \t\"io\"\n \t\"net/http\"\n \t\"net/http/httptest\"\n+\t\"strconv\"\n \t\"testing\"\n \n \t\"github.com/auth0/go-auth0/management\"\n \tmanagementv3 \"github.com/auth0/go-auth0/v3/management\"\n \t\"github.com/auth0/go-auth0/v3/management/core\"\n \t\"github.com/auth0/go-auth0/v3/management/option\"\n \t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n \t\"go.uber.org/mock/gomock\"\n \n \t\"github.com/auth0/auth0-cli/internal/auth0\"\n@@ -111,6 +113,63 @@ func TestAppsListCmd(t *testing.T) {\n \t}\n }\n \n+type appsPaginationTransport func(*http.Request) (*http.Response, error)\n+\n+func (transport appsPaginationTransport) RoundTrip(request *http.Request) (*http.Response, error) {\n+\treturn transport(request)\n+}\n+\n+func TestAppsListCmdPagination(t *testing.T) {\n+\tconst total = 250\n+\tconst limit = 150\n+\n+\ttransport := appsPaginationTransport(func(r *http.Request) (*http.Response, error) {\n+\t\tquery := r.URL.Query()\n+\t\tpage, err := strconv.Atoi(query.Get(\"page\"))\n+\t\tif err != nil {\n+\t\t\treturn nil, err\n+\t\t}\n+\t\tperPage, err := strconv.Atoi(query.Get(\"per_page\"))\n+\t\tif err != nil {\n+\t\t\treturn nil, err\n+\t\t}\n+\n+\t\tstart := page * perPage\n+\t\tend := min(start+perPage, total)\n+\t\tresult := management.ClientList{\n+\t\t\tList: management.List{Start: start, Limit: perPage, Length: end - start, Total: total},\n+\t\t}\n+\t\tfor id := start; id < end; id++ {\n+\t\t\tresult.Clients = append(result.Clients, &management.Client{ClientID: auth0.String(strconv.Itoa(id))})\n+\t\t}\n+\t\tresponse := httptest.NewRecorder()\n+\t\tresponse.Header().Set(\"Content-Type\", \"application/json\")\n+\t\tif err := json.NewEncoder(response).Encode(result); err != nil {\n+\t\t\treturn nil, err\n+\t\t}\n+\t\treturn response.Result(), nil\n+\t})\n+\n+\tclient, err := management.New(\"example.auth0.com\",\n+\t\tmanagement.WithStaticToken(\"test-token\"),\n+\t\tmanagement.WithClient(&http.Client{Transport: transport}),\n+\t)\n+\trequire.NoError(t, err)\n+\n+\trenderer := testRenderer()\n+\trenderer.Format = display.OutputFormatJSON\n+\tcmd := listAppsCmd(&cli{api: &auth0.API{Client: client.Client}, renderer: renderer})\n+\tcmd.SetArgs([]string{\"-n\", strconv.Itoa(limit), \"--json\"})\n+\trequire.NoError(t, cmd.Execute())\n+\n+\tvar applications []management.Client\n+\trequire.NoError(t, json.Unmarshal(renderer.ResultWriter.(*bytes.Buffer).Bytes(), &applications))\n+\trequire.Len(t, applications, limit)\n+\tfor index, application := range applications {\n+\t\trequire.Equal(t, strconv.Itoa(index), application.GetClientID(), \"application at index %d\", index)\n+\t}\n+}\n+\n func TestAppsCreateCmd(t *testing.T) {\n \ttests := []struct {\n \t\tname          string"
+  },
+  {
+   "filename": "internal/cli/organizations.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 12,
+   "patch": "@@ -1130,28 +1130,23 @@ func getWithPagination(\n ) ([]interface{}, error) {\n \tvar list []interface{}\n \tif err := ansi.Waiting(func() error {\n+\t\t// Keep the page size fixed because the API derives the offset from it.\n \t\tpageSize := defaultPageSize\n+\t\tif limit > 0 {\n+\t\t\tpageSize = min(pageSize, limit)\n+\t\t}\n \t\tpage := 0\n \t\tfor {\n-\t\t\tif limit > 0 {\n-\t\t\t\t// Determine page size to avoid getting unwanted elements.\n-\t\t\t\twant := limit - len(list)\n-\t\t\t\tif want == 0 {\n-\t\t\t\t\treturn nil\n-\t\t\t\t}\n-\t\t\t\tif want < defaultPageSize {\n-\t\t\t\t\tpageSize = want\n-\t\t\t\t} else {\n-\t\t\t\t\tpageSize = defaultPageSize\n-\t\t\t\t}\n-\t\t\t}\n \t\t\tres, hasNext, err := api(\n \t\t\t\tmanagement.PerPage(pageSize),\n \t\t\t\tmanagement.Page(page))\n \t\t\tif err != nil {\n \t\t\t\treturn err\n \t\t\t}\n \t\t\tpage++\n+\t\t\tif limit > 0 {\n+\t\t\t\tres = res[:min(len(res), limit-len(list))]\n+\t\t\t}\n \t\t\tlist = append(list, res...)\n \t\t\tif len(list) == limit || !hasNext {\n \t\t\t\treturn nil"
+  }
+ ],
+ "test_files": [
+  "internal/cli/apps_test.go"
+ ]
+}

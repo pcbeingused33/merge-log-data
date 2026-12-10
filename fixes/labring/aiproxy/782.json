@@ -1,0 +1,56 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 782,
+ "url": "https://github.com/labring/aiproxy/pull/782",
+ "title": "fix(relay): treat developer messages as system for Claude and Gemini",
+ "merged_at": "2026-12-03T17:31:38Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/anthropic/openai.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -215,7 +215,7 @@ func openAIConvertRequest(\n \t\t// on this copy: reasoning must not replace the visible message text.\n \t\tmessage.ReasoningContent = \"\"\n \n-\t\tif message.Role == relaymodel.RoleSystem {\n+\t\tif message.Role == relaymodel.RoleSystem || message.Role == relaymodel.RoleDeveloper {\n \t\t\tclaudeRequest.System = append(claudeRequest.System, relaymodel.ClaudeContent{\n \t\t\t\tType:         relaymodel.ClaudeContentTypeText,\n \t\t\t\tText:         message.StringContent(),"
+  },
+  {
+   "filename": "core/relay/adaptor/anthropic/openai_test.go",
+   "status": "modified",
+   "additions": 35,
+   "deletions": 0,
+   "patch": "@@ -732,6 +732,41 @@ func TestOpenAIConvertRequest_AssistantReasoningDoesNotReplaceContent(t *testing\n \trequire.Equal(t, \"final answer\", claudeReq.Messages[1].Content[0].Text)\n }\n \n+func TestOpenAIConvertRequest_DeveloperMessageBecomesSystem(t *testing.T) {\n+\tm := meta.NewMeta(\n+\t\t&model.Channel{},\n+\t\tmode.ChatCompletions,\n+\t\t\"claude-sonnet-4-20250514\",\n+\t\tmodel.ModelConfig{},\n+\t)\n+\n+\treqBody := relaymodel.GeneralOpenAIRequest{\n+\t\tModel: \"claude-sonnet-4-20250514\",\n+\t\tMessages: []relaymodel.Message{\n+\t\t\t{Role: relaymodel.RoleDeveloper, Content: \"Answer in Spanish.\"},\n+\t\t\t{Role: \"user\", Content: \"hi\"},\n+\t\t},\n+\t}\n+\n+\tdata, err := sonic.Marshal(reqBody)\n+\trequire.NoError(t, err)\n+\n+\treq, err := http.NewRequestWithContext(\n+\t\tt.Context(),\n+\t\thttp.MethodPost,\n+\t\t\"http://localhost/v1/chat/completions\",\n+\t\tbytes.NewBuffer(data),\n+\t)\n+\trequire.NoError(t, err)\n+\n+\tclaudeReq, err := anthropic.OpenAIConvertRequest(m, req)\n+\trequire.NoError(t, err)\n+\trequire.Len(t, claudeReq.System, 1)\n+\trequire.Equal(t, \"Answer in Spanish.\", claudeReq.System[0].Text)\n+\trequire.Len(t, claudeReq.Messages, 1)\n+\trequire.Equal(t, relaymodel.RoleUser, claudeReq.Messages[0].Role)\n+}\n+\n func TestOpenAIConvertRequest_StopSequences(t *testing.T) {\n \tm := meta.NewMeta(\n \t\t&model.Channel{},"
+  },
+  {
+   "filename": "core/relay/adaptor/cohere/main.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -84,7 +84,7 @@ func ConvertRequest(textRequest *relaymodel.GeneralOpenAIRequest) *Request {\n \t\t\tswitch message.Role {\n \t\t\tcase \"assistant\":\n \t\t\t\trole = \"CHATBOT\"\n-\t\t\tcase \"system\":\n+\t\t\tcase \"system\", relaymodel.RoleDeveloper:\n \t\t\t\trole = \"SYSTEM\"\n \t\t\tdefault:\n \t\t\t\trole = \"USER\""
+  },
+  {
+   "filename": "core/relay/adaptor/cohere/main_test.go",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 0,
+   "patch": "@@ -133,6 +133,29 @@ func TestConvertRequestKeepsEarlierUserTurnsInHistory(t *testing.T) {\n \t}\n }\n \n+func TestConvertRequestMapsDeveloperMessageToSystem(t *testing.T) {\n+\tt.Parallel()\n+\n+\treq := &relaymodel.GeneralOpenAIRequest{\n+\t\tModel: \"command-r\",\n+\t\tMessages: []relaymodel.Message{\n+\t\t\t{Role: relaymodel.RoleDeveloper, Content: \"answer in Spanish\"},\n+\t\t\t{Role: \"user\", Content: \"question\"},\n+\t\t},\n+\t}\n+\n+\tgot := ConvertRequest(req)\n+\n+\twant := []ChatMessage{{Role: \"SYSTEM\", Message: \"answer in Spanish\"}}\n+\tif len(got.ChatHistory) != len(want) {\n+\t\tt.Fatalf(\"ChatHistory = %+v, want %+v\", got.ChatHistory, want)\n+\t}\n+\n+\tif got.ChatHistory[0] != want[0] {\n+\t\tt.Fatalf(\"ChatHistory[0] = %+v, want %+v\", got.ChatHistory[0], want[0])\n+\t}\n+}\n+\n func TestConvertRequestArrayContent(t *testing.T) {\n \tt.Parallel()\n "
+  },
+  {
+   "filename": "core/relay/adaptor/gemini/openai.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -933,7 +933,7 @@ func buildContents(\n \t\t\tappendAssistantToolCalls(&content, message.ToolCalls, toolCallMap)\n \t\tcase message.Role == \"tool\" && message.ToolCallID != \"\":\n \t\t\tappendToolResponse(&content, message, toolCallMap)\n-\t\tcase message.Role == relaymodel.RoleSystem:\n+\t\tcase message.Role == relaymodel.RoleSystem || message.Role == relaymodel.RoleDeveloper:\n \t\t\tif systemContent == nil {\n \t\t\t\tsystemContent = &relaymodel.GeminiChatContent{Role: relaymodel.RoleUser}\n \t\t\t}"
+  },
+  {
+   "filename": "core/relay/adaptor/gemini/openai_test.go",
+   "status": "modified",
+   "additions": 36,
+   "deletions": 0,
+   "patch": "@@ -60,6 +60,42 @@ func TestConvertRequestPreservesSystemMessages(t *testing.T) {\n \tassert.Equal(t, []*relaymodel.GeminiPart{{Text: \"Say hello.\"}}, converted.Contents[0].Parts)\n }\n \n+func TestConvertRequestMapsDeveloperMessagesToSystemInstruction(t *testing.T) {\n+\tt.Parallel()\n+\n+\trequestMeta := meta.NewMeta(\n+\t\t&model.Channel{Type: model.ChannelTypeGoogleGemini},\n+\t\tmode.Gemini,\n+\t\t\"gemini-2.5-flash\",\n+\t\tmodel.ModelConfig{},\n+\t)\n+\treq := httptest.NewRequestWithContext(\n+\t\tt.Context(),\n+\t\thttp.MethodPost,\n+\t\t\"/v1/chat/completions\",\n+\t\tstrings.NewReader(`{\n+\t\t\"model\": \"gemini-2.5-flash\",\n+\t\t\"messages\": [\n+\t\t\t{\"role\": \"developer\", \"content\": \"Answer in Spanish.\"},\n+\t\t\t{\"role\": \"user\", \"content\": \"Say hello.\"}\n+\t\t]\n+\t}`),\n+\t)\n+\n+\tresult, err := gemini.ConvertRequest(requestMeta, req)\n+\trequire.NoError(t, err)\n+\n+\tvar converted relaymodel.GeminiChatRequest\n+\trequire.NoError(t, json.NewDecoder(result.Body).Decode(&converted))\n+\trequire.NotNil(t, converted.SystemInstruction)\n+\tassert.Equal(t, []*relaymodel.GeminiPart{\n+\t\t{Text: \"Answer in Spanish.\"},\n+\t}, converted.SystemInstruction.Parts)\n+\trequire.Len(t, converted.Contents, 1)\n+\tassert.Equal(t, relaymodel.RoleUser, converted.Contents[0].Role)\n+\tassert.Equal(t, []*relaymodel.GeminiPart{{Text: \"Say hello.\"}}, converted.Contents[0].Parts)\n+}\n+\n func TestConvertRequest_JsonObject(t *testing.T) {\n \t// Setup metadata\n \tchannel := &model.Channel{"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/anthropic/openai_test.go",
+  "core/relay/adaptor/cohere/main_test.go",
+  "core/relay/adaptor/gemini/openai_test.go"
+ ]
+}

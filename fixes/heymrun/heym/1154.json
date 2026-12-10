@@ -1,0 +1,78 @@
+{
+ "repo": "heymrun/heym",
+ "number": 1154,
+ "url": "https://github.com/heymrun/heym/pull/1154",
+ "title": "fix(csv): import and index CSV files whose rows end with a bare carriage return",
+ "merged_at": "2026-12-02T09:24:05Z",
+ "files": [
+  {
+   "filename": "backend/app/api/data_tables.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -1190,7 +1190,7 @@ async def import_csv(\n     except UnicodeDecodeError:\n         text = content.decode(\"latin-1\")\n \n-    reader = csv.DictReader(io.StringIO(text))\n+    reader = csv.DictReader(io.StringIO(text, newline=\"\"))\n     imported = 0\n     errors: list[dict] = []\n     total = 0"
+  },
+  {
+   "filename": "backend/app/services/file_processor.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -436,7 +436,7 @@ def process_csv(\n     ) -> list[TextChunk]:\n         actual_size = file_size if file_size is not None else len(file_content)\n         text = _decode_text(file_content)\n-        reader = csv.DictReader(io.StringIO(text))\n+        reader = csv.DictReader(io.StringIO(text, newline=\"\"))\n         chunks = []\n \n         for row_num, row in enumerate(reader, start=1):"
+  },
+  {
+   "filename": "backend/app/services/file_sandbox/inspector.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 5,
+   "patch": "@@ -606,15 +606,18 @@ def _detect_encoding(raw: bytes) -> str:\n \n \n def _count_lines(path: Path) -> int:\n-    count = 0\n+    \"\"\"Count LF line terminators; bare CR counts only when the file has no LF at all.\"\"\"\n+    lf_count = 0\n+    cr_count = 0\n     last = b\"\"\n     with open(path, \"rb\") as handle:\n         while chunk := handle.read(1024 * 1024):\n-            count += chunk.count(b\"\\n\")\n+            lf_count += chunk.count(b\"\\n\")\n+            cr_count += chunk.count(b\"\\r\")\n             last = chunk\n-    if last and not last.endswith(b\"\\n\"):\n-        count += 1\n-    return count\n+    if lf_count:\n+        return lf_count + (1 if not last.endswith(b\"\\n\") else 0)\n+    return cr_count + (1 if last and not last.endswith(b\"\\r\") else 0)\n \n \n def _inspect_csv(path: Path, options: dict[str, Any]) -> dict[str, Any]:"
+  },
+  {
+   "filename": "backend/tests/test_data_table_csv.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -104,6 +104,12 @@ async def test_a_header_that_matches_no_column_is_still_ignored(self) -> None:\n         self.assertEqual(errors, [])\n         self.assertEqual(stored, [{\"name\": \"Ada\"}])\n \n+    async def test_rows_separated_only_by_carriage_return_are_imported(self) -> None:\n+        # Old Mac and some Excel exports end each row with a bare \"\\r\".\n+        stored, errors = await self._import(\"name,score\\rAda,42\\rBob,7\\r\")\n+        self.assertEqual(errors, [])\n+        self.assertEqual([row[\"name\"] for row in stored], [\"Ada\", \"Bob\"])\n+\n \n class NumberCellTests(unittest.TestCase):\n     COLUMNS = [{\"name\": \"n\", \"type\": \"number\"}]"
+  },
+  {
+   "filename": "backend/tests/test_file_processor.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -294,6 +294,13 @@ def test_csv_from_excel_in_every_save_format(self) -> None:\n                 chunks = FileProcessor().process_csv(raw, \"people.csv\")\n                 self.assertEqual([c.text for c in chunks], self.EXPECTED)\n \n+    def test_csv_rows_separated_only_by_carriage_return(self) -> None:\n+        raw = b\"name,city\\rJoao,Sao Paulo\\rAda,London\\r\"\n+        chunks = FileProcessor().process_csv(raw, \"people.csv\")\n+        self.assertEqual(\n+            [c.text for c in chunks], [\"name: Joao | city: Sao Paulo\", \"name: Ada | city: London\"]\n+        )\n+\n     def test_utf8_with_one_stray_single_byte_character_stays_utf8(self) -> None:\n         # A row pasted from a cp1252 tool into a UTF-8 file: only that byte is lost.\n         raw = self.ROWS.encode(\"utf-8\") + \"Zoë,Köln\\n\".encode(\"utf-8\").replace("
+  },
+  {
+   "filename": "backend/tests/test_file_sandbox_inspector.py",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -351,6 +351,33 @@ def test_turkish_semicolon_csv_in_cp1254(self) -> None:\n         self.assertEqual([c[\"name\"] for c in result[\"columns\"]], [\"Ad\", \"Şehir\", \"Tutar\"])\n         self.assertEqual(result[\"sample_rows\"][0][1], \"İstanbul\")\n \n+    def test_bare_carriage_return_csv_counts_rows(self) -> None:\n+        path = self.dir / \"cr.csv\"\n+        path.write_bytes(b\"score,name\\r10,Ada\\r20,Bob\\r\")\n+        self.assertEqual(inspect(str(path))[\"rows\"], 2)\n+\n+    def test_count_lines_counts_bare_cr_only_without_lf(self) -> None:\n+        path = self.dir / \"chunks.txt\"\n+        path.write_bytes(b\"a\\rb\\rc\\r\")\n+        self.assertEqual(inspector._count_lines(path), 3)\n+        path.write_bytes(b\"a\\rb\\rc\")\n+        self.assertEqual(inspector._count_lines(path), 3)\n+        # Files containing LF give exactly what LF counting gives.\n+        path.write_bytes(b\"step 1\\rstep 2\\rstep 3\\ndone\\n\")\n+        self.assertEqual(inspector._count_lines(path), 2)\n+        path.write_bytes(b\"a\\r\\nb\\r\\nc\")\n+        self.assertEqual(inspector._count_lines(path), 3)\n+        # CRLF straddling the 1 MiB read boundary is still one terminator.\n+        path.write_bytes(b\"x\" * (1024 * 1024 - 1) + b\"\\r\\nb\")\n+        self.assertEqual(inspector._count_lines(path), 2)\n+\n+    def test_lf_csv_with_quoted_cr_counts_rows_like_main(self) -> None:\n+        path = self.dir / \"quoted_cr.csv\"\n+        path.write_bytes(b'name,score\\nAda,\"line one\\rline two\"\\n')\n+        self.assertEqual(inspect(str(path))[\"rows\"], 1)\n+        path.write_bytes(b'name,score,note\\nAda,42,\"line one\\rline two\"\\nBob,7,x\\n')\n+        self.assertEqual(inspect(str(path))[\"rows\"], 2)\n+\n     def test_full_scan_counts_rows_and_nulls_exactly(self) -> None:\n         path = self.dir / \"data.csv\"\n         path.write_text(\"a,b\\n1,\\n2,3\\n\", encoding=\"utf-8\")"
+  },
+  {
+   "filename": "frontend/src/components/DataTable/DataTableImportDialog.vue",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -6,6 +6,7 @@ import type { DataTableColumn, DataTableImportResult } from \"@/types/dataTable\";\n import Button from \"@/components/ui/Button.vue\";\n import Dialog from \"@/components/ui/Dialog.vue\";\n import { dataTablesApi } from \"@/services/api\";\n+import { splitCsvLines } from \"@/lib/csvLines\";\n \n const props = defineProps<{\n   tableId: string;\n@@ -29,7 +30,7 @@ function processFile(f: File) {\n   const reader = new FileReader();\n   reader.onload = (e) => {\n     const text = e.target?.result as string;\n-    const lines = text.split(\"\\n\").filter((l) => l.trim());\n+    const lines = splitCsvLines(text);\n     if (lines.length === 0) return;\n \n     headers.value = lines[0].split(\",\").map((h) => h.trim().replace(/^\"|\"$/g, \"\"));"
+  },
+  {
+   "filename": "frontend/src/lib/csvLines.test.ts",
+   "status": "added",
+   "additions": 24,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,24 @@\n+import { describe, expect, it } from \"vitest\";\n+\n+import { splitCsvLines } from \"@/lib/csvLines\";\n+\n+describe(\"splitCsvLines\", () => {\n+  it(\"splits a CR-only file into header and rows\", () => {\n+    expect(splitCsvLines(\"score,name\\r10,Ada\\r20,Bob\\r\")).toEqual([\n+      \"score,name\",\n+      \"10,Ada\",\n+      \"20,Bob\",\n+    ]);\n+  });\n+\n+  it(\"handles CRLF and LF without producing blank lines\", () => {\n+    expect(splitCsvLines(\"a,b\\r\\n1,2\\n3,4\\r\\n\")).toEqual([\"a,b\", \"1,2\", \"3,4\"]);\n+  });\n+\n+  it(\"keeps a CR inside a quoted cell of an LF file\", () => {\n+    expect(splitCsvLines('name,score\\nAda,\"line one\\rline two\"\\n')).toEqual([\n+      \"name,score\",\n+      'Ada,\"line one\\rline two\"',\n+    ]);\n+  });\n+});"
+  },
+  {
+   "filename": "frontend/src/lib/csvLines.ts",
+   "status": "added",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,8 @@\n+/**\n+ * Splits CSV text into lines, dropping blank ones. A bare CR is a line break only\n+ * when the text has no LF at all, so a CR inside a quoted cell of an LF file is kept.\n+ */\n+export function splitCsvLines(text: string): string[] {\n+  const separator = text.includes(\"\\n\") ? /\\r?\\n/ : /\\r/;\n+  return text.split(separator).filter((line) => line.trim());\n+}"
+  }
+ ],
+ "test_files": [
+  "backend/tests/test_data_table_csv.py",
+  "backend/tests/test_file_processor.py",
+  "backend/tests/test_file_sandbox_inspector.py",
+  "frontend/src/lib/csvLines.test.ts"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "slingdata-io/sling-cli",
+ "number": 869,
+ "url": "https://github.com/slingdata-io/sling-cli/pull/869",
+ "title": "fix(iop): return an error for invalid XLSX row indexes",
+ "merged_at": "2026-12-06T10:25:10Z",
+ "files": [
+  {
+   "filename": "core/dbio/iop/sheet_excel.go",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 1,
+   "patch": "@@ -187,10 +187,35 @@ func (xls *Excel) readRows(sheet string) ([][]string, error) {\n \t}\n \tdefer restore()\n \n-\trows, err := xls.File.GetRows(sheet)\n+\t// excelize's GetRows discards the error of Columns, so a malformed row\n+\t// silently truncates the sheet. Iterate to propagate it. Interior blank\n+\t// rows are kept and trailing ones dropped, as GetRows does.\n+\titer, err := xls.File.Rows(sheet)\n \tif err != nil {\n \t\treturn nil, g.Error(err, \"could not get rows for sheet %s\", sheet)\n \t}\n+\tvar rows, blanks [][]string\n+\tfor iter.Next() {\n+\t\trow, err := iter.Columns()\n+\t\tif err != nil {\n+\t\t\titer.Close()\n+\t\t\treturn nil, g.Error(err, \"could not get rows for sheet %s\", sheet)\n+\t\t}\n+\t\tif len(row) == 0 {\n+\t\t\tblanks = append(blanks, nil)\n+\t\t\tcontinue\n+\t\t}\n+\t\trows = append(rows, blanks...)\n+\t\tblanks = blanks[:0]\n+\t\trows = append(rows, row)\n+\t}\n+\tif err := iter.Error(); err != nil {\n+\t\titer.Close()\n+\t\treturn nil, g.Error(err, \"could not get rows for sheet %s\", sheet)\n+\t}\n+\tif err := iter.Close(); err != nil {\n+\t\treturn nil, g.Error(err, \"could not get rows for sheet %s\", sheet)\n+\t}\n \treturn rows, nil\n }\n "
+  },
+  {
+   "filename": "core/dbio/iop/sheet_excel_test.go",
+   "status": "modified",
+   "additions": 45,
+   "deletions": 0,
+   "patch": "@@ -1,11 +1,14 @@\n package iop\n \n import (\n+\t\"archive/zip\"\n \t\"bytes\"\n \t\"context\"\n \t\"fmt\"\n+\t\"io\"\n \t\"os\"\n \t\"path/filepath\"\n+\t\"strings\"\n \t\"testing\"\n \t\"time\"\n \n@@ -581,3 +584,45 @@ func TestNewExcelDatasetRowRangeWidth(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestNewExcelDatasetInvalidRowIndex(t *testing.T) {\n+\tf := excelize.NewFile()\n+\tt.Cleanup(func() { _ = f.Close() })\n+\tfor _, cell := range []string{\"A1\", \"A2\", \"A3\", \"A4\"} {\n+\t\tassert.NoError(t, f.SetCellStr(\"Sheet1\", cell, cell))\n+\t}\n+\tsrc, err := f.WriteToBuffer()\n+\tassert.NoError(t, err)\n+\n+\t// rewrite the sheet XML so that row 3 carries an invalid index\n+\trewrite := func(old, replacement string) []byte {\n+\t\tzr, err := zip.NewReader(bytes.NewReader(src.Bytes()), int64(src.Len()))\n+\t\tassert.NoError(t, err)\n+\t\tvar dst bytes.Buffer\n+\t\tzw := zip.NewWriter(&dst)\n+\t\tfor _, part := range zr.File {\n+\t\t\tr, err := part.Open()\n+\t\t\tassert.NoError(t, err)\n+\t\t\tbody, err := io.ReadAll(r)\n+\t\t\tr.Close()\n+\t\t\tassert.NoError(t, err)\n+\t\t\tif part.Name == \"xl/worksheets/sheet1.xml\" && old != \"\" {\n+\t\t\t\tassert.Contains(t, string(body), old)\n+\t\t\t\tbody = []byte(strings.Replace(string(body), old, replacement, 1))\n+\t\t\t}\n+\t\t\tw, err := zw.Create(part.Name)\n+\t\t\tassert.NoError(t, err)\n+\t\t\t_, err = w.Write(body)\n+\t\t\tassert.NoError(t, err)\n+\t\t}\n+\t\tassert.NoError(t, zw.Close())\n+\t\treturn dst.Bytes()\n+\t}\n+\n+\tdata, err := NewExcelDataset(bytes.NewReader(rewrite(\"\", \"\")), map[string]string{})\n+\tassert.NoError(t, err)\n+\tassert.Len(t, data.Rows, 4)\n+\n+\t_, err = NewExcelDataset(bytes.NewReader(rewrite(`<row r=\"3\">`, `<row r=\"bad\">`)), map[string]string{})\n+\tassert.Error(t, err)\n+}"
+  }
+ ],
+ "test_files": [
+  "core/dbio/iop/sheet_excel_test.go"
+ ]
+}

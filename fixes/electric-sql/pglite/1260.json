@@ -1,0 +1,33 @@
+{
+ "repo": "electric-sql/pglite",
+ "number": 1260,
+ "url": "https://github.com/electric-sql/pglite/pull/1260",
+ "title": "fix(live): quote user-defined column types in live.changes",
+ "merged_at": "2026-12-07T07:41:46Z",
+ "files": [
+  {
+   "filename": ".changeset/live-changes-quote-enum-type.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+'@electric-sql/pglite': patch\n+---\n+\n+Quote and schema-qualify user-defined column types in `live.changes`, so a mixed-case enum such as `\"Status\"` works"
+  },
+  {
+   "filename": "packages/pglite/src/live/index.ts",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 13,
+   "patch": "@@ -327,7 +327,7 @@ const setup = async (pg: PGliteInterface, _emscriptenOpts: any) => {\n           const columns = [\n             ...(\n               await tx.query<any>(`\n-                SELECT column_name, data_type, udt_name\n+                SELECT column_name, data_type, udt_schema, udt_name\n                 FROM information_schema.columns \n                 WHERE table_name = 'live_query_${id}_view'\n               `)\n@@ -368,13 +368,15 @@ const setup = async (pg: PGliteInterface, _emscriptenOpts: any) => {\n                   SELECT \n                     'DELETE' AS __op__,\n                     ${columns\n-                      .map(({ column_name, data_type, udt_name }) => {\n-                        if (column_name === key) {\n-                          return `prev.\"${column_name}\" AS \"${column_name}\"`\n-                        } else {\n-                          return `NULL${data_type === 'USER-DEFINED' ? `::${udt_name}` : ``} AS \"${column_name}\"`\n-                        }\n-                      })\n+                      .map(\n+                        ({ column_name, data_type, udt_schema, udt_name }) => {\n+                          if (column_name === key) {\n+                            return `prev.\"${column_name}\" AS \"${column_name}\"`\n+                          } else {\n+                            return `NULL${data_type === 'USER-DEFINED' ? `::\"${udt_schema}\".\"${udt_name}\"` : ``} AS \"${column_name}\"`\n+                          }\n+                        },\n+                      )\n                       .join(',\\n')},\n                       ARRAY[]::text[] AS __changed_columns__\n                   FROM prev\n@@ -385,13 +387,14 @@ const setup = async (pg: PGliteInterface, _emscriptenOpts: any) => {\n                   SELECT \n                     'UPDATE' AS __op__,\n                     ${columns\n-                      .map(({ column_name, data_type, udt_name }) =>\n-                        column_name === key\n-                          ? `curr.\"${column_name}\" AS \"${column_name}\"`\n-                          : `CASE \n+                      .map(\n+                        ({ column_name, data_type, udt_schema, udt_name }) =>\n+                          column_name === key\n+                            ? `curr.\"${column_name}\" AS \"${column_name}\"`\n+                            : `CASE \n                               WHEN curr.\"${column_name}\" IS DISTINCT FROM prev.\"${column_name}\" \n                               THEN curr.\"${column_name}\"\n-                              ELSE NULL${data_type === 'USER-DEFINED' ? `::${udt_name}` : ``}\n+                              ELSE NULL${data_type === 'USER-DEFINED' ? `::\"${udt_schema}\".\"${udt_name}\"` : ``}\n                               END AS \"${column_name}\"`,\n                       )\n                       .join(',\\n')},"
+  },
+  {
+   "filename": "packages/pglite/tests/live.test.ts",
+   "status": "modified",
+   "additions": 50,
+   "deletions": 0,
+   "patch": "@@ -779,6 +779,56 @@ await testEsmCjsAndDTC(async (importType) => {\n       await unsubscribe()\n     })\n \n+    it('live changes with a mixed-case enum type', async () => {\n+      await db.exec(`\n+        CREATE TYPE \"Status\" AS ENUM ('active', 'inactive');\n+        CREATE TABLE IF NOT EXISTS \"enumTable\" (\n+          id INT PRIMARY KEY,\n+          \"Status\" \"Status\"\n+        );\n+        INSERT INTO \"enumTable\" (id, \"Status\")\n+        VALUES (1, 'active'), (2, 'active');\n+      `)\n+\n+      let updatedChanges\n+      const eventTarget = new EventTarget()\n+\n+      const { initialChanges, unsubscribe } = await db.live.changes(\n+        'SELECT * FROM \"enumTable\" ORDER BY id;',\n+        [],\n+        'id',\n+        (changes) => {\n+          updatedChanges = changes\n+          eventTarget.dispatchEvent(new Event('change'))\n+        },\n+      )\n+\n+      expect(initialChanges.map((c) => [c.__op__, c.id, c.Status])).toEqual([\n+        ['INSERT', 1, 'active'],\n+        ['INSERT', 2, 'active'],\n+      ])\n+\n+      await db.exec(`\n+        UPDATE \"enumTable\" SET \"Status\" = 'inactive' WHERE id = 1;\n+        DELETE FROM \"enumTable\" WHERE id = 2;\n+      `)\n+\n+      await new Promise((resolve) =>\n+        eventTarget.addEventListener('change', resolve, { once: true }),\n+      )\n+\n+      expect(\n+        updatedChanges\n+          .map((c) => [c.__op__, c.id, c.Status])\n+          .sort((a, b) => a[1] - b[1]),\n+      ).toEqual([\n+        ['UPDATE', 1, 'inactive'],\n+        ['DELETE', 2, null],\n+      ])\n+\n+      await unsubscribe()\n+    })\n+\n     it('basic live changes', async () => {\n       await db.exec(`\n         CREATE TABLE IF NOT EXISTS testTable ("
+  }
+ ],
+ "test_files": [
+  "packages/pglite/tests/live.test.ts"
+ ]
+}

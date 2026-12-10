@@ -1,0 +1,26 @@
+{
+ "repo": "modelstudioai/cli",
+ "number": 372,
+ "url": "https://github.com/modelstudioai/cli/pull/372",
+ "title": "fix(usage): limit freetier --all to models with a valid free quota",
+ "merged_at": "2026-12-04T05:49:45Z",
+ "files": [
+  {
+   "filename": "packages/commands/src/commands/usage/freetier.ts",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -1,7 +1,9 @@\n import { BailianError, ExitCode, defineCommand, unwrapResponse } from \"bailian-cli-core\";\n import {\n+  FREE_TIER_API,\n   FREE_TIER_ONLY_STATUS_API,\n   extractFreeTierOnlyStatuses,\n+  extractQuotas,\n   fetchAllModels,\n   pollFreeTierBatch,\n } from \"./shared.ts\";\n@@ -131,6 +133,19 @@ export default defineCommand({\n \n     if (!modelFlag) {\n       models = (await fetchAllModels(ctx.client)).map((model) => model.name);\n+      if (!off) {\n+        // Only models with an active free quota support auto-stop; enabling it on the\n+        // rest of the catalog fails server-side and aborts the remaining models.\n+        const quotaResult = await ctx.client.console(FREE_TIER_API, {\n+          queryFreeTierQuotaRequest: { models },\n+        });\n+        const freeTierModels = new Set(\n+          extractQuotas(quotaResult)\n+            .filter((quota) => quota.quotaStatus === \"VALID\" && quota.quotaInitTotal > 0)\n+            .map((quota) => quota.model),\n+        );\n+        models = models.filter((name) => freeTierModels.has(name));\n+      }\n     }\n \n     const skipped: string[] = [];"
+  },
+  {
+   "filename": "packages/commands/tests/output/usage-output.test.ts",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 1,
+   "patch": "@@ -225,6 +225,7 @@ let openCalls: Record<string, unknown>[] = [];\n let failure = false;\n let alreadyOff = false;\n let emptyModelList = false;\n+let modelList: unknown[] | undefined;\n let batchResult: unknown = batch;\n let batchHandler: ((api: string, data: Record<string, unknown>) => unknown) | undefined;\n let overviewResult: unknown = stat;\n@@ -242,6 +243,7 @@ afterEach(() => {\n   failure = false;\n   alreadyOff = false;\n   emptyModelList = false;\n+  modelList = undefined;\n   batchResult = batch;\n   batchHandler = undefined;\n   overviewResult = stat;\n@@ -298,7 +300,9 @@ async function invoke(\n       if (api === MODEL_LIST_API)\n         return emptyModelList\n           ? { list: [], total: 0 }\n-          : { list: [{ model: \"qwen-test\", capabilities: [\"TG\"] }], total: 1 };\n+          : modelList\n+            ? { list: modelList, total: modelList.length }\n+            : { list: [{ model: \"qwen-test\", capabilities: [\"TG\"] }], total: 1 };\n       if (api.includes(\"queryFreeTierQuota\"))\n         return { data: { data: { freeTierQuotas: [quota] } } };\n       if (api.includes(\"queryFreeTierOnlyStatus\"))\n@@ -789,6 +793,22 @@ test.each([\n   },\n );\n \n+test(\"auto-stop --all enables only models with a valid free quota\", async () => {\n+  modelList = [\n+    { model: \"qwen-paid\", capabilities: [\"TG\"] },\n+    { model: \"qwen-test\", capabilities: [\"TG\"] },\n+  ];\n+  const result = await invoke(\n+    { ...cases[1]!, flags: { all: true } },\n+    { format: \"json\", quiet: true },\n+  );\n+  expect(result.exitCode, result.stderr).toBe(0);\n+  const activated = calls\n+    .filter((call) => call.api.includes(\"batchActivate\"))\n+    .map((call) => call.data);\n+  expect(activated).toEqual([{ BatchActivateFreeTierOnlyRequest: { models: [\"qwen-test\"] } }]);\n+});\n+\n test(\"auto-stop transport error preserves cause.code and verbose ERROR_STACK\", async () => {\n   let mutateCalls = 0;\n   batchHandler = () => {"
+  }
+ ],
+ "test_files": [
+  "packages/commands/tests/output/usage-output.test.ts"
+ ]
+}

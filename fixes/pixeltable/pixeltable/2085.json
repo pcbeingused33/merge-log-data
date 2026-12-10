@@ -1,0 +1,41 @@
+{
+ "repo": "pixeltable/pixeltable",
+ "number": 2085,
+ "url": "https://github.com/pixeltable/pixeltable/pull/2085",
+ "title": "fix: preserve schema in empty Parquet exports",
+ "merged_at": "2026-12-04T20:30:18Z",
+ "files": [
+  {
+   "filename": "pixeltable/io/lancedb.py",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 1,
+   "patch": "@@ -104,16 +104,25 @@ def _write_batches(query: pxt.Query, batch_size_bytes: int, write: Callable[[Ite\n \n     lancedb advances the iterator on its own threads, so the query runs on the calling thread instead.\n     \"\"\"\n-    from pixeltable.utils.arrow import to_record_batches\n+    import pyarrow as pa\n+\n+    from pixeltable.utils.arrow import to_arrow_schema, to_record_batches\n \n     # maxsize=2: overlap computing the next batch with lancedb's processing of the current one\n     batches: queue.Queue = queue.Queue(maxsize=2)\n \n     def queued_batches() -> Iterator[pa.RecordBatch]:\n+        empty = True\n         while (batch := batches.get()) is not _END:\n             if batch is None:\n                 raise RuntimeError('export_lancedb() stopped')\n+            empty = False\n             yield batch\n+        if empty:\n+            # no rows: still hand lancedb the query's schema. JSON columns have no values to infer a type from,\n+            # so they use the null type\n+            json_types = {name: pa.null() for name, col_type in query.schema.items() if col_type.is_json_type()}\n+            yield pa.RecordBatch.from_pylist([], schema=to_arrow_schema(query.schema, json_types))\n \n     def drain(_: futures.Future) -> None:\n         # write() no longer reads the queue; unblock put()"
+  },
+  {
+   "filename": "pixeltable/io/parquet.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 4,
+   "patch": "@@ -82,8 +82,9 @@ def _export_parquet(\n         reject_null_images: raise an error for a null image instead of exporting it.\n     \"\"\"\n     import pyarrow as pa\n+    import pyarrow.parquet as pq\n \n-    from pixeltable.utils.arrow import to_record_batches\n+    from pixeltable.utils.arrow import to_arrow_schema, to_record_batches\n \n     if if_exists not in ('error', 'replace'):\n         raise excs.RequestError(\n@@ -136,13 +137,20 @@ def _export_parquet(\n             if reject_null_images\n             else {}\n         )\n-        for batch_num, record_batch in enumerate(to_record_batches(query, partition_size_bytes)):\n+        num_parts = 0\n+        for num_parts, record_batch in enumerate(to_record_batches(query, partition_size_bytes), start=1):\n             for name, expr in image_exprs.items():\n                 if record_batch.column(name).null_count > 0:\n                     raise null_image_error(expr)\n-            output_path = temp_path / f'part-{batch_num:05d}.parquet'\n+            output_path = temp_path / f'part-{num_parts - 1:05d}.parquet'\n             arrow_tbl = pa.Table.from_batches([record_batch])\n-            pa.parquet.write_table(arrow_tbl, str(output_path))\n+            pq.write_table(arrow_tbl, str(output_path))\n+\n+        if num_parts == 0:\n+            # Without values to infer a JSON type, use the Parquet-compatible null type.\n+            json_types = {name: pa.null() for name, col_type in schema.items() if col_type.is_json_type()}\n+            arrow_schema = to_arrow_schema(schema, json_types)\n+            pq.write_table(arrow_schema.empty_table(), str(temp_path / 'part-00000.parquet'))\n \n \n def import_parquet("
+  },
+  {
+   "filename": "tests/io/test_lancedb.py",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 0,
+   "patch": "@@ -126,6 +126,25 @@ def validate_data(lance_table_name: str, rows: list[dict[str, Any]]) -> None:\n             pxt.io.export_lancedb(t.select(t.c_int, udf_with_exc(t.c_int, 100)), error_db_path, 'test')\n         assert not error_db_path.exists()\n \n+    def test_export_empty_query(self, db_root: DatabaseRoot, tmp_path: Path) -> None:\n+        \"\"\"Exporting a query that returns no rows creates a table with the query's schema.\"\"\"\n+        skip_test_if_not_installed('lance', 'lancedb')\n+        import lancedb\n+\n+        p = db_root.make_catalog_path\n+        t = pxt.create_table(p('test_empty'), {'i': pxt.Int, 's': pxt.String})\n+        t.insert([{'i': 1, 's': 'a'}])\n+        query = t.where(t.i > 100).select(t.i, t.s)\n+        db_path = tmp_path / 'test_lancedb'\n+        pxt.io.export_lancedb(query, db_path, 'test')\n+        lance_tbl = lancedb.connect(str(db_path)).open_table('test')\n+        assert lance_tbl.schema.names == ['i', 's']\n+        assert lance_tbl.count_rows() == 0\n+\n+        # appending an empty result is a no-op\n+        pxt.io.export_lancedb(query, db_path, 'test', if_exists='append')\n+        assert lancedb.connect(str(db_path)).open_table('test').count_rows() == 0\n+\n     def test_export_query_udf(self, db_root: DatabaseRoot, tmp_path: Path) -> None:\n         \"\"\"An export that calls a query UDF in every batch succeeds and leaves no event loop open.\"\"\"\n         skip_test_if_not_installed('lance', 'lancedb')"
+  },
+  {
+   "filename": "tests/io/test_parquet.py",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 0,
+   "patch": "@@ -383,6 +383,20 @@ def test_export_parquet_simple(self, db_root: DatabaseRoot, tmp_path: pathlib.Pa\n         assert it.select(it.c3).collect() == t.where(t.c1 == 1).select(t.c3).collect()\n         assert it.select(it.c4).collect() == t.where(t.c1 == 1).select(t.c4).collect()\n \n+    @pytest.mark.db_roots('local', reason='export writes to a local Parquet directory')\n+    def test_export_parquet_empty(self, db_root: DatabaseRoot, tmp_path: pathlib.Path) -> None:\n+        skip_test_if_not_installed('pyarrow')\n+        p = db_root.make_catalog_path\n+        t = pxt.create_table(p('source'), {'id': pxt.Int | None})\n+        t.insert(id=1)\n+\n+        export_path = tmp_path / 'empty.parquet'\n+        pxt.io.export_parquet(t.where(t.id < 0), export_path)\n+\n+        imported = pxt.io.import_parquet(p('imported'), parquet_path=export_path)\n+        assert_schema_eq(imported, t)\n+        assert imported.count() == 0\n+\n     @pytest.mark.db_roots(\n         'local',\n         reason='export is read-side (collect then write a local parquet); dual-mode conversion is a separate follow-up',"
+  }
+ ],
+ "test_files": [
+  "tests/io/test_lancedb.py",
+  "tests/io/test_parquet.py"
+ ]
+}

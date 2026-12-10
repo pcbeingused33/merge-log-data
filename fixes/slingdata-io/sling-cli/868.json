@@ -1,0 +1,33 @@
+{
+ "repo": "slingdata-io/sling-cli",
+ "number": 868,
+ "url": "https://github.com/slingdata-io/sling-cli/pull/868",
+ "title": "Align Arrow and Parquet headers with column selection",
+ "merged_at": "2026-12-06T10:24:58Z",
+ "files": [
+  {
+   "filename": "core/dbio/iop/arrow.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -148,7 +148,7 @@ func NewArrowReader(reader io.Reader, selected []string) (a *ArrowReader, err er\n }\n \n func (a *ArrowReader) Columns() Columns {\n-\tif len(a.selectedColIndices) > 0 && len(a.selectedColIndices) < len(a.columns) {\n+\tif len(a.selectedColIndices) > 0 {\n \t\tnewCols := make(Columns, len(a.selectedColIndices))\n \t\tfor i, ci := range a.selectedColIndices {\n \t\t\tnewCols[i] = a.columns[ci]"
+  },
+  {
+   "filename": "core/dbio/iop/arrow_projection_test.go",
+   "status": "added",
+   "additions": 81,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,81 @@\n+package iop\n+\n+import (\n+\t\"bytes\"\n+\t\"context\"\n+\t\"os\"\n+\t\"path/filepath\"\n+\t\"testing\"\n+\n+\t\"github.com/apache/arrow-go/v18/parquet/compress\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestArrowBackedReaderColumnProjection(t *testing.T) {\n+\tsourceColumns := Columns{\n+\t\t{Name: \"left\", Type: StringType, Position: 1},\n+\t\t{Name: \"right\", Type: StringType, Position: 2},\n+\t}\n+\ttype rowWriter interface {\n+\t\tWriteRow([]any) error\n+\t\tClose() error\n+\t}\n+\ttype rowReader interface {\n+\t\tColumns() Columns\n+\t\tnextFunc(*Iterator) bool\n+\t}\n+\tfor _, format := range []string{\"arrow\", \"parquet\"} {\n+\t\tt.Run(format, func(t *testing.T) {\n+\t\t\tvar buf bytes.Buffer\n+\t\t\tvar writer rowWriter\n+\t\t\tvar err error\n+\t\t\tswitch format {\n+\t\t\tcase \"arrow\":\n+\t\t\t\twriter, err = NewArrowWriter(&buf, sourceColumns)\n+\t\t\tcase \"parquet\":\n+\t\t\t\twriter, err = NewParquetArrowWriter(&buf, sourceColumns, compress.Codecs.Uncompressed)\n+\t\t\t}\n+\t\t\trequire.NoError(t, err)\n+\t\t\trequire.NoError(t, writer.WriteRow([]any{\"A\", \"B\"}))\n+\t\t\trequire.NoError(t, writer.Close())\n+\t\t\tpath := filepath.Join(t.TempDir(), \"input.\"+format)\n+\t\t\trequire.NoError(t, os.WriteFile(path, buf.Bytes(), 0600))\n+\n+\t\t\tfor _, tc := range []struct {\n+\t\t\t\tname     string\n+\t\t\t\tselected []string\n+\t\t\t\tnames    []string\n+\t\t\t\trow      []any\n+\t\t\t}{\n+\t\t\t\t{\"reordered\", []string{\"right\", \"left\"}, []string{\"right\", \"left\"}, []any{\"B\", \"A\"}},\n+\t\t\t\t{\"unselected\", nil, []string{\"left\", \"right\"}, []any{\"A\", \"B\"}},\n+\t\t\t\t{\"subset\", []string{\"right\"}, []string{\"right\"}, []any{\"B\"}},\n+\t\t\t} {\n+\t\t\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\t\t\tfile, err := os.Open(path)\n+\t\t\t\t\trequire.NoError(t, err)\n+\t\t\t\t\tdefer file.Close()\n+\n+\t\t\t\t\tvar reader rowReader\n+\t\t\t\t\tswitch format {\n+\t\t\t\t\tcase \"arrow\":\n+\t\t\t\t\t\treader, err = NewArrowFileReader(file, tc.selected)\n+\t\t\t\t\tcase \"parquet\":\n+\t\t\t\t\t\treader, err = NewParquetArrowReader(file, tc.selected)\n+\t\t\t\t\t}\n+\t\t\t\t\trequire.NoError(t, err)\n+\n+\t\t\t\t\tcolumns := reader.Columns()\n+\t\t\t\t\tds := NewDatastreamContext(context.Background(), columns)\n+\t\t\t\t\tit := ds.NewIterator(columns, reader.nextFunc)\n+\t\t\t\t\tassert.Equal(t, tc.names, columns.Names())\n+\t\t\t\t\trequire.True(t, it.next())\n+\t\t\t\t\tassert.Equal(t, tc.row, it.Row)\n+\t\t\t\t\tassert.False(t, it.next())\n+\t\t\t\t\trequire.NoError(t, it.Context.Err())\n+\t\t\t\t})\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "core/dbio/iop/parquet_arrow.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -105,7 +105,7 @@ func NewParquetArrowReader(reader *os.File, selected []string) (p *ParquetArrowR\n }\n \n func (p *ParquetArrowReader) Columns() Columns {\n-\tif len(p.selectedColIndices) > 0 && len(p.selectedColIndices) < len(p.columns) {\n+\tif len(p.selectedColIndices) > 0 {\n \t\tnewCols := make(Columns, len(p.selectedColIndices))\n \t\tfor i, ci := range p.selectedColIndices {\n \t\t\tnewCols[i] = p.columns[ci]"
+  }
+ ],
+ "test_files": [
+  "core/dbio/iop/arrow_projection_test.go"
+ ]
+}

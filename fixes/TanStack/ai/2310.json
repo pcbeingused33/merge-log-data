@@ -1,0 +1,71 @@
+{
+ "repo": "TanStack/ai",
+ "number": 2310,
+ "url": "https://github.com/TanStack/ai/pull/2310",
+ "title": "fix(ai-gemini): report failed or cancelled agentic video interactions as RUN_ERROR",
+ "merged_at": "2026-12-04T06:46:44Z",
+ "files": [
+  {
+   "filename": ".changeset/gemini-agentic-video-status.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+'@tanstack/ai-gemini': patch\n+---\n+\n+Video understanding with `processing: \"agentic\"` now ends with `RUN_ERROR` when Gemini ends the interaction with a status such as `failed` or `cancelled`. The error code is the status. Before, the run ended with `RUN_FINISHED` and an empty reply. An `incomplete` (cut-off) answer now ends with `finishReason: 'length'`, not `stop`."
+  },
+  {
+   "filename": "docs/adapters/gemini-advanced.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -69,6 +69,8 @@ Supported models:\n \n With `agentic`, the adapter sends the request through the Interactions API of Gemini. You give the sampling rate in your prompt (\"watch it at 2 fps\"), not with `fps`. The result is deeper but slower, because the model looks at the video again on each turn.\n \n+Gemini gives each interaction a status. If the status is `incomplete`, the answer is cut off and the run ends with `finishReason: 'length'`. If the status is not `completed` or `incomplete` (for example `failed` or `cancelled`), the run ends with `RUN_ERROR`. The error code is the status.\n+\n ## Stateful conversations: Interactions API (experimental)\n \n The [Interactions API](https://ai.google.dev/gemini-api/docs/interactions) of Gemini keeps the conversation on the server. It is the Gemini equivalent of the OpenAI Responses API, and it is in Beta. You pass a `previous_interaction_id`, and the server keeps the transcript, so you do not send the full history on every turn. This also gets more cache hits for repeated starts of a prompt."
+  },
+  {
+   "filename": "docs/config.json",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -1869,7 +1869,7 @@\n           \"label\": \"Google Gemini: Advanced\",\n           \"to\": \"adapters/gemini-advanced\",\n           \"addedAt\": \"2026-10-21\",\n-          \"updatedAt\": \"2026-10-25\"\n+          \"updatedAt\": \"2026-12-04\"\n         },\n         {\n           \"label\": \"Google Vertex AI\","
+  },
+  {
+   "filename": "packages/ai-gemini/src/adapters/text.ts",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 2,
+   "patch": "@@ -647,8 +647,26 @@ export class GeminiTextAdapter<\n         { signal: withHttpTimeout(options.request?.signal, this.timeoutMs) },\n       )\n \n-      const text = interaction.output_text ?? ''\n       const usage = buildGeminiInteractionsUsage(interaction.usage)\n+\n+      // Only `completed` and `incomplete` (truncated) carry a result. Report\n+      // every other status as an error, not as a successful `stop`.\n+      if (\n+        interaction.status !== 'completed' &&\n+        interaction.status !== 'incomplete'\n+      ) {\n+        const message = `Gemini Interactions ${interaction.status}: the interaction ended without a usable response.`\n+        logger.errors('gemini.interactionsStream non-success status', {\n+          source: 'gemini.interactionsStream',\n+          status: interaction.status,\n+          interactionId: interaction.id,\n+          usage,\n+        })\n+        yield structuredStreamError(options, message, interaction.status, usage)\n+        return\n+      }\n+\n+      const text = interaction.output_text ?? ''\n       const responseMetadata = {\n         tanstack: {\n           ...(interaction.id && { responseId: interaction.id }),\n@@ -695,7 +713,7 @@ export class GeminiTextAdapter<\n         threadId,\n         model,\n         timestamp: Date.now(),\n-        finishReason: 'stop',\n+        finishReason: interaction.status === 'incomplete' ? 'length' : 'stop',\n         ...(usage && { usage }),\n       }\n     } catch (error) {"
+  },
+  {
+   "filename": "packages/ai-gemini/tests/agentic-video.test.ts",
+   "status": "modified",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -58,6 +58,7 @@ describe.each(['gemini-3.8-flash', 'gemini-3.7-flash'] as const)(\n \n     it('routes processing:\"agentic\" video parts through the Interactions API', async () => {\n       mocks.interactionsCreateSpy.mockResolvedValue({\n+        status: 'completed',\n         output_text: 'A guitar is played in a store.',\n       })\n \n@@ -108,8 +109,59 @@ describe.each(['gemini-3.8-flash', 'gemini-3.7-flash'] as const)(\n       expect(mocks.interactionsCreateSpy).not.toHaveBeenCalled()\n     })\n \n+    it.each(['failed', 'cancelled', 'budget_exceeded'] as const)(\n+      'emits only RUN_ERROR, with usage, when the interaction is %s',\n+      async (status) => {\n+        mocks.interactionsCreateSpy.mockResolvedValue({\n+          id: 'int-1',\n+          status,\n+          output_text: '',\n+          usage: { total_input_tokens: 7, total_tokens: 7 },\n+        })\n+\n+        const adapter = new GeminiTextAdapter({ apiKey: 'k' }, model)\n+        const chunks = await collect(\n+          adapter.chatStream({\n+            threadId: 'thread-1',\n+            model,\n+            messages: [videoMessage({ processing: 'agentic' })],\n+            logger: resolveDebugOption(false),\n+          }),\n+        )\n+\n+        expect(chunks.map((c) => c.type)).toEqual(['RUN_ERROR'])\n+        expect(chunks[0]).toMatchObject({\n+          code: status,\n+          message: expect.stringContaining(status),\n+          usage: { promptTokens: 7, totalTokens: 7 },\n+        })\n+      },\n+    )\n+\n+    it('reports an incomplete interaction as finishReason \"length\"', async () => {\n+      mocks.interactionsCreateSpy.mockResolvedValue({\n+        status: 'incomplete',\n+        output_text: 'A guitar is',\n+      })\n+\n+      const adapter = new GeminiTextAdapter({ apiKey: 'k' }, model)\n+      const chunks = await collect(\n+        adapter.chatStream({\n+          threadId: 'thread-1',\n+          model,\n+          messages: [videoMessage({ processing: 'agentic' })],\n+          logger: resolveDebugOption(false),\n+        }),\n+      )\n+\n+      expect(chunks.find((c) => c.type === 'RUN_FINISHED')).toMatchObject({\n+        finishReason: 'length',\n+      })\n+    })\n+\n     it('reports the interaction usage on RUN_FINISHED', async () => {\n       mocks.interactionsCreateSpy.mockResolvedValue({\n+        status: 'completed',\n         output_text: 'ok',\n         usage: {\n           total_input_tokens: 7,"
+  },
+  {
+   "filename": "packages/ai-gemini/tests/replay-parity.test.ts",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 1,
+   "patch": "@@ -669,6 +669,7 @@ describe('Gemini replay parity', () => {\n   it('tags the actual agentic API before content and preserves signed Interactions history through core', async () => {\n     mocks.interactions.mockResolvedValue({\n       id: 'interaction-real',\n+      status: 'completed',\n       model: 'reported-agentic',\n       output_text: 'ok',\n     })\n@@ -734,7 +735,11 @@ describe('Gemini replay parity', () => {\n   })\n \n   it('replays malformed tool arguments to the agentic API as {}', async () => {\n-    mocks.interactions.mockResolvedValue({ id: 'i', output_text: 'ok' })\n+    mocks.interactions.mockResolvedValue({\n+      id: 'i',\n+      status: 'completed',\n+      output_text: 'ok',\n+    })\n     await collect(\n       chat({\n         threadId: 'thread-1',\n@@ -776,6 +781,7 @@ describe('Gemini replay parity', () => {\n   it('keeps API source independent across concurrent calls on one adapter', async () => {\n     mocks.interactions.mockResolvedValue({\n       id: 'interaction-concurrent',\n+      status: 'completed',\n       output_text: 'video',\n     })\n     const adapter = new GeminiTextAdapter({ apiKey: 'key' }, 'gemini-3.7-flash')"
+  },
+  {
+   "filename": "testing/e2e/global-setup.ts",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 5,
+   "patch": "@@ -1281,7 +1281,7 @@ function geminiOmniVideoMount(): Mountable {\n  * there). The standard Gemini adapter's agentic path calls the non-streaming\n  * `interactions.create()` and reads `output_text`; aimock's native handler\n  * would stream SSE instead. This returns a completed JSON interaction with the\n- * text the spec asserts on.\n+ * text the spec asserts on, or a `failed` interaction for the failure marker.\n  */\n function geminiVideoUnderstandingMount(): Mountable {\n   return {\n@@ -1298,17 +1298,24 @@ function geminiVideoUnderstandingMount(): Mountable {\n       const body = await readJsonRequestBody(req)\n       const model =\n         typeof body?.model === 'string' ? body.model : 'gemini-3.7-flash'\n+      // A request body carrying a `[video-understanding-failed]` marker gets a\n+      // `failed` interaction with no output.\n+      const failed = JSON.stringify(body ?? {}).includes(\n+        '[video-understanding-failed]',\n+      )\n       res.statusCode = 200\n       res.setHeader('Content-Type', 'application/json')\n       res.end(\n         JSON.stringify({\n           id: 'aimock-vu-1',\n           object: 'interaction',\n-          status: 'completed',\n+          status: failed ? 'failed' : 'completed',\n           model,\n-          output_text:\n-            'The video shows a guitar being played in a music store. A ' +\n-            'musician demonstrates the instrument with a bright, clear tone.',\n+          ...(!failed && {\n+            output_text:\n+              'The video shows a guitar being played in a music store. A ' +\n+              'musician demonstrates the instrument with a bright, clear tone.',\n+          }),\n         }),\n       )\n       return true"
+  },
+  {
+   "filename": "testing/e2e/tests/video-understanding.spec.ts",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 0,
+   "patch": "@@ -33,5 +33,31 @@ for (const provider of providersFor('video-understanding')) {\n       const response = await getLastAssistantMessage(page)\n       expect(response).toContain('guitar')\n     })\n+\n+    // The provider can end the interaction as failed with no output. The run\n+    // must surface as RUN_ERROR, not a successful empty answer.\n+    test('reports a failed interaction as RUN_ERROR', async ({\n+      page,\n+      testId,\n+      aimockPort,\n+    }) => {\n+      await page.goto(\n+        featureUrl(provider, 'video-understanding', testId, aimockPort),\n+      )\n+\n+      const chatResponse = page.waitForResponse(\n+        (res) =>\n+          res.url().includes('/api/chat') && res.request().method() === 'POST',\n+      )\n+      await sendMessage(\n+        page,\n+        '[video-understanding-failed] describe this video',\n+      )\n+      const stream = await (await chatResponse).text()\n+\n+      expect(stream).toContain('RUN_ERROR')\n+      expect(stream).toContain('\"code\":\"failed\"')\n+      expect(stream).not.toContain('RUN_FINISHED')\n+    })\n   })\n }"
+  }
+ ],
+ "test_files": [
+  "packages/ai-gemini/tests/agentic-video.test.ts",
+  "packages/ai-gemini/tests/replay-parity.test.ts",
+  "testing/e2e/global-setup.ts",
+  "testing/e2e/tests/video-understanding.spec.ts"
+ ]
+}

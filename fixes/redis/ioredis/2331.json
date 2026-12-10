@@ -1,0 +1,26 @@
+{
+ "repo": "redis/ioredis",
+ "number": 2331,
+ "url": "https://github.com/redis/ioredis/pull/2331",
+ "title": "fix: enter monitoring mode before decoding the rest of the MONITOR reply chunk",
+ "merged_at": "2026-12-04T13:23:16Z",
+ "files": [
+  {
+   "filename": "lib/DataHandler.ts",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -59,6 +59,7 @@ export type FlushQueueOptions = {\n export interface DataHandledable extends EventEmitter {\n   stream: NetStream;\n   status: string;\n+  readonly mode: \"normal\" | \"subscriber\" | \"monitor\";\n   condition: Condition | null;\n   commandQueue: Deque<CommandItem>;\n \n@@ -209,6 +210,12 @@ export default class DataHandler {\n         this.redis.commandQueue.unshift(item);\n       }\n     } else {\n+      if (item.command.name === \"monitor\" && this.redis.mode === \"monitor\") {\n+        // Redis may send the first MONITOR lines in the same chunk as the\n+        // \"+OK\", and the decoder hands them over synchronously. Switch to\n+        // monitoring now so they are not taken as replies to queued commands.\n+        this.redis.status = \"monitoring\";\n+      }\n       item.command.resolve(reply);\n     }\n   }"
+  },
+  {
+   "filename": "test/unit/DataHandler.ts",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 0,
+   "patch": "@@ -440,6 +440,30 @@ describe(\"DataHandler\", () => {\n     expect(commandError.message).to.include(\"Maximum call stack size exceeded\");\n     expect(options).to.deep.equal({ offlineQueue: false });\n   });\n+\n+  it(\"treats MONITOR lines in the same chunk as the MONITOR reply as monitor data | https://github.com/redis/ioredis/issues/2329\", async () => {\n+    const setup = setupDataHandler();\n+    setup.redis.mode = \"monitor\";\n+    const errors: Error[] = [];\n+    setup.redis.on(\"error\", (err: Error) => errors.push(err));\n+    const monitorEvents: unknown[][] = [];\n+    setup.redis.on(\"monitor\", (...args: unknown[]) => monitorEvents.push(args));\n+    const command = new Command(\"monitor\", [], { replyEncoding: \"utf8\" });\n+    setup.redis.commandQueue.push({ command, select: 0 });\n+\n+    setup.write(\n+      \"+OK\\r\\n\" +\n+        '+1796305995.624798 [0 172.17.0.1:36122] \"get\" \"missing-key\"\\r\\n' +\n+        '+1796305995.624812 [0 172.17.0.1:36122] \"set\" \"a\" \"b\"\\r\\n'\n+    );\n+\n+    expect(await command.promise).to.equal(\"OK\");\n+    expect(errors).to.deep.equal([]);\n+    expect(monitorEvents).to.deep.equal([\n+      [\"1796305995.624798\", [\"get\", \"missing-key\"], \"172.17.0.1:36122\", \"0\"],\n+      [\"1796305995.624812\", [\"set\", \"a\", \"b\"], \"172.17.0.1:36122\", \"0\"],\n+    ]);\n+  });\n });\n \n type DataHandlerOptions = ConstructorParameters<typeof DataHandler>[1];"
+  }
+ ],
+ "test_files": [
+  "test/unit/DataHandler.ts"
+ ]
+}

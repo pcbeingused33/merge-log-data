@@ -1,0 +1,26 @@
+{
+ "repo": "OpenCSGs/csglite",
+ "number": 381,
+ "url": "https://github.com/OpenCSGs/csglite/pull/381",
+ "title": "fix(anthropic): forward disable_parallel_tool_use as parallel_tool_calls",
+ "merged_at": "2026-12-04T23:30:22Z",
+ "files": [
+  {
+   "filename": "internal/server/handlers_anthropic.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -923,6 +923,9 @@ func anthropicRequestToProxyBody(req api.AnthropicMessageRequest, opts inference\n \t}\n \tif tools := anthropicToolsToOpenAI(req.Tools); len(tools) > 0 {\n \t\tbody[\"tools\"] = tools\n+\t\tif anthropicDisableParallelToolUse(req.ToolChoice) {\n+\t\t\tbody[\"parallel_tool_calls\"] = false\n+\t\t}\n \t}\n \tif toolChoice := anthropicToolChoiceToOpenAI(req.ToolChoice); toolChoice != nil {\n \t\tbody[\"tool_choice\"] = toolChoice\n@@ -1179,6 +1182,18 @@ func anthropicToolChoiceToOpenAI(choice interface{}) interface{} {\n \t}\n }\n \n+// anthropicDisableParallelToolUse reports whether an Anthropic tool_choice\n+// object sets disable_parallel_tool_use, which maps to OpenAI's\n+// parallel_tool_calls=false.\n+func anthropicDisableParallelToolUse(choice interface{}) bool {\n+\tvalue, ok := choice.(map[string]interface{})\n+\tif !ok {\n+\t\treturn false\n+\t}\n+\tdisabled, _ := value[\"disable_parallel_tool_use\"].(bool)\n+\treturn disabled\n+}\n+\n func anthropicToolChoiceTypeToOpenAI(kind, name string) interface{} {\n \tswitch strings.ToLower(strings.TrimSpace(kind)) {\n \tcase \"\", \"auto\":"
+  },
+  {
+   "filename": "internal/server/handlers_anthropic_test.go",
+   "status": "modified",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -1034,3 +1034,46 @@ func TestAnthropicMessagesToOpenAI_PreservesImageBlocks(t *testing.T) {\n \t\tt.Fatalf(\"messages =\\n%s\\nwant\\n%s\", data, want)\n \t}\n }\n+\n+func TestAnthropicRequestToProxyBodyForwardsDisableParallelToolUse(t *testing.T) {\n+\tcases := []struct {\n+\t\tname       string\n+\t\ttoolChoice string\n+\t\twant       interface{}\n+\t}{\n+\t\t{name: \"auto disabled\", toolChoice: `{\"type\":\"auto\",\"disable_parallel_tool_use\":true}`, want: false},\n+\t\t{name: \"any disabled\", toolChoice: `{\"type\":\"any\",\"disable_parallel_tool_use\":true}`, want: false},\n+\t\t{name: \"tool disabled\", toolChoice: `{\"type\":\"tool\",\"name\":\"exec\",\"disable_parallel_tool_use\":true}`, want: false},\n+\t\t{name: \"explicitly allowed\", toolChoice: `{\"type\":\"auto\",\"disable_parallel_tool_use\":false}`, want: nil},\n+\t\t{name: \"unset\", toolChoice: `{\"type\":\"auto\"}`, want: nil},\n+\t}\n+\tfor _, tc := range cases {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\traw := `{\n+\t\t\t  \"model\": \"test/model\",\n+\t\t\t  \"max_tokens\": 64,\n+\t\t\t  \"messages\": [{\"role\":\"user\",\"content\":\"run pwd\"}],\n+\t\t\t  \"tools\": [{\"name\":\"exec\",\"input_schema\":{\"type\":\"object\"}}],\n+\t\t\t  \"tool_choice\": ` + tc.toolChoice + `\n+\t\t\t}`\n+\t\t\tvar req api.AnthropicMessageRequest\n+\t\t\tif err := json.Unmarshal([]byte(raw), &req); err != nil {\n+\t\t\t\tt.Fatalf(\"decode request: %v\", err)\n+\t\t\t}\n+\t\t\tbody, err := anthropicRequestToProxyBody(req, inference.Options{}, false)\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatalf(\"anthropicRequestToProxyBody: %v\", err)\n+\t\t\t}\n+\t\t\tgot, ok := body[\"parallel_tool_calls\"]\n+\t\t\tif tc.want == nil {\n+\t\t\t\tif ok {\n+\t\t\t\t\tt.Fatalf(\"parallel_tool_calls = %#v, want unset\", got)\n+\t\t\t\t}\n+\t\t\t\treturn\n+\t\t\t}\n+\t\t\tif got != tc.want {\n+\t\t\t\tt.Fatalf(\"parallel_tool_calls = %#v, want %#v\", got, tc.want)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/server/handlers_anthropic_test.go"
+ ]
+}

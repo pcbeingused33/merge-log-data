@@ -1,0 +1,33 @@
+{
+ "repo": "ENTERPILOT/GoModel",
+ "number": 1651,
+ "url": "https://github.com/ENTERPILOT/GoModel/pull/1651",
+ "title": "fix(cohere): reject non-text tool results",
+ "merged_at": "2026-12-03T09:02:57Z",
+ "files": [
+  {
+   "filename": "docs/providers/cohere.mdx",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -85,6 +85,8 @@ console.log(completion.choices[0].message.content);\n Chat streaming, system and developer messages, image URL parts, JSON response\n formats, tool definitions, tool calls, and tool results are translated to the\n Cohere v2 format. `/v1/responses` uses the same chat adapter.\n+Image URL parts are supported in user messages. Tool results accept text only\n+and return HTTP 400 if they include images or other non-text content.\n \n Cohere reasoning models enable thinking by default. To control Cohere's native\n reasoning behavior, include its `thinking` object as an extension:"
+  },
+  {
+   "filename": "internal/providers/cohere/chat.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -123,6 +123,16 @@ func toCohereMessage(message core.Message) (chatMessage, error) {\n \t\tif strings.TrimSpace(message.ToolCallID) == \"\" {\n \t\t\treturn chatMessage{}, fmt.Errorf(\"tool_call_id is required for tool messages\")\n \t\t}\n+\t\tcontent, err := core.NormalizeMessageContent(message.Content)\n+\t\tif err != nil {\n+\t\t\treturn chatMessage{}, err\n+\t\t}\n+\t\tparts, _ := content.([]core.ContentPart)\n+\t\tfor _, part := range parts {\n+\t\t\tif part.Type != \"text\" {\n+\t\t\t\treturn chatMessage{}, fmt.Errorf(\"tool messages only support text content with Cohere\")\n+\t\t\t}\n+\t\t}\n \t\tout.ToolCallID = message.ToolCallID\n \t\tout.Content = cohereToolResult(core.ExtractTextContent(message.Content))\n \t\treturn out, nil"
+  },
+  {
+   "filename": "internal/providers/cohere/cohere_test.go",
+   "status": "modified",
+   "additions": 55,
+   "deletions": 0,
+   "patch": "@@ -663,3 +663,58 @@ func TestProviderErrorsReportConfiguredInstanceName(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestChatCompletionToolResultContent(t *testing.T) {\n+\tfor _, tc := range []struct {\n+\t\tname      string\n+\t\twithImage bool\n+\t}{\n+\t\t{name: \"text only\"},\n+\t\t{name: \"text and image\", withImage: true},\n+\t} {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tserver, capture := providertest.JSONServer(t, http.StatusOK, `{\"finish_reason\":\"COMPLETE\"}`)\n+\t\t\tprovider := newTestProvider(\"key\", server.URL, server.Client(), llmclient.Hooks{})\n+\t\t\tcontent := []core.ContentPart{{Type: \"text\", Text: \"sunny\"}}\n+\t\t\tif tc.withImage {\n+\t\t\t\tcontent = append(content, core.ContentPart{\n+\t\t\t\t\tType:     \"image_url\",\n+\t\t\t\t\tImageURL: &core.ImageURLContent{URL: \"https://example.com/weather.png\"},\n+\t\t\t\t})\n+\t\t\t}\n+\t\t\tresp, err := provider.ChatCompletion(context.Background(), &core.ChatRequest{\n+\t\t\t\tModel: \"command-a-plus-05-2026\",\n+\t\t\t\tMessages: []core.Message{\n+\t\t\t\t\t{Role: \"tool\", ToolCallID: \"call-1\", Content: content},\n+\t\t\t\t},\n+\t\t\t})\n+\n+\t\t\tif tc.withImage {\n+\t\t\t\tassert.Zero(t, capture.Count())\n+\t\t\t\tassert.Nil(t, resp)\n+\t\t\t\tvar gatewayErr *core.GatewayError\n+\t\t\t\trequire.ErrorAs(t, err, &gatewayErr)\n+\t\t\t\tassert.Equal(t, http.StatusBadRequest, gatewayErr.HTTPStatusCode())\n+\t\t\t\tassert.Contains(t, err.Error(), \"messages[0]\")\n+\t\t\t\tassert.Contains(t, err.Error(), \"only support text content\")\n+\t\t\t\treturn\n+\t\t\t}\n+\n+\t\t\trequire.NoError(t, err)\n+\t\t\trequire.NotNil(t, resp)\n+\t\t\trequire.Equal(t, 1, capture.Count())\n+\t\t\tvar request struct {\n+\t\t\t\tMessages []struct {\n+\t\t\t\t\tRole       string `json:\"role\"`\n+\t\t\t\t\tToolCallID string `json:\"tool_call_id\"`\n+\t\t\t\t\tContent    string `json:\"content\"`\n+\t\t\t\t} `json:\"messages\"`\n+\t\t\t}\n+\t\t\trequire.NoError(t, json.Unmarshal(capture.Last(t).Body, &request))\n+\t\t\trequire.Len(t, request.Messages, 1)\n+\t\t\tassert.Equal(t, \"tool\", request.Messages[0].Role)\n+\t\t\tassert.Equal(t, \"call-1\", request.Messages[0].ToolCallID)\n+\t\t\tassert.JSONEq(t, `{\"result\":\"sunny\"}`, request.Messages[0].Content)\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/providers/cohere/cohere_test.go"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "Unstructured-IO/unstructured",
+ "number": 4870,
+ "url": "https://github.com/Unstructured-IO/unstructured/pull/4870",
+ "title": "fix(xlsx): read a file-like object that cannot seek, such as a pipe",
+ "merged_at": "2026-12-02T01:34:35Z",
+ "files": [
+  {
+   "filename": "test_unstructured/partition/test_xlsx.py",
+   "status": "modified",
+   "additions": 41,
+   "deletions": 0,
+   "patch": "@@ -140,6 +140,47 @@ def test_partition_xlsx_from_file():\n     assert elements[1].metadata.filename is None\n \n \n+def test_partition_xlsx_reads_a_stream_that_cannot_seek():\n+    # -- a pipe reports seekable() as false and raises UnsupportedOperation on seek --\n+    class Pipe(io.RawIOBase):\n+        def __init__(self, data: bytes):\n+            self._data = io.BytesIO(data)\n+\n+        def readable(self) -> bool:\n+            return True\n+\n+        def seekable(self) -> bool:\n+            return False\n+\n+        def readinto(self, buffer: Any) -> int:\n+            chunk = self._data.read(len(buffer))\n+            buffer[: len(chunk)] = chunk\n+            return len(chunk)\n+\n+    with open(\"example-docs/stanley-cups.xlsx\", \"rb\") as f:\n+        payload = f.read()\n+\n+    elements = partition_xlsx(file=io.BufferedReader(Pipe(payload)), include_header=False)\n+\n+    assert sum(isinstance(element, Table) for element in elements) == 2\n+    assert len(elements) == 4\n+    assert clean_extra_whitespace(elements[0].text) == EXPECTED_TITLE\n+    assert clean_extra_whitespace(elements[1].text) == EXPECTED_TEXT_XLSX\n+    assert elements[1].metadata.text_as_html == EXPECTED_TABLE_XLSX\n+\n+\n+def test_partition_xlsx_rewinds_a_seekable_file_before_reading():\n+    with open(\"example-docs/stanley-cups.xlsx\", \"rb\") as f:\n+        stream = io.BytesIO(f.read())\n+    stream.seek(8)\n+\n+    elements = partition_xlsx(file=stream, include_header=False)\n+\n+    assert len(elements) == 4\n+    assert clean_extra_whitespace(elements[0].text) == EXPECTED_TITLE\n+    assert elements[1].metadata.text_as_html == EXPECTED_TABLE_XLSX\n+\n+\n def test_partition_xlsx_from_file_like_object_with_name():\n     with open(\"example-docs/stanley-cups.xlsx\", \"rb\") as f:\n         file = io.BytesIO(f.read())"
+  },
+  {
+   "filename": "unstructured/partition/xlsx.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -324,7 +324,9 @@ def _excel_engine(self) -> str:\n     @cached_property\n     def _file_bytes(self) -> bytes:\n         if file := self._file:\n-            file.seek(0)\n+            # -- a pipe cannot be rewound; read it once from the current position --\n+            if not hasattr(file, \"seekable\") or file.seekable():\n+                file.seek(0)\n             return file.read()\n         elif self._file_path:\n             with open(self._file_path, \"rb\") as file:"
+  }
+ ],
+ "test_files": [
+  "test_unstructured/partition/test_xlsx.py"
+ ]
+}

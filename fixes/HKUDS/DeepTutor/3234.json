@@ -1,0 +1,33 @@
+{
+ "repo": "HKUDS/DeepTutor",
+ "number": 3234,
+ "url": "https://github.com/HKUDS/DeepTutor/pull/3234",
+ "title": "fix(question): preserve thinking-off settings on structured retries",
+ "merged_at": "2026-12-07T23:42:13Z",
+ "files": [
+  {
+   "filename": "deeptutor/agents/question/pipeline.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -80,7 +80,7 @@\n from deeptutor.services.config import parse_language\n from deeptutor.services.config.loader import get_capability_params\n from deeptutor.services.llm import get_llm_config, prepare_multimodal_messages\n-from deeptutor.services.llm.reasoning_params import RETRY_REASONING_EFFORT\n+from deeptutor.services.llm.reasoning_params import RETRY_REASONING_EFFORT, retry_effort_for\n from deeptutor.services.llm.request_compat import is_stream_options_unsupported\n from deeptutor.services.prompt import get_prompt_manager\n from deeptutor.services.prompt.language import append_language_directive\n@@ -1852,6 +1852,9 @@ def _kb_system_note(self) -> str:\n     def _completion_kwargs(\n         self, max_tokens: int, reasoning_effort: str | None = None\n     ) -> dict[str, Any]:\n+        # A structured retry may lower thinking, but must not turn it back on.\n+        if reasoning_effort == RETRY_REASONING_EFFORT:\n+            reasoning_effort = retry_effort_for(self.reasoning_effort)\n         return build_completion_kwargs(\n             temperature=self._temperature,\n             model=self.model,"
+  },
+  {
+   "filename": "deeptutor/services/llm/reasoning_params.py",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 0,
+   "patch": "@@ -5,6 +5,8 @@\n import re\n from typing import Any\n \n+from deeptutor.core.reasoning_efforts import normalize_reasoning_effort\n+\n #: Reasoning level to ask for on a second attempt, after a first one spent its\n #: whole ``max_tokens`` budget thinking and returned no answer. ``\"low\"``\n #: rather than ``\"minimal\"``: local/Qwen models served via vLLM reject\n@@ -79,6 +81,13 @@\n _THINKING_DISABLED_BY_DEFAULT: tuple[tuple[str, str], ...] = ()\n \n \n+def retry_effort_for(configured: str | None) -> str | None:\n+    \"\"\"Lower thinking for a structured retry, preserving an explicit off setting.\"\"\"\n+    if normalize_reasoning_effort(configured) in THINKING_OFF_EFFORTS:\n+        return None\n+    return RETRY_REASONING_EFFORT\n+\n+\n def minimax_reasoning_kwargs(\n     model: str, effort: str, *, anthropic: bool = False\n ) -> dict[str, Any] | None:"
+  },
+  {
+   "filename": "tests/agents/question/test_pipeline.py",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 0,
+   "patch": "@@ -1595,3 +1595,29 @@ def test_a_clean_quiz_is_still_reported_successful() -> None:\n     assert summary[\"completed\"] == 2\n     assert summary[\"failed\"] == 0\n     assert summary[\"success\"] is True\n+\n+\n+@pytest.mark.parametrize(\n+    (\"configured\", \"expected\"),\n+    [\n+        (\"none\", \"none\"),\n+        (\"minimal\", \"minimal\"),\n+        (\"minimum\", \"minimum\"),\n+        (\"high\", RETRY_REASONING_EFFORT),\n+        (None, RETRY_REASONING_EFFORT),\n+    ],\n+)\n+def test_reasoning_retry_does_not_turn_thinking_back_on(configured, expected) -> None:\n+    \"\"\"The plan and repair retries lower thinking; with it already off, they must keep it off.\"\"\"\n+    pipeline = _make_pipeline()\n+    pipeline.reasoning_effort = configured\n+    seen: list[Any] = []\n+\n+    def _capture(**kwargs: Any) -> dict[str, Any]:\n+        seen.append(kwargs[\"reasoning_effort\"])\n+        return {}\n+\n+    with patch(\"deeptutor.agents.question.pipeline.build_completion_kwargs\", side_effect=_capture):\n+        pipeline._completion_kwargs(256, RETRY_REASONING_EFFORT)\n+\n+    assert seen == [expected]"
+  }
+ ],
+ "test_files": [
+  "tests/agents/question/test_pipeline.py"
+ ]
+}

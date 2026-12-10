@@ -1,0 +1,64 @@
+{
+ "repo": "redis/redis-vl-python",
+ "number": 891,
+ "url": "https://github.com/redis/redis-vl-python/pull/891",
+ "title": "fix(search): always request raw bytes for hand-built FT.SEARCH",
+ "merged_at": "2026-12-09T09:48:34Z",
+ "files": [
+  {
+   "filename": "redisvl/index/index.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 8,
+   "patch": "@@ -53,7 +53,6 @@\n     from redis.commands.search.result import Result\n     from redisvl.query.query import BaseQuery\n \n-from redis.client import NEVER_DECODE\n from redis.commands.search.aggregation import AggregateRequest\n from redis.commands.search.index_definition import IndexDefinition\n from redis.commands.search.query import Query\n@@ -98,7 +97,7 @@\n     VectorIndexAlgorithm,\n )\n from redisvl.utils.log import get_logger\n-from redisvl.utils.redis_protocol import get_protocol_version\n+from redisvl.utils.redis_protocol import get_search_options\n \n logger = get_logger(__name__)\n \n@@ -2090,9 +2089,7 @@ def batch_search(\n         \"\"\"\n         all_results = []\n         search = self._redis_client.ft(self.schema.index.name)\n-        options = {}\n-        if get_protocol_version(self._redis_client) not in [\"3\", 3]:\n-            options[NEVER_DECODE] = True\n+        options = get_search_options()\n \n         for i in range(0, len(queries), batch_size):\n             batch_queries = queries[i : i + batch_size]\n@@ -3444,9 +3441,7 @@ async def batch_search(\n         all_results = []\n         client = await self._get_client()\n         search = client.ft(self.schema.index.name)\n-        options = {}\n-        if get_protocol_version(client) not in [\"3\", 3]:\n-            options[NEVER_DECODE] = True\n+        options = get_search_options()\n \n         for i in range(0, len(queries), batch_size):\n             batch_queries = queries[i : i + batch_size]"
+  },
+  {
+   "filename": "redisvl/redis/utils.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 8,
+   "patch": "@@ -5,7 +5,7 @@\n \n from redis import RedisCluster\n from redis.asyncio.cluster import RedisCluster as AsyncRedisCluster\n-from redis.client import NEVER_DECODE, Pipeline\n+from redis.client import Pipeline\n from redis.commands.search import AsyncSearch, Search\n from redis.commands.search.aggregation import AggregateResult, Cursor\n from redis.commands.search.commands import (\n@@ -26,7 +26,7 @@\n from redis.commands.search.result import Result\n from redis.exceptions import ResponseError\n \n-from redisvl.utils.redis_protocol import get_protocol_version\n+from redisvl.utils.redis_protocol import get_search_options\n from redisvl.utils.utils import lazy_import\n \n # Lazy import numpy\n@@ -436,9 +436,7 @@ def cluster_search(\n     args, built_query = client._mk_query_args(query, query_params=query_params)\n     st = time.monotonic()\n \n-    options = {}\n-    if get_protocol_version(client.client) not in [\"3\", 3]:\n-        options[NEVER_DECODE] = True\n+    options = get_search_options()\n \n     node = client.client.get_default_node()\n     res = client.execute_command(SEARCH_CMD, *args, **options, target_nodes=[node])\n@@ -461,9 +459,7 @@ async def async_cluster_search(\n     args, built_query = client._mk_query_args(query, query_params=query_params)\n     st = time.monotonic()\n \n-    options = {}\n-    if get_protocol_version(client.client) not in [\"3\", 3]:\n-        options[NEVER_DECODE] = True\n+    options = get_search_options()\n \n     node = client.client.get_default_node()\n     res = await client.execute_command("
+  },
+  {
+   "filename": "redisvl/utils/redis_protocol.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 0,
+   "patch": "@@ -28,3 +28,15 @@ def get_protocol_version(client) -> str | None:\n         # This happens when ClusterPipeline doesn't have nodes_manager\n         # Return None to let the caller decide what to do\n         return None\n+\n+\n+def get_search_options() -> dict:\n+    \"\"\"Options for a hand-built ``execute_command(FT.SEARCH, ...)`` call.\n+\n+    Search replies can hold binary values such as vectors, so the connection\n+    must not decode them. The result parsers decode the text fields\n+    themselves, on every protocol and redis-py version.\n+    \"\"\"\n+    from redis.client import NEVER_DECODE\n+\n+    return {NEVER_DECODE: True}"
+  },
+  {
+   "filename": "tests/integration/test_async_search_index.py",
+   "status": "modified",
+   "additions": 44,
+   "deletions": 1,
+   "patch": "@@ -9,7 +9,7 @@\n from redisvl.index import AsyncSearchIndex\n from redisvl.query import TextQuery, VectorQuery\n from redisvl.query.query import FilterQuery\n-from redisvl.redis.utils import convert_bytes\n+from redisvl.redis.utils import array_to_buffer, convert_bytes\n from redisvl.schema import IndexSchema, StorageType\n from redisvl.schema.fields import VectorIndexAlgorithm\n \n@@ -723,6 +723,49 @@ async def test_batch_query_with_multiple_batches(async_index):\n     assert results[1][0][\"id\"] == \"rvl:2\"\n \n \n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\"protocol\", [2, 3])\n+async def test_batch_query_returns_vectors_with_decode_responses(\n+    redis_url, redis_test_name, protocol\n+):\n+    name = redis_test_name(\"batch_decode\")\n+    client = AsyncRedis.from_url(redis_url, protocol=protocol, decode_responses=True)\n+    index = AsyncSearchIndex.from_dict(\n+        {\n+            \"index\": {\"name\": name, \"prefix\": f\"{name}:\"},\n+            \"fields\": [\n+                {\"name\": \"test\", \"type\": \"tag\"},\n+                {\n+                    \"name\": \"embedding\",\n+                    \"type\": \"vector\",\n+                    \"attrs\": {\n+                        \"dims\": 3,\n+                        \"distance_metric\": \"cosine\",\n+                        \"algorithm\": \"flat\",\n+                        \"datatype\": \"float32\",\n+                    },\n+                },\n+            ],\n+        },\n+        redis_client=client,\n+    )\n+    await index.create(overwrite=True, drop=True)\n+    try:\n+        # -0.1 encodes as 0xcd..., which is not valid UTF-8.\n+        vector = array_to_buffer([-0.1, 0.2, 0.3], \"float32\")\n+        await index.load(\n+            [{\"id\": \"1\", \"test\": \"foo\", \"embedding\": vector}], id_field=\"id\"\n+        )\n+\n+        query = FilterQuery(\"@test:{foo}\", return_fields=[\"test\", \"embedding\"])\n+        (results,) = await index.batch_query([query])\n+\n+        assert [doc[\"test\"] for doc in results] == [\"foo\"]\n+    finally:\n+        await index.delete(drop=True)\n+        await client.aclose()\n+\n+\n @pytest.mark.asyncio\n async def test_async_search_index_expire_keys(async_index):\n     \"\"\"Test that AsyncSearchIndex.expire_keys method properly sets expiration times on keys.\"\"\""
+  },
+  {
+   "filename": "tests/integration/test_search_index.py",
+   "status": "modified",
+   "additions": 41,
+   "deletions": 1,
+   "patch": "@@ -11,7 +11,7 @@\n from redisvl.query import TextQuery, VectorQuery\n from redisvl.query.query import FilterQuery\n from redisvl.redis.connection import RedisConnectionFactory\n-from redisvl.redis.utils import convert_bytes\n+from redisvl.redis.utils import array_to_buffer, convert_bytes\n from redisvl.schema import IndexSchema, StorageType\n from redisvl.schema.fields import VectorIndexAlgorithm\n from tests.conftest import skip_if_no_redis_search\n@@ -777,6 +777,46 @@ def test_batch_query_with_multiple_batches(index):\n     assert results[1][0][\"id\"] == \"rvl:2\"\n \n \n+@pytest.mark.parametrize(\"protocol\", [2, 3])\n+def test_batch_query_returns_vectors_with_decode_responses(\n+    redis_url, redis_test_name, protocol\n+):\n+    name = redis_test_name(\"batch_decode\")\n+    client = Redis.from_url(redis_url, protocol=protocol, decode_responses=True)\n+    index = SearchIndex.from_dict(\n+        {\n+            \"index\": {\"name\": name, \"prefix\": f\"{name}:\"},\n+            \"fields\": [\n+                {\"name\": \"test\", \"type\": \"tag\"},\n+                {\n+                    \"name\": \"embedding\",\n+                    \"type\": \"vector\",\n+                    \"attrs\": {\n+                        \"dims\": 3,\n+                        \"distance_metric\": \"cosine\",\n+                        \"algorithm\": \"flat\",\n+                        \"datatype\": \"float32\",\n+                    },\n+                },\n+            ],\n+        },\n+        redis_client=client,\n+    )\n+    index.create(overwrite=True, drop=True)\n+    try:\n+        # -0.1 encodes as 0xcd..., which is not valid UTF-8.\n+        vector = array_to_buffer([-0.1, 0.2, 0.3], \"float32\")\n+        index.load([{\"id\": \"1\", \"test\": \"foo\", \"embedding\": vector}], id_field=\"id\")\n+\n+        query = FilterQuery(\"@test:{foo}\", return_fields=[\"test\", \"embedding\"])\n+        (results,) = index.batch_query([query])\n+\n+        assert [doc[\"test\"] for doc in results] == [\"foo\"]\n+    finally:\n+        index.delete(drop=True)\n+        client.close()\n+\n+\n def test_search_index_expire_keys(index):\n     \"\"\"Test that SearchIndex.expire_keys method properly sets expiration times on keys.\"\"\"\n     # Create the index and load some data"
+  },
+  {
+   "filename": "tests/unit/test_redis_protocol_wrapper.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 18,
+   "patch": "@@ -7,7 +7,7 @@\n import pytest\n from redis.cluster import ClusterPipeline\n \n-from redisvl.utils.redis_protocol import get_protocol_version\n+from redisvl.utils.redis_protocol import get_protocol_version, get_search_options\n \n \n def test_get_protocol_version_handles_missing_nodes_manager():\n@@ -48,24 +48,11 @@ def test_get_protocol_version_with_none_client():\n     assert result is None\n \n \n-def test_protocol_version_affects_never_decode():\n+def test_get_search_options_never_decodes():\n     \"\"\"\n-    Test that None protocol version results in NEVER_DECODE being set.\n-    This is the actual behavior in redisvl code.\n+    Hand-built FT.SEARCH calls always ask the connection for raw bytes,\n+    whatever the protocol, so vector values survive decode_responses=True.\n     \"\"\"\n     from redis.client import NEVER_DECODE\n \n-    mock_pipeline = Mock(spec=ClusterPipeline)\n-    if hasattr(mock_pipeline, \"nodes_manager\"):\n-        delattr(mock_pipeline, \"nodes_manager\")\n-\n-    protocol = get_protocol_version(mock_pipeline)\n-\n-    # This simulates the code in index.py and utils.py\n-    options = {}\n-    if protocol not in [\"3\", 3]:\n-        options[NEVER_DECODE] = True\n-\n-    # When protocol is None, NEVER_DECODE should be set\n-    assert protocol is None\n-    assert NEVER_DECODE in options\n+    assert get_search_options() == {NEVER_DECODE: True}"
+  },
+  {
+   "filename": "tests/unit/test_search_resp3.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -12,6 +12,7 @@\n \n import pytest\n from redis.asyncio.cluster import RedisCluster as AsyncRedisCluster\n+from redis.client import NEVER_DECODE\n from redis.cluster import RedisCluster\n from redis.commands.search import AsyncSearch, Search\n \n@@ -59,13 +60,18 @@ def test_cluster_query_on_resp3():\n         {\"id\": \"test:1\", \"t\": \"foo\"}\n     ]\n     assert index.query(CountQuery(FilterExpression(\"*\"))) == 1\n+    for call in index._redis_client.execute_command.call_args_list:\n+        assert call.kwargs.get(NEVER_DECODE) is True\n \n \n @pytest.mark.asyncio\n async def test_async_cluster_query_on_resp3():\n     index = _resp3_cluster_index(AsyncSearchIndex, AsyncRedisCluster, AsyncSearch)\n+    client = await index._get_client()\n \n     assert await index.query(FilterQuery(filter_expression=\"@t:{foo}\")) == [\n         {\"id\": \"test:1\", \"t\": \"foo\"}\n     ]\n     assert await index.query(CountQuery(FilterExpression(\"*\"))) == 1\n+    for call in client.execute_command.call_args_list:\n+        assert call.kwargs.get(NEVER_DECODE) is True"
+  }
+ ],
+ "test_files": [
+  "tests/integration/test_async_search_index.py",
+  "tests/integration/test_search_index.py",
+  "tests/unit/test_redis_protocol_wrapper.py",
+  "tests/unit/test_search_resp3.py"
+ ]
+}
