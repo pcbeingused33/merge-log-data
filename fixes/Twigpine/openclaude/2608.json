@@ -1,0 +1,56 @@
+{
+ "repo": "Twigpine/openclaude",
+ "number": 2608,
+ "url": "https://github.com/Twigpine/openclaude/pull/2608",
+ "title": "fix(api): accept SSE data fields without a space after the colon",
+ "merged_at": "2026-12-08T03:42:13Z",
+ "files": [
+  {
+   "filename": "src/services/api/codexShim.test.ts",
+   "status": "modified",
+   "additions": 103,
+   "deletions": 0,
+   "patch": "@@ -135,6 +135,109 @@ async function importFreshProviderConfigModule() {\n   return import(`./providerConfig.js?ts=${Date.now()}-${Math.random()}`)\n }\n \n+async function collectStreamResult(responseText: string) {\n+  const stream = new ReadableStream({\n+    start(controller) {\n+      controller.enqueue(new TextEncoder().encode(responseText))\n+      controller.close()\n+    },\n+  })\n+\n+  let text = ''\n+  let outputTokens: number | undefined\n+  for await (const event of codexStreamToAnthropic(new Response(stream), 'gpt-5.4')) {\n+    const { delta, usage } = event as {\n+      delta?: { text?: string }\n+      usage?: { output_tokens?: number }\n+    }\n+    if (event.type === 'content_block_delta') text += delta?.text ?? ''\n+    if (event.type === 'message_delta') outputTokens = usage?.output_tokens\n+  }\n+  return { text, outputTokens }\n+}\n+\n+const completedData =\n+  '{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":7}}}'\n+\n+test('reads Codex SSE fields that omit the space after the colon', async () => {\n+  const result = await collectStreamResult(\n+    [\n+      'event:response.output_text.delta',\n+      'data:{\"delta\":\"hi\"}',\n+      '',\n+      'event:response.completed',\n+      `data:${completedData}`,\n+      '',\n+      '',\n+    ].join('\\n'),\n+  )\n+\n+  expect(result).toEqual({ text: 'hi', outputTokens: 7 })\n+})\n+\n+test('falls back to data.type when a Codex SSE event: line is empty', async () => {\n+  const result = await collectStreamResult(\n+    [\n+      'event:',\n+      'data:{\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}',\n+      '',\n+      'event:',\n+      `data:${completedData}`,\n+      '',\n+      '',\n+    ].join('\\n'),\n+  )\n+\n+  expect(result).toEqual({ text: 'hi', outputTokens: 7 })\n+})\n+\n+test('uses the last event: field of a Codex SSE frame', async () => {\n+  const result = await collectStreamResult(\n+    [\n+      'event:',\n+      'event: response.output_text.delta',\n+      'data: {\"delta\":\"hi\"}',\n+      '',\n+      'event: response.completed',\n+      `data: ${completedData}`,\n+      '',\n+      '',\n+    ].join('\\n'),\n+  )\n+\n+  expect(result).toEqual({ text: 'hi', outputTokens: 7 })\n+})\n+\n+test('completes on a Codex [DONE] frame that starts with an empty data: line', async () => {\n+  const { response, close } = makeStallingCodexResponse(\n+    [\n+      'event: response.output_text.delta',\n+      'data: {\"delta\":\"hi\"}',\n+      '',\n+      'data:',\n+      'data: [DONE]',\n+      '',\n+      '',\n+    ].join('\\n'),\n+  )\n+\n+  let text = ''\n+  const drain = async () => {\n+    for await (const event of codexStreamToAnthropic(response, 'gpt-5.4')) {\n+      const { delta } = event as { delta?: { text?: string } }\n+      if (event.type === 'content_block_delta') text += delta?.text ?? ''\n+    }\n+  }\n+\n+  try {\n+    await waitForPromise(drain(), 1000, 'stream did not complete on [DONE]')\n+  } finally {\n+    close()\n+  }\n+\n+  expect(text).toBe('hi')\n+})\n+\n describe('Codex provider config', () => {\n   const originalOpenaiBaseUrl = process.env.OPENAI_BASE_URL\n   const originalOpenaiApiBase = process.env.OPENAI_API_BASE"
+  },
+  {
+   "filename": "src/services/api/codexShim.ts",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 6,
+   "patch": "@@ -844,15 +844,18 @@ async function* readSseEvents(\n           continue\n         }\n \n-        const eventLine = lines.find(line => line.startsWith('event: '))\n-        const dataLines = lines.filter(line => line.startsWith('data: '))\n+        // SSE: the last `event` field of a frame wins.\n+        const eventLine = lines.filter(line => line.startsWith('event:')).at(-1)\n+        const dataLines = lines.filter(line => line.startsWith('data:'))\n         if (dataLines.length === 0) {\n           controlFrameCount++\n           continue\n         }\n \n-        const rawData = dataLines.map(line => line.slice(6)).join('\\n')\n-        if (rawData === '[DONE]') {\n+        const rawData = dataLines\n+          .map(line => line.slice(5).replace(/^ /, ''))\n+          .join('\\n')\n+        if (rawData.trim() === '[DONE]') {\n           doneMarkerObserved = true\n           controlFrameCount++\n           traceInterruptionEvent('codex_stream.control_frame', {\n@@ -880,8 +883,9 @@ async function* readSseEvents(\n           continue\n         }\n \n-        const event = eventLine?.slice(7).trim() ??\n-          (typeof data.type === 'string' ? data.type : undefined)\n+        const eventName = eventLine?.slice(6).trim()\n+        const event =\n+          eventName || (typeof data.type === 'string' ? data.type : undefined)\n         if (!event) {\n           controlFrameCount++\n           continue"
+  },
+  {
+   "filename": "src/services/api/openaiShim/geminiStreamConversion.test.ts",
+   "status": "modified",
+   "additions": 45,
+   "deletions": 0,
+   "patch": "@@ -264,3 +264,48 @@ test('reports SAFETY with no content as a blocked reply', async () => {\n     delta: { stop_reason: 'end_turn' },\n   })\n })\n+\n+test('reads SSE data fields that omit the space after the colon', async () => {\n+  const payload = JSON.stringify({\n+    candidates: [{ content: { parts: [{ text: 'hi' }] }, finishReason: 'STOP' }],\n+  })\n+  const events = await collectEvents(\n+    new Response(`data:${payload}\\n\\ndata:[DONE]\\n\\n`, {\n+      headers: { 'Content-Type': 'text/event-stream' },\n+    }),\n+  )\n+\n+  expect(events).toContainEqual(\n+    expect.objectContaining({\n+      type: 'content_block_delta',\n+      delta: { type: 'text_delta', text: 'hi' },\n+    }),\n+  )\n+})\n+\n+test('completes on a [DONE] frame that starts with an empty data: line', async () => {\n+  const payload = JSON.stringify({\n+    candidates: [{ content: { parts: [{ text: 'hi' }] }, finishReason: 'STOP' }],\n+  })\n+  let cancelled = false\n+  const response = new Response(\n+    new ReadableStream<Uint8Array>({\n+      start(controller) {\n+        controller.enqueue(\n+          new TextEncoder().encode(\n+            `data: ${payload}\\n\\ndata:\\ndata: [DONE]\\n\\n`,\n+          ),\n+        )\n+      },\n+      cancel() {\n+        cancelled = true\n+      },\n+    }),\n+    { headers: { 'Content-Type': 'text/event-stream' } },\n+  )\n+\n+  const events = await collectEvents(response)\n+\n+  expect(events.at(-1)).toMatchObject({ type: 'message_stop' })\n+  expect(cancelled).toBe(true)\n+})"
+  },
+  {
+   "filename": "src/services/api/openaiShim/geminiStreamConversion.ts",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 3,
+   "patch": "@@ -158,14 +158,16 @@ export async function* geminiSseToAnthropic(\n       for (const chunk of chunks) {\n         throwIfStreamAborted(signal)\n         const lines = chunk.split('\\n').map(line => line.trim()).filter(Boolean)\n-        const dataLines = lines.filter(line => line.startsWith('data: '))\n+        const dataLines = lines.filter(line => line.startsWith('data:'))\n         if (dataLines.length === 0) {\n           streamTrace.recordControl()\n           continue\n         }\n \n-        const rawData = dataLines.map(line => line.slice(6)).join('\\n')\n-        if (rawData === '[DONE]') {\n+        const rawData = dataLines\n+          .map(line => line.slice(5).replace(/^ /, ''))\n+          .join('\\n')\n+        if (rawData.trim() === '[DONE]') {\n           streamTrace.recordControl()\n           protocolComplete = true\n           yield* emitMessageStart()"
+  },
+  {
+   "filename": "src/services/api/openaiShim/streamConversion.test.ts",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 0,
+   "patch": "@@ -741,3 +741,27 @@ test('Gemini converter starts an empty message and maps blocked finishes', async\n     usage: {},\n   })\n })\n+\n+test('reads SSE data fields that omit the space after the colon', async () => {\n+  const chunk = JSON.stringify(makeOpenAIChunk({ content: 'hi' }, 'stop'))\n+  const events = await collect(\n+    openaiStreamToAnthropic(\n+      new Response(`data:${chunk}\\n\\ndata:[DONE]\\n\\n`, {\n+        headers: { 'content-type': 'text/event-stream' },\n+      }),\n+      'test-model',\n+      undefined,\n+      false,\n+      undefined,\n+      createStreamDependencies(),\n+    ),\n+  )\n+\n+  expect(events).toContainEqual(\n+    expect.objectContaining({\n+      type: 'content_block_delta',\n+      delta: { type: 'text_delta', text: 'hi' },\n+    }),\n+  )\n+  expect(events.at(-1)).toMatchObject({ type: 'message_stop' })\n+})"
+  },
+  {
+   "filename": "src/services/api/openaiShim/streamConversion.ts",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 3,
+   "patch": "@@ -564,14 +564,18 @@ export async function* openaiStreamToAnthropic(\n       throwIfStreamAborted(signal)\n       const trimmed = line.trim()\n       if (!trimmed) continue\n-      if (trimmed === 'data: [DONE]') {\n+      // The space after `data:` is optional in SSE.\n+      const data = trimmed.startsWith('data:')\n+        ? trimmed.slice(5).replace(/^ /, '')\n+        : undefined\n+      if (data === '[DONE]') {\n         streamTrace.recordControl()\n         // `[DONE]` is protocol completion; do not wait for a transport EOF.\n         // Leave streamComplete false so finally cancels an unread response body.\n         protocolComplete = true\n         break\n       }\n-      if (!trimmed.startsWith('data: ')) {\n+      if (data === undefined) {\n         if (trimmed.startsWith(':') || trimmed.startsWith('event:')) {\n           streamTrace.recordControl()\n         } else {\n@@ -582,7 +586,7 @@ export async function* openaiStreamToAnthropic(\n \n       let chunk: OpenAIStreamChunk\n       try {\n-        const parsed: unknown = JSON.parse(trimmed.slice(6))\n+        const parsed: unknown = JSON.parse(data)\n         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {\n           streamTrace.recordIgnored()\n         } else {"
+  }
+ ],
+ "test_files": [
+  "src/services/api/codexShim.test.ts",
+  "src/services/api/openaiShim/geminiStreamConversion.test.ts",
+  "src/services/api/openaiShim/streamConversion.test.ts"
+ ]
+}

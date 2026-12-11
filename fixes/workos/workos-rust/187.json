@@ -1,0 +1,24 @@
+{
+ "repo": "workos/workos-rust",
+ "number": 187,
+ "url": "https://github.com/workos/workos-rust/pull/187",
+ "title": "fix(client): cap Retry-After sleep at 60 seconds",
+ "merged_at": "2026-12-10T21:28:23Z",
+ "files": [
+  {
+   "filename": "README.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -297,7 +297,7 @@ let token: &str = session.access_token.expose();\n \n ## Retries\n \n-The client retries `429` and `5xx` responses (plus retryable transport errors) up to `max_retries` times — default `3` — with exponential backoff and equal-jitter. The `Retry-After` header is honored when present and supersedes the computed backoff.\n+The client retries `429` and `5xx` responses (plus retryable transport errors) up to `max_retries` times — default `3` — with exponential backoff and equal-jitter. The `Retry-After` header is honored when present and supersedes the computed backoff. The client waits no more than 60 seconds for a `Retry-After` value.\n \n To preserve at-most-once semantics for state-changing calls, only safe HTTP methods (`GET`/`HEAD`/`OPTIONS`) and requests carrying an `Idempotency-Key` are auto-retried. POST/PUT/PATCH/DELETE without an idempotency key are sent exactly once. Keep in mind that the server only deduplicates on audit log event creation, so a retried mutation on any other endpoint may be applied more than once even when a key is attached.\n "
+  },
+  {
+   "filename": "src/client.rs",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 3,
+   "patch": "@@ -621,12 +621,20 @@ fn is_safe_method(m: &Method) -> bool {\n     matches!(*m, Method::GET | Method::HEAD | Method::OPTIONS)\n }\n \n+/// Longest time the retry loop will sleep on a server-supplied `Retry-After`.\n+/// Larger values are clamped so a misbehaving server or proxy cannot park the\n+/// calling task for hours.\n+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);\n+\n /// Parse a `Retry-After` header value into a [`Duration`]. Supports the\n /// integer-seconds form; HTTP-date is left to upstream callers (the API\n-/// uses seconds in practice).\n+/// uses seconds in practice). The result is clamped to [`MAX_RETRY_AFTER`].\n pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {\n     let raw = headers.get(RETRY_AFTER)?.to_str().ok()?;\n-    raw.trim().parse::<u64>().ok().map(Duration::from_secs)\n+    raw.trim()\n+        .parse::<u64>()\n+        .ok()\n+        .map(|s| Duration::from_secs(s).min(MAX_RETRY_AFTER))\n }\n \n pub(crate) fn backoff_delay(attempt: u32, jitter: bool) -> Duration {\n@@ -809,8 +817,25 @@ fn default_transport(_timeout: Duration) -> SharedTransport {\n \n #[cfg(test)]\n mod tests {\n-    use super::{path_segment, validate_path};\n+    use super::{path_segment, retry_after, validate_path};\n     use crate::Error;\n+    use http::{HeaderMap, HeaderValue, header::RETRY_AFTER};\n+    use std::time::Duration;\n+\n+    #[test]\n+    fn retry_after_is_capped_at_sixty_seconds() {\n+        let with = |v: &'static str| {\n+            let mut h = HeaderMap::new();\n+            h.insert(RETRY_AFTER, HeaderValue::from_static(v));\n+            retry_after(&h)\n+        };\n+        assert_eq!(with(\"30\"), Some(Duration::from_secs(30)));\n+        assert_eq!(with(\"60\"), Some(Duration::from_secs(60)));\n+        assert_eq!(with(\"3600\"), Some(Duration::from_secs(60)));\n+        assert_eq!(with(\"18446744073709551615\"), Some(Duration::from_secs(60)));\n+        assert_eq!(with(\"soon\"), None);\n+        assert_eq!(retry_after(&HeaderMap::new()), None);\n+    }\n \n     #[test]\n     fn validate_path_rejects_empty_and_whatwg_dot_segments() {"
+  }
+ ],
+ "test_files": []
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "dynamiq-ai/dynamiq",
+ "number": 1198,
+ "url": "https://github.com/dynamiq-ai/dynamiq/pull/1198",
+ "title": "feat(opensearch): support !=, in and not in filter operators",
+ "merged_at": "2026-12-07T15:14:39Z",
+ "files": [
+  {
+   "filename": "dynamiq/storages/vector/opensearch/filters.py",
+   "status": "modified",
+   "additions": 64,
+   "deletions": 0,
+   "patch": "@@ -314,8 +314,72 @@ def _contains_any(field: str, value: Any) -> dict[str, Any]:\n     return {\"terms\": {field: value}}\n \n \n+def _not_equal(field: str, value: Any) -> dict[str, Any]:\n+    \"\"\"\n+    Creates a not-equal comparison filter (the negation of ``_equal``).\n+\n+    Args:\n+        field (str): The field to compare.\n+        value (Any): The value to compare against.\n+\n+    Returns:\n+        dict[str, Any]: A ``bool``/``must_not`` filter wrapping the equality match.\n+\n+    Raises:\n+        VectorStoreFilterException: If the value type is not supported.\n+    \"\"\"\n+    return {\"bool\": {\"must_not\": [_equal(field, value)]}}\n+\n+\n+def _in(field: str, value: Any) -> dict[str, Any]:\n+    \"\"\"\n+    Creates an 'in' comparison filter using OpenSearch's ``terms`` query.\n+\n+    When all values are strings the ``.keyword`` sub-field is used for exact matching,\n+    mirroring ``_equal``.\n+\n+    Args:\n+        field (str): The field to compare.\n+        value (Any): The list of values to compare against.\n+\n+    Returns:\n+        dict[str, Any]: An 'in' comparison filter.\n+\n+    Raises:\n+        VectorStoreFilterException: If the value is not a list.\n+    \"\"\"\n+    if not isinstance(value, list):\n+        msg = f\"{field}'s value must be a list when using 'in' or 'not in' comparators in OpenSearch\"\n+        raise VectorStoreFilterException(msg)\n+\n+    if value and all(isinstance(v, str) for v in value):\n+        field = f\"{field}.keyword\"\n+\n+    return {\"terms\": {field: value}}\n+\n+\n+def _not_in(field: str, value: Any) -> dict[str, Any]:\n+    \"\"\"\n+    Creates a 'not in' comparison filter (the negation of ``_in``).\n+\n+    Args:\n+        field (str): The field to compare.\n+        value (Any): The list of values to compare against.\n+\n+    Returns:\n+        dict[str, Any]: A ``bool``/``must_not`` filter wrapping the ``terms`` query.\n+\n+    Raises:\n+        VectorStoreFilterException: If the value is not a list.\n+    \"\"\"\n+    return {\"bool\": {\"must_not\": [_in(field, value)]}}\n+\n+\n COMPARISON_OPERATORS = {\n     \"==\": _equal,\n+    \"!=\": _not_equal,\n+    \"in\": _in,\n+    \"not in\": _not_in,\n     \">\": _greater_than,\n     \">=\": _greater_than_equal,\n     \"<\": _less_than,"
+  },
+  {
+   "filename": "dynamiq/storages/vector/opensearch/opensearch.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -524,7 +524,7 @@ def delete_documents_by_file_ids(self, file_ids: list[str], batch_size: int = 50\n         \"\"\"Delete documents whose metadata holds one of the file IDs.\n \n         File IDs are matched exactly on ``metadata.file_id``. The shared file ID filter cannot be used: it names a\n-        top-level ``file_id`` field and uses the \"in\" operator, which these filters do not support.\n+        top-level ``file_id`` field, not ``metadata.file_id``.\n \n         Args:\n             file_ids (list[str]): The file IDs to filter by."
+  },
+  {
+   "filename": "tests/unit/storages/vector/opensearch/test_opensearch_filters.py",
+   "status": "added",
+   "additions": 53,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,53 @@\n+import pytest\n+\n+from dynamiq.storages.vector.exceptions import VectorStoreFilterException\n+from dynamiq.storages.vector.opensearch.filters import _normalize_filters\n+\n+\n+def test_not_equal_string_uses_must_not_on_keyword():\n+    filters = {\"field\": \"color\", \"operator\": \"!=\", \"value\": \"red\"}\n+    assert _normalize_filters(filters) == {\"must\": [{\"bool\": {\"must_not\": [{\"match\": {\"color.keyword\": \"red\"}}]}}]}\n+\n+\n+def test_not_equal_number():\n+    filters = {\"field\": \"year\", \"operator\": \"!=\", \"value\": 2020}\n+    assert _normalize_filters(filters) == {\"must\": [{\"bool\": {\"must_not\": [{\"match\": {\"year\": 2020}}]}}]}\n+\n+\n+def test_in_strings_uses_terms_on_keyword():\n+    filters = {\"field\": \"color\", \"operator\": \"in\", \"value\": [\"red\", \"blue\"]}\n+    assert _normalize_filters(filters) == {\"must\": [{\"terms\": {\"color.keyword\": [\"red\", \"blue\"]}}]}\n+\n+\n+def test_in_numbers_uses_terms():\n+    filters = {\"field\": \"year\", \"operator\": \"in\", \"value\": [2020, 2021]}\n+    assert _normalize_filters(filters) == {\"must\": [{\"terms\": {\"year\": [2020, 2021]}}]}\n+\n+\n+def test_not_in_wraps_terms_in_must_not():\n+    filters = {\"field\": \"color\", \"operator\": \"not in\", \"value\": [\"red\", \"blue\"]}\n+    assert _normalize_filters(filters) == {\n+        \"must\": [{\"bool\": {\"must_not\": [{\"terms\": {\"color.keyword\": [\"red\", \"blue\"]}}]}}]\n+    }\n+\n+\n+@pytest.mark.parametrize(\"operator\", [\"in\", \"not in\"])\n+def test_in_and_not_in_require_list(operator):\n+    with pytest.raises(VectorStoreFilterException, match=\"must be a list\"):\n+        _normalize_filters({\"field\": \"color\", \"operator\": operator, \"value\": \"red\"})\n+\n+\n+def test_not_equal_inside_logical_condition():\n+    filters = {\n+        \"operator\": \"AND\",\n+        \"conditions\": [\n+            {\"field\": \"color\", \"operator\": \"!=\", \"value\": \"red\"},\n+            {\"field\": \"year\", \"operator\": \"in\", \"value\": [2020]},\n+        ],\n+    }\n+    assert _normalize_filters(filters) == {\n+        \"must\": [\n+            {\"bool\": {\"must_not\": [{\"match\": {\"color.keyword\": \"red\"}}]}},\n+            {\"terms\": {\"year\": [2020]}},\n+        ]\n+    }"
+  }
+ ],
+ "test_files": [
+  "tests/unit/storages/vector/opensearch/test_opensearch_filters.py"
+ ]
+}

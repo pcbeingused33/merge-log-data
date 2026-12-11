@@ -1,0 +1,34 @@
+{
+ "repo": "Termix-SSH/Termix",
+ "number": 2138,
+ "url": "https://github.com/Termix-SSH/Termix/pull/2138",
+ "title": "fix: import an ssh_config Host line with several aliases as one host",
+ "merged_at": "2026-12-11T02:23:41Z",
+ "files": [
+  {
+   "filename": "src/backend/hosts/import/host-import.ts",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 7,
+   "patch": "@@ -64,6 +64,8 @@ export interface BulkImportInput {\n \n type SSHConfigHost = {\n   name: string;\n+  /** Further names from the same Host line; used to resolve ProxyJump. */\n+  aliases?: string[];\n   hostname?: string;\n   user?: string;\n   port?: number;\n@@ -117,12 +119,18 @@ export function parseSSHConfig(content: string): SSHConfigHost[] {\n \n     if (key === \"host\") {\n       if (current && current.hostname) results.push(current);\n-      // Skip wildcard patterns\n-      if (value === \"*\" || value.includes(\"*\") || value.includes(\"?\")) {\n-        current = null;\n-      } else {\n-        current = { name: value };\n-      }\n+      // Host takes a list of patterns. Skip wildcard and negated patterns; the\n+      // first remaining alias names the host and the rest are kept as aliases\n+      // so a ProxyJump can still refer to them.\n+      const aliases = (match[2].match(/\"[^\"]*\"|\\S+/g) ?? [])\n+        .map((alias) => alias.replace(/^\"([^\"]*)\"$/, \"$1\"))\n+        .filter((alias) => alias && !/[*?!]/.test(alias));\n+      current =\n+        aliases.length === 0\n+          ? null\n+          : aliases.length === 1\n+            ? { name: aliases[0] }\n+            : { name: aliases[0], aliases: aliases.slice(1) };\n       continue;\n     }\n \n@@ -750,7 +758,7 @@ export async function runSshConfigImport(\n   const aliasIndex = new Map<string, number>();\n   const hostNameIndex = new Map<string, number>();\n   parsed.forEach((h, idx) => {\n-    for (const alias of h.name.split(/\\s+/)) {\n+    for (const alias of [h.name, ...(h.aliases ?? [])]) {\n       if (alias && !aliasIndex.has(alias)) aliasIndex.set(alias, idx);\n     }\n     if (h.hostname && !hostNameIndex.has(h.hostname)) {"
+  },
+  {
+   "filename": "src/backend/tests/database/routes/host-bulk-routes.test.ts",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 0,
+   "patch": "@@ -46,6 +46,24 @@ Host myserver\n     ]);\n   });\n \n+  it(\"keeps one host for a Host line with several aliases and skips patterns\", () => {\n+    const config = `\n+Host web web.internal !blocked *.example.com\n+    HostName 10.0.0.5\n+    User deploy\n+    IdentityFile ~/.ssh/id_web\n+`;\n+    expect(parseSSHConfig(config)).toEqual([\n+      {\n+        name: \"web\",\n+        aliases: [\"web.internal\"],\n+        hostname: \"10.0.0.5\",\n+        user: \"deploy\",\n+        identityFile: \"~/.ssh/id_web\",\n+      },\n+    ]);\n+  });\n+\n   it(\"parses multiple Host blocks\", () => {\n     const config = `\n Host web"
+  },
+  {
+   "filename": "src/backend/tests/hosts/import/host-import.test.ts",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -407,6 +407,22 @@ describe(\"runSshConfigImport\", () => {\n     expect(mocks.create.mock.calls[2][1].jumpHosts).toBeNull();\n   });\n \n+  it(\"resolves a ProxyJump to a secondary alias of a multi-alias Host line\", async () => {\n+    mocks.create\n+      .mockResolvedValueOnce({ id: 81 })\n+      .mockResolvedValueOnce({ id: 82 });\n+    const result = await runSshConfigImport(\"u1\", {\n+      content:\n+        \"Host inner\\n  HostName 192.0.2.20\\n  User bob\\n  ProxyJump web.internal\\n\" +\n+        \"Host web web.internal\\n  HostName 192.0.2.10\\n  User ops\\n\",\n+    });\n+    expect(result).toMatchObject({ success: 2, failed: 0, errors: [] });\n+    expect(mocks.create.mock.calls[0][1].name).toBe(\"web\");\n+    expect(mocks.create.mock.calls[1][1].jumpHosts).toBe(\n+      JSON.stringify([{ hostId: 81 }]),\n+    );\n+  });\n+\n   it(\"imports a host whose ProxyJump is not in the file without a jump host\", async () => {\n     mocks.create.mockResolvedValueOnce({ id: 61 });\n     const result = await runSshConfigImport(\"u1\", {"
+  }
+ ],
+ "test_files": [
+  "src/backend/tests/database/routes/host-bulk-routes.test.ts",
+  "src/backend/tests/hosts/import/host-import.test.ts"
+ ]
+}

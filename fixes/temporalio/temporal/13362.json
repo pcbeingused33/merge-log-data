@@ -1,0 +1,26 @@
+{
+ "repo": "temporalio/temporal",
+ "number": 13362,
+ "url": "https://github.com/temporalio/temporal/pull/13362",
+ "title": "Track every certificate in CA bundles for TLS refresh",
+ "merged_at": "2026-12-11T00:27:04Z",
+ "files": [
+  {
+   "filename": "common/rpc/encryption/local_store_cert_provider.go",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 20,
+   "patch": "@@ -456,34 +456,31 @@ func buildCAPool(cas []string, getBytes loadOrDecodeDataFunc) (*x509.CertPool, [\n \t\t\treturn nil, nil, errors.New(\"unknown failure constructing cert pool for ca\")\n \t\t}\n \n-\t\tcert, err := parseCert(caBytes)\n-\t\tif err != nil {\n-\t\t\treturn nil, nil, fmt.Errorf(\"failed to parse x509 certificate: %w\", err)\n-\t\t}\n-\t\tcerts = append(certs, cert)\n+\t\t// Track every certificate so that refreshCerts and expiry checks see the whole bundle.\n+\t\tcerts = append(certs, parseCACerts(caBytes)...)\n \t}\n \treturn caPool, certs, nil\n }\n \n-// logic borrowed from tls.X509KeyPair()\n-func parseCert(bytes []byte) (*x509.Certificate, error) {\n-\n-\tvar certBytes [][]byte\n+// parseCACerts returns the certificates in pemBytes that x509.CertPool.AppendCertsFromPEM\n+// adds to a pool, skipping the same blocks that it skips.\n+func parseCACerts(pemBytes []byte) []*x509.Certificate {\n+\tvar certs []*x509.Certificate\n \tfor {\n-\t\tvar certDERBlock *pem.Block\n-\t\tcertDERBlock, bytes = pem.Decode(bytes)\n-\t\tif certDERBlock == nil {\n-\t\t\tbreak\n+\t\tvar block *pem.Block\n+\t\tblock, pemBytes = pem.Decode(pemBytes)\n+\t\tif block == nil {\n+\t\t\treturn certs\n+\t\t}\n+\t\tif block.Type != \"CERTIFICATE\" || len(block.Headers) != 0 {\n+\t\t\tcontinue\n \t\t}\n-\t\tif certDERBlock.Type == \"CERTIFICATE\" {\n-\t\t\tcertBytes = append(certBytes, certDERBlock.Bytes)\n+\t\tcert, err := x509.ParseCertificate(block.Bytes)\n+\t\tif err != nil {\n+\t\t\tcontinue\n \t\t}\n+\t\tcerts = append(certs, cert)\n \t}\n-\n-\tif len(certBytes) == 0 || len(certBytes[0]) == 0 {\n-\t\treturn nil, fmt.Errorf(\"failed to decode PEM certificate data\")\n-\t}\n-\treturn x509.ParseCertificate(certBytes[0])\n }\n \n func appendError(aggregatedErr error, err error) error {"
+  },
+  {
+   "filename": "common/rpc/encryption/local_store_cert_provider_test.go",
+   "status": "modified",
+   "additions": 58,
+   "deletions": 0,
+   "patch": "@@ -1,10 +1,23 @@\n package encryption\n \n import (\n+\t\"crypto/rand\"\n+\t\"crypto/rsa\"\n+\t\"crypto/x509\"\n+\t\"crypto/x509/pkix\"\n+\t\"encoding/base64\"\n+\t\"encoding/pem\"\n \t\"errors\"\n+\t\"math/big\"\n+\t\"os\"\n+\t\"path/filepath\"\n+\t\"slices\"\n \t\"testing\"\n+\t\"time\"\n \n \t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+\t\"go.temporal.io/server/common/log\"\n )\n \n func TestAppendError(t *testing.T) {\n@@ -23,3 +36,48 @@ func TestAppendError(t *testing.T) {\n \tassert.Equal(err2, errors.Unwrap(err))\n \tassert.Equal(\"error1, error2\", err.Error())\n }\n+\n+func TestCABundleTracksEveryCertificate(t *testing.T) {\n+\tkey, err := rsa.GenerateKey(rand.Reader, 2048)\n+\trequire.NoError(t, err)\n+\tnewCA := func(serial int64) []byte {\n+\t\ttemplate := &x509.Certificate{\n+\t\t\tSerialNumber:          big.NewInt(serial),\n+\t\t\tSubject:               pkix.Name{CommonName: \"ca\"},\n+\t\t\tNotBefore:             time.Now().Add(-time.Hour),\n+\t\t\tNotAfter:              time.Now().Add(time.Hour),\n+\t\t\tIsCA:                  true,\n+\t\t\tBasicConstraintsValid: true,\n+\t\t}\n+\t\tder, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)\n+\t\trequire.NoError(t, err)\n+\t\treturn pem.EncodeToMemory(&pem.Block{Type: \"CERTIFICATE\", Bytes: der})\n+\t}\n+\tfirst, second, renewed := newCA(1), newCA(2), newCA(3)\n+\toldBundle := slices.Concat(first, second)\n+\tnewBundle := slices.Concat(first, renewed)\n+\n+\tprovider := &localStoreCertProvider{logger: log.NewNoopLogger()}\n+\tcaFile := filepath.Join(t.TempDir(), \"ca.pem\")\n+\tload := func(bundle []byte) (fromFile, fromData *certCache) {\n+\t\trequire.NoError(t, os.WriteFile(caFile, bundle, 0o600))\n+\t\t_, fileCerts, err := provider.buildCAPoolFromFiles([]string{caFile})\n+\t\trequire.NoError(t, err)\n+\t\t_, dataCerts, err := buildCAPoolFromData([]string{base64.StdEncoding.EncodeToString(bundle)})\n+\t\trequire.NoError(t, err)\n+\t\treturn &certCache{clientCACerts: fileCerts}, &certCache{clientCACerts: dataCerts}\n+\t}\n+\n+\toldFile, oldData := load(oldBundle)\n+\tnewFile, newData := load(newBundle)\n+\n+\trequire.Len(t, oldFile.clientCACerts, 2)\n+\trequire.Len(t, oldData.clientCACerts, 2)\n+\trequire.False(t, oldFile.isEqual(newFile))\n+\trequire.False(t, oldData.isEqual(newData))\n+\n+\t// Blocks that the cert pool ignores must not make loading fail.\n+\tinvalid := pem.EncodeToMemory(&pem.Block{Type: \"CERTIFICATE\", Bytes: []byte(\"invalid\")})\n+\tmixed, _ := load(slices.Concat(oldBundle, invalid))\n+\trequire.True(t, oldFile.isEqual(mixed))\n+}"
+  }
+ ],
+ "test_files": [
+  "common/rpc/encryption/local_store_cert_provider_test.go"
+ ]
+}

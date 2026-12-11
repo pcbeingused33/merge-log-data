@@ -1,0 +1,26 @@
+{
+ "repo": "arc53/DocsGPT",
+ "number": 3445,
+ "url": "https://github.com/arc53/DocsGPT/pull/3445",
+ "title": "fix(frontend): decode split multibyte characters in chat streams",
+ "merged_at": "2026-12-09T19:43:34Z",
+ "files": [
+  {
+   "filename": "frontend/src/conversation/conversationHandlers.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 3,
+   "patch": "@@ -946,7 +946,7 @@ export function handleV1ChatCompletionStreaming(\n         }: ReadableStreamReadResult<Uint8Array>) => {\n           if (done) return;\n \n-          const chunk = decoder.decode(value);\n+          const chunk = decoder.decode(value, { stream: true });\n           buffer += chunk;\n \n           const events = buffer.split('\\n\\n');\n@@ -1159,6 +1159,7 @@ export function handleFetchSharedAnswerStreaming(\n         const reader = response.body.getReader();\n         const decoder = new TextDecoder('utf-8');\n         let counterrr = 0;\n+        let buffer = '';\n         const processStream = ({\n           done,\n           value,\n@@ -1170,9 +1171,11 @@ export function handleFetchSharedAnswerStreaming(\n \n           counterrr += 1;\n \n-          const chunk = decoder.decode(value);\n+          buffer += decoder.decode(value, { stream: true });\n \n-          const lines = chunk.split('\\n');\n+          // A read can end mid-line; keep that tail for the next one.\n+          const lines = buffer.split('\\n');\n+          buffer = lines.pop() ?? '';\n \n           for (let line of lines) {\n             if (line.trim() == '') {"
+  },
+  {
+   "filename": "frontend/src/conversation/conversationHandlers.utf8.test.ts",
+   "status": "added",
+   "additions": 73,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,73 @@\n+import { afterEach, describe, expect, it, vi } from 'vitest';\n+\n+import conversationService from '../api/services/conversationService';\n+import {\n+  handleFetchSharedAnswerStreaming,\n+  handleV1ChatCompletionStreaming,\n+} from './conversationHandlers';\n+\n+const TEXT = 'Año 日本 🎉';\n+\n+/** A stream that delivers ``body`` one byte per read. */\n+const byteByByte = (body: string) => {\n+  const bytes = new TextEncoder().encode(body);\n+  return new Response(\n+    new ReadableStream({\n+      start(controller) {\n+        bytes.forEach((byte) => controller.enqueue(Uint8Array.of(byte)));\n+        controller.close();\n+      },\n+    }),\n+  );\n+};\n+\n+const frames = (...events: object[]) =>\n+  events.map((event) => `data: ${JSON.stringify(event)}\\n\\n`).join('');\n+\n+afterEach(() => {\n+  vi.restoreAllMocks();\n+});\n+\n+describe('streams split inside a multibyte character', () => {\n+  it('keeps the text of a /v1 chat completion', async () => {\n+    vi.spyOn(conversationService, 'chatCompletions').mockResolvedValue(\n+      byteByByte(\n+        frames({ choices: [{ delta: { content: TEXT } }] }) +\n+          'data: [DONE]\\n\\n',\n+      ),\n+    );\n+    const received: Record<string, unknown>[] = [];\n+    void handleV1ChatCompletionStreaming(\n+      'hi',\n+      new AbortController().signal,\n+      'agent-key',\n+      [],\n+      (event) => received.push(JSON.parse(event.data)),\n+    );\n+    await vi.waitFor(() => expect(received.at(-1)).toEqual({ type: 'end' }));\n+    expect(received[0]).toEqual({ type: 'answer', answer: TEXT });\n+  });\n+\n+  it('keeps the text of a shared conversation answer', async () => {\n+    vi.spyOn(conversationService, 'answerStream').mockResolvedValue(\n+      byteByByte(frames({ type: 'answer', answer: TEXT }, { type: 'end' })),\n+    );\n+    const received: Record<string, unknown>[] = [];\n+    const failed = vi.fn();\n+    handleFetchSharedAnswerStreaming(\n+      'hi',\n+      new AbortController().signal,\n+      'share-key',\n+      [],\n+      [],\n+      (event) => received.push(JSON.parse(event.data)),\n+    ).catch(failed);\n+    await vi.waitFor(() => {\n+      expect(failed).not.toHaveBeenCalled();\n+      expect(received).toEqual([\n+        { type: 'answer', answer: TEXT },\n+        { type: 'end' },\n+      ]);\n+    });\n+  });\n+});"
+  }
+ ],
+ "test_files": [
+  "frontend/src/conversation/conversationHandlers.utf8.test.ts"
+ ]
+}

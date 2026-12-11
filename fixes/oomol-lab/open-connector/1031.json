@@ -1,0 +1,33 @@
+{
+ "repo": "oomol-lab/open-connector",
+ "number": 1031,
+ "url": "https://github.com/oomol-lab/open-connector/pull/1031",
+ "title": "fix(gemini): accept optional timeout in generate_content",
+ "merged_at": "2026-12-07T01:56:36Z",
+ "files": [
+  {
+   "filename": "src/providers/gemini/actions.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -98,6 +98,9 @@ export const geminiActions: ActionDefinition[] = [\n         prompt: s.nonEmptyString(\"The text prompt to send to the model.\"),\n         voice_name: s.string(\"The voice name for speech audio output.\"),\n         stop_sequences: s.stringArray(\"The sequences that stop generation.\"),\n+        timeout: s.number(\"The request timeout in seconds, up to 300 seconds. Defaults to 10 seconds.\", {\n+          maximum: 300,\n+        }),\n       },\n       [\"prompt\"],\n       \"The input payload for this action.\",\n@@ -174,7 +177,7 @@ export const geminiActions: ActionDefinition[] = [\n       {\n         ...generationInputProperties,\n         prompt: s.nonEmptyString(\"The text prompt describing the image to generate.\"),\n-        timeout: s.number(\"The request timeout in milliseconds.\"),\n+        timeout: s.number(\"The request timeout in seconds, up to 300 seconds.\", { maximum: 300 }),\n         image_size: s.stringEnum(\"The target image resolution.\", [\"1K\", \"2K\", \"4K\"]),\n         aspect_ratio: aspectRatioSchema,\n       },"
+  },
+  {
+   "filename": "src/providers/gemini/runtime.test.ts",
+   "status": "added",
+   "additions": 68,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,68 @@\n+import type { ApiKeyProviderContext } from \"../provider-executors.ts\";\n+\n+import { afterEach, describe, expect, it, vi } from \"vitest\";\n+import { generateGeminiContent } from \"./runtime.ts\";\n+\n+function delayedContext(delayMs: number): ApiKeyProviderContext {\n+  const fetcher = (_url: string | URL | Request, init?: RequestInit) =>\n+    new Promise<Response>((resolve, reject) => {\n+      const timer = setTimeout(\n+        () =>\n+          resolve(\n+            new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: \"ok\" }] } }] }), {\n+              status: 200,\n+              headers: { \"content-type\": \"application/json\" },\n+            }),\n+          ),\n+        delayMs,\n+      );\n+      init?.signal?.addEventListener(\"abort\", () => {\n+        clearTimeout(timer);\n+        reject(new DOMException(\"aborted\", \"AbortError\"));\n+      });\n+    });\n+  return { apiKey: \"test-key\", fetcher };\n+}\n+\n+describe(\"Gemini generate_content timeout\", () => {\n+  afterEach(() => vi.restoreAllMocks());\n+\n+  it(\"honors the optional timeout input (in seconds)\", async () => {\n+    await expect(generateGeminiContent({ prompt: \"hi\", timeout: 0.05 }, delayedContext(400))).rejects.toMatchObject({\n+      status: 504,\n+    });\n+  });\n+\n+  it(\"keeps the default timeout when none is given\", async () => {\n+    const timeout = vi.spyOn(AbortSignal, \"timeout\");\n+    const result = (await generateGeminiContent({ prompt: \"hi\" }, delayedContext(100))) as { text?: string };\n+    expect(result.text).toBe(\"ok\");\n+    expect(timeout).toHaveBeenCalledWith(10_000);\n+  });\n+\n+  it.each([\n+    [0.0005, 1],\n+    [1.001, 1001],\n+    [2.0005, 2001],\n+    [300, 300_000],\n+    [0, 10_000],\n+    [-1, 10_000],\n+  ])(\"normalizes %s seconds to %s milliseconds\", async (seconds, milliseconds) => {\n+    const timeout = vi.spyOn(AbortSignal, \"timeout\");\n+    const fetcher = vi.fn(async () => Response.json({ candidates: [{ content: { parts: [{ text: \"ok\" }] } }] }));\n+    await generateGeminiContent({ prompt: \"hi\", timeout: seconds }, { apiKey: \"test-key\", fetcher });\n+    expect(timeout).toHaveBeenCalledWith(milliseconds);\n+    expect(fetcher).toHaveBeenCalledOnce();\n+  });\n+\n+  it.each([300.001, 1e308])(\"rejects oversized timeout %s before fetching\", async (timeout) => {\n+    const fetcher = vi.fn();\n+    await expect(\n+      generateGeminiContent({ prompt: \"hi\", timeout }, { apiKey: \"test-key\", fetcher }),\n+    ).rejects.toMatchObject({\n+      status: 400,\n+      message: \"timeout must not exceed 300 seconds\",\n+    });\n+    expect(fetcher).not.toHaveBeenCalled();\n+  });\n+});"
+  },
+  {
+   "filename": "src/providers/gemini/runtime.ts",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 2,
+   "patch": "@@ -5,6 +5,7 @@ import { compactObject, optionalInteger, optionalNumber, optionalRecord, optiona\n import { jsonObject, readBoundedResponseBytes } from \"../../core/request.ts\";\n import {\n   isAbortLikeError,\n+  providerInputError,\n   providerUserAgent,\n   ProviderRequestError,\n   defaultProviderRequestTimeoutMs,\n@@ -174,7 +175,7 @@ export async function generateGeminiContent(\n     },\n     context,\n     \"generate_content\",\n-    geminiDefaultRequestTimeoutMs,\n+    resolveGeminiTimeoutMs(input.timeout, geminiDefaultRequestTimeoutMs),\n   );\n \n   await assertGeminiResponse(response, \"execute\", \"generate_content\");\n@@ -537,7 +538,11 @@ function resolveGeminiTimeoutMs(timeoutSeconds: unknown, fallbackMs: number): nu\n     return fallbackMs;\n   }\n \n-  return timeout * 1000;\n+  if (timeout > 300) {\n+    throw providerInputError(\"timeout must not exceed 300 seconds\");\n+  }\n+\n+  return Math.max(1, Math.round(timeout * 1000));\n }\n \n function asStringArrayOrUndefined(value: unknown): string[] | undefined {"
+  }
+ ],
+ "test_files": [
+  "src/providers/gemini/runtime.test.ts"
+ ]
+}

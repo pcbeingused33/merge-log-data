@@ -1,0 +1,26 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 809,
+ "url": "https://github.com/labring/aiproxy/pull/809",
+ "title": "fix(anthropic): forward stream read errors to OpenAI clients instead of [DONE]",
+ "merged_at": "2026-12-07T09:49:10Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/anthropic/openai.go",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 1,
+   "patch": "@@ -701,8 +701,23 @@ func OpenAIStreamHandler(\n \t\twrited = true\n \t}\n \n-\tif err := scanner.Err(); err != nil {\n+\t// A read failure (e.g. the upstream connection dropped) must not be\n+\t// reported to the client as a completed stream.\n+\tif err := scanner.Err(); err != nil && !failed {\n \t\tlog.Error(\"error reading stream: \" + err.Error())\n+\n+\t\tstreamErr := relaymodel.WrapperError(\n+\t\t\tm.Mode,\n+\t\t\thttp.StatusBadGateway,\n+\t\t\terr,\n+\t\t\trelaymodel.WithType(relaymodel.ErrorTypeUpstream),\n+\t\t)\n+\t\tif !writed {\n+\t\t\treturn adaptor.DoResponseResult{}, streamErr\n+\t\t}\n+\n+\t\t_ = render.OpenaiObjectData(c, streamErr)\n+\t\tfailed = true\n \t}\n \n \tif usage == nil {"
+  },
+  {
+   "filename": "core/relay/adaptor/anthropic/stream_error_test.go",
+   "status": "modified",
+   "additions": 67,
+   "deletions": 0,
+   "patch": "@@ -2,11 +2,13 @@ package anthropic_test\n \n import (\n \t\"context\"\n+\t\"errors\"\n \t\"io\"\n \t\"net/http\"\n \t\"net/http/httptest\"\n \t\"strings\"\n \t\"testing\"\n+\t\"testing/iotest\"\n \n \t\"github.com/gin-gonic/gin\"\n \t\"github.com/labring/aiproxy/core/relay/adaptor/anthropic\"\n@@ -52,6 +54,71 @@ data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}\n \tassert.Equal(t, int64(10), int64(result.Usage.InputTokens))\n }\n \n+func TestOpenAIStreamHandler_ReadErrorAfterOutput(t *testing.T) {\n+\tgin.SetMode(gin.TestMode)\n+\n+\tbody := `data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n+\n+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n+\n+`\n+\n+\trecorder := httptest.NewRecorder()\n+\tc, _ := gin.CreateTestContext(recorder)\n+\tc.Request = httptest.NewRequestWithContext(\n+\t\tt.Context(),\n+\t\thttp.MethodPost,\n+\t\t\"/v1/chat/completions\",\n+\t\tnil,\n+\t)\n+\n+\t_, err := anthropic.OpenAIStreamHandler(\n+\t\t&meta.Meta{OriginModel: \"claude\", ActualModel: \"claude\"},\n+\t\tc,\n+\t\t&http.Response{\n+\t\t\tStatusCode: http.StatusOK,\n+\t\t\tBody: io.NopCloser(io.MultiReader(\n+\t\t\t\tstrings.NewReader(body),\n+\t\t\t\tiotest.ErrReader(errors.New(\"connection reset by peer\")),\n+\t\t\t)),\n+\t\t},\n+\t)\n+\trequire.Nil(t, err)\n+\n+\toutput := recorder.Body.String()\n+\tassert.Contains(t, output, `\"content\":\"Hel\"`)\n+\tassert.Contains(t, output, \"connection reset by peer\")\n+\tassert.NotContains(t, output, \"[DONE]\")\n+}\n+\n+func TestOpenAIStreamHandler_ReadErrorBeforeOutput(t *testing.T) {\n+\tgin.SetMode(gin.TestMode)\n+\n+\trecorder := httptest.NewRecorder()\n+\tc, _ := gin.CreateTestContext(recorder)\n+\tc.Request = httptest.NewRequestWithContext(\n+\t\tt.Context(),\n+\t\thttp.MethodPost,\n+\t\t\"/v1/chat/completions\",\n+\t\tnil,\n+\t)\n+\n+\t_, err := anthropic.OpenAIStreamHandler(\n+\t\t&meta.Meta{OriginModel: \"claude\", ActualModel: \"claude\"},\n+\t\tc,\n+\t\t&http.Response{\n+\t\t\tStatusCode: http.StatusOK,\n+\t\t\tBody: io.NopCloser(\n+\t\t\t\tiotest.ErrReader(errors.New(\"connection reset by peer\")),\n+\t\t\t),\n+\t\t},\n+\t)\n+\trequire.Error(t, err)\n+\tassert.Equal(t, http.StatusBadGateway, err.StatusCode())\n+\tassert.Contains(t, err.Error(), \"connection reset by peer\")\n+\tassert.Empty(t, recorder.Body.String())\n+}\n+\n func TestOpenAIStreamHandler_SkipsUnparseableLineAfterOutput(t *testing.T) {\n \tgin.SetMode(gin.TestMode)\n "
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/anthropic/stream_error_test.go"
+ ]
+}

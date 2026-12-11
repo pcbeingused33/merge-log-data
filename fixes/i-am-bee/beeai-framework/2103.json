@@ -1,0 +1,26 @@
+{
+ "repo": "i-am-bee/beeai-framework",
+ "number": 2103,
+ "url": "https://github.com/i-am-bee/beeai-framework/pull/2103",
+ "title": "fix(adapters): forward per-call parameters to the wrapped LangChain model",
+ "merged_at": "2026-12-11T07:20:46Z",
+ "files": [
+  {
+   "filename": "python/beeai_framework/adapters/langchain/backend/chat.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 2,
+   "patch": "@@ -15,11 +15,13 @@\n from beeai_framework.backend import ChatModel, ChatModelError, ChatModelOutput\n from beeai_framework.backend.chat import ChatModelKwargs\n from beeai_framework.backend.constants import ProviderName\n-from beeai_framework.backend.types import ChatModelInput, ChatModelUsage\n+from beeai_framework.backend.types import ChatModelInput, ChatModelParameters, ChatModelUsage\n from beeai_framework.context import RunContext\n \n __all__ = [\"LangChainChatModel\"]\n \n+_NOT_FORWARDED = {\"stop_sequences\", \"stream\"}\n+\n \n class LCModelResponse(TypedDict):\n     output: BaseMessage\n@@ -85,9 +87,17 @@ def _prepare_model(\n         # Stop sequences may differ per call, so set them on a copy to keep the user's own \"stop\".\n         # They cannot be passed only at invoke time: \"with_structured_output\" does not forward them.\n         llm = self._model\n+        overrides: dict[str, Any] = {}\n         stop = self._stop_sequences(input)\n         if stop is not None and hasattr(llm, \"stop\"):\n-            llm = llm.model_copy(update={\"stop\": stop})\n+            overrides[\"stop\"] = stop\n+        # Parameters passed on this call (temperature, max_tokens, ...) win over the model-level ones.\n+        for key in input.model_fields_set & set(ChatModelParameters.model_fields) - _NOT_FORWARDED:\n+            value = getattr(input, key)\n+            if value is not None and hasattr(llm, key):\n+                overrides[key] = value\n+        if overrides:\n+            llm = llm.model_copy(update=overrides)\n \n         if input.tools:\n             tools = [beeai_tool_to_lc_tool(tool) for tool in (input.tools or [])]"
+  },
+  {
+   "filename": "python/tests/adapters/langchain/test_chat.py",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 1,
+   "patch": "@@ -13,7 +13,7 @@\n \n from beeai_framework.adapters.langchain.backend.chat import LangChainChatModel\n from beeai_framework.backend.message import AnyMessage, UserMessage\n-from beeai_framework.backend.types import ChatModelInput\n+from beeai_framework.backend.types import ChatModelInput, ChatModelParameters\n from beeai_framework.middleware.trajectory import GlobalTrajectoryMiddleware\n from beeai_framework.tools import tool\n \n@@ -409,3 +409,26 @@ def now() -> str:\n     output = await model.run([UserMessage(\"What time is it?\")], stream=True, tools=[now] if with_tools else None)\n \n     assert [(call.id, call.tool_name, call.args) for call in output.get_tool_calls()] == [(\"toolu_1\", \"now\", \"{}\")]\n+\n+\n+@pytest.mark.unit\n+@pytest.mark.asyncio\n+async def test_per_call_parameters_reach_the_wrapped_model() -> None:\n+    seen: list[tuple[float | None, int | None]] = []\n+\n+    class _Fake(GenericFakeChatModel):\n+        temperature: float | None = None\n+        max_tokens: int | None = None\n+\n+        def _generate(self, *args: Any, **kwargs: Any) -> Any:\n+            seen.append((self.temperature, self.max_tokens))\n+            return super()._generate(*args, **kwargs)\n+\n+    lc_model = _Fake(messages=iter([AIMessage(content=\"a\"), AIMessage(content=\"b\")]))\n+    model = LangChainChatModel(lc_model, parameters=ChatModelParameters(temperature=0.2, max_tokens=50))\n+\n+    await model.run([UserMessage(\"hi\")], temperature=0.9, max_tokens=7)\n+    await model.run([UserMessage(\"hi\")])\n+\n+    assert seen == [(0.9, 7), (0.2, 50)]\n+    assert lc_model.temperature == 0.2"
+  }
+ ],
+ "test_files": [
+  "python/tests/adapters/langchain/test_chat.py"
+ ]
+}

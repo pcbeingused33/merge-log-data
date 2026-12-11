@@ -1,0 +1,26 @@
+{
+ "repo": "ENTERPILOT/GoModel",
+ "number": 1716,
+ "url": "https://github.com/ENTERPILOT/GoModel/pull/1716",
+ "title": "fix(anthropic): keep tools declared when tool_choice none follows tool history",
+ "merged_at": "2026-12-10T16:10:43Z",
+ "files": [
+  {
+   "filename": "internal/providers/anthropic/anthropic_test.go",
+   "status": "modified",
+   "additions": 41,
+   "deletions": 0,
+   "patch": "@@ -2117,6 +2117,47 @@ func TestConvertToAnthropicRequest_ToolChoiceRequiresTools(t *testing.T) {\n \trequire.Equal(t, http.StatusBadRequest, gatewayErr.HTTPStatusCode())\n }\n \n+func TestConvertToAnthropicRequest_ToolChoiceNoneKeepsToolsForToolHistory(t *testing.T) {\n+\ttools := []map[string]any{{\n+\t\t\"type\": \"function\",\n+\t\t\"function\": map[string]any{\n+\t\t\t\"name\":       \"lookup_weather\",\n+\t\t\t\"parameters\": map[string]any{\"type\": \"object\"},\n+\t\t},\n+\t}}\n+\thistory := []core.Message{\n+\t\t{Role: \"user\", Content: \"Weather in Paris?\"},\n+\t\t{Role: \"assistant\", ToolCalls: []core.ToolCall{{\n+\t\t\tID:       \"call_1\",\n+\t\t\tType:     \"function\",\n+\t\t\tFunction: core.FunctionCall{Name: \"lookup_weather\", Arguments: `{}`},\n+\t\t}}},\n+\t\t{Role: \"tool\", ToolCallID: \"call_1\", Content: \"sunny\"},\n+\t}\n+\n+\treq, err := convertToAnthropicRequest(&core.ChatRequest{\n+\t\tModel:      \"claude-sonnet-4-5-20250929\",\n+\t\tMessages:   history,\n+\t\tTools:      tools,\n+\t\tToolChoice: \"none\",\n+\t})\n+\trequire.NoError(t, err)\n+\trequire.Len(t, req.Tools, 1, \"tools must stay declared while the history has tool_use/tool_result blocks\")\n+\trequire.NotNil(t, req.ToolChoice)\n+\trequire.Equal(t, \"none\", req.ToolChoice.Type)\n+\n+\t// Without tool history, \"none\" still just drops the tools.\n+\treq, err = convertToAnthropicRequest(&core.ChatRequest{\n+\t\tModel:      \"claude-sonnet-4-5-20250929\",\n+\t\tMessages:   []core.Message{{Role: \"user\", Content: \"Hi\"}},\n+\t\tTools:      tools,\n+\t\tToolChoice: \"none\",\n+\t})\n+\trequire.NoError(t, err)\n+\trequire.Empty(t, req.Tools)\n+\trequire.Nil(t, req.ToolChoice)\n+}\n+\n func TestConvertToAnthropicRequest_ToolArgumentsMustBeJSONObject(t *testing.T) {\n \t_, err := convertToAnthropicRequest(&core.ChatRequest{\n \t\tModel: \"claude-sonnet-4-5-20250929\","
+  },
+  {
+   "filename": "internal/providers/anthropic/request_translation.go",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 1,
+   "patch": "@@ -515,7 +515,13 @@ func convertToAnthropicRequest(req *core.ChatRequest) (*anthropicRequest, error)\n \t} else if err := validateAnthropicToolChoice(toolChoice, anthropicReq.Tools, disableTools); err != nil {\n \t\treturn nil, err\n \t} else if disableTools {\n-\t\tanthropicReq.Tools = nil\n+\t\tif len(anthropicReq.Tools) > 0 && hasToolHistory(req.Messages) {\n+\t\t\t// Anthropic rejects tool_use/tool_result blocks when no tools are\n+\t\t\t// declared, so keep them and disable calling via tool_choice.\n+\t\t\tanthropicReq.ToolChoice = &anthropicToolChoice{Type: \"none\"}\n+\t\t} else {\n+\t\t\tanthropicReq.Tools = nil\n+\t\t}\n \t} else if len(anthropicReq.Tools) > 0 {\n \t\tif toolChoice == nil && req.ParallelToolCalls != nil && !*req.ParallelToolCalls {\n \t\t\ttoolChoice = &anthropicToolChoice{Type: \"auto\"}\n@@ -1108,6 +1114,17 @@ func normalizeAnthropicRequestError(err error) error {\n \treturn core.NewInvalidRequestError(message, err)\n }\n \n+// hasToolHistory reports whether the conversation already contains tool calls\n+// or tool results, which Anthropic only accepts alongside declared tools.\n+func hasToolHistory(messages []core.Message) bool {\n+\tfor _, msg := range messages {\n+\t\tif msg.Role == \"tool\" || len(msg.ToolCalls) > 0 {\n+\t\t\treturn true\n+\t\t}\n+\t}\n+\treturn false\n+}\n+\n func validateAnthropicToolChoice(toolChoice *anthropicToolChoice, tools []anthropicTool, disableTools bool) error {\n \tif disableTools || toolChoice == nil || len(tools) > 0 {\n \t\treturn nil"
+  }
+ ],
+ "test_files": [
+  "internal/providers/anthropic/anthropic_test.go"
+ ]
+}

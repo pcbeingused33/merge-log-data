@@ -1,0 +1,86 @@
+{
+ "repo": "versity/versitygw",
+ "number": 2756,
+ "url": "https://github.com/versity/versitygw/pull/2756",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-08T15:11:37Z",
+   "body": "Please add integration tests in tests/integration for the zero limits. Only ListObjects_max_keys_0 exists today, and it is the test that fails against an s3proxy gateway without this fix. Missing: ListObjectsV2 and ListObjectVersions with max-keys=0, asserting no error, an empty result, MaxKeys == 0 and IsTruncated == false (what AWS returns).\n\nWhile there, please tighten ListObjects_max_keys_0: it returns nil when the request fails (`if err != nil { return nil }`) and never checks MaxKeys or IsTruncated.\n\nmax-uploads=0 and max-parts=0 need tests too, but the posix backend currently returns the full list for those (AWS returns an empty page), so they would fail in CI until posix is fixed. I'm ok with fixing them here or in a separate PR."
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-09T10:25:42Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-10T20:12:26Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-10T22:06:41Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "backend/s3proxy/s3_test.go",
+   "created_at": "2026-12-08T15:08:52Z",
+   "body": "Branching on the case name inside the loop is fragile: renaming the case silently switches it to the query lookup. Put it in the table instead, e.g. a `header bool` field or a `get func(*captureHTTPClient) string`."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/s3proxy/s3_test.go",
+   "created_at": "2026-12-08T15:09:05Z",
+   "body": "nit: the subtest name is already in the failure output, `t.Fatal(err)` is enough."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/s3proxy/s3_test.go",
+   "created_at": "2026-12-08T15:09:47Z",
+   "body": "The test pins only the outgoing request. The proxy maps these responses by hand (ListParts parses the markers with strconv.Atoi, ListMultipartUploads and GetObjectAttributes copy the limit and IsTruncated), so please also give the capture client the page AWS returns for a zero limit and assert the mapped result, at least for ListParts:\n\n```xml\n<ListPartsResult><Bucket>b</Bucket><Key>k</Key><UploadId>id</UploadId><PartNumberMarker>0</PartNumberMarker><NextPartNumberMarker>0</NextPartNumberMarker><MaxParts>0</MaxParts><IsTruncated>false</IsTruncated></ListPartsResult>\n```"
+  },
+  {
+   "role": "contributor",
+   "path": "backend/s3proxy/s3_test.go",
+   "created_at": "2026-12-09T10:24:43Z",
+   "body": "The zero x-amz-mp-object-size fix is covered only by this unit test. Please add an integration case too: CompleteMultipartUpload_mpu_object_size already walks the negative, incorrect and correct sizes, so a zero step next to the incorrect one is enough (expect the same InvalidRequest as that step). I tried it: it passes on posix and through s3proxy with this branch, and fails through s3proxy on main (\"expected InvalidRequest, instead got nil\")."
+  },
+  {
+   "role": "contributor",
+   "path": "tests/integration/ListObjectVersions.go",
+   "created_at": "2026-12-09T10:25:20Z",
+   "body": "This runs only in TestListObjectVersions_VD, which full-flow skips on versioning-enabled gateways, so a zero max-keys on a bucket that actually holds versions and delete markers is still untested. Please also add a ListObjectVersions_max_keys_0 to TestVersioning (a few versions of one key plus a delete marker, withVersioning(types.BucketVersioningStatusEnabled), same assertions). I tried it: it passes on posix with a versioning dir and through s3proxy with this branch, and fails through s3proxy on main."
+  }
+ ],
+ "comments": [
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-07T13:32:07Z",
+   "body": "This won't automatically run in continuous integration without approval. A member of the Versity organization must allow it."
+  },
+  {
+   "role": "contributor",
+   "created_at": "2026-12-08T15:11:58Z",
+   "body": "The same defect remains in CompleteMultipartUpload (backend/s3proxy/s3.go:563): MpuObjectSize is set to nil when it is 0, but the controller passes nil when x-amz-mp-object-size is absent, so a 0 is client-sent. Through s3proxy, `x-amz-mp-object-size: 0` on a non-empty upload completes with 200, while a posix gateway directly answers 400 InvalidRequest. Could you drop that check here as well (with a case in the new test), or open a follow-up issue?"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-08T15:56:12Z",
+   "body": "Done in the new commit:\n\n- `CompleteMultipartUpload` no longer drops `x-amz-mp-object-size: 0`, with a unit test for the forwarded header.\n- Added `ListObjectsV2_max_keys_0` and `ListObjectVersions_VD_max_keys_0`. `ListObjects_max_keys_0` now fails on a request error and checks `MaxKeys` and `IsTruncated`. All three pass against a posix gateway. Through an s3proxy gateway in front of it, they fail with main and pass with this branch.\n- The unit test table now carries its own accessor for the sent value, uses `t.Fatal(err)`, and a new test checks how `ListParts` maps the zero-limit page.\n\nI left the posix `max-uploads=0` / `max-parts=0` behaviour and its integration tests for a separate PR.\n\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-09T11:24:27Z",
+   "body": "Added both in the new commit:\n\n- `CompleteMultipartUpload_mpu_object_size` now has a zero `MpuObjectSize` step next to the incorrect one and expects the same `InvalidRequest`.\n- `ListObjectVersions_max_keys_0` in `TestVersioning`: three versions of one key plus a delete marker, versioning enabled, same assertions as the `_VD` case.\n\nBoth pass on posix with a versioning dir and through s3proxy with this branch; through s3proxy on main they fail (\"expected InvalidRequest, instead got nil\" and \"unexpected output for list object versions with max-keys 0\").\n\nThis comment was drafted with Claude Code.\n\n"
+  }
+ ]
+}

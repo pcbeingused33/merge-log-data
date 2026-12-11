@@ -1,0 +1,33 @@
+{
+ "repo": "LottieFiles/dotlottie-web",
+ "number": 1056,
+ "url": "https://github.com/LottieFiles/dotlottie-web/pull/1056",
+ "title": "fix(svelte): apply prop changes made before the animation has loaded",
+ "merged_at": "2026-12-07T07:54:43Z",
+ "files": [
+  {
+   "filename": ".changeset/svelte-apply-props-on-load.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"@lottiefiles/dotlottie-svelte\": patch\n+---\n+\n+Apply `speed`, `mode`, `loop`, `loopCount`, `segment`, `useFrameInterpolation`, `backgroundColor`, `animationId` and `themeId` changes made before the animation has loaded."
+  },
+  {
+   "filename": "packages/svelte/src/lib/Dotlottie.svelte",
+   "status": "modified",
+   "additions": 49,
+   "deletions": 0,
+   "patch": "@@ -306,6 +306,55 @@\n \t\t};\n \t});\n \n+\tlet propsTracked = false;\n+\tlet changedBeforeLoad = false;\n+\n+\t$effect(() => {\n+\t\t[speed, mode, loop, loopCount, useFrameInterpolation, backgroundColor, segment, animationId, themeId];\n+\n+\t\tif (propsTracked && untrack(() => dotLottie && !dotLottie.isLoaded)) changedBeforeLoad = true;\n+\t\tpropsTracked = true;\n+\t});\n+\n+\t// The setters above do nothing until the animation has loaded, so a prop changed\n+\t// while loading would be dropped. Reapply the current values once loaded.\n+\t$effect(() => {\n+\t\tconst instance = dotLottie;\n+\t\tif (!instance) return;\n+\n+\t\tconst applyPendingProps = () => {\n+\t\t\tif (!changedBeforeLoad) return;\n+\t\t\tchangedBeforeLoad = false;\n+\n+\t\t\tuntrack(() => {\n+\t\t\t\tif (typeof speed === 'number') instance.setSpeed(speed);\n+\t\t\t\tif (typeof mode === 'string') instance.setMode(mode);\n+\t\t\t\tif (typeof loop === 'boolean') instance.setLoop(loop);\n+\t\t\t\tif (typeof loopCount === 'number') instance.setLoopCount(loopCount);\n+\t\t\t\tif (typeof useFrameInterpolation === 'boolean') {\n+\t\t\t\t\tinstance.setUseFrameInterpolation(useFrameInterpolation);\n+\t\t\t\t}\n+\t\t\t\tif (backgroundColor) instance.setBackgroundColor(backgroundColor);\n+\t\t\t\tif (\n+\t\t\t\t\tArray.isArray(segment) &&\n+\t\t\t\t\tsegment.length === 2 &&\n+\t\t\t\t\ttypeof segment[0] === 'number' &&\n+\t\t\t\t\ttypeof segment[1] === 'number'\n+\t\t\t\t) {\n+\t\t\t\t\tinstance.setSegment(segment[0], segment[1]);\n+\t\t\t\t}\n+\t\t\t\tif (animationId) instance.loadAnimation(animationId);\n+\t\t\t\tif (themeId) instance.setTheme(themeId);\n+\t\t\t});\n+\t\t};\n+\n+\t\tinstance.addEventListener('load', applyPendingProps);\n+\n+\t\treturn () => {\n+\t\t\tinstance.removeEventListener('load', applyPendingProps);\n+\t\t};\n+\t});\n+\n \t$effect(() => {\n \t\tconst currentStateMachineId = stateMachineId;\n \t\tconst instance = dotLottie;"
+  },
+  {
+   "filename": "packages/svelte/tests/dotlottie-svelte.spec.ts",
+   "status": "modified",
+   "additions": 70,
+   "deletions": 0,
+   "patch": "@@ -736,6 +736,76 @@ describe('DotLottieSvelte', () => {\n     expect(dotLottie?.marker).toBe('Marker_1');\n   });\n \n+  test('applies prop changes made before the animation has loaded', async () => {\n+    const dotLottieRefCallback = vi.fn();\n+\n+    const { rerender } = render(DotLottieSvelte, {\n+      src: dotLottieSrc,\n+      dotLottieRefCallback,\n+    });\n+\n+    await vi.waitFor(() => {\n+      expect(dotLottieRefCallback).toHaveBeenCalledTimes(1);\n+    });\n+\n+    const dotLottie = dotLottieRefCallback.mock.calls[0][0];\n+\n+    // Props change while the player is still loading, when the setters are no-ops.\n+    expect(dotLottie.isLoaded).toBe(false);\n+\n+    rerender({\n+      src: dotLottieSrc,\n+      speed: 2,\n+      loop: true,\n+      mode: 'reverse',\n+      segment: [5, 20],\n+      useFrameInterpolation: false,\n+      backgroundColor: '#ff0000ff',\n+      dotLottieRefCallback,\n+    });\n+\n+    await vi.waitFor(() => {\n+      expect(dotLottie.isLoaded).toBe(true);\n+    });\n+\n+    await vi.waitFor(() => {\n+      expect(dotLottie.speed).toBe(2);\n+      expect(dotLottie.loop).toBe(true);\n+      expect(dotLottie.mode).toBe('reverse');\n+      expect(dotLottie.segment).toEqual([5, 20]);\n+      expect(dotLottie.useFrameInterpolation).toBe(false);\n+      expect(dotLottie.backgroundColor).toBe('#ff0000ff');\n+    });\n+  });\n+\n+  test('does not reapply props on load when none changed while loading', async () => {\n+    const dotLottieRefCallback = vi.fn();\n+    const onLoad = vi.fn();\n+    const onLoadError = vi.fn();\n+\n+    render(DotLottieSvelte, {\n+      src: lottieSrc,\n+      animationId: 'x',\n+      dotLottieRefCallback,\n+    });\n+\n+    await vi.waitFor(() => {\n+      expect(dotLottieRefCallback).toHaveBeenCalledTimes(1);\n+    });\n+\n+    const dotLottie = dotLottieRefCallback.mock.calls[0][0];\n+\n+    dotLottie.addEventListener('load', onLoad);\n+    dotLottie.addEventListener('loadError', onLoadError);\n+\n+    await vi.waitFor(() => {\n+      expect(onLoad).toHaveBeenCalledTimes(1);\n+    });\n+    await tick();\n+\n+    expect(onLoadError).not.toHaveBeenCalled();\n+  });\n+\n   test('calls dotLottie.setLayout when layout prop changes', async () => {\n     const onLoad = vi.fn();\n     const dotLottieRefCallback = vi.fn();"
+  }
+ ],
+ "test_files": [
+  "packages/svelte/tests/dotlottie-svelte.spec.ts"
+ ]
+}

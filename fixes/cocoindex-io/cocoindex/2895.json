@@ -1,0 +1,26 @@
+{
+ "repo": "cocoindex-io/cocoindex",
+ "number": 2895,
+ "url": "https://github.com/cocoindex-io/cocoindex/pull/2895",
+ "title": "fix(rust-sdk): Google Drive connector lists and reads files in shared drives",
+ "merged_at": "2026-12-11T07:08:32Z",
+ "files": [
+  {
+   "filename": "rust/sdk/cocoindex/src/connectors/gdrive.rs",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -701,6 +701,10 @@ impl GoogleDriveClient {\n                     \"fields\",\n                     \"nextPageToken, files(id, name, mimeType, size, modifiedTime, md5Checksum)\",\n                 ),\n+                // Without these, Drive lists no children of a folder that\n+                // lives in a shared drive.\n+                (\"includeItemsFromAllDrives\", \"true\"),\n+                (\"supportsAllDrives\", \"true\"),\n             ]);\n             if let Some(t) = &page_token {\n                 req = req.query(&[(\"pageToken\", t.as_str())]);\n@@ -738,7 +742,7 @@ impl GoogleDriveClient {\n                 .inner\n                 .http\n                 .get(format!(\"{}/files/{}\", self.inner.base_url, file.file_id))\n-                .query(&[(\"alt\", \"media\")]),\n+                .query(&[(\"alt\", \"media\"), (\"supportsAllDrives\", \"true\")]),\n         };\n         let resp = send_with_retry(req.bearer_auth(&token), \"drive download\").await?;\n         let bytes = resp"
+  },
+  {
+   "filename": "rust/sdk/cocoindex/tests/it/gdrive_source.rs",
+   "status": "modified",
+   "additions": 45,
+   "deletions": 0,
+   "patch": "@@ -348,3 +348,48 @@ async fn gdrive_sorts_children_so_paths_are_stable() {\n         \"sorted by (name, id) within a folder; the shared file keeps the path of the first folder by name\"\n     );\n }\n+\n+// Drive lists no children of a folder inside a shared drive, and refuses to\n+// serve its files, unless the request opts in with these parameters.\n+#[tokio::test]\n+async fn gdrive_requests_opt_in_to_shared_drives() {\n+    let server = MockServer::start().await;\n+\n+    Mock::given(method(\"GET\"))\n+        .and(path(\"/files\"))\n+        .and(query_param(\"includeItemsFromAllDrives\", \"true\"))\n+        .and(query_param(\"supportsAllDrives\", \"true\"))\n+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({\n+            \"files\": [{\n+                \"id\": \"txt-1\",\n+                \"name\": \"shared.txt\",\n+                \"mimeType\": \"text/plain\",\n+                \"size\": \"6\",\n+                \"modifiedTime\": \"2026-01-02T00:00:00Z\"\n+            }]\n+        })))\n+        .mount(&server)\n+        .await;\n+\n+    Mock::given(method(\"GET\"))\n+        .and(path(\"/files/txt-1\"))\n+        .and(query_param(\"alt\", \"media\"))\n+        .and(query_param(\"supportsAllDrives\", \"true\"))\n+        .respond_with(ResponseTemplate::new(200).set_body_string(\"shared\"))\n+        .mount(&server)\n+        .await;\n+\n+    let client = GoogleDriveClient::from_static_token(\"test-token\").with_base_url(server.uri());\n+    let files = GoogleDriveSource::new(client.clone(), vec![\"root\".to_string()])\n+        .list_files()\n+        .await\n+        .unwrap();\n+    assert_eq!(files.len(), 1);\n+    assert_eq!(\n+        client\n+            .read_text(&drive_file(\"txt-1\", \"shared.txt\", \"text/plain\"))\n+            .await\n+            .unwrap(),\n+        \"shared\"\n+    );\n+}"
+  }
+ ],
+ "test_files": [
+  "rust/sdk/cocoindex/tests/it/gdrive_source.rs"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 810,
+ "url": "https://github.com/labring/aiproxy/pull/810",
+ "title": "fix(openai): return a 502 when a 200 response body is an upstream error",
+ "merged_at": "2026-12-07T09:52:02Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/openai/chat.go",
+   "status": "modified",
+   "additions": 46,
+   "deletions": 0,
+   "patch": "@@ -769,6 +769,46 @@ func GetUsageOrChoicesResponseFromNode(\n \treturn nil, choices, nil\n }\n \n+// upstreamErrorFromNode detects error bodies that some OpenAI-compatible\n+// channels return with HTTP 200, either as {\"error\":{...}} or as a flat\n+// {\"code\":N,\"message\":\"...\"}. It returns nil when the body carries no error.\n+func upstreamErrorFromNode(node *ast.Node) adaptor.Error {\n+\traw, err := node.Raw()\n+\tif err != nil {\n+\t\treturn nil\n+\t}\n+\n+\tvar body struct {\n+\t\tError   *relaymodel.OpenAIError `json:\"error\"`\n+\t\tCode    any                     `json:\"code\"`\n+\t\tMessage string                  `json:\"message\"`\n+\t}\n+\tif sonic.UnmarshalString(raw, &body) != nil {\n+\t\treturn nil\n+\t}\n+\n+\topenAIError := relaymodel.OpenAIError{\n+\t\tType:  relaymodel.ErrorTypeUpstream,\n+\t\tCode:  relaymodel.ErrorCodeBadResponse,\n+\t\tParam: strconv.Itoa(http.StatusOK),\n+\t}\n+\n+\tswitch {\n+\tcase body.Error != nil && (body.Error.Message != \"\" || body.Error.Code != nil):\n+\t\tif body.Error.Message != \"\" {\n+\t\t\topenAIError = *body.Error\n+\t\t} else {\n+\t\t\topenAIError.Message = \"upstream returned an error in a 200 response\"\n+\t\t}\n+\tcase body.Message != \"\" && body.Code != nil && body.Code != float64(0) && body.Code != \"0\":\n+\t\topenAIError.Message = body.Message\n+\tdefault:\n+\t\treturn nil\n+\t}\n+\n+\treturn relaymodel.NewOpenAIError(http.StatusBadGateway, openAIError)\n+}\n+\n func Handler(\n \tmeta *meta.Meta,\n \tc *gin.Context,\n@@ -812,6 +852,12 @@ func Handler(\n \t\t)\n \t}\n \n+\tif usage == nil && len(choices) == 0 {\n+\t\tif upstreamErr := upstreamErrorFromNode(&node); upstreamErr != nil {\n+\t\t\treturn adaptor.DoResponseResult{}, upstreamErr\n+\t\t}\n+\t}\n+\n \t// Extract upstream ID from response if available\n \tvar upstreamID string\n \tif idNode := node.Get(\"id\"); idNode.Exists() && idNode.TypeSafe() != ast.V_NULL {"
+  },
+  {
+   "filename": "core/relay/adaptor/openai/chat_upstream_error_test.go",
+   "status": "added",
+   "additions": 69,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,69 @@\n+package openai_test\n+\n+import (\n+\t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/gin-gonic/gin\"\n+\t\"github.com/labring/aiproxy/core/relay/adaptor/openai\"\n+\t\"github.com/labring/aiproxy/core/relay/meta\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestHandlerRejectsErrorBodyWithStatusOK(t *testing.T) {\n+\tt.Parallel()\n+\n+\tfor _, tt := range []struct {\n+\t\tname string\n+\t\tbody string\n+\t}{\n+\t\t{\"nested error\", `{\"error\":{\"message\":\"quota exceeded\",\"type\":\"insufficient_quota\"}}`},\n+\t\t{\"flat code and message\", `{\"code\":10007,\"message\":\"user flow limit\",\"sid\":\"x\"}`},\n+\t} {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\n+\t\t\trecorder := httptest.NewRecorder()\n+\t\t\tc, _ := gin.CreateTestContext(recorder)\n+\t\t\tc.Request = httptest.NewRequestWithContext(\n+\t\t\t\tt.Context(),\n+\t\t\t\thttp.MethodPost,\n+\t\t\t\t\"/v1/chat/completions\",\n+\t\t\t\tnil,\n+\t\t\t)\n+\t\t\tresult, relayErr := openai.Handler(&meta.Meta{ActualModel: \"spark\"}, c, &http.Response{\n+\t\t\t\tStatusCode: http.StatusOK,\n+\t\t\t\tHeader:     http.Header{\"Content-Type\": []string{\"application/json\"}},\n+\t\t\t\tBody:       io.NopCloser(strings.NewReader(tt.body)),\n+\t\t\t}, nil)\n+\t\t\trequire.NotNil(t, relayErr)\n+\t\t\trequire.Equal(t, http.StatusBadGateway, relayErr.StatusCode())\n+\t\t\trequire.Zero(t, result.Usage.TotalTokens)\n+\t\t\trequire.Empty(t, recorder.Body.String())\n+\t\t})\n+\t}\n+}\n+\n+func TestHandlerKeepsValidResponseWithCodeField(t *testing.T) {\n+\tt.Parallel()\n+\n+\trecorder := httptest.NewRecorder()\n+\tc, _ := gin.CreateTestContext(recorder)\n+\tc.Request = httptest.NewRequestWithContext(\n+\t\tt.Context(),\n+\t\thttp.MethodPost,\n+\t\t\"/v1/chat/completions\",\n+\t\tnil,\n+\t)\n+\tbody := `{\"code\":0,\"message\":\"success\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hi\"}}]}`\n+\t_, relayErr := openai.Handler(&meta.Meta{ActualModel: \"spark\"}, c, &http.Response{\n+\t\tStatusCode: http.StatusOK,\n+\t\tHeader:     http.Header{\"Content-Type\": []string{\"application/json\"}},\n+\t\tBody:       io.NopCloser(strings.NewReader(body)),\n+\t}, nil)\n+\trequire.Nil(t, relayErr)\n+\trequire.Equal(t, http.StatusOK, recorder.Code)\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/openai/chat_upstream_error_test.go"
+ ]
+}

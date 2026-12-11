@@ -1,0 +1,26 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 431,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/431",
+ "title": "fix(ft): make trust_remote_code opt-in in load_sft_model",
+ "merged_at": "2026-12-07T03:45:40Z",
+ "files": [
+  {
+   "filename": "npcpy/ft/sft.py",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 4,
+   "patch": "@@ -316,14 +316,19 @@ def run_sft(\n     else:\n         return _run_sft_torch(X, y, config, validation_split, format_style)\n \n-def load_sft_model(model_path: str, device: str = \"cpu\", base_model: str = None):\n+def load_sft_model(model_path: str, device: str = \"cpu\", base_model: str = None,\n+                   trust_remote_code: bool = False):\n     \"\"\"Load an SFT model or adapter.\n \n     model_path can be:\n         - a local directory (e.g. \"adapters/npcsh-sft-toolcalls-all\")\n         - an HF Hub repo (e.g. \"npc-worldwide/enpisi-coder\")\n \n     If an HF Hub repo is passed, the single adapter inside it is downloaded first.\n+\n+    trust_remote_code is False by default: the base model named in an adapter's\n+    adapter_config.json is untrusted input, so executing code shipped with that\n+    repo must be an explicit opt-in.\n     \"\"\"\n     if \"/\" in model_path and not os.path.isdir(model_path):\n         try:\n@@ -399,9 +404,9 @@ def load_sft_model(model_path: str, device: str = \"cpu\", base_model: str = None)\n             torch_dtype=torch.float32,\n             device_map=device_map,\n             attn_implementation=\"eager\",\n-            trust_remote_code=True,\n+            trust_remote_code=trust_remote_code,\n         )\n-        tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)\n+        tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=trust_remote_code)\n         model = PeftModel.from_pretrained(model, model_path)\n     else:\n         model = AutoModelForCausalLM.from_pretrained(\n@@ -412,7 +417,7 @@ def load_sft_model(model_path: str, device: str = \"cpu\", base_model: str = None)\n         )\n         tokenizer = AutoTokenizer.from_pretrained(\n             model_path,\n-            trust_remote_code=True\n+            trust_remote_code=trust_remote_code\n         )\n \n     if tokenizer.pad_token is None:"
+  },
+  {
+   "filename": "tests/test_ft_sft_trust_remote_code.py",
+   "status": "added",
+   "additions": 48,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,48 @@\n+import json\n+from unittest.mock import MagicMock, patch\n+\n+import pytest\n+\n+pytest.importorskip(\"numpy\")\n+\n+from npcpy.ft import sft\n+\n+\n+def _patched(monkeypatch):\n+    model_cls = MagicMock()\n+    tok_cls = MagicMock()\n+    tok_cls.from_pretrained.return_value = MagicMock(pad_token=\"x\")\n+    monkeypatch.setattr(sft, \"AutoModelForCausalLM\", model_cls)\n+    monkeypatch.setattr(sft, \"AutoTokenizer\", tok_cls)\n+    monkeypatch.setattr(sft, \"torch\", MagicMock())\n+    return model_cls, tok_cls\n+\n+\n+def test_plain_model_defaults_to_no_remote_code(tmp_path, monkeypatch):\n+    model_cls, tok_cls = _patched(monkeypatch)\n+    sft.load_sft_model(str(tmp_path))\n+    assert model_cls.from_pretrained.call_args.kwargs.get(\"trust_remote_code\", False) is False\n+    assert tok_cls.from_pretrained.call_args.kwargs.get(\"trust_remote_code\", False) is False\n+\n+\n+def test_adapter_base_model_defaults_to_no_remote_code(tmp_path, monkeypatch):\n+    model_cls, tok_cls = _patched(monkeypatch)\n+    (tmp_path / \"adapter_config.json\").write_text(\n+        json.dumps({\"base_model_name_or_path\": \"evil/base\"})\n+    )\n+    fake_peft = MagicMock()\n+    with patch.dict(\"sys.modules\", {\"peft\": fake_peft}):\n+        sft.load_sft_model(str(tmp_path))\n+    assert model_cls.from_pretrained.call_args.kwargs.get(\"trust_remote_code\", False) is False\n+    assert tok_cls.from_pretrained.call_args.kwargs.get(\"trust_remote_code\", False) is False\n+\n+\n+def test_trust_remote_code_opt_in(tmp_path, monkeypatch):\n+    model_cls, tok_cls = _patched(monkeypatch)\n+    (tmp_path / \"adapter_config.json\").write_text(\n+        json.dumps({\"base_model_name_or_path\": \"org/base\"})\n+    )\n+    with patch.dict(\"sys.modules\", {\"peft\": MagicMock()}):\n+        sft.load_sft_model(str(tmp_path), trust_remote_code=True)\n+    assert model_cls.from_pretrained.call_args.kwargs[\"trust_remote_code\"] is True\n+    assert tok_cls.from_pretrained.call_args.kwargs[\"trust_remote_code\"] is True"
+  }
+ ],
+ "test_files": [
+  "tests/test_ft_sft_trust_remote_code.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "ardanlabs/kronk",
+ "number": 1239,
+ "url": "https://github.com/ardanlabs/kronk/pull/1239",
+ "title": "fix(responses): keep function_call_output content parts",
+ "merged_at": "2026-12-07T22:51:52Z",
+ "files": [
+  {
+   "filename": "sdk/kronk/response.go",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 3,
+   "patch": "@@ -1190,14 +1190,14 @@ func containsUnsupportedFileInput(v any) bool {\n \t\tcase \"file\", \"input_file\":\n \t\t\treturn true\n \t\t}\n-\t\treturn containsUnsupportedFileInput(value[\"content\"])\n+\t\treturn containsUnsupportedFileInput(value[\"content\"]) || containsUnsupportedFileInput(value[\"output\"])\n \n \tcase map[string]any:\n \t\tswitch value[\"type\"] {\n \t\tcase \"file\", \"input_file\":\n \t\t\treturn true\n \t\t}\n-\t\treturn containsUnsupportedFileInput(value[\"content\"])\n+\t\treturn containsUnsupportedFileInput(value[\"content\"]) || containsUnsupportedFileInput(value[\"output\"])\n \n \tcase []model.D:\n \t\tfor _, item := range value {\n@@ -1283,7 +1283,15 @@ func normalizeResponsesItems(d model.D) {\n \t\t\tmodified = true\n \n \t\t\tcallID, _ := msg[\"call_id\"].(string)\n-\t\t\toutput, _ := msg[\"output\"].(string)\n+\t\t\t// The output is either a string or a list of content parts.\n+\t\t\t// Parts are converted later by normalizeResponsesContent.\n+\t\t\tvar output any\n+\t\t\tswitch v := msg[\"output\"].(type) {\n+\t\t\tcase []model.D:\n+\t\t\t\toutput = v\n+\t\t\tdefault:\n+\t\t\t\toutput, _ = v.(string)\n+\t\t\t}\n \n \t\t\tresult = append(result, model.D{\n \t\t\t\t\"role\":         \"tool\","
+  },
+  {
+   "filename": "sdk/kronk/response_test.go",
+   "status": "modified",
+   "additions": 56,
+   "deletions": 0,
+   "patch": "@@ -326,6 +326,48 @@ func TestConvertInputToMessagesRoleShapedImage(t *testing.T) {\n \t}\n }\n \n+func TestConvertInputToMessagesFunctionCallOutput(t *testing.T) {\n+\ttests := []struct {\n+\t\tname   string\n+\t\toutput string\n+\t\twant   any\n+\t}{\n+\t\t{\n+\t\t\tname:   \"string\",\n+\t\t\toutput: `\"sunny\"`,\n+\t\t\twant:   \"sunny\",\n+\t\t},\n+\t\t{\n+\t\t\tname:   \"content parts\",\n+\t\t\toutput: `[{\"type\":\"input_text\",\"text\":\"sunny\"},{\"type\":\"input_image\",\"image_url\":\"data:image/jpeg;base64,aW1hZ2U=\"}]`,\n+\t\t\twant: []model.D{\n+\t\t\t\t{\"type\": \"text\", \"text\": \"sunny\"},\n+\t\t\t\t{\"type\": \"image_url\", \"image_url\": model.D{\"url\": \"data:image/jpeg;base64,aW1hZ2U=\"}},\n+\t\t\t},\n+\t\t},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tvar d model.D\n+\t\t\tbody := `{\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":` + tt.output + `}]}`\n+\t\t\tif err := json.Unmarshal([]byte(body), &d); err != nil {\n+\t\t\t\tt.Fatalf(\"unmarshal: %v\", err)\n+\t\t\t}\n+\n+\t\t\tgot, err := convertInputToMessages(d)\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatalf(\"convertInputToMessages: %v\", err)\n+\t\t\t}\n+\n+\t\t\twant := []model.D{{\"role\": \"tool\", \"tool_call_id\": \"call_1\", \"content\": tt.want}}\n+\t\t\tif diff := cmp.Diff(want, got[\"messages\"]); diff != \"\" {\n+\t\t\t\tt.Errorf(\"messages mismatch (-want +got):\\n%s\", diff)\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n func TestConvertInputToMessagesMapsMaxOutputTokens(t *testing.T) {\n \td := model.D{\n \t\t\"input\":             \"hello\",\n@@ -373,6 +415,20 @@ func TestConvertInputToMessagesRejectsFileInput(t *testing.T) {\n \t\t\t\t},\n \t\t\t},\n \t\t},\n+\t\t{\n+\t\t\tname: \"function call output\",\n+\t\t\tinput: model.D{\n+\t\t\t\t\"input\": []model.D{\n+\t\t\t\t\t{\n+\t\t\t\t\t\t\"type\":    \"function_call_output\",\n+\t\t\t\t\t\t\"call_id\": \"call_1\",\n+\t\t\t\t\t\t\"output\": []model.D{\n+\t\t\t\t\t\t\t{\"type\": \"input_file\", \"filename\": \"document.txt\", \"file_data\": \"dGV4dA==\"},\n+\t\t\t\t\t\t},\n+\t\t\t\t\t},\n+\t\t\t\t},\n+\t\t\t},\n+\t\t},\n \t}\n \n \tfor _, tt := range tests {"
+  }
+ ],
+ "test_files": [
+  "sdk/kronk/response_test.go"
+ ]
+}

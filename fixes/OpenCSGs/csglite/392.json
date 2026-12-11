@@ -1,0 +1,48 @@
+{
+ "repo": "OpenCSGs/csglite",
+ "number": 392,
+ "url": "https://github.com/OpenCSGs/csglite/pull/392",
+ "title": "fix(server): honor explicit zero temperature/top_p in Ollama /api/chat and /api/generate",
+ "merged_at": "2026-12-07T11:12:49Z",
+ "files": [
+  {
+   "filename": "internal/inference/remote.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -119,8 +119,8 @@ func (e *remoteEngine) Chat(ctx context.Context, messages []Message, opts Option\n \t\tMessages: apiMessages,\n \t\tStream:   &stream,\n \t\tOptions: &api.ModelOptions{\n-\t\t\tTemperature: opts.Temperature,\n-\t\t\tTopP:        opts.TopP,\n+\t\t\tTemperature: &opts.Temperature,\n+\t\t\tTopP:        &opts.TopP,\n \t\t\tTopK:        opts.TopK,\n \t\t},\n \t}"
+  },
+  {
+   "filename": "internal/server/handlers.go",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 8,
+   "patch": "@@ -867,11 +867,11 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {\n \trequestedDType := \"\"\n \tvar speculativeOptions *api.SpeculativeOptions\n \tif req.Options != nil {\n-\t\tif req.Options.Temperature > 0 {\n-\t\t\topts.Temperature = req.Options.Temperature\n+\t\tif req.Options.Temperature != nil {\n+\t\t\topts.Temperature = *req.Options.Temperature\n \t\t}\n-\t\tif req.Options.TopP > 0 {\n-\t\t\topts.TopP = req.Options.TopP\n+\t\tif req.Options.TopP != nil {\n+\t\t\topts.TopP = *req.Options.TopP\n \t\t}\n \t\tif req.Options.TopK > 0 {\n \t\t\topts.TopK = req.Options.TopK\n@@ -1011,11 +1011,11 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {\n \trequestedDType := \"\"\n \tvar speculativeOptions *api.SpeculativeOptions\n \tif req.Options != nil {\n-\t\tif req.Options.Temperature > 0 {\n-\t\t\topts.Temperature = req.Options.Temperature\n+\t\tif req.Options.Temperature != nil {\n+\t\t\topts.Temperature = *req.Options.Temperature\n \t\t}\n-\t\tif req.Options.TopP > 0 {\n-\t\t\topts.TopP = req.Options.TopP\n+\t\tif req.Options.TopP != nil {\n+\t\t\topts.TopP = *req.Options.TopP\n \t\t}\n \t\tif req.Options.TopK > 0 {\n \t\t\topts.TopK = req.Options.TopK"
+  },
+  {
+   "filename": "internal/server/handlers_options_test.go",
+   "status": "added",
+   "additions": 68,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,68 @@\n+package server\n+\n+import (\n+\t\"context\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/opencsgs/csglite/internal/config\"\n+\t\"github.com/opencsgs/csglite/internal/inference\"\n+)\n+\n+type captureOptsEngine struct {\n+\topts inference.Options\n+}\n+\n+func (e *captureOptsEngine) Generate(_ context.Context, _ string, opts inference.Options, _ inference.TokenCallback) (string, error) {\n+\te.opts = opts\n+\treturn \"ok\", nil\n+}\n+\n+func (e *captureOptsEngine) Chat(_ context.Context, _ []inference.Message, opts inference.Options, _ inference.TokenCallback) (string, error) {\n+\te.opts = opts\n+\treturn \"ok\", nil\n+}\n+\n+func (e *captureOptsEngine) Close() error { return nil }\n+\n+func (e *captureOptsEngine) ModelName() string { return \"test/model\" }\n+\n+func TestOllamaEndpointsHonorExplicitZeroSamplingOptions(t *testing.T) {\n+\tif inference.DefaultOptions().Temperature == 0 || inference.DefaultOptions().TopP == 0 {\n+\t\tt.Fatal(\"test assumes non-zero default temperature and top_p\")\n+\t}\n+\tcases := []struct {\n+\t\tname    string\n+\t\tpath    string\n+\t\tbody    string\n+\t\thandler func(*Server) http.HandlerFunc\n+\t}{\n+\t\t{\"chat\", \"/api/chat\", `{\"model\":\"test/model\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"options\":{\"temperature\":0,\"top_p\":0}}`,\n+\t\t\tfunc(s *Server) http.HandlerFunc { return s.handleChat }},\n+\t\t{\"generate\", \"/api/generate\", `{\"model\":\"test/model\",\"stream\":false,\"prompt\":\"hi\",\"options\":{\"temperature\":0,\"top_p\":0}}`,\n+\t\t\tfunc(s *Server) http.HandlerFunc { return s.handleGenerate }},\n+\t}\n+\tfor _, tc := range cases {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\teng := &captureOptsEngine{}\n+\t\t\ts := newTestServerWithConfig(t, &config.Config{ModelDir: t.TempDir()})\n+\t\t\ts.engines[\"test/model\"] = &managedEngine{engine: eng, numCtx: 8192, numParallel: 1}\n+\n+\t\t\treq := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))\n+\t\t\tw := httptest.NewRecorder()\n+\t\t\ttc.handler(s)(w, req)\n+\n+\t\t\tif w.Code != http.StatusOK {\n+\t\t\t\tt.Fatalf(\"status = %d, want 200; body=%s\", w.Code, w.Body.String())\n+\t\t\t}\n+\t\t\tif eng.opts.Temperature != 0 {\n+\t\t\t\tt.Errorf(\"temperature = %v, want 0\", eng.opts.Temperature)\n+\t\t\t}\n+\t\t\tif eng.opts.TopP != 0 {\n+\t\t\t\tt.Errorf(\"top_p = %v, want 0\", eng.opts.TopP)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "pkg/api/types.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -561,8 +561,8 @@ type ModelTokenPrice struct {\n }\n \n type ModelOptions struct {\n-\tTemperature float64             `json:\"temperature,omitempty\"`\n-\tTopP        float64             `json:\"top_p,omitempty\"`\n+\tTemperature *float64            `json:\"temperature,omitempty\"`\n+\tTopP        *float64            `json:\"top_p,omitempty\"`\n \tTopK        int                 `json:\"top_k,omitempty\"`\n \tMaxTokens   int                 `json:\"max_tokens,omitempty\"`\n \tSeed        int                 `json:\"seed,omitempty\"`"
+  },
+  {
+   "filename": "pkg/api/types_test.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -12,7 +12,7 @@ func TestGenerateRequest_Serialization(t *testing.T) {\n \t\tPrompt: \"Hello, world!\",\n \t\tStream: &stream,\n \t\tOptions: &ModelOptions{\n-\t\t\tTemperature: 0.8,\n+\t\t\tTemperature: func() *float64 { v := 0.8; return &v }(),\n \t\t\tMaxTokens:   100,\n \t\t},\n \t}\n@@ -36,8 +36,8 @@ func TestGenerateRequest_Serialization(t *testing.T) {\n \tif decoded.Stream == nil || *decoded.Stream != true {\n \t\tt.Error(\"Stream should be true\")\n \t}\n-\tif decoded.Options.Temperature != 0.8 {\n-\t\tt.Errorf(\"Temperature = %f, want 0.8\", decoded.Options.Temperature)\n+\tif decoded.Options.Temperature == nil || *decoded.Options.Temperature != 0.8 {\n+\t\tt.Errorf(\"Temperature = %v, want 0.8\", decoded.Options.Temperature)\n \t}\n }\n "
+  }
+ ],
+ "test_files": [
+  "internal/server/handlers_options_test.go",
+  "pkg/api/types_test.go"
+ ]
+}

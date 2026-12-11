@@ -1,0 +1,26 @@
+{
+ "repo": "arcee-ai/mergekit",
+ "number": 734,
+ "url": "https://github.com/arcee-ai/mergekit/pull/734",
+ "title": "fix(evo): pass trust_remote_code when loading the tokenizer donor for vLLM",
+ "merged_at": "2026-12-07T00:19:47Z",
+ "files": [
+  {
+   "filename": "mergekit/evo/actors.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -215,7 +215,9 @@ def _maybe_init_model(self, config: MergeConfiguration):\n                     )\n                     tokenizer_donor = self.genome.definition.models[0]\n                 tok = transformers.AutoTokenizer.from_pretrained(\n-                    tokenizer_donor.model.path, use_fast=True\n+                    tokenizer_donor.model.path,\n+                    use_fast=True,\n+                    trust_remote_code=self.merge_options.trust_remote_code,\n                 )\n                 tok.save_pretrained(tempdir)\n "
+  },
+  {
+   "filename": "tests/test_evo_vllm_tokenizer.py",
+   "status": "added",
+   "additions": 87,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,87 @@\n+import sys\n+import types\n+from types import SimpleNamespace\n+\n+import pytest\n+\n+pytest.importorskip(\"ray\")\n+pytest.importorskip(\"lm_eval\")\n+\n+import lm_eval.models.huggingface  # noqa: E402\n+\n+lm_eval = sys.modules[\"lm_eval\"]\n+if not hasattr(lm_eval.models, \"vllm_causallms\"):\n+    # vllm is an optional extra; stand in for lm_eval's wrapper so that\n+    # mergekit.evo.actors can be imported without it.\n+    _stub = types.ModuleType(\"lm_eval.models.vllm_causallms\")\n+    _stub.VLLM = type(\"VLLM\", (), {\"__init__\": lambda self, **kw: None})\n+    sys.modules[\"lm_eval.models.vllm_causallms\"] = _stub\n+    lm_eval.models.vllm_causallms = _stub\n+\n+import mergekit.evo.actors as actors\n+from mergekit.options import MergeOptions\n+\n+\n+class _StopTest(Exception):\n+    pass\n+\n+\n+@pytest.mark.parametrize(\"trust_remote_code\", [False, True])\n+def test_vllm_tokenizer_donor_follows_trust_remote_code(\n+    monkeypatch, tmp_path, trust_remote_code\n+):\n+    \"\"\"The tokenizer copied next to the vLLM model is loaded with the\n+    --trust-remote-code setting, like the model config, model and vLLM load.\"\"\"\n+    seen = {}\n+\n+    def fake_from_pretrained(path, **kwargs):\n+        seen.update(kwargs)\n+        raise _StopTest\n+\n+    monkeypatch.setattr(\n+        actors.transformers.AutoTokenizer, \"from_pretrained\", fake_from_pretrained\n+    )\n+    monkeypatch.setattr(actors, \"arch_info_for_config\", lambda cfg: None)\n+    cfg_out = SimpleNamespace(use_cache=False, torch_dtype=None)\n+    monkeypatch.setattr(actors, \"_model_out_config\", lambda *a, **k: cfg_out)\n+\n+    class _Model:\n+        def bfloat16(self):\n+            return self\n+\n+        def to(self, device):\n+            return self\n+\n+        def eval(self):\n+            return self\n+\n+        def requires_grad_(self, flag):\n+            return self\n+\n+        def save_pretrained(self, *args, **kwargs):\n+            pass\n+\n+    monkeypatch.setattr(\n+        actors.transformers.AutoModelForCausalLM,\n+        \"from_config\",\n+        lambda *a, **k: _Model(),\n+    )\n+\n+    donor = SimpleNamespace(model=SimpleNamespace(path=\"donor/model\"))\n+    evaluator_cls = actors.InMemoryMergeEvaluator.__ray_metadata__.modified_class\n+    evaluator = evaluator_cls.__new__(evaluator_cls)\n+    evaluator.genome = SimpleNamespace(\n+        _input_config_example=None,\n+        definition=SimpleNamespace(base_model=donor, models=[donor]),\n+    )\n+    evaluator.merge_options = MergeOptions(\n+        trust_remote_code=trust_remote_code, device=\"cpu\"\n+    )\n+    evaluator.model_storage_path = str(tmp_path)\n+    evaluator.arch_info = None\n+    evaluator.vllm = True\n+\n+    with pytest.raises(_StopTest):\n+        evaluator._maybe_init_model(None)\n+\n+    assert seen[\"trust_remote_code\"] is trust_remote_code"
+  }
+ ],
+ "test_files": [
+  "tests/test_evo_vllm_tokenizer.py"
+ ]
+}

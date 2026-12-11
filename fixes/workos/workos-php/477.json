@@ -1,0 +1,26 @@
+{
+ "repo": "workos/workos-php",
+ "number": 477,
+ "url": "https://github.com/workos/workos-php/pull/477",
+ "title": "fix(http): cap Retry-After sleep at 60 seconds",
+ "merged_at": "2026-12-10T20:15:38Z",
+ "files": [
+  {
+   "filename": "lib/HttpClient.php",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 2,
+   "patch": "@@ -45,6 +45,14 @@ class HttpClient\n \n     private const RETRY_STATUS_CODES = [429, 500, 502, 503, 504];\n \n+    /**\n+     * The longest wait, in seconds, that a `Retry-After` header can cause\n+     * before one retry. A larger value from a server or a proxy does not\n+     * block the process for longer. workos-node and workos-python use the\n+     * same limit.\n+     */\n+    private const MAX_RETRY_AFTER_SECONDS = 60;\n+\n     private Client $client;\n \n     /**\n@@ -549,7 +557,8 @@ private function sleep(int $attempt, ?string $retryAfter = null): void\n \n     /**\n      * How long to wait after failed attempt `$attempt` (zero-based): the\n-     * server's `Retry-After` when it sent one, otherwise exponential backoff\n+     * server's `Retry-After` when it sent one, to a maximum of\n+     * {@see self::MAX_RETRY_AFTER_SECONDS}, otherwise exponential backoff\n      * with jitter.\n      *\n      * @internal Shared with the workload identity token exchange.\n@@ -558,7 +567,9 @@ public static function retryDelayMicroseconds(int $attempt, ?string $retryAfter\n     {\n         $retryAfterSeconds = self::parseRetryAfter($retryAfter);\n         if ($retryAfterSeconds !== null) {\n-            return $retryAfterSeconds * 1000000;\n+            // The limit applies to the seconds: a very large value does not\n+            // fit in an int after the conversion to microseconds.\n+            return min($retryAfterSeconds, self::MAX_RETRY_AFTER_SECONDS) * 1000000;\n         }\n \n         $delay = min((2 ** $attempt) * 1000, 30000);"
+  },
+  {
+   "filename": "tests/HttpClientTest.php",
+   "status": "modified",
+   "additions": 50,
+   "deletions": 0,
+   "patch": "@@ -494,6 +494,56 @@ public function testNonStringCodeFieldIsIgnored(): void\n         }\n     }\n \n+    public function testRetryAfterDelayIsCappedAtSixtySeconds(): void\n+    {\n+        $this->assertSame(30_000_000, HttpClient::retryDelayMicroseconds(0, '30'));\n+        $this->assertSame(60_000_000, HttpClient::retryDelayMicroseconds(0, '60'));\n+        $this->assertSame(60_000_000, HttpClient::retryDelayMicroseconds(0, '3600'));\n+        $this->assertSame(\n+            60_000_000,\n+            HttpClient::retryDelayMicroseconds(0, gmdate('D, d M Y H:i:s \\\\G\\\\M\\\\T', time() + 86400)),\n+        );\n+    }\n+\n+    public function testRetryAfterDelayIsAnIntForAVeryLargeValue(): void\n+    {\n+        // Without the cap, the conversion to microseconds gives a float, and\n+        // the int return type throws a TypeError.\n+        $this->assertSame(60_000_000, HttpClient::retryDelayMicroseconds(0, '99999999999999'));\n+    }\n+\n+    public function testEmptyRetryAfterUsesBackoff(): void\n+    {\n+        // Attempt 0: one second, plus jitter of no more than 10 percent.\n+        $delay = HttpClient::retryDelayMicroseconds(0, '');\n+\n+        $this->assertGreaterThanOrEqual(1_000_000, $delay);\n+        $this->assertLessThanOrEqual(1_100_000, $delay);\n+    }\n+\n+    public function testRateLimitExceptionReportsRetryAfterAboveTheSleepCap(): void\n+    {\n+        $mock = new MockHandler([\n+            new Response(429, ['Retry-After' => '3600']),\n+        ]);\n+\n+        $client = new HttpClient(\n+            apiKey: 'test_key',\n+            clientId: null,\n+            baseUrl: 'https://api.workos.com',\n+            timeout: 10,\n+            maxRetries: 0,\n+            handler: HandlerStack::create($mock),\n+        );\n+\n+        try {\n+            $client->request('GET', '/test');\n+            $this->fail('Expected RateLimitExceededException');\n+        } catch (RateLimitExceededException $e) {\n+            $this->assertSame(3600, $e->retryAfter);\n+        }\n+    }\n+\n     public function testEachPostGetsOneGeneratedIdempotencyKeyReusedOnItsRetries(): void\n     {\n         $mock = new MockHandler(["
+  }
+ ],
+ "test_files": [
+  "tests/HttpClientTest.php"
+ ]
+}

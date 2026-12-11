@@ -1,0 +1,33 @@
+{
+ "repo": "getsentry/symbolic",
+ "number": 1225,
+ "url": "https://github.com/getsentry/symbolic/pull/1225",
+ "title": "fix(cfi): Skip ARM64 PE functions with unreadable unwind info",
+ "merged_at": "2026-12-07T11:04:25Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -5,6 +5,7 @@\n **Fixes**\n \n - Skip only the affected function in `AsciiCfiWriter` when the unwind info of a PE function cannot be read, instead of aborting CFI generation for the rest of the module. ([#1224](https://github.com/getsentry/symbolic/pull/1224))\n+- Skip only the affected function in `AsciiCfiWriter` when the unwind info of an ARM64 PE function cannot be read, instead of aborting CFI generation for the rest of the module. ([#1225](https://github.com/getsentry/symbolic/pull/1225))\n \n ## 14.0.0-alpha.6\n "
+  },
+  {
+   "filename": "symbolic-cfi/src/lib.rs",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 2,
+   "patch": "@@ -1512,8 +1512,11 @@ impl<W: Write> AsciiCfiWriter<W> {\n             if let Some(unwind_info_result) =\n                 exception_data.get_unwind_info_arm64(function, sections)\n             {\n-                let unwind_info =\n-                    unwind_info_result.map_err(|e| CfiError::new(CfiErrorKind::BadDebugInfo, e))?;\n+                // Other functions in this object file can be valid, so swallow the error and\n+                // continue with the next function.\n+                let Ok(unwind_info) = unwind_info_result else {\n+                    continue 'functions;\n+                };\n                 unwind_codes.clear();\n \n                 let Ok(codes_iter) = unwind_info.unwind_codes(0) else {"
+  },
+  {
+   "filename": "symbolic-cfi/tests/test_cfi.rs",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -186,6 +186,34 @@ fn cfi_from_pe_unreadable_unwind_info_skips_only_that_function() -> Result<(), E\n     Ok(())\n }\n \n+#[test]\n+fn cfi_from_pe_arm64_unreadable_unwind_info_skips_only_that_function() -> Result<(), Error> {\n+    // The `.pdata` entry of the function at RVA 0x1050 (file offset 0x2ee10) references its xdata\n+    // record by RVA. Point that RVA outside of every section, so the unwind info cannot be read.\n+    const PDATA_UNWIND_OFFSET: usize = 0x2ee14;\n+\n+    let mut data = std::fs::read(fixture(\"windows/arm64/test.exe\"))?;\n+    assert_eq!(\n+        data[PDATA_UNWIND_OFFSET..PDATA_UNWIND_OFFSET + 4],\n+        [0xfc, 0xd5, 0x02, 0x00]\n+    );\n+    data[PDATA_UNWIND_OFFSET..PDATA_UNWIND_OFFSET + 4]\n+        .copy_from_slice(&0xffff_fff8u32.to_le_bytes());\n+\n+    let object = Object::parse(&data)?;\n+    let buf: Vec<u8> = AsciiCfiWriter::transform(&object)?;\n+    let cfi = str::from_utf8(&buf)?;\n+\n+    // 245 functions in the unpatched file, minus the one with unreadable unwind info.\n+    assert_eq!(cfi.matches(\"STACK CFI INIT\").count(), 244);\n+    assert!(!cfi.contains(\"STACK CFI INIT 1050 \"));\n+    // Functions before and after the unreadable one are still present.\n+    assert!(cfi.contains(\"STACK CFI INIT 1000 \"));\n+    assert!(cfi.contains(\"STACK CFI INIT 10090 \"));\n+\n+    Ok(())\n+}\n+\n #[test]\n fn cfi_process_pe_self_loop_terminates() {\n     let (tx, rx) = mpsc::channel();"
+  }
+ ],
+ "test_files": [
+  "symbolic-cfi/tests/test_cfi.rs"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "useplunk/plunk",
+ "number": 633,
+ "url": "https://github.com/useplunk/plunk/pull/633",
+ "title": "fix(security): exclude inbound emails from bounce and complaint rates",
+ "merged_at": "2026-12-07T07:08:00Z",
+ "files": [
+  {
+   "filename": "apps/api/src/services/SecurityService.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -1,6 +1,6 @@\n import crypto from 'crypto';\n \n-import {EmailStatus} from '@plunk/db';\n+import {EmailSourceType, EmailStatus} from '@plunk/db';\n import {ProjectDisabledEmail, sendPlatformEmail} from '@plunk/email';\n import React from 'react';\n import signale from 'signale';\n@@ -613,6 +613,9 @@ export class SecurityService {\n       // Nothing else changes for these emails -- the webhook fires, the activity feed\n       // shows the bounce, the contact is still suppressed.\n       simulated: false,\n+      // Received (INBOUND) emails are stored in the same table but were not sent by the project:\n+      // they never bounce or draw complaints, so counting them would dilute both rates.\n+      sourceType: {not: EmailSourceType.INBOUND},\n       // A scheduled email has not been sent and a cancelled one never will be. Counting them\n       // would let a sender dilute a real bounce rate by scheduling mail it then cancels.\n       status: {notIn: [EmailStatus.SCHEDULED, EmailStatus.CANCELLED]},"
+  },
+  {
+   "filename": "apps/api/src/services/__tests__/SecurityService.test.ts",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 0,
+   "patch": "@@ -320,6 +320,31 @@ describe('SecurityService', () => {\n       expect(metrics.status).not.toHaveProperty('criticalByMetric');\n     });\n   });\n+  describe('Received (inbound) emails', () => {\n+    it('should leave received emails out of the denominator', async () => {\n+      // Received mail is not sent by the project and never bounces: counting it would turn\n+      // 6 bounces in 100 sent emails (a warning) into 6 in 600 (1%, no warning).\n+      await createEmails(100, {bouncedCount: 6});\n+      await prisma.email.createMany({\n+        data: Array.from({length: 500}, (_, i) => ({\n+          projectId,\n+          contactId,\n+          subject: `Inbound ${i}`,\n+          body: '<p>received</p>',\n+          from: 'sender@example.com',\n+          status: EmailStatus.RECEIVED,\n+          sourceType: EmailSourceType.INBOUND,\n+        })),\n+      });\n+\n+      const status = await SecurityService.getSecurityStatus(projectId);\n+\n+      expect(status.sevenDay.total).toBe(100);\n+      expect(status.sevenDay.bounceRate).toBeCloseTo(6, 5);\n+      expect(status.warnings.length).toBeGreaterThan(0);\n+    });\n+  });\n+\n   describe('SES mailbox simulator', () => {\n     /**\n      * Mail to `@simulator.amazonses.com` never leaves AWS, and AWS excludes it from its own"
+  }
+ ],
+ "test_files": [
+  "apps/api/src/services/__tests__/SecurityService.test.ts"
+ ]
+}

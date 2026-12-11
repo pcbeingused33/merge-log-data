@@ -1,0 +1,26 @@
+{
+ "repo": "dataease/SQLBot",
+ "number": 1548,
+ "url": "https://github.com/dataease/SQLBot/pull/1548",
+ "title": "fix(datasource): import empty cells as NULL in Excel/CSV datasources",
+ "merged_at": "2026-12-08T02:18:18Z",
+ "files": [
+  {
+   "filename": "backend/apps/datasource/api/datasource.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -715,7 +715,7 @@ def inner():\n                 output = StringIO()\n                 df.to_csv(output, sep='\\t', header=False, index=False, na_rep='\\\\N')\n \n-                query = sql.SQL(\"COPY {} FROM STDIN WITH CSV DELIMITER E'\\t'\").format(\n+                query = sql.SQL(\"COPY {} FROM STDIN WITH CSV DELIMITER E'\\t' NULL '\\\\N'\").format(\n                     sql.Identifier(table_name)\n                 )\n                 cursor.copy_expert(sql=query.as_string(cursor.connection), file=output)"
+  },
+  {
+   "filename": "backend/tests/test_datasource_import_null_cells.py",
+   "status": "added",
+   "additions": 64,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,64 @@\n+\"\"\"Offline regression for empty cells in /datasource/importToDb.\n+\n+The engine and cursor are test doubles; the COPY statement and the data stream\n+passed to ``copy_expert`` are the ones the endpoint builds.\n+\"\"\"\n+\n+import asyncio\n+from unittest.mock import Mock\n+\n+import sqlbot_xpack  # noqa: F401  # Initialize the published wheel before API imports.\n+\n+from apps.datasource.api import datasource\n+from apps.datasource.models.datasource import ImportRequest\n+\n+\n+class FakeIdentifier:\n+    def __init__(self, name):\n+        self.name = name\n+\n+\n+class FakeSQL:\n+    def __init__(self, template):\n+        self.template = template\n+\n+    def format(self, identifier):\n+        text = self.template.format(f'\"{identifier.name}\"')\n+        return Mock(as_string=Mock(return_value=text))\n+\n+\n+def test_empty_cells_are_copied_with_the_declared_null_marker(monkeypatch, tmp_path):\n+    (tmp_path / \"orders.csv\").write_text(\"name,amount\\nfirst,1.5\\n,\\n\")\n+    engine = Mock()\n+    cursor = engine.raw_connection.return_value.cursor.return_value\n+    copied = {}\n+    cursor.copy_expert.side_effect = lambda sql, file: copied.update(\n+        sql=sql, data=file.getvalue()\n+    )\n+    monkeypatch.setattr(datasource, \"path\", str(tmp_path))\n+    monkeypatch.setattr(datasource, \"get_engine_conn\", lambda: engine)\n+    monkeypatch.setattr(datasource.pd.DataFrame, \"to_sql\", Mock())\n+    # psycopg2 can only quote identifiers against a live connection.\n+    monkeypatch.setattr(datasource, \"sql\", Mock(SQL=FakeSQL, Identifier=FakeIdentifier))\n+    request = ImportRequest(\n+        filePath=\"orders.csv\",\n+        sheets=[\n+            {\n+                \"sheetName\": \"Sheet1\",\n+                \"fields\": [\n+                    {\"fieldName\": \"name\", \"fieldType\": \"string\"},\n+                    {\"fieldName\": \"amount\", \"fieldType\": \"float\"},\n+                ],\n+            }\n+        ],\n+    )\n+\n+    asyncio.run(\n+        datasource.import_to_db.__wrapped__(\n+            session=Mock(), trans=lambda key: key, import_req=request\n+        )\n+    )\n+\n+    assert copied[\"data\"] == \"first\\t1.5\\n\\\\N\\t\\\\N\\n\"\n+    # In CSV format COPY reads only an unquoted empty field as NULL by default.\n+    assert \"NULL '\\\\N'\" in copied[\"sql\"]"
+  }
+ ],
+ "test_files": [
+  "backend/tests/test_datasource_import_null_cells.py"
+ ]
+}

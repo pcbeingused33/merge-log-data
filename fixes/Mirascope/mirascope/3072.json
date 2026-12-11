@@ -1,0 +1,40 @@
+{
+ "repo": "Mirascope/mirascope",
+ "number": 3072,
+ "url": "https://github.com/Mirascope/mirascope/pull/3072",
+ "title": "fix(ts): keep structured and embedded content from MCP transports",
+ "merged_at": "2026-12-10T21:40:13Z",
+ "files": [
+  {
+   "filename": "typescript/src/llm/mcp/mcp-client.ts",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -24,6 +24,7 @@ interface SerializedContentBlock {\n   readonly text: string | null;\n   readonly data: string | null;\n   readonly mimeType: string | null;\n+  readonly resource?: unknown;\n   readonly annotations: unknown;\n   readonly meta: unknown;\n }\n@@ -43,6 +44,8 @@ export function serializeMCPContent(\n       text: block.text ?? null,\n       data: block.data ?? null,\n       mimeType: block.mimeType ?? null,\n+      // Only embedded resource blocks carry this field.\n+      ...(block.resource !== undefined && { resource: block.resource }),\n       annotations: block.annotations ?? null,\n       meta: block.meta ?? null,\n     }),"
+  },
+  {
+   "filename": "typescript/src/llm/mcp/transports.test.ts",
+   "status": "modified",
+   "additions": 81,
+   "deletions": 1,
+   "patch": "@@ -7,7 +7,41 @@ import { describe, expect, it, vi } from \"vitest\";\n import type { MCPClientSession } from \"./types\";\n \n import { MCPClient } from \"./mcp-client\";\n-import { using, type MCPResource } from \"./transports\";\n+import {\n+  sseClient,\n+  stdioClient,\n+  streamableHttpClient,\n+  using,\n+  type MCPResource,\n+} from \"./transports\";\n+\n+const sdk = vi.hoisted(() => ({ callTool: vi.fn() }));\n+\n+vi.mock(\"@modelcontextprotocol/sdk/client/index.js\", () => ({\n+  Client: class {\n+    connect = async () => {};\n+    close = async () => {};\n+    listTools = async () => ({\n+      tools: [{ name: \"lookup\", inputSchema: { type: \"object\" } }],\n+    });\n+    callTool = sdk.callTool;\n+  },\n+}));\n+vi.mock(\"@modelcontextprotocol/sdk/client/stdio.js\", () => ({\n+  StdioClientTransport: class {\n+    close = async () => {};\n+  },\n+}));\n+vi.mock(\"@modelcontextprotocol/sdk/client/sse.js\", () => ({\n+  SSEClientTransport: class {\n+    close = async () => {};\n+  },\n+}));\n+vi.mock(\"@modelcontextprotocol/sdk/client/streamableHttp.js\", () => ({\n+  StreamableHTTPClientTransport: class {\n+    close = async () => {};\n+  },\n+}));\n \n // Helper to create a mock MCPClient\n function createMockClient(): MCPClient {\n@@ -99,3 +133,49 @@ describe(\"MCPResource interface\", () => {\n     expect(typeof resource.close).toBe(\"function\");\n   });\n });\n+\n+describe.each([\n+  [\"stdioClient\", () => stdioClient({ command: \"server\" })],\n+  [\"sseClient\", () => sseClient(\"http://localhost/sse\")],\n+  [\"streamableHttpClient\", () => streamableHttpClient(\"http://localhost/mcp\")],\n+])(\"%s tool results\", (_, connect) => {\n+  async function execute(sdkResult: Record<string, unknown>) {\n+    sdk.callTool.mockResolvedValue(sdkResult);\n+    return using(connect(), async (client) => {\n+      const [tool] = await client.listTools();\n+      const output = await tool!.execute({\n+        type: \"tool_call\",\n+        id: \"call_1\",\n+        name: \"lookup\",\n+        args: \"{}\",\n+      });\n+      return output.result;\n+    });\n+  }\n+\n+  it(\"keeps structured-only results\", async () => {\n+    const result = await execute({ content: [], structuredContent: { a: 1 } });\n+\n+    expect(result).toMatchObject([{ type: \"text\", text: '{\"a\":1}' }]);\n+  });\n+\n+  it(\"does not substitute structured content on tool errors\", async () => {\n+    const result = await execute({\n+      content: [],\n+      structuredContent: { a: 1 },\n+      isError: true,\n+    });\n+\n+    expect(result).toEqual([]);\n+  });\n+\n+  it(\"keeps the contents of embedded resources\", async () => {\n+    const resource = { uri: \"file:///notes.txt\", text: \"hello\" };\n+\n+    const result = await execute({\n+      content: [{ type: \"resource\", resource }],\n+    });\n+\n+    expect(result).toMatchObject([{ type: \"resource\", resource }]);\n+  });\n+});"
+  },
+  {
+   "filename": "typescript/src/llm/mcp/transports.ts",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -87,7 +87,10 @@ interface MCPClientClass {\n         text?: string;\n         data?: string;\n         mimeType?: string;\n+        resource?: unknown;\n       }[];\n+      isError?: boolean;\n+      structuredContent?: Record<string, unknown>;\n     }>;\n   };\n }\n@@ -192,6 +195,7 @@ export async function stdioClient(\n               text?: string;\n               data?: string;\n               mimeType?: string;\n+              resource?: unknown;\n               annotations?: unknown;\n               meta?: unknown;\n             };\n@@ -200,10 +204,13 @@ export async function stdioClient(\n               text: block.text,\n               data: block.data,\n               mimeType: block.mimeType,\n+              resource: block.resource,\n               annotations: block.annotations,\n               meta: block.meta,\n             };\n           }),\n+          isError: result.isError,\n+          structuredContent: result.structuredContent,\n         };\n       },\n       close: async () => {\n@@ -306,6 +313,7 @@ export async function sseClient(\n               text?: string;\n               data?: string;\n               mimeType?: string;\n+              resource?: unknown;\n               annotations?: unknown;\n               meta?: unknown;\n             };\n@@ -314,10 +322,13 @@ export async function sseClient(\n               text: block.text,\n               data: block.data,\n               mimeType: block.mimeType,\n+              resource: block.resource,\n               annotations: block.annotations,\n               meta: block.meta,\n             };\n           }),\n+          isError: result.isError,\n+          structuredContent: result.structuredContent,\n         };\n       },\n       close: async () => {\n@@ -419,6 +430,7 @@ export async function streamableHttpClient(url: string): Promise<MCPResource> {\n               text?: string;\n               data?: string;\n               mimeType?: string;\n+              resource?: unknown;\n               annotations?: unknown;\n               meta?: unknown;\n             };\n@@ -427,10 +439,13 @@ export async function streamableHttpClient(url: string): Promise<MCPResource> {\n               text: block.text,\n               data: block.data,\n               mimeType: block.mimeType,\n+              resource: block.resource,\n               annotations: block.annotations,\n               meta: block.meta,\n             };\n           }),\n+          isError: result.isError,\n+          structuredContent: result.structuredContent,\n         };\n       },\n       close: async () => {"
+  },
+  {
+   "filename": "typescript/src/llm/mcp/types.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -42,6 +42,7 @@ export interface MCPContentBlock {\n   readonly text?: string;\n   readonly data?: string;\n   readonly mimeType?: string;\n+  readonly resource?: unknown;\n   readonly annotations?: unknown;\n   readonly meta?: unknown;\n }"
+  }
+ ],
+ "test_files": [
+  "typescript/src/llm/mcp/transports.test.ts"
+ ]
+}

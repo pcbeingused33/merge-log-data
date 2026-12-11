@@ -1,0 +1,40 @@
+{
+ "repo": "heymrun/heym",
+ "number": 1190,
+ "url": "https://github.com/heymrun/heym/pull/1190",
+ "title": "fix(rag): ignore blank lines before the CSV header in process_csv",
+ "merged_at": "2026-12-06T20:58:12Z",
+ "files": [
+  {
+   "filename": "backend/app/api/data_tables.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 3,
+   "patch": "@@ -45,6 +45,7 @@\n     DataTableUpdate,\n )\n from app.services.audit_log import audit\n+from app.services.csv_utils import strip_leading_blank_lines\n from app.services.data_table_access import (\n     PERMISSION_READ,\n     get_data_table_with_permission,\n@@ -1190,9 +1191,7 @@ async def import_csv(\n     except UnicodeDecodeError:\n         text = content.decode(\"latin-1\")\n \n-    # DictReader takes the first record as the header, even when it is blank.\n-    # Drop whole blank lines only, so a header may still start with a space.\n-    text = re.sub(r\"\\A(?:[ \\t]*(?:\\r\\n|\\r|\\n))+\", \"\", text)\n+    text = strip_leading_blank_lines(text)\n     reader = csv.DictReader(io.StringIO(text, newline=\"\"))\n     imported = 0\n     errors: list[dict] = []"
+  },
+  {
+   "filename": "backend/app/services/csv_utils.py",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -1,3 +1,18 @@\n+import re\n+\n+_LEADING_BLANK_LINES = re.compile(r\"\\A(?:[ \\t]*(?:\\r\\n|\\r|\\n))+\")\n+\n+\n+def strip_leading_blank_lines(text: str) -> str:\n+    \"\"\"Drop whole blank lines before the CSV header.\n+\n+    ``csv.DictReader`` takes the first record as the header even when it is\n+    blank. Only whole blank lines are removed, so a header may still start\n+    with a space.\n+    \"\"\"\n+    return _LEADING_BLANK_LINES.sub(\"\", text)\n+\n+\n def dedupe_headers(header: list[str]) -> list[str]:\n     \"\"\"Make duplicate header names unique (``a, a`` -> ``a, a_2``).\n "
+  },
+  {
+   "filename": "backend/app/services/file_processor.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -7,7 +7,7 @@\n from dataclasses import dataclass\n from typing import Protocol\n \n-from app.services.csv_utils import dedupe_headers\n+from app.services.csv_utils import dedupe_headers, strip_leading_blank_lines\n \n \n def _is_struck_glyph(token: str) -> bool:\n@@ -438,6 +438,7 @@ def process_csv(\n     ) -> list[TextChunk]:\n         actual_size = file_size if file_size is not None else len(file_content)\n         text = _decode_text(file_content)\n+        text = strip_leading_blank_lines(text)\n         reader = csv.DictReader(io.StringIO(text, newline=\"\"))\n         if reader.fieldnames is not None:\n             reader.fieldnames = dedupe_headers(reader.fieldnames)"
+  },
+  {
+   "filename": "backend/tests/test_file_processor.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 0,
+   "patch": "@@ -265,6 +265,18 @@ def test_rows_with_all_empty_values_are_skipped(self) -> None:\n         self.assertEqual(len(chunks), 1)\n         self.assertEqual(chunks[0].text, \"name: Bob | age: 25\")\n \n+    def test_leading_blank_lines_before_header_are_ignored(self) -> None:\n+        for prefix in (b\"\\n\", b\"\\r\\n\", b\"\\r\", b\"  \\n\\n\", b\"\\t\\n\"):\n+            with self.subTest(prefix=prefix):\n+                chunks = FileProcessor().process_csv(prefix + b\"name,age\\nBob,3\", \"people.csv\")\n+\n+                self.assertEqual([chunk.text for chunk in chunks], [\"name: Bob | age: 3\"])\n+\n+    def test_header_starting_with_space_is_kept(self) -> None:\n+        chunks = FileProcessor().process_csv(b\" name,age\\nBob,3\", \"people.csv\")\n+\n+        self.assertEqual([chunk.text for chunk in chunks], [\" name: Bob | age: 3\"])\n+\n \n class ProcessJsonTests(unittest.TestCase):\n     def test_array_of_objects_becomes_one_chunk_per_item(self) -> None:"
+  }
+ ],
+ "test_files": [
+  "backend/tests/test_file_processor.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "typesense/typesense-go",
+ "number": 241,
+ "url": "https://github.com/typesense/typesense-go/pull/241",
+ "title": "fix: close bodies of intermediate failed responses on retry",
+ "merged_at": "2026-12-07T11:03:51Z",
+ "files": [
+  {
+   "filename": "typesense/api_call.go",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -82,6 +82,7 @@ func (a *APICall) Do(req *http.Request) (*http.Response, error) {\n \t\tif req.GetBody != nil {\n \t\t\tbody, err := req.GetBody()\n \t\t\tif err != nil {\n+\t\t\t\tcloseResponseBody(lastResponse)\n \t\t\t\treturn nil, err\n \t\t\t}\n \t\t\treq.Body = body\n@@ -97,11 +98,14 @@ func (a *APICall) Do(req *http.Request) (*http.Response, error) {\n \n \t\t// return early if request is aborted\n \t\tif errors.Is(err, context.Canceled) {\n+\t\t\tcloseResponseBody(lastResponse)\n \t\t\treturn nil, err\n \t\t}\n \n \t\t// On a connection error, status 0 or a 5xx, retry with the next node\n \t\tif err != nil || response.StatusCode < 1 || response.StatusCode >= 500 {\n+\t\t\t// only the last failed response is returned, so release the previous one\n+\t\t\tcloseResponseBody(lastResponse)\n \t\t\tlastResponse = response\n \t\t\tlastError = err\n \n@@ -115,13 +119,20 @@ func (a *APICall) Do(req *http.Request) (*http.Response, error) {\n \t\t\t// Treat any status code > 0 and < 500 to be an indication that node is healthy\n \t\t\t// We exclude 0 since some clients return 0 when request fails\n \t\t\tsetNodeHealthCheck(node, HEALTHY)\n+\t\t\tcloseResponseBody(lastResponse)\n \t\t\treturn response, err\n \t\t}\n \t}\n \n \treturn lastResponse, lastError\n }\n \n+func closeResponseBody(res *http.Response) {\n+\tif res != nil && res.Body != nil {\n+\t\tres.Body.Close()\n+\t}\n+}\n+\n // unreplayableBody wraps a request body that net/http can't replay. The\n // transport closes the body even when it fails to dial, so Close is held back\n // until a byte is read, which keeps the body whole for the next node."
+  },
+  {
+   "filename": "typesense/api_call_test.go",
+   "status": "modified",
+   "additions": 82,
+   "deletions": 0,
+   "patch": "@@ -714,3 +714,85 @@ func TestApiCallTreatsStatusZeroAsAFailedAttempt(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+type closeTrackingBody struct {\n+\tio.Reader\n+\tclosed bool\n+}\n+\n+func (b *closeTrackingBody) Close() error {\n+\tb.closed = true\n+\treturn nil\n+}\n+\n+func TestApiCallClosesTheBodyOfIntermediateFailedResponses(t *testing.T) {\n+\ttests := []struct {\n+\t\tname       string\n+\t\tstatuses   []int\n+\t\twantClosed []bool\n+\t\t// getBodyErr is returned by req.GetBody from its second call on.\n+\t\tgetBodyErr error\n+\t\t// doErr is returned by the doer once statuses run out.\n+\t\tdoErr error\n+\t}{\n+\t\t{name: \"every node fails with 5xx\", statuses: []int{503, 502, 500}, wantClosed: []bool{true, true, false}},\n+\t\t{name: \"a later node succeeds\", statuses: []int{503, 200}, wantClosed: []bool{true, false}},\n+\t\t{name: \"the request is canceled on retry\", statuses: []int{503}, wantClosed: []bool{true}, doErr: context.Canceled},\n+\t\t{name: \"GetBody fails on retry\", statuses: []int{503}, wantClosed: []bool{true}, getBodyErr: errors.New(\"get body failed\")},\n+\t}\n+\n+\tfor _, test := range tests {\n+\t\tt.Run(test.name, func(t *testing.T) {\n+\t\t\tbodies := make([]*closeTrackingBody, 0, len(test.statuses))\n+\t\t\tattempt := 0\n+\t\t\tapiCall := NewAPICall(\n+\t\t\t\tdoerFunc(func(r *http.Request) (*http.Response, error) {\n+\t\t\t\t\tif attempt == len(test.statuses) {\n+\t\t\t\t\t\treturn nil, test.doErr\n+\t\t\t\t\t}\n+\t\t\t\t\tbody := &closeTrackingBody{Reader: strings.NewReader(\"error body\")}\n+\t\t\t\t\tbodies = append(bodies, body)\n+\t\t\t\t\tstatus := test.statuses[attempt]\n+\t\t\t\t\tattempt++\n+\t\t\t\t\treturn &http.Response{StatusCode: status, Body: body, Request: r}, nil\n+\t\t\t\t}),\n+\t\t\t\t&ClientConfig{\n+\t\t\t\t\tNodes:         []string{\"http://node-a\", \"http://node-b\", \"http://node-c\"},\n+\t\t\t\t\tNumRetries:    max(len(test.statuses), 2),\n+\t\t\t\t\tRetryInterval: time.Millisecond,\n+\t\t\t\t},\n+\t\t\t)\n+\n+\t\t\treq := newHTTPRequest(t)\n+\t\t\tif test.getBodyErr != nil {\n+\t\t\t\tcalls := 0\n+\t\t\t\treq.GetBody = func() (io.ReadCloser, error) {\n+\t\t\t\t\tcalls++\n+\t\t\t\t\tif calls > 1 {\n+\t\t\t\t\t\treturn nil, test.getBodyErr\n+\t\t\t\t\t}\n+\t\t\t\t\treturn http.NoBody, nil\n+\t\t\t\t}\n+\t\t\t}\n+\n+\t\t\tres, err := apiCall.Do(req)\n+\t\t\twantErr := test.doErr\n+\t\t\tif test.getBodyErr != nil {\n+\t\t\t\twantErr = test.getBodyErr\n+\t\t\t}\n+\t\t\tif wantErr != nil {\n+\t\t\t\trequire.ErrorIs(t, err, wantErr)\n+\t\t\t\tassert.Nil(t, res)\n+\t\t\t} else {\n+\t\t\t\trequire.NoError(t, err)\n+\t\t\t\trequire.NotNil(t, res)\n+\t\t\t\tassert.Equal(t, test.statuses[len(test.statuses)-1], res.StatusCode)\n+\t\t\t}\n+\n+\t\t\trequire.Len(t, bodies, len(test.statuses))\n+\t\t\tfor i, want := range test.wantClosed {\n+\t\t\t\tassert.Equal(t, want, bodies[i].closed, \"body of attempt %d\", i)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "typesense/api_call_test.go"
+ ]
+}

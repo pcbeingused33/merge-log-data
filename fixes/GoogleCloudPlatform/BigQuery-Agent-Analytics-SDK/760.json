@@ -1,0 +1,26 @@
+{
+ "repo": "GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK",
+ "number": 760,
+ "url": "https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK/pull/760",
+ "title": "fix(memory_service): use gemini-3.8-flash instead of retired gemini-2.5-flash",
+ "merged_at": "2026-12-07T03:25:42Z",
+ "files": [
+  {
+   "filename": "src/bigquery_agent_analytics/memory_service.py",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 4,
+   "patch": "@@ -63,6 +63,12 @@\n \n logger = logging.getLogger(\"bigquery_agent_analytics.\" + __name__)\n \n+# gemini-2.5-flash was retired on Vertex AI on 2026-10-20. Gemini 3.x\n+# models think by default and thinking tokens count against\n+# max_output_tokens, so leave room for the answer after the reasoning.\n+_LLM_MODEL = \"gemini-3.8-flash\"\n+_LLM_MAX_OUTPUT_TOKENS = 2048\n+\n \n @dataclass\n class Episode:\n@@ -698,7 +704,7 @@ async def summarize_old_context(\n \n       client = genai.Client()\n       response = await client.aio.models.generate_content(\n-          model=\"gemini-2.5-flash\",\n+          model=_LLM_MODEL,\n           contents=f\"\"\"Summarize the key points from this conversation history,\n preserving important facts, user preferences, and decisions made.\n Keep the summary concise but informative.\n@@ -709,7 +715,7 @@ async def summarize_old_context(\n Summary:\"\"\",\n           config=types.GenerateContentConfig(\n               temperature=0.3,\n-              max_output_tokens=500,\n+              max_output_tokens=_LLM_MAX_OUTPUT_TOKENS,\n           ),\n       )\n \n@@ -901,11 +907,11 @@ async def _extract_patterns_with_llm(\n \n       client = genai.Client()\n       response = await client.aio.models.generate_content(\n-          model=\"gemini-2.5-flash\",\n+          model=_LLM_MODEL,\n           contents=prompt,\n           config=types.GenerateContentConfig(\n               temperature=0.3,\n-              max_output_tokens=500,\n+              max_output_tokens=_LLM_MAX_OUTPUT_TOKENS,\n           ),\n       )\n "
+  },
+  {
+   "filename": "tests/test_memory_service.py",
+   "status": "modified",
+   "additions": 48,
+   "deletions": 0,
+   "patch": "@@ -464,3 +464,51 @@ async def test_get_session_context(self, memory_service, mock_client):\n \n     assert len(episodes) == 1\n     assert episodes[0].session_id == \"sess-old\"\n+\n+\n+class TestLLMModel:\n+  \"\"\"The LLM helpers must call a model that is still served.\"\"\"\n+\n+  @staticmethod\n+  def _fake_genai(text):\n+    client = MagicMock()\n+    client.aio.models.generate_content = AsyncMock(\n+        return_value=MagicMock(text=text)\n+    )\n+    return client\n+\n+  @pytest.mark.asyncio\n+  async def test_summarize_uses_current_model(self):\n+    client = self._fake_genai(\"summary\")\n+    episodes = [\n+        Episode(\n+            session_id=\"1\",\n+            timestamp=datetime.now(timezone.utc),\n+            user_message=\"hello\",\n+            agent_response=\"hi\",\n+        )\n+        for _ in range(3)\n+    ]\n+    with patch(\"google.genai.Client\", return_value=client):\n+      summary, _ = await ContextManager().summarize_old_context(\n+          episodes, preserve_recent=1\n+      )\n+    assert summary == \"summary\"\n+    kwargs = client.aio.models.generate_content.call_args.kwargs\n+    assert kwargs[\"model\"] == \"gemini-3.8-flash\"\n+    assert kwargs[\"config\"].max_output_tokens >= 1024\n+\n+  @pytest.mark.asyncio\n+  async def test_profile_patterns_use_current_model(self):\n+    client = self._fake_genai(\n+        '{\"topics\": [\"a\"], \"style\": \"casual\", \"patterns\": [\"p\"]}'\n+    )\n+    builder = UserProfileBuilder(\n+        project_id=\"p\", dataset_id=\"d\", table_id=\"t\", client=MagicMock()\n+    )\n+    profile = UserProfile(user_id=\"u\")\n+    with patch(\"google.genai.Client\", return_value=client):\n+      await builder._extract_patterns_with_llm([\"hi\"], profile)\n+    kwargs = client.aio.models.generate_content.call_args.kwargs\n+    assert kwargs[\"model\"] == \"gemini-3.8-flash\"\n+    assert profile.topics_of_interest == [\"a\"]"
+  }
+ ],
+ "test_files": [
+  "tests/test_memory_service.py"
+ ]
+}

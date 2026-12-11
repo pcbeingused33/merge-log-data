@@ -1,0 +1,33 @@
+{
+ "repo": "craftcms/ckeditor",
+ "number": 695,
+ "url": "https://github.com/craftcms/ckeditor/pull/695",
+ "title": "fix: exclude the owner from FieldData serialization",
+ "merged_at": "2026-12-08T05:52:37Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -1,5 +1,9 @@\n # Release Notes for CKEditor for Craft CMS\n \n+## Unreleased\n+\n+- Fixed an error that occurred when caching CKEditor field values. ([#694](https://github.com/craftcms/ckeditor/issues/694), [#695](https://github.com/craftcms/ckeditor/pull/695))\n+\n ## 5.11.0 - 2026-12-03\n \n - Craft CMS 5.12.2 or later is now required."
+  },
+  {
+   "filename": "src/data/FieldData.php",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -101,6 +101,19 @@ public function setOwner(ElementInterface $owner): void\n         $this->owner = $owner;\n     }\n \n+    /**\n+     * Excludes the owner element and the parsed chunks from serialization (e.g. when caching the field value).\n+     * Nested entries loaded via the owner reference it too, and it may not be serializable.\n+     * An unserialized copy parses its content and loads its nested entries again.\n+     *\n+     * @return string[]\n+     */\n+    public function __sleep(): array\n+    {\n+        $exclude = array_map(fn(string $name) => \"\\0\" . self::class . \"\\0$name\", ['owner', 'chunks', 'loadedEntries']);\n+        return array_values(array_diff(array_keys((array)$this), $exclude));\n+    }\n+\n     public function getIterator(): Traversable\n     {\n         return new ArrayIterator($this->getChunks()->all());"
+  },
+  {
+   "filename": "tests/unit/FieldDataSerializationTest.php",
+   "status": "added",
+   "additions": 126,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,126 @@\n+<?php\n+\n+namespace craftcms\\ckeditortests\\unit;\n+\n+use Codeception\\Test\\Unit;\n+use Craft;\n+use craft\\ckeditor\\data\\BaseChunk;\n+use craft\\ckeditor\\data\\Entry as EntryChunk;\n+use craft\\ckeditor\\data\\FieldData;\n+use craft\\ckeditor\\data\\Markup;\n+use craft\\ckeditor\\Field;\n+use craft\\elements\\Entry;\n+use craft\\fieldlayoutelements\\CustomField;\n+use craft\\models\\EntryType;\n+use craft\\models\\FieldLayout;\n+use craft\\models\\FieldLayoutTab;\n+use craft\\models\\Section;\n+use craft\\models\\Section_SiteSettings;\n+\n+/**\n+ * Covers serializing a CKEditor field value (e.g. when it’s stored in the cache)\n+ * whose owner element can’t be serialized.\n+ */\n+class FieldDataSerializationTest extends Unit\n+{\n+    private int $ownerId;\n+    /** @var int[] */\n+    private array $nestedEntryIds = [];\n+\n+    protected function _before(): void\n+    {\n+        $blockType = new EntryType(['name' => 'Block', 'handle' => 'block']);\n+        self::assertTrue(Craft::$app->getEntries()->saveEntryType($blockType));\n+\n+        $field = new Field([\n+            'name' => 'Body',\n+            'handle' => 'body',\n+            'entryTypes' => [$blockType],\n+            'toolbar' => ['createEntry'],\n+        ]);\n+        self::assertTrue(Craft::$app->getFields()->saveField($field));\n+\n+        $fieldLayout = new FieldLayout(['type' => Entry::class]);\n+        $fieldLayout->setTabs([\n+            new FieldLayoutTab([\n+                'name' => 'Content',\n+                'layout' => $fieldLayout,\n+                'elements' => [new CustomField($field)],\n+            ]),\n+        ]);\n+        $pageType = new EntryType(['name' => 'Page', 'handle' => 'page']);\n+        $pageType->setFieldLayout($fieldLayout);\n+        self::assertTrue(Craft::$app->getEntries()->saveEntryType($pageType));\n+\n+        $section = new Section([\n+            'name' => 'Pages',\n+            'handle' => 'pages',\n+            'type' => Section::TYPE_CHANNEL,\n+            'siteSettings' => [\n+                new Section_SiteSettings([\n+                    'siteId' => Craft::$app->getSites()->getPrimarySite()->id,\n+                    'hasUrls' => false,\n+                ]),\n+            ],\n+        ]);\n+        $section->setEntryTypes([$pageType]);\n+        self::assertTrue(Craft::$app->getEntries()->saveSection($section));\n+\n+        $owner = new Entry(['sectionId' => $section->id, 'typeId' => $pageType->id, 'title' => 'Owner']);\n+        self::assertTrue(Craft::$app->getElements()->saveElement($owner));\n+\n+        foreach (['One', 'Two'] as $title) {\n+            $entry = new Entry([\n+                'fieldId' => $field->id,\n+                'ownerId' => $owner->id,\n+                'typeId' => $blockType->id,\n+                'title' => $title,\n+            ]);\n+            self::assertTrue(Craft::$app->getElements()->saveElement($entry));\n+            $this->nestedEntryIds[] = $entry->id;\n+        }\n+\n+        $owner->setFieldValue('body', sprintf(\n+            '<p>Before</p><craft-entry data-entry-id=\"%s\"></craft-entry><craft-entry data-entry-id=\"%s\"></craft-entry><p>After</p>',\n+            ...$this->nestedEntryIds,\n+        ));\n+        self::assertTrue(Craft::$app->getElements()->saveElement($owner));\n+        $this->ownerId = $owner->id;\n+    }\n+\n+    public function testSerializingValue(): void\n+    {\n+        $this->assertCopyLoadsContent(unserialize(serialize($this->value())));\n+    }\n+\n+    public function testSerializingValueAfterLoadingNestedEntries(): void\n+    {\n+        $value = $this->value();\n+        // Loads the nested entries with the owner set on them\n+        $value->getChunks();\n+\n+        $this->assertCopyLoadsContent(unserialize(serialize($value)));\n+    }\n+\n+    /**\n+     * Returns the field value of an owner that can’t be serialized, like one with a closure event handler attached.\n+     */\n+    private function value(): FieldData\n+    {\n+        $owner = Entry::find()->id($this->ownerId)->one();\n+        $owner->on('foo', fn() => null);\n+        return $owner->getFieldValue('body');\n+    }\n+\n+    private function assertCopyLoadsContent(FieldData $copy): void\n+    {\n+        self::assertSame(Craft::$app->getSites()->getPrimarySite()->id, $copy->getSiteId());\n+        self::assertSame(\n+            ['<p>Before</p>', $this->nestedEntryIds[0], $this->nestedEntryIds[1], '<p>After</p>'],\n+            $copy->getChunks()->map(fn(BaseChunk $chunk) => match (true) {\n+                $chunk instanceof Markup => $chunk->rawHtml,\n+                $chunk instanceof EntryChunk => $chunk->getEntry()?->id,\n+            })->values()->all(),\n+        );\n+    }\n+}"
+  }
+ ],
+ "test_files": [
+  "tests/unit/FieldDataSerializationTest.php"
+ ]
+}

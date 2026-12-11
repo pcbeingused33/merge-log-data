@@ -1,0 +1,33 @@
+{
+ "repo": "OpenCSGs/csglite",
+ "number": 394,
+ "url": "https://github.com/OpenCSGs/csglite/pull/394",
+ "title": "fix(server): honor options.seed on /api/chat and /api/generate",
+ "merged_at": "2026-12-08T02:00:03Z",
+ "files": [
+  {
+   "filename": "internal/server/handlers.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -879,6 +879,9 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {\n \t\tif req.Options.MaxTokens > 0 {\n \t\t\topts.MaxTokens = req.Options.MaxTokens\n \t\t}\n+\t\tif req.Options.Seed != nil {\n+\t\t\topts.Seed = *req.Options.Seed\n+\t\t}\n \t\tif req.Options.NumCtx > 0 {\n \t\t\topts.NumCtx = req.Options.NumCtx\n \t\t\trequestedNumCtx = req.Options.NumCtx\n@@ -1023,6 +1026,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {\n \t\tif req.Options.MaxTokens > 0 {\n \t\t\topts.MaxTokens = req.Options.MaxTokens\n \t\t}\n+\t\tif req.Options.Seed != nil {\n+\t\t\topts.Seed = *req.Options.Seed\n+\t\t}\n \t\tif req.Options.NumCtx > 0 {\n \t\t\topts.NumCtx = req.Options.NumCtx\n \t\t\trequestedNumCtx = req.Options.NumCtx"
+  },
+  {
+   "filename": "internal/server/handlers_seed_test.go",
+   "status": "added",
+   "additions": 78,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,78 @@\n+package server\n+\n+import (\n+\t\"context\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/opencsgs/csglite/internal/config\"\n+\t\"github.com/opencsgs/csglite/internal/inference\"\n+)\n+\n+type captureSeedEngine struct {\n+\tseed int\n+}\n+\n+func (e *captureSeedEngine) Generate(_ context.Context, _ string, opts inference.Options, _ inference.TokenCallback) (string, error) {\n+\te.seed = opts.Seed\n+\treturn \"ok\", nil\n+}\n+\n+func (e *captureSeedEngine) Chat(_ context.Context, _ []inference.Message, opts inference.Options, _ inference.TokenCallback) (string, error) {\n+\te.seed = opts.Seed\n+\treturn \"ok\", nil\n+}\n+\n+func (e *captureSeedEngine) Close() error { return nil }\n+\n+func (e *captureSeedEngine) ModelName() string { return \"test/model\" }\n+\n+func TestOllamaEndpointsForwardSeedOption(t *testing.T) {\n+\tendpoints := []struct {\n+\t\tpath    string\n+\t\tinput   string\n+\t\thandler func(*Server) http.HandlerFunc\n+\t}{\n+\t\t{\"/api/chat\", `\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]`,\n+\t\t\tfunc(s *Server) http.HandlerFunc { return s.handleChat }},\n+\t\t{\"/api/generate\", `\"prompt\":\"hi\"`,\n+\t\t\tfunc(s *Server) http.HandlerFunc { return s.handleGenerate }},\n+\t}\n+\tcases := []struct {\n+\t\tname    string\n+\t\toptions string\n+\t\twant    int\n+\t}{\n+\t\t{\"explicit\", `{\"seed\":42}`, 42},\n+\t\t{\"zero\", `{\"seed\":0}`, 0},\n+\t\t{\"omitted\", `{}`, inference.DefaultOptions().Seed},\n+\t}\n+\tfor _, ep := range endpoints {\n+\t\tfor _, tc := range cases {\n+\t\t\tt.Run(ep.path+\"/\"+tc.name, func(t *testing.T) {\n+\t\t\t\tuseIsolatedStorageHome(t)\n+\t\t\t\t// Keep New() from probing installed app CLIs: they can still be\n+\t\t\t\t// writing into the temp HOME when it is removed.\n+\t\t\t\tt.Setenv(\"PATH\", \"\")\n+\t\t\t\tt.Setenv(\"APPDATA\", \"\")\n+\t\t\t\teng := &captureSeedEngine{}\n+\t\t\t\ts := newTestServerWithConfig(t, &config.Config{ModelDir: t.TempDir()})\n+\t\t\t\ts.engines[\"test/model\"] = &managedEngine{engine: eng, numCtx: 8192, numParallel: 1}\n+\n+\t\t\t\tbody := `{\"model\":\"test/model\",\"stream\":false,` + ep.input + `,\"options\":` + tc.options + `}`\n+\t\t\t\treq := httptest.NewRequest(http.MethodPost, ep.path, strings.NewReader(body))\n+\t\t\t\tw := httptest.NewRecorder()\n+\t\t\t\tep.handler(s)(w, req)\n+\n+\t\t\t\tif w.Code != http.StatusOK {\n+\t\t\t\t\tt.Fatalf(\"status = %d, want 200; body=%s\", w.Code, w.Body.String())\n+\t\t\t\t}\n+\t\t\t\tif eng.seed != tc.want {\n+\t\t\t\t\tt.Errorf(\"seed = %d, want %d\", eng.seed, tc.want)\n+\t\t\t\t}\n+\t\t\t})\n+\t\t}\n+\t}\n+}"
+  },
+  {
+   "filename": "pkg/api/types.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -565,7 +565,7 @@ type ModelOptions struct {\n \tTopP        float64             `json:\"top_p,omitempty\"`\n \tTopK        int                 `json:\"top_k,omitempty\"`\n \tMaxTokens   int                 `json:\"max_tokens,omitempty\"`\n-\tSeed        int                 `json:\"seed,omitempty\"`\n+\tSeed        *int                `json:\"seed,omitempty\"`\n \tNumCtx      int                 `json:\"num_ctx,omitempty\"`\n \tNumParallel int                 `json:\"num_parallel,omitempty\"`\n \tNGPULayers  *int                `json:\"n_gpu_layers,omitempty\"`"
+  }
+ ],
+ "test_files": [
+  "internal/server/handlers_seed_test.go"
+ ]
+}

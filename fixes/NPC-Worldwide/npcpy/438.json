@@ -1,0 +1,26 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 438,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/438",
+ "title": "fix(video): use unique, safe default output names for generated videos",
+ "merged_at": "2026-12-10T05:27:56Z",
+ "files": [
+  {
+   "filename": "npcpy/gen/video_gen.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 7,
+   "patch": "@@ -1,3 +1,17 @@\n+def _default_video_path(prompt: str, suffix: str) -> str:\n+    \"\"\"Build a unique, filesystem-safe path for a video in the videos directory.\"\"\"\n+    import os\n+    import uuid\n+\n+    from npcpy.npc_sysenv import get_videos_dir\n+\n+    videos_dir = get_videos_dir()\n+    os.makedirs(videos_dir, exist_ok=True)\n+    safe_prompt = \"\".join(c for c in prompt[:20] if c.isalnum() or c in (' ', '-', '_')).rstrip()\n+    filename = f\"{safe_prompt.replace(' ', '_')}_{uuid.uuid4().hex[:8]}_{suffix}.mp4\"\n+    return os.path.join(videos_dir, filename)\n+\n+\n def generate_video_minimax(\n     prompt: str,\n     model: str = \"MiniMax-H3\",\n@@ -58,9 +72,7 @@ def generate_video_minimax(\n             if not video_url:\n                 raise RuntimeError(\"MiniMax completed task did not include a video URL\")\n             if not output_path:\n-                from npcpy.npc_sysenv import get_videos_dir\n-                os.makedirs(get_videos_dir(), exist_ok=True)\n-                output_path = os.path.join(get_videos_dir(), \"minimax_h3.mp4\")\n+                output_path = _default_video_path(prompt, \"minimax\")\n             video_response = requests.get(video_url, timeout=120)\n             video_response.raise_for_status()\n             with open(output_path, \"wb\") as output_file:\n@@ -136,11 +148,8 @@ def save_frames_to_video(frames, output_path, fps=8):\n         video_writer.release()\n         print(f\"Successfully saved {frames.shape[0]} frames to {output_path}\")\n \n-    from npcpy.npc_sysenv import get_videos_dir\n-    _vid_dir = get_videos_dir()\n-    os.makedirs(_vid_dir, exist_ok=True)\n     if output_path == \"\":\n-        output_path = os.path.join(_vid_dir, prompt[0:8] + \".mp4\")\n+        output_path = _default_video_path(prompt, \"diffusers\")\n     save_frames_to_video(output.frames, output_path)\n     return output_path\n "
+  },
+  {
+   "filename": "tests/test_video_default_output_path.py",
+   "status": "added",
+   "additions": 91,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,91 @@\n+import os\n+import sys\n+from types import SimpleNamespace\n+\n+import numpy as np\n+import pytest\n+\n+from npcpy import npc_sysenv\n+from npcpy.gen.video_gen import generate_video_diffusers, generate_video_minimax\n+\n+\n+@pytest.fixture\n+def videos_dir(monkeypatch, tmp_path):\n+    monkeypatch.setattr(npc_sysenv, \"get_videos_dir\", lambda: str(tmp_path))\n+    return str(tmp_path)\n+\n+\n+def test_minimax_default_output_path_does_not_overwrite(monkeypatch, videos_dir):\n+    class Response:\n+        content = b\"mp4\"\n+\n+        def raise_for_status(self):\n+            return None\n+\n+        def json(self):\n+            return {\n+                \"task_id\": \"task-1\",\n+                \"status\": \"success\",\n+                \"video_url\": \"https://cdn.example/video.mp4\",\n+            }\n+\n+    monkeypatch.setattr(\"requests.post\", lambda url, **kwargs: Response())\n+    monkeypatch.setattr(\"requests.get\", lambda url, **kwargs: Response())\n+\n+    paths = [\n+        generate_video_minimax(prompt, api_key=\"secret\")\n+        for prompt in (\"A cat runs\", \"A dog sleeps\", \"A dog sleeps\")\n+    ]\n+\n+    assert len(set(paths)) == 3\n+    assert all(os.path.dirname(path) == videos_dir for path in paths)\n+    assert all(os.path.isfile(path) for path in paths)\n+\n+\n+def test_diffusers_default_output_path_sanitizes_prompt(monkeypatch, videos_dir):\n+    written = []\n+\n+    class Pipeline:\n+        scheduler = SimpleNamespace(config={})\n+\n+        @classmethod\n+        def from_pretrained(cls, *args, **kwargs):\n+            return cls()\n+\n+        def to(self, device):\n+            return self\n+\n+        def __call__(self, prompt, **kwargs):\n+            return SimpleNamespace(frames=np.zeros((1, 1, 8, 8, 3)))\n+\n+    def video_writer(path, *args):\n+        written.append(path)\n+        return SimpleNamespace(\n+            isOpened=lambda: True, write=lambda frame: None, release=lambda: None\n+        )\n+\n+    monkeypatch.setitem(sys.modules, \"torch\", SimpleNamespace(float32=None))\n+    monkeypatch.setitem(\n+        sys.modules,\n+        \"diffusers\",\n+        SimpleNamespace(\n+            DiffusionPipeline=Pipeline,\n+            DPMSolverMultistepScheduler=SimpleNamespace(from_config=lambda config: None),\n+        ),\n+    )\n+    monkeypatch.setitem(\n+        sys.modules,\n+        \"cv2\",\n+        SimpleNamespace(\n+            VideoWriter=video_writer,\n+            VideoWriter_fourcc=lambda *args: 0,\n+            cvtColor=lambda frame, code: frame,\n+            COLOR_RGB2BGR=0,\n+        ),\n+    )\n+\n+    paths = [generate_video_diffusers(\"AC/DC on stage\", \"model\") for _ in range(2)]\n+\n+    assert paths == written\n+    assert paths[0] != paths[1]\n+    assert all(os.path.dirname(path) == videos_dir for path in paths)"
+  }
+ ],
+ "test_files": [
+  "tests/test_video_default_output_path.py"
+ ]
+}

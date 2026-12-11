@@ -1,0 +1,26 @@
+{
+ "repo": "OpenCSGs/csghub-server",
+ "number": 1657,
+ "url": "https://github.com/OpenCSGs/csghub-server/pull/1657",
+ "title": "fix(aigateway): forward service tier and prompt cache fields in Responses adapter",
+ "merged_at": "2026-12-11T03:14:21Z",
+ "files": [
+  {
+   "filename": "aigateway/handler/responses_adapter.go",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 17,
+   "patch": "@@ -90,6 +90,22 @@ func responsesToChatRequestResolved(ctx context.Context, req *types.ResponsesReq\n \tif req.TopP != nil && *req.TopP == 0 {\n \t\tmergeChatRawJSON(chatReq, \"top_p\", 0)\n \t}\n+\t// ChatCompletionRequest has no typed fields for these OpenAI chat\n+\t// parameters. MarshalJSON emits only the struct and RawJSON, so a value\n+\t// left off here never reaches the upstream. Direct /v1/chat/completions\n+\t// already keeps the same keys through RawBody. Unset strings stay absent.\n+\tif req.ServiceTier != \"\" {\n+\t\tmergeChatRawJSON(chatReq, \"service_tier\", req.ServiceTier)\n+\t}\n+\tif req.PromptCacheKey != \"\" {\n+\t\tmergeChatRawJSON(chatReq, \"prompt_cache_key\", req.PromptCacheKey)\n+\t}\n+\tif req.PromptCacheRetention != \"\" {\n+\t\tmergeChatRawJSON(chatReq, \"prompt_cache_retention\", req.PromptCacheRetention)\n+\t}\n+\tif req.SafetyIdentifier != \"\" {\n+\t\tmergeChatRawJSON(chatReq, \"safety_identifier\", req.SafetyIdentifier)\n+\t}\n \t// Chat Completions returns token log probabilities only when logprobs is\n \t// true. Responses asks for them with include \"message.output_text.logprobs\".\n \t// top_logprobs only sets how many alternatives to return; chat still\n@@ -1266,6 +1282,10 @@ func chatResponseToResponsesWithToolAliases(data []byte, publicModel string, too\n \t}\n \tmsg := chat.Choices[0].Message\n \tif len(msg.ToolCalls) > 0 {\n+\t\t// The stream writer emits commentary and the call together. A\n+\t\t// non-stream message can carry both; returning here used to drop\n+\t\t// Content, so output_text and the message item never appeared.\n+\t\t// Same \"msg_<output index>\" shape as the stream writer.\n \t\tif msg.Content != \"\" {\n \t\t\tappendResponsesOutputText(resp, data, msg.Content, fmt.Sprintf(\"msg_%d\", len(resp.Output)))\n \t\t}\n@@ -1275,23 +1295,6 @@ func chatResponseToResponsesWithToolAliases(data []byte, publicModel string, too\n \t\tif resp.Status == \"incomplete\" {\n \t\t\ttoolCallStatus = \"incomplete\"\n \t\t}\n-\t\t// The stream writer emits commentary and the call together. A\n-\t\t// non-stream message can carry both; returning here used to drop\n-\t\t// Content, so output_text and the message item never appeared.\n-\t\tif text := msg.Content; text != \"\" {\n-\t\t\tresp.OutputText = text\n-\t\t\tresp.Output = append(resp.Output, types.ResponsesOutputItem{\n-\t\t\t\t// Same \"msg_<output index>\" shape as the stream writer.\n-\t\t\t\tID:     fmt.Sprintf(\"msg_%d\", len(resp.Output)),\n-\t\t\t\tType:   \"message\",\n-\t\t\t\tStatus: \"completed\",\n-\t\t\t\tRole:   \"assistant\",\n-\t\t\t\tContent: []types.ResponsesContentPart{{\n-\t\t\t\t\tType: \"output_text\",\n-\t\t\t\t\tText: text,\n-\t\t\t\t}},\n-\t\t\t})\n-\t\t}\n \t\tfor _, call := range msg.ToolCalls {\n \t\t\tidentity := toolAliases.identity(call.Function.Name)\n \t\t\titem := types.ResponsesOutputItem{"
+  },
+  {
+   "filename": "aigateway/handler/responses_adapter_test.go",
+   "status": "modified",
+   "additions": 30,
+   "deletions": 0,
+   "patch": "@@ -3065,6 +3065,36 @@ func TestResponsesToChatRequestKeepsZeroSamplingParams(t *testing.T) {\n \t})\n }\n \n+func TestResponsesToChatRequestForwardsServiceTierAndCacheParams(t *testing.T) {\n+\tmarshal := func(t *testing.T, body string) map[string]any {\n+\t\tvar req types.ResponsesRequest\n+\t\trequire.NoError(t, json.Unmarshal([]byte(body), &req))\n+\t\tchatReq, err := responsesToChatRequest(context.Background(), &req, \"model\", nil)\n+\t\trequire.NoError(t, err)\n+\t\tdata, err := json.Marshal(chatReq)\n+\t\trequire.NoError(t, err)\n+\t\tvar got map[string]any\n+\t\trequire.NoError(t, json.Unmarshal(data, &got))\n+\t\treturn got\n+\t}\n+\n+\tt.Run(\"set values are forwarded\", func(t *testing.T) {\n+\t\tgot := marshal(t, `{\"model\":\"model\",\"input\":\"hi\",\"service_tier\":\"flex\",\"prompt_cache_key\":\"sess-1\",\"prompt_cache_retention\":\"24h\",\"safety_identifier\":\"user-9\"}`)\n+\t\trequire.Equal(t, \"flex\", got[\"service_tier\"])\n+\t\trequire.Equal(t, \"sess-1\", got[\"prompt_cache_key\"])\n+\t\trequire.Equal(t, \"24h\", got[\"prompt_cache_retention\"])\n+\t\trequire.Equal(t, \"user-9\", got[\"safety_identifier\"])\n+\t})\n+\n+\tt.Run(\"unset stays absent\", func(t *testing.T) {\n+\t\tgot := marshal(t, `{\"model\":\"model\",\"input\":\"hi\"}`)\n+\t\trequire.NotContains(t, got, \"service_tier\")\n+\t\trequire.NotContains(t, got, \"prompt_cache_key\")\n+\t\trequire.NotContains(t, got, \"prompt_cache_retention\")\n+\t\trequire.NotContains(t, got, \"safety_identifier\")\n+\t})\n+}\n+\n func TestResponsesToChatRequestForwardsTopLogprobs(t *testing.T) {\n \tmarshal := func(t *testing.T, body string) map[string]any {\n \t\tvar req types.ResponsesRequest"
+  }
+ ],
+ "test_files": [
+  "aigateway/handler/responses_adapter_test.go"
+ ]
+}

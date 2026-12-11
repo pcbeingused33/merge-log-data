@@ -1,0 +1,26 @@
+{
+ "repo": "strands-agents/harness-sdk",
+ "number": 6707,
+ "url": "https://github.com/strands-agents/harness-sdk/pull/6707",
+ "title": "fix(llamacpp): stream reasoning_content deltas as reasoning blocks",
+ "merged_at": "2026-12-11T15:13:54Z",
+ "files": [
+  {
+   "filename": "strands-py/src/strands/models/llamacpp.py",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -671,6 +671,7 @@ async def stream(\n                 logger.debug(\"got response from model\")\n                 yield self._format_chunk({\"chunk_type\": \"message_start\"})\n                 yield self._format_chunk({\"chunk_type\": \"content_start\", \"data_type\": \"text\"})\n+                data_type = \"text\"\n \n                 tool_calls: dict[int, list] = {}\n                 usage_data = None\n@@ -700,8 +701,28 @@ async def stream(\n                     choice = event[\"choices\"][0]\n                     delta = choice.get(\"delta\", {})\n \n+                    # Handle reasoning deltas: llama.cpp sends `reasoning_content`, some\n+                    # OpenAI-compatible servers (e.g. Ollama) send `reasoning`.\n+                    reasoning = delta.get(\"reasoning_content\") or delta.get(\"reasoning\")\n+                    if isinstance(reasoning, str) and reasoning:\n+                        if data_type != \"reasoning_content\":\n+                            yield self._format_chunk({\"chunk_type\": \"content_stop\"})\n+                            yield self._format_chunk({\"chunk_type\": \"content_start\", \"data_type\": \"reasoning_content\"})\n+                            data_type = \"reasoning_content\"\n+                        yield self._format_chunk(\n+                            {\n+                                \"chunk_type\": \"content_delta\",\n+                                \"data_type\": \"reasoning_content\",\n+                                \"data\": reasoning,\n+                            }\n+                        )\n+\n                     # Handle content deltas\n                     if \"content\" in delta and delta[\"content\"]:\n+                        if data_type != \"text\":\n+                            yield self._format_chunk({\"chunk_type\": \"content_stop\"})\n+                            yield self._format_chunk({\"chunk_type\": \"content_start\", \"data_type\": \"text\"})\n+                            data_type = \"text\"\n                         yield self._format_chunk(\n                             {\n                                 \"chunk_type\": \"content_delta\","
+  },
+  {
+   "filename": "strands-py/tests/strands/models/test_llamacpp.py",
+   "status": "modified",
+   "additions": 35,
+   "deletions": 0,
+   "patch": "@@ -620,6 +620,41 @@ async def test_stream_basic(\n         assert \"usage\" in metadata_chunks[0][\"metadata\"]\n \n \n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\"reasoning_key\", [\"reasoning_content\", \"reasoning\"])\n+async def test_stream_reasoning_content(reasoning_key) -> None:\n+    \"\"\"Reasoning deltas are streamed as their own content block before the answer text.\"\"\"\n+    model = LlamaCppModel()\n+\n+    mock_response_lines = [\n+        f'data: {{\"choices\": [{{\"delta\": {{\"{reasoning_key}\": \"Let me\"}}}}]}}',\n+        f'data: {{\"choices\": [{{\"delta\": {{\"{reasoning_key}\": \" think\"}}}}]}}',\n+        'data: {\"choices\": [{\"delta\": {\"content\": \"Hello\"}, \"finish_reason\": \"stop\"}]}',\n+        \"data: [DONE]\",\n+    ]\n+\n+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=\"\\n\".join(mock_response_lines)))\n+    async with httpx.AsyncClient(base_url=model.base_url, transport=transport) as model.client:\n+        chunks = [chunk async for chunk in model.stream([{\"role\": \"user\", \"content\": [{\"text\": \"Hi\"}]}])]\n+\n+    block_events = [\n+        next(iter(chunk)) if \"contentBlockDelta\" not in chunk else chunk[\"contentBlockDelta\"][\"delta\"]\n+        for chunk in chunks\n+        if {\"contentBlockStart\", \"contentBlockDelta\", \"contentBlockStop\"} & chunk.keys()\n+    ]\n+    assert block_events == [\n+        \"contentBlockStart\",\n+        \"contentBlockStop\",\n+        \"contentBlockStart\",\n+        {\"reasoningContent\": {\"text\": \"Let me\"}},\n+        {\"reasoningContent\": {\"text\": \" think\"}},\n+        \"contentBlockStop\",\n+        \"contentBlockStart\",\n+        {\"text\": \"Hello\"},\n+        \"contentBlockStop\",\n+    ]\n+\n+\n @pytest.mark.parametrize(\n     (\"arguments\", \"finish_reason\", \"expected_stop_reason\"),\n     ["
+  }
+ ],
+ "test_files": [
+  "strands-py/tests/strands/models/test_llamacpp.py"
+ ]
+}

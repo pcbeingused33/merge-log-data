@@ -1,0 +1,47 @@
+{
+ "repo": "Kong/unirest-java",
+ "number": 655,
+ "url": "https://github.com/Kong/unirest-java/pull/655",
+ "title": "fix: bypass the response cache for asObject(Function) and thenConsume",
+ "merged_at": "2026-12-07T15:09:43Z",
+ "files": [
+  {
+   "filename": "mkdocs/docs/caching.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -14,6 +14,8 @@ It is recommended that in high load systems consumers back the cache with a dedi\n ```\n Requests are matched on their method, URL, headers, body and response type. Requests that upload a File or InputStream are never answered from the cache because their content is only read when the request is sent.\n \n+`asObject(Function)`, `asObjectAsync(Function)`, `thenConsume` and `thenConsumeAsync` are never cached. These requests are always sent to the server so that your function or consumer runs every time.\n+\n Server-Sent Events (SSE) are never cached. SSE requests are always sent to the server, even when caching is enabled.\n \n File downloads (`asFile`, `asFileAsync` and `asObject(File.class)`) are never cached. These requests are always sent to the server so that the file is written every time."
+  },
+  {
+   "filename": "unirest/src/main/java/kong/unirest/core/BaseRequest.java",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 4,
+   "patch": "@@ -263,12 +263,12 @@ public <T> HttpResponse<T> asObject(GenericType<T> genericType) throws UnirestEx\n \n     @Override\n     public <T> HttpResponse<T> asObject(Function<RawResponse, T> function) {\n-        return request(funcResponse(function), Object.class);\n+        return request(funcResponse(function), CacheManager.Uncacheable.class);\n     }\n \n     @Override\n     public <T> CompletableFuture<HttpResponse<T>> asObjectAsync(Function<RawResponse, T> function) {\n-        return requestAsync(this, funcResponse(function), new CompletableFuture<>(), Object.class);\n+        return requestAsync(this, funcResponse(function), new CompletableFuture<>(), CacheManager.Uncacheable.class);\n     }\n \n     @Override\n@@ -309,12 +309,12 @@ private <T> Function<RawResponse, HttpResponse<T>> funcResponse(Function<RawResp\n \n     @Override\n     public void thenConsume(Consumer<RawResponse> consumer) {\n-        request(getConsumer(consumer), Object.class);\n+        request(getConsumer(consumer), CacheManager.Uncacheable.class);\n     }\n \n     @Override\n     public void thenConsumeAsync(Consumer<RawResponse> consumer) {\n-        requestAsync(this, getConsumer(consumer), new CompletableFuture<>(), Object.class);\n+        requestAsync(this, getConsumer(consumer), new CompletableFuture<>(), CacheManager.Uncacheable.class);\n     }\n \n     @Override"
+  },
+  {
+   "filename": "unirest/src/main/java/kong/unirest/core/CacheManager.java",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -52,6 +52,15 @@ class CacheManager {\n \n     private Client originalClient;\n \n+    /**\n+     * Result type for requests whose outcome depends on caller supplied code (a Function or Consumer).\n+     * The class alone cannot tell two such callbacks apart, so these requests bypass the cache.\n+     */\n+    static final class Uncacheable {\n+        private Uncacheable() {\n+        }\n+    }\n+\n     public CacheManager() {\n         this(100, 0);\n     }\n@@ -92,6 +101,9 @@ public Object getClient() {\n         public <T> HttpResponse<T> request(HttpRequest request,\n                                            Function<RawResponse, HttpResponse<T>> transformer,\n                                            Class<?> responseType) {\n+            if (responseType == Uncacheable.class) {\n+                return originalClient.request(request, transformer, Object.class);\n+            }\n             if (writesToDisk(responseType)) {\n                 return originalClient.request(request, transformer, responseType);\n             }\n@@ -104,6 +116,9 @@ public <T> CompletableFuture<HttpResponse<T>> request(HttpRequest request,\n                                                               Function<RawResponse, HttpResponse<T>> transformer,\n                                                               CompletableFuture<HttpResponse<T>> callback,\n                                                               Class<?> responseType) {\n+            if (responseType == Uncacheable.class) {\n+                return originalClient.request(request, transformer, callback, Object.class);\n+            }\n             if (writesToDisk(responseType)) {\n                 return originalClient.request(request, transformer, callback, responseType);\n             }"
+  },
+  {
+   "filename": "unirest/src/main/java/kong/unirest/core/HttpRequest.java",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -284,6 +284,7 @@ default R accept(ContentType value){\n      * Execute the request and pass the raw response to a function for mapping.\n      * This raw response contains the original InputStream and is suitable for\n      * reading large responses.\n+     * Responses are never cached for this method, even when response caching is enabled.\n      * @param function the function to map the response into a object of T\n      * @param <T> The type of the response mapping\n      * @return A HttpResponse containing T as the body\n@@ -328,6 +329,7 @@ default R accept(ContentType value){\n      * Executes the request asynchronously, and pass the raw response to a function for mapping.\n      * This raw response contains the original InputStream and is suitable for\n      * reading large responses\n+     * Responses are never cached for this method, even when response caching is enabled.\n      * @param function a function to map the raw request into a object\n      * @param <T> the type of the response\n      * @return a CompletableFuture of a HttpResponse containing the body of T\n@@ -399,6 +401,7 @@ <T> PagedList<T> asPaged(Function<HttpRequest, HttpResponse> mappingFunction,\n      * Execute the request and pass the raw response to a consumer.\n      * This raw response contains the original InputStream and is suitable for\n      * reading large responses\n+     * Responses are never cached for this method, even when response caching is enabled.\n      * @param consumer a consumer function\n      */\n     void thenConsume(Consumer<RawResponse> consumer);\n@@ -407,6 +410,7 @@ <T> PagedList<T> asPaged(Function<HttpRequest, HttpResponse> mappingFunction,\n      * Execute the request asynchronously and pass the raw response to a consumer.\n      * This raw response contains the original InputStream and is suitable for\n      * reading large responses\n+     * Responses are never cached for this method, even when response caching is enabled.\n      * @param consumer a consumer function\n      */\n     void thenConsumeAsync(Consumer<RawResponse> consumer);"
+  },
+  {
+   "filename": "unirest/src/test/java/kong/unirest/core/CacheManagerTest.java",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -148,6 +148,17 @@ void asObjectAsyncWithFunctionDoesNotShareCacheKeyWithJson() {\n         assertEquals(Object.class, client.lastResultType);\n     }\n \n+    @Test\n+    void functionAndConsumerRequestsAreNotServedFromTheCache() {\n+        var c = new Config().cacheResponses(true).httpClient(client);\n+        new HttpRequestNoBody(c, GET, \"/\").asObject(r -> \"x\");\n+        new HttpRequestNoBody(c, GET, \"/\").asObject(r -> \"x\");\n+        new HttpRequestNoBody(c, GET, \"/\").thenConsume(r -> { });\n+        new HttpRequestNoBody(c, GET, \"/\").thenConsumeAsync(r -> { });\n+        new HttpRequestNoBody(c, GET, \"/\").thenConsumeAsync(r -> { });\n+        assertEquals(5, client.invokes);\n+    }\n+\n     @Test\n     void fileDownloadsAreNotServedFromTheCache() {\n         var c = new Config().cacheResponses(true).httpClient(client);"
+  }
+ ],
+ "test_files": [
+  "unirest/src/test/java/kong/unirest/core/CacheManagerTest.java"
+ ]
+}

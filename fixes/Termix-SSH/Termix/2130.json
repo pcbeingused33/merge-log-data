@@ -1,0 +1,48 @@
+{
+ "repo": "Termix-SSH/Termix",
+ "number": 2130,
+ "url": "https://github.com/Termix-SSH/Termix/pull/2130",
+ "title": "fix: match folder-name prefixes literally when renaming and deleting folders",
+ "merged_at": "2026-12-11T02:23:54Z",
+ "files": [
+  {
+   "filename": "src/backend/database/repositories/folder-access-repository.ts",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -1,6 +1,7 @@\n-import { and, eq, inArray, like, or } from \"drizzle-orm\";\n+import { and, eq, inArray, or } from \"drizzle-orm\";\n import { folderAccess, roles, users } from \"../db/schema.js\";\n import type { DatabaseContext } from \"./database-context.js\";\n+import { likePrefix } from \"./like-prefix.js\";\n import { insertReturning } from \"./returning.js\";\n \n export type FolderAccessRecord = typeof folderAccess.$inferSelect;\n@@ -167,7 +168,7 @@ export class FolderAccessRepository {\n           eq(folderAccess.ownerUserId, ownerUserId),\n           or(\n             eq(folderAccess.folder, oldName),\n-            like(folderAccess.folder, `${prefix}%`),\n+            likePrefix(folderAccess.folder, prefix),\n           ),\n         ),\n       );"
+  },
+  {
+   "filename": "src/backend/database/repositories/host-folder-repository.ts",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 7,
+   "patch": "@@ -1,8 +1,9 @@\n-import { and, eq, like, or, sql } from \"drizzle-orm\";\n+import { and, eq, or, sql } from \"drizzle-orm\";\n import { randomUUID } from \"crypto\";\n import type { SQLiteColumn } from \"drizzle-orm/sqlite-core\";\n import { hosts, sshCredentials, sshFolders } from \"../db/schema.js\";\n import type { DatabaseContext } from \"./database-context.js\";\n+import { likePrefix } from \"./like-prefix.js\";\n import { rowsAffected } from \"./mutation-result.js\";\n import {\n   deleteReturning,\n@@ -35,7 +36,6 @@ export class HostFolderRepository {\n     const textType = this.context.dialect === \"mysql\" ? \"char\" : \"text\";\n     const oldPrefix = `${oldName} / `;\n     const newPrefix = `${newName} / `;\n-    const childLike = `${oldPrefix}%`;\n     // CONCAT, not `||`: MySQL reads `||` as logical OR unless the server runs\n     // with PIPES_AS_CONCAT, so the child paths would have been rewritten to 0.\n     // No error, just wrong folder names. CONCAT and SUBSTR mean the same thing\n@@ -49,7 +49,7 @@ export class HostFolderRepository {\n     const renameExpr = (col: SQLiteColumn) =>\n       sql`CASE WHEN ${col} = ${oldName} THEN ${newName} ELSE CONCAT(CAST(${newPrefix} AS ${sql.raw(textType)}), SUBSTR(${col}, ${sql.raw(String(oldPrefix.length + 1))})) END`;\n     const folderMatch = (col: SQLiteColumn) =>\n-      or(eq(col, oldName), like(col, childLike));\n+      or(eq(col, oldName), likePrefix(col, oldPrefix));\n \n     const updatedHosts = await this.context.drizzle\n       .update(hosts)\n@@ -95,7 +95,7 @@ export class HostFolderRepository {\n     localOnly: boolean,\n   ): Promise<void> {\n     const inFolder = (col: SQLiteColumn) =>\n-      or(eq(col, folderName), like(col, `${folderName} / %`));\n+      or(eq(col, folderName), likePrefix(col, `${folderName} / `));\n     await this.context.drizzle\n       .update(sshFolders)\n       .set({ localOnly })\n@@ -228,7 +228,7 @@ export class HostFolderRepository {\n     folderName: string,\n   ): Promise<HostFolderHostRecord[]> {\n     const folderMatch = (col: SQLiteColumn) =>\n-      or(eq(col, folderName), like(col, `${folderName} / %`));\n+      or(eq(col, folderName), likePrefix(col, `${folderName} / `));\n \n     return this.context.drizzle\n       .select()\n@@ -251,7 +251,7 @@ export class HostFolderRepository {\n         eq(sshFolders.userId, userId),\n         or(\n           eq(sshFolders.name, folderName),\n-          like(sshFolders.name, `${folderName} / %`),\n+          likePrefix(sshFolders.name, `${folderName} / `),\n         ),\n       ),\n     );\n@@ -264,7 +264,7 @@ export class HostFolderRepository {\n     folderName: string,\n   ): Promise<{ hostSyncIds: string[]; folderSyncIds: string[] }> {\n     const folderMatch = (col: SQLiteColumn) =>\n-      or(eq(col, folderName), like(col, `${folderName} / %`));\n+      or(eq(col, folderName), likePrefix(col, `${folderName} / `));\n \n     const hostsToDelete = await this.listHostsInFolder(userId, folderName);\n     if (hostsToDelete.length > 0) {"
+  },
+  {
+   "filename": "src/backend/database/repositories/like-prefix.ts",
+   "status": "added",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,16 @@\n+import { sql, type SQL } from \"drizzle-orm\";\n+import type { SQLiteColumn } from \"drizzle-orm/sqlite-core\";\n+\n+// `!` is the escape character because it needs no quoting in a string literal\n+// on SQLite, Postgres or MySQL (a backslash is itself an escape in MySQL).\n+const LIKE_ESCAPE = \"!\";\n+\n+/** Escapes LIKE wildcards so `value` only ever matches itself. */\n+export function escapeLike(value: string): string {\n+  return value.replace(/[!%_]/g, (ch) => `${LIKE_ESCAPE}${ch}`);\n+}\n+\n+/** `col LIKE '<prefix>%'` where `prefix` is matched literally. */\n+export function likePrefix(col: SQLiteColumn, prefix: string): SQL {\n+  return sql`${col} LIKE ${`${escapeLike(prefix)}%`} ESCAPE '!'`;\n+}"
+  },
+  {
+   "filename": "src/backend/tests/database/repositories/folder-access-repository.test.ts",
+   "status": "added",
+   "additions": 35,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,35 @@\n+import { sql } from \"drizzle-orm\";\n+import { afterEach, describe, expect, it } from \"vitest\";\n+import { TestSqliteDatabase } from \"./test-support.js\";\n+import { FolderAccessRepository } from \"../../../database/repositories/folder-access-repository.js\";\n+\n+describe(\"FolderAccessRepository.renameFolder\", () => {\n+  let adapter: TestSqliteDatabase | null = null;\n+\n+  afterEach(async () => {\n+    if (adapter) {\n+      await adapter.close();\n+      adapter = null;\n+    }\n+  });\n+\n+  it(\"only renames the folder and its real subfolders, not wildcard look-alikes\", async () => {\n+    adapter = new TestSqliteDatabase();\n+    const context = await adapter.connect();\n+    await adapter.exec(`\n+      INSERT INTO users (id, username, password_hash)\n+      VALUES ('owner', 'alice', 'hash'), ('guest', 'bob', 'hash');\n+      INSERT INTO folder_access (id, owner_user_id, folder, user_id, granted_by, permission_level)\n+      VALUES\n+        (1, 'owner', 'a_b', 'guest', 'owner', 'connect'),\n+        (2, 'owner', 'a_b / web', 'guest', 'owner', 'connect'),\n+        (3, 'owner', 'axb / c', 'guest', 'owner', 'connect');\n+    `);\n+\n+    await new FolderAccessRepository(context).renameFolder(\"owner\", \"a_b\", \"z\");\n+\n+    expect(\n+      await adapter.query(sql`SELECT folder FROM folder_access ORDER BY id`),\n+    ).toEqual([{ folder: \"z\" }, { folder: \"z / web\" }, { folder: \"axb / c\" }]);\n+  });\n+});"
+  },
+  {
+   "filename": "src/backend/tests/database/repositories/host-folder-repository.test.ts",
+   "status": "modified",
+   "additions": 45,
+   "deletions": 0,
+   "patch": "@@ -76,6 +76,51 @@ describe(\"HostFolderRepository\", () => {\n     expect(writes).toBe(1);\n   });\n \n+  it(\"does not treat _ and % in a folder name as wildcards when renaming\", async () => {\n+    const { repository } = await createRepository();\n+    await adapter!.exec(`\n+      INSERT INTO ssh_data (id, user_id, name, ip, port, username, folder, auth_type)\n+      VALUES\n+        (10, 'user-1', 'u1', '10.0.1.1', 22, 'root', 'a_b', 'password'),\n+        (11, 'user-1', 'u2', '10.0.1.2', 22, 'root', 'a_b / web', 'password'),\n+        (12, 'user-1', 'u3', '10.0.1.3', 22, 'root', 'axb / c', 'password'),\n+        (13, 'user-1', 'u4', '10.0.1.4', 22, 'root', 'a%', 'password'),\n+        (14, 'user-1', 'u5', '10.0.1.5', 22, 'root', 'azz / d', 'password');\n+      INSERT INTO ssh_folders (id, user_id, name)\n+      VALUES (10, 'user-1', 'a_b'), (11, 'user-1', 'a_b / web'), (12, 'user-1', 'axb / c');\n+    `);\n+\n+    expect(\n+      (await repository.listHostsInFolder(\"user-1\", \"a_b\")).map((h) => h.name),\n+    ).toEqual([\"u1\", \"u2\"]);\n+\n+    await repository.renameFolder(\"user-1\", \"a_b\", \"z\");\n+    expect(\n+      await adapter!.query(\n+        sql`SELECT folder FROM ssh_data WHERE id >= 10 ORDER BY id`,\n+      ),\n+    ).toEqual([\n+      { folder: \"z\" },\n+      { folder: \"z / web\" },\n+      { folder: \"axb / c\" },\n+      { folder: \"a%\" },\n+      { folder: \"azz / d\" },\n+    ]);\n+    expect(\n+      await adapter!.query(\n+        sql`SELECT name FROM ssh_folders WHERE id >= 10 ORDER BY id`,\n+      ),\n+    ).toEqual([{ name: \"z\" }, { name: \"z / web\" }, { name: \"axb / c\" }]);\n+\n+    await repository.renameFolder(\"user-1\", \"a%\", \"q\");\n+    expect(\n+      await adapter!.query(sql`SELECT folder FROM ssh_data WHERE id = 13`),\n+    ).toEqual([{ folder: \"q\" }]);\n+    expect(\n+      await adapter!.query(sql`SELECT folder FROM ssh_data WHERE id = 14`),\n+    ).toEqual([{ folder: \"azz / d\" }]);\n+  });\n+\n   it(\"lists folders and upserts metadata\", async () => {\n     let writes = 0;\n     const { repository } = await createRepository(() => {"
+  }
+ ],
+ "test_files": [
+  "src/backend/tests/database/repositories/folder-access-repository.test.ts",
+  "src/backend/tests/database/repositories/host-folder-repository.test.ts"
+ ]
+}

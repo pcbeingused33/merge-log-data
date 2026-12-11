@@ -1,0 +1,26 @@
+{
+ "repo": "workos/workos-dotnet",
+ "number": 345,
+ "url": "https://github.com/workos/workos-dotnet/pull/345",
+ "title": "fix(client): cap Retry-After wait at 60 seconds",
+ "merged_at": "2026-12-09T15:10:12Z",
+ "files": [
+  {
+   "filename": "src/WorkOS.net/Client/WorkOSClient.cs",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 2,
+   "patch": "@@ -17,6 +17,12 @@ namespace WorkOS\n     /// </summary>\n     public partial class WorkOSClient : IDisposable\n     {\n+        /// <summary>\n+        /// Upper bound applied to a server-supplied Retry-After value, so a\n+        /// 429/503 carrying a very long hint cannot stall the call indefinitely.\n+        /// </summary>\n+        internal static readonly TimeSpan MaxRetryAfter = TimeSpan.FromSeconds(60);\n+\n         private readonly bool ownsHttpClient;\n \n         // Every request authenticates through this, a static API key included.\n@@ -365,8 +371,8 @@ public async IAsyncEnumerable<T> ListAutoPagingAsync<T>(\n \n         /// <summary>\n         /// The delay before a retry: exponential backoff with full jitter, and never less\n-        /// than the previous response's <c>Retry-After</c>. Shared with the workload identity\n-        /// token exchange, so both retry the same way.\n+        /// than the previous response's <c>Retry-After</c> (capped at <see cref=\"MaxRetryAfter\"/>).\n+        /// Shared with the workload identity token exchange, so both retry the same way.\n         /// </summary>\n         /// <param name=\"attempt\">The number of the attempt about to be made; the first retry is 1.</param>\n         /// <param name=\"response\">The response that is being retried, if there was one.</param>\n@@ -401,6 +407,11 @@ internal static TimeSpan ComputeRetryDelay(int attempt, HttpResponseMessage? res\n                     retryAfterDelay = TimeSpan.Zero;\n                 }\n \n+                if (retryAfterDelay > MaxRetryAfter)\n+                {\n+                    retryAfterDelay = MaxRetryAfter;\n+                }\n+\n                 if (retryAfterDelay > delay)\n                 {\n                     delay = retryAfterDelay;"
+  },
+  {
+   "filename": "test/WorkOSTests/Client/RetryTest.cs",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -150,6 +150,22 @@ public async Task HonorsRetryAfterHeader()\n             Assert.True(sw.ElapsedMilliseconds >= 900, $\"Expected >= 900ms delay for Retry-After: 1, got {sw.ElapsedMilliseconds}ms\");\n         }\n \n+        [Fact]\n+        public void RetryAfterDelayIsCappedAtSixtySeconds()\n+        {\n+            using var longDelta = new HttpResponseMessage((HttpStatusCode)503);\n+            longDelta.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(System.TimeSpan.FromHours(1));\n+            Assert.Equal(System.TimeSpan.FromSeconds(60), WorkOSClient.ComputeRetryDelay(1, longDelta));\n+\n+            using var longDate = new HttpResponseMessage((HttpStatusCode)429);\n+            longDate.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(System.DateTimeOffset.UtcNow.AddDays(1));\n+            Assert.Equal(System.TimeSpan.FromSeconds(60), WorkOSClient.ComputeRetryDelay(1, longDate));\n+\n+            using var shortDelta = new HttpResponseMessage((HttpStatusCode)429);\n+            shortDelta.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(System.TimeSpan.FromSeconds(30));\n+            Assert.Equal(System.TimeSpan.FromSeconds(30), WorkOSClient.ComputeRetryDelay(1, shortDelta));\n+        }\n+\n         [Fact]\n         public async Task PerRequestMaxRetriesOverride()\n         {"
+  }
+ ],
+ "test_files": [
+  "test/WorkOSTests/Client/RetryTest.cs"
+ ]
+}

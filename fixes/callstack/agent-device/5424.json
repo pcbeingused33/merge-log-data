@@ -1,0 +1,26 @@
+{
+ "repo": "callstack/agent-device",
+ "number": 5424,
+ "url": "https://github.com/callstack/agent-device/pull/5424",
+ "title": "fix(apple): pin C locale for perf ps reads on macOS",
+ "merged_at": "2026-12-06T09:01:24Z",
+ "files": [
+  {
+   "filename": "packages/platform-apple/src/core/__tests__/perf-target.test.ts",
+   "status": "modified",
+   "additions": 43,
+   "deletions": 2,
+   "patch": "@@ -1,8 +1,12 @@\n import { test } from 'vitest';\n import assert from 'node:assert/strict';\n import { promises as fs } from 'node:fs';\n-import { IOS_DEVICE } from '../../__tests__/device-fixtures.ts';\n-import { parseApplePsOutput, resolveIosDevicePerfTarget } from '../perf-target.ts';\n+import { IOS_DEVICE, MACOS_DEVICE } from '../../__tests__/device-fixtures.ts';\n+import {\n+  parseApplePsOutput,\n+  readAppleProcessSamples,\n+  resolveIosDevicePerfTarget,\n+} from '../perf-target.ts';\n import { createLocalAppleToolProvider, withAppleToolProvider } from '../tool-provider.ts';\n \n test('parseApplePsOutput reads pid cpu rss and command columns', () => {\n@@ -28,6 +32,43 @@ test('parseApplePsOutput reads pid cpu rss and command columns', () => {\n   ]);\n });\n \n+test('parseApplePsOutput accepts a comma decimal separator', () => {\n+  const rows = parseApplePsOutput('123 12,5 45678 /Applications/Test.app/Contents/MacOS/Test');\n+\n+  assert.deepEqual(rows, [\n+    {\n+      pid: 123,\n+      cpuPercent: 12.5,\n+      rssKb: 45678,\n+      command: '/Applications/Test.app/Contents/MacOS/Test',\n+    },\n+  ]);\n+});\n+\n+test('readAppleProcessSamples pins the C locale for the macOS ps read', async () => {\n+  let psEnv: NodeJS.ProcessEnv | undefined;\n+  const provider = createLocalAppleToolProvider({\n+    runCommand: async (cmd, _args, options) => {\n+      if (cmd === 'ps') psEnv = options?.envOverrides;\n+      return {\n+        exitCode: 0,\n+        stdout: '123 3.5 2048 /Applications/Test.app/Contents/MacOS/Test\\n',\n+        stderr: '',\n+      };\n+    },\n+  });\n+\n+  const samples = await withAppleToolProvider(provider, () =>\n+    readAppleProcessSamples(MACOS_DEVICE, {\n+      executableName: 'Test',\n+      executablePath: '/Applications/Test.app/Contents/MacOS/Test',\n+    }),\n+  );\n+\n+  assert.equal(psEnv?.LC_ALL, 'C.UTF-8');\n+  assert.equal(samples.length, 1);\n+});\n+\n test('resolveIosDevicePerfTarget skips nested extensions and other installed copies', async () => {\n   const containers = 'file:///private/var/containers/Bundle/Application';\n   const appUrl = `${containers}/DEV/App.app/`;"
+  },
+  {
+   "filename": "packages/platform-apple/src/core/perf-target.ts",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 2,
+   "patch": "@@ -12,6 +12,10 @@ import { runAppleToolCommand, runXcrun, type ScopedSimctlCommand } from './tool-\n \n const APPLE_PERF_TIMEOUT_MS = 15_000;\n \n+// BSD ps formats %cpu with the user's LC_NUMERIC (`12,5` under de_DE); pin a C locale that\n+// keeps argv as UTF-8 text, and still accept a comma from reads that cannot be pinned.\n+const PS_LOCALE_ENV: NodeJS.ProcessEnv = { LC_ALL: 'C.UTF-8' };\n+\n export type AppleProcessSample = {\n   pid: number;\n   cpuPercent: number;\n@@ -22,7 +26,7 @@ export type AppleProcessSample = {\n export function parseApplePsOutput(stdout: string): AppleProcessSample[] {\n   const rows: AppleProcessSample[] = [];\n   for (const line of splitNonEmptyTrimmedLines(stdout)) {\n-    const match = line.match(/^(\\d+)\\s+([0-9]+(?:\\.[0-9]+)?)\\s+(\\d+)\\s+(.+)$/);\n+    const match = line.match(/^(\\d+)\\s+([0-9]+(?:[.,][0-9]+)?)\\s+(\\d+)\\s+(.+)$/);\n     if (!match) continue;\n     const [pidText, cpuText, rssText, commandText] = match.slice(1);\n     if (\n@@ -34,7 +38,7 @@ export function parseApplePsOutput(stdout: string): AppleProcessSample[] {\n       continue;\n     }\n     const pid = Number(pidText);\n-    const cpuPercent = Number(cpuText);\n+    const cpuPercent = Number(cpuText.replace(',', '.'));\n     const rssKb = Number(rssText);\n     const command = commandText.trim();\n     if (!Number.isFinite(pid) || !Number.isFinite(cpuPercent) || !Number.isFinite(rssKb)) {\n@@ -155,6 +159,7 @@ export async function readAppleProcessSamples(\n   const result = isMacOs(device)\n     ? await runAppleToolCommand('ps', ['-axo', 'pid=,%cpu=,rss=,command='], {\n         timeoutMs: APPLE_PERF_TIMEOUT_MS,\n+        envOverrides: PS_LOCALE_ENV,\n       })\n     : await runAppleSimulatorProcessCommand(\n         buildSimctlArgsForDevice(device, [\n@@ -179,5 +184,6 @@ async function runAppleSimulatorProcessCommand(args: ScopedSimctlCommand): Promi\n   if (result.exitCode === 0) return result;\n   return await runAppleToolCommand('ps', ['-axo', 'pid=,%cpu=,rss=,command='], {\n     timeoutMs: APPLE_PERF_TIMEOUT_MS,\n+    envOverrides: PS_LOCALE_ENV,\n   });\n }"
+  }
+ ],
+ "test_files": [
+  "packages/platform-apple/src/core/__tests__/perf-target.test.ts"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "ardanlabs/kronk",
+ "number": 1236,
+ "url": "https://github.com/ardanlabs/kronk/pull/1236",
+ "title": "fix(responses): keep assistant text alongside tool calls in non-streaming output",
+ "merged_at": "2026-12-06T16:34:17Z",
+ "files": [
+  {
+   "filename": "sdk/kronk/response.go",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 22,
+   "patch": "@@ -831,28 +831,9 @@ func toChatResponseToResponses(chatResp model.ChatResponse, d model.D) ResponseR\n func buildOutputItems(outputText string, toolCalls []model.ResponseToolCall, status string) []ResponseOutputItem {\n \tvar outputItems []ResponseOutputItem\n \n-\tif len(toolCalls) > 0 {\n-\t\tfor _, tc := range toolCalls {\n-\t\t\t// Marshal the underlying map directly to avoid the custom\n-\t\t\t// MarshalJSON on ToolCallArguments which double-encodes\n-\t\t\t// (wraps in an extra JSON string layer for Chat Completions).\n-\t\t\targs, _ := json.Marshal(map[string]any(tc.Function.Arguments))\n-\n-\t\t\targsStr := string(args)\n-\t\t\toutputItems = append(outputItems, ResponseOutputItem{\n-\t\t\t\tType:      \"function_call\",\n-\t\t\t\tID:        fmt.Sprintf(\"call_%s\", uuid.New().String()),\n-\t\t\t\tCallID:    tc.ID,\n-\t\t\t\tName:      tc.Function.Name,\n-\t\t\t\tArguments: &argsStr,\n-\t\t\t\tStatus:    status,\n-\t\t\t})\n-\t\t}\n-\n-\t\treturn outputItems\n-\t}\n-\n-\tif outputText != \"\" || status == \"completed\" {\n+\t// Keep any assistant text alongside tool calls, matching the\n+\t// streaming path which emits both the message and function_call items.\n+\tif outputText != \"\" || (status == \"completed\" && len(toolCalls) == 0) {\n \t\toutputItems = append(outputItems, ResponseOutputItem{\n \t\t\tType:   \"message\",\n \t\t\tID:     \"msg_\" + uuid.New().String(),\n@@ -868,6 +849,23 @@ func buildOutputItems(outputText string, toolCalls []model.ResponseToolCall, sta\n \t\t})\n \t}\n \n+\tfor _, tc := range toolCalls {\n+\t\t// Marshal the underlying map directly to avoid the custom\n+\t\t// MarshalJSON on ToolCallArguments which double-encodes\n+\t\t// (wraps in an extra JSON string layer for Chat Completions).\n+\t\targs, _ := json.Marshal(map[string]any(tc.Function.Arguments))\n+\n+\t\targsStr := string(args)\n+\t\toutputItems = append(outputItems, ResponseOutputItem{\n+\t\t\tType:      \"function_call\",\n+\t\t\tID:        fmt.Sprintf(\"call_%s\", uuid.New().String()),\n+\t\t\tCallID:    tc.ID,\n+\t\t\tName:      tc.Function.Name,\n+\t\t\tArguments: &argsStr,\n+\t\t\tStatus:    status,\n+\t\t})\n+\t}\n+\n \treturn outputItems\n }\n "
+  },
+  {
+   "filename": "sdk/kronk/response_test.go",
+   "status": "modified",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -505,6 +505,46 @@ func TestResponsesNonStreamingReasoningOutput(t *testing.T) {\n \t}\n }\n \n+func TestResponsesNonStreamingTextWithToolCalls(t *testing.T) {\n+\tfinish := model.FinishReasonTool\n+\tresp := toChatResponseToResponses(model.ChatResponse{Choices: []model.Choice{{\n+\t\tMessage: &model.ResponseMessage{\n+\t\t\tContent: \"Let me check the weather.\",\n+\t\t\tToolCalls: []model.ResponseToolCall{{\n+\t\t\t\tID:       \"call-1\",\n+\t\t\t\tFunction: model.ResponseToolCallFunction{Name: \"get_weather\", Arguments: model.ToolCallArguments{\"city\": \"Paris\"}},\n+\t\t\t}},\n+\t\t},\n+\t\tFinishReasonPtr: &finish,\n+\t}}}, model.D{})\n+\n+\tif len(resp.Output) != 2 {\n+\t\tt.Fatalf(\"output items: got %d, want 2: %+v\", len(resp.Output), resp.Output)\n+\t}\n+\tmsg := resp.Output[0]\n+\tif msg.Type != \"message\" || len(msg.Content) != 1 || msg.Content[0].Text != \"Let me check the weather.\" {\n+\t\tt.Errorf(\"message item: got %+v\", msg)\n+\t}\n+\tfc := resp.Output[1]\n+\tif fc.Type != \"function_call\" || fc.CallID != \"call-1\" || fc.Name != \"get_weather\" || fc.Arguments == nil || *fc.Arguments != `{\"city\":\"Paris\"}` {\n+\t\tt.Errorf(\"function_call item: got %+v\", fc)\n+\t}\n+}\n+\n+func TestResponsesNonStreamingToolCallsOnly(t *testing.T) {\n+\tfinish := model.FinishReasonTool\n+\tresp := toChatResponseToResponses(model.ChatResponse{Choices: []model.Choice{{\n+\t\tMessage: &model.ResponseMessage{\n+\t\t\tToolCalls: []model.ResponseToolCall{{ID: \"call-1\", Function: model.ResponseToolCallFunction{Name: \"get_weather\"}}},\n+\t\t},\n+\t\tFinishReasonPtr: &finish,\n+\t}}}, model.D{})\n+\n+\tif len(resp.Output) != 1 || resp.Output[0].Type != \"function_call\" {\n+\t\tt.Errorf(\"output items: got %+v\", resp.Output)\n+\t}\n+}\n+\n func TestResponsesRejectMalformedNativeControls(t *testing.T) {\n \tfor _, fields := range []model.D{\n \t\t{\"text\": \"invalid\"},"
+  }
+ ],
+ "test_files": [
+  "sdk/kronk/response_test.go"
+ ]
+}

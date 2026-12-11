@@ -1,0 +1,26 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 4696,
+ "url": "https://github.com/dagucloud/dagu/pull/4696",
+ "title": "fix(llm): send max_completion_tokens to OpenAI reasoning models",
+ "merged_at": "2026-12-07T00:58:21Z",
+ "files": [
+  {
+   "filename": "internal/llm/providers/openai/openai.go",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 2,
+   "patch": "@@ -10,6 +10,7 @@ import (\n \t\"encoding/json\"\n \t\"fmt\"\n \t\"io\"\n+\t\"strconv\"\n \t\"strings\"\n \n \t\"github.com/dagucloud/dagu/v2/internal/llm\"\n@@ -166,7 +167,11 @@ func (p *Provider) buildRequestBody(req *llm.ChatRequest, stream bool) ([]byte,\n \t\tchatReq.Temperature = req.Temperature\n \t}\n \tif req.MaxTokens != nil {\n-\t\tchatReq.MaxTokens = req.MaxTokens\n+\t\tif usesMaxCompletionTokens(req.Model) {\n+\t\t\tchatReq.MaxCompletionTokens = req.MaxTokens\n+\t\t} else {\n+\t\t\tchatReq.MaxTokens = req.MaxTokens\n+\t\t}\n \t}\n \tif req.TopP != nil {\n \t\tchatReq.TopP = req.TopP\n@@ -199,7 +204,7 @@ func (p *Provider) buildRequestBody(req *llm.ChatRequest, stream bool) ([]byte,\n \tif req.Thinking != nil && req.Thinking.Enabled {\n \t\tchatReq.ReasoningEffort = string(reasoningEffort(req.Thinking.Effort))\n \n-\t\t// For reasoning models, use max_completion_tokens instead of max_tokens\n+\t\t// Thinking requests always use max_completion_tokens instead of max_tokens\n \t\tif req.MaxTokens != nil {\n \t\t\tchatReq.MaxCompletionTokens = req.MaxTokens\n \t\t\tchatReq.MaxTokens = nil\n@@ -398,3 +403,18 @@ type streamChunk struct {\n \t} `json:\"choices\"`\n \tUsage *chatusage.Usage `json:\"usage,omitempty\"`\n }\n+\n+// usesMaxCompletionTokens reports whether the model rejects max_tokens on\n+// chat completions and needs max_completion_tokens: the o-series and GPT-5\n+// or later. Other IDs, such as custom deployments, keep max_tokens.\n+func usesMaxCompletionTokens(model string) bool {\n+\tif reasoningModelPattern.MatchString(model) {\n+\t\treturn true\n+\t}\n+\tmatch := gptVersionPattern.FindStringSubmatch(model)\n+\tif match == nil {\n+\t\treturn false\n+\t}\n+\tmajor, _ := strconv.Atoi(match[1])\n+\treturn major >= 5\n+}"
+  },
+  {
+   "filename": "internal/llm/providers/openai/openai_test.go",
+   "status": "modified",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -102,3 +102,43 @@ func TestBuildRequestBody_ReasoningEffort(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestBuildRequestBody_MaxTokensParameter(t *testing.T) {\n+\tt.Parallel()\n+\n+\tprovider := &Provider{config: llm.Config{APIKey: \"test-key\"}}\n+\ttests := []struct {\n+\t\tmodel      string\n+\t\tcompletion bool\n+\t}{\n+\t\t{\"gpt-5\", true},\n+\t\t{\"gpt-5.4-mini\", true},\n+\t\t{\"o3-mini\", true},\n+\t\t{\"gpt-4o\", false},\n+\t\t{\"gpt-oss-20b\", false},\n+\t\t{\"my-deployment\", false},\n+\t}\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.model, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\t\t\tmaxTokens := 100\n+\t\t\treq := &llm.ChatRequest{\n+\t\t\t\tModel:     tt.model,\n+\t\t\t\tMessages:  []llm.Message{{Role: llm.RoleUser, Content: \"Hello\"}},\n+\t\t\t\tMaxTokens: &maxTokens,\n+\t\t\t}\n+\t\t\tbody, err := provider.buildRequestBody(req, false)\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tvar parsed map[string]any\n+\t\t\trequire.NoError(t, json.Unmarshal(body, &parsed))\n+\t\t\tif tt.completion {\n+\t\t\t\tassert.Equal(t, float64(100), parsed[\"max_completion_tokens\"])\n+\t\t\t\tassert.NotContains(t, parsed, \"max_tokens\")\n+\t\t\t} else {\n+\t\t\t\tassert.Equal(t, float64(100), parsed[\"max_tokens\"])\n+\t\t\t\tassert.NotContains(t, parsed, \"max_completion_tokens\")\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/llm/providers/openai/openai_test.go"
+ ]
+}

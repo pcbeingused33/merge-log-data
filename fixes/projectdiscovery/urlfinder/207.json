@@ -1,0 +1,41 @@
+{
+ "repo": "projectdiscovery/urlfinder",
+ "number": 207,
+ "url": "https://github.com/projectdiscovery/urlfinder/pull/207",
+ "title": "fix(runner): normalize host input case, trailing dot and port",
+ "merged_at": "2026-12-07T14:53:48Z",
+ "files": [
+  {
+   "filename": "internal/runner/enumerate_test.go",
+   "status": "modified",
+   "additions": 58,
+   "deletions": 0,
+   "patch": "@@ -120,3 +120,61 @@ func TestEnumerateSingleQueryAcceptsURLInput(t *testing.T) {\n \t\t}\n \t}\n }\n+\n+func TestEnumerateSingleQueryNormalizesHostForm(t *testing.T) {\n+\tfake := &fakeSource{}\n+\tagent.AllSources[fake.Name()] = fake\n+\tt.Cleanup(func() { delete(agent.AllSources, fake.Name()) })\n+\n+\tscopeManager, err := scope.NewManager(nil, nil, \"rdn\", false)\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\n+\tfor _, input := range []string{\"Example.COM\", \"example.com.\", \"example.com:8080\", \"HTTPS://Example.COM.:8443/Path\"} {\n+\t\trunner := &Runner{\n+\t\t\toptions:      &Options{Timeout: 5, MaxEnumerationTime: 1},\n+\t\t\tagent:        agent.New([]string{fake.Name()}, nil, false),\n+\t\t\tscopeManager: scopeManager,\n+\t\t}\n+\t\tvar output bytes.Buffer\n+\t\tif err := runner.EnumerateSingleQuery(input, []io.Writer{&output}); err != nil {\n+\t\t\tt.Fatal(err)\n+\t\t}\n+\t\tif fake.query != \"example.com\" {\n+\t\t\tt.Errorf(\"input %q: source got query %q\", input, fake.query)\n+\t\t}\n+\t\tif got, want := output.String(), \"https://www.example.com/login\\n\"; got != want {\n+\t\t\tt.Errorf(\"input %q: output %q, want %q\", input, got, want)\n+\t\t}\n+\t}\n+}\n+\n+func TestNormalizeQueryKeepsIPv6(t *testing.T) {\n+\tfor _, input := range []string{\"2001:db8::1\", \"::1\"} {\n+\t\tif got := normalizeQuery(input); got != input {\n+\t\t\tt.Errorf(\"normalizeQuery(%q) = %q\", input, got)\n+\t\t}\n+\t}\n+}\n+\n+func TestNormalizeQueryIPForms(t *testing.T) {\n+\tfor input, want := range map[string]string{\n+\t\t\"2001:db8::1\":                 \"2001:db8::1\",\n+\t\t\"::1\":                         \"::1\",\n+\t\t\"::ffff:1.2.3.4\":              \"::ffff:1.2.3.4\",\n+\t\t\"fe80::1%eth0\":                \"fe80::1%eth0\",\n+\t\t\"[2001:db8::1]\":               \"2001:db8::1\",\n+\t\t\"[2001:db8::1]:443\":           \"2001:db8::1\",\n+\t\t\"[::1]:80\":                    \"::1\",\n+\t\t\"https://[2001:db8::1]:443/x\": \"2001:db8::1\",\n+\t\t\"[fe80::1%25eth0]:80\":         \"fe80::1%eth0\",\n+\t\t\"1.2.3.4\":                     \"1.2.3.4\",\n+\t\t\"1.2.3.4:8080\":                \"1.2.3.4\",\n+\t\t\"http://1.2.3.4:80/a\":         \"1.2.3.4\",\n+\t} {\n+\t\tif got := normalizeQuery(input); got != want {\n+\t\t\tt.Errorf(\"normalizeQuery(%q) = %q, want %q\", input, got, want)\n+\t\t}\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/runner/util.go",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 5,
+   "patch": "@@ -1,6 +1,7 @@\n package runner\n \n import (\n+\t\"net\"\n \t\"net/url\"\n \t\"strings\"\n \n@@ -19,15 +20,21 @@ func sanitize(data string) (string, error) {\n \treturn data, nil\n }\n \n-// normalizeQuery reduces URL input such as https://example.com/path to its\n-// hostname, which is what sources and scope validation expect.\n+// normalizeQuery reduces input such as https://example.com/path or\n+// example.com:8080 to a lowercase hostname without a trailing dot, which is\n+// what sources and scope validation expect.\n func normalizeQuery(query string) string {\n-\tif !strings.Contains(query, \"://\") {\n+\t// A bare IPv6 address would otherwise have its last group parsed as a port.\n+\tif net.ParseIP(query) != nil {\n \t\treturn query\n \t}\n-\tparsed, err := url.Parse(query)\n+\traw := query\n+\tif !strings.Contains(raw, \"://\") {\n+\t\traw = \"//\" + raw\n+\t}\n+\tparsed, err := url.Parse(raw)\n \tif err != nil || parsed.Hostname() == \"\" {\n \t\treturn query\n \t}\n-\treturn parsed.Hostname()\n+\treturn strings.TrimSuffix(strings.ToLower(parsed.Hostname()), \".\")\n }"
+  },
+  {
+   "filename": "pkg/utils/scope/scope.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -126,6 +126,10 @@ func (m *Manager) validateDNS(hostname, rootHostname string) (bool, error) {\n \t\treturn matched, nil\n \t}\n \n+\t// hostnames are case-insensitive\n+\thostname = strings.ToLower(hostname)\n+\trootHostname = strings.ToLower(rootHostname)\n+\n \trdn, dn, err := getDomainRDNandRDN(rootHostname)\n \tif err != nil {\n \t\treturn false, err"
+  },
+  {
+   "filename": "pkg/utils/scope/scope_test.go",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -57,6 +57,27 @@ func TestManagerValidate(t *testing.T) {\n \t\t\t\trequire.Equal(t, want, validated, host)\n \t\t\t}\n \t\t})\n+\t\tt.Run(\"case-insensitive\", func(t *testing.T) {\n+\t\t\tfor _, field := range []string{\"dn\", \"rdn\"} {\n+\t\t\t\tmanager, err := NewManager(nil, nil, field, false)\n+\t\t\t\trequire.NoError(t, err, \"could not create scope manager\")\n+\n+\t\t\t\tfor _, tc := range []struct {\n+\t\t\t\t\thost, root string\n+\t\t\t\t\twant       bool\n+\t\t\t\t}{\n+\t\t\t\t\t{\"https://WWW.EXAMPLE.COM/Path\", \"example.com\", true},\n+\t\t\t\t\t{\"https://www.Example.com/\", \"example.com\", true},\n+\t\t\t\t\t{\"https://www.example.com/\", \"EXAMPLE.COM\", true},\n+\t\t\t\t\t{\"https://www.other.com/\", \"EXAMPLE.COM\", false},\n+\t\t\t\t} {\n+\t\t\t\t\tparsed, _ := urlutil.Parse(tc.host)\n+\t\t\t\t\tvalidated, err := manager.Validate(parsed.URL, tc.root)\n+\t\t\t\t\trequire.NoError(t, err, \"could not validate host\")\n+\t\t\t\t\trequire.Equal(t, tc.want, validated, \"%s %s vs %s\", field, tc.host, tc.root)\n+\t\t\t\t}\n+\t\t\t}\n+\t\t})\n \t\tt.Run(\"localhost\", func(t *testing.T) {\n \t\t\tmanager, err := NewManager(nil, nil, \"rdn\", false)\n \t\t\trequire.NoError(t, err, \"could not create scope manager\")"
+  }
+ ],
+ "test_files": [
+  "internal/runner/enumerate_test.go",
+  "pkg/utils/scope/scope_test.go"
+ ]
+}

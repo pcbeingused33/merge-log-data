@@ -1,0 +1,33 @@
+{
+ "repo": "LottieFiles/dotlottie-web",
+ "number": 1055,
+ "url": "https://github.com/LottieFiles/dotlottie-web/pull/1055",
+ "title": "fix(react): apply prop changes made before the animation has loaded",
+ "merged_at": "2026-12-07T07:52:04Z",
+ "files": [
+  {
+   "filename": ".changeset/react-apply-props-on-load.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"@lottiefiles/dotlottie-react\": patch\n+---\n+\n+Apply `speed`, `mode`, `loop`, `loopCount` and `segment`, `useFrameInterpolation` and `backgroundColor` changes made before the animation has loaded."
+  },
+  {
+   "filename": "packages/react/src/base-dotlottie-react.tsx",
+   "status": "modified",
+   "additions": 36,
+   "deletions": 0,
+   "patch": "@@ -140,6 +140,42 @@ export const BaseDotLottieReact = <T extends DotLottie | DotLottieWorker>({\n         });\n         const instance = dotLottieRef.current;\n \n+        // Setters are dropped until the player is ready. Apply the current props once, on the first load.\n+        const applyProps = (): void => {\n+          instance.removeEventListener('load', applyProps);\n+          const current = configRef.current;\n+\n+          if (typeof current?.speed === 'number') {\n+            instance.setSpeed(current.speed);\n+          }\n+\n+          if (typeof current?.mode === 'string') {\n+            instance.setMode(current.mode);\n+          }\n+\n+          if (typeof current?.loop === 'boolean') {\n+            instance.setLoop(current.loop);\n+          }\n+\n+          if (typeof current?.loopCount === 'number') {\n+            instance.setLoopCount(current.loopCount);\n+          }\n+\n+          if (typeof current?.segment?.[0] === 'number' && typeof current.segment[1] === 'number') {\n+            instance.setSegment(current.segment[0], current.segment[1]);\n+          }\n+\n+          if (typeof current?.useFrameInterpolation === 'boolean') {\n+            instance.setUseFrameInterpolation(current.useFrameInterpolation);\n+          }\n+\n+          if (typeof current?.backgroundColor === 'string') {\n+            instance.setBackgroundColor(current.backgroundColor);\n+          }\n+        };\n+\n+        instance.addEventListener('load', applyProps);\n+\n         // The core clears theme data on every load. Attach to each new instance,\n         // including instances created after the canvas detaches and reattaches.\n         instance.addEventListener('load', () => {"
+  },
+  {
+   "filename": "packages/react/tests/dotlottie-react.spec.tsx",
+   "status": "modified",
+   "additions": 77,
+   "deletions": 0,
+   "patch": "@@ -14,6 +14,8 @@ const dotLottieSrc = new URL('../../../fixtures/test.lottie', import.meta.url).h\n const lottieSrc = new URL('../../../fixtures/test.json', import.meta.url).href;\n // eslint-disable-next-line node/no-unsupported-features/node-builtins\n const smSrc = new URL('../../../fixtures/sm.lottie', import.meta.url).href;\n+// eslint-disable-next-line no-secrets/no-secrets\n+const multiSrc = 'https://lottie.host/294b684d-d6b4-4116-ab35-85ef566d4379/VkGHcqcMUI.lottie';\n \n const Wrapper: React.FC<{ children: React.ReactNode }> = ({ children }) => {\n   return <>{children}</>;\n@@ -293,6 +295,81 @@ describe.each([\n     });\n   });\n \n+  test('applies prop changes made before the animation has loaded', async () => {\n+    const dotLottieRefCallback = vi.fn();\n+    const setLoopCount = vi.spyOn(instanceType.prototype, 'setLoopCount');\n+\n+    const { rerender } = await render(<Component src={dotLottieSrc} dotLottieRefCallback={dotLottieRefCallback} />);\n+\n+    const dotLottie = dotLottieRefCallback.mock.calls[0]?.[0];\n+\n+    // Props change while the player is still loading, when the setters are no-ops.\n+    expect(dotLottie?.isLoaded).toBe(false);\n+\n+    rerender(\n+      <Component\n+        src={dotLottieSrc}\n+        speed={2}\n+        loop\n+        mode=\"reverse\"\n+        loopCount={3}\n+        segment={[5, 20]}\n+        useFrameInterpolation={false}\n+        backgroundColor=\"#ff0000ff\"\n+        dotLottieRefCallback={dotLottieRefCallback}\n+      />,\n+    );\n+\n+    await vi.waitFor(() => {\n+      expect(dotLottie?.isLoaded).toBe(true);\n+    });\n+\n+    await vi.waitFor(() => {\n+      expect(dotLottie?.speed).toBe(2);\n+      expect(dotLottie?.loop).toBe(true);\n+      expect(dotLottie?.mode).toBe('reverse');\n+      expect(dotLottie?.segment).toEqual([5, 20]);\n+      expect(dotLottie?.useFrameInterpolation).toBe(false);\n+      expect(dotLottie?.backgroundColor).toBe('#ff0000ff');\n+    });\n+\n+    expect(setLoopCount).toHaveBeenLastCalledWith(3);\n+    setLoopCount.mockRestore();\n+  });\n+\n+  test('keeps imperative values across loadAnimation', { timeout: 30000 }, async () => {\n+    const dotLottieRefCallback = vi.fn();\n+    const onLoad = vi.fn();\n+\n+    await render(\n+      <Component src={multiSrc} speed={1} loop mode=\"forward\" dotLottieRefCallback={dotLottieRefCallback} />,\n+    );\n+\n+    const dotLottie = dotLottieRefCallback.mock.calls[0]?.[0];\n+\n+    dotLottie?.addEventListener('load', onLoad);\n+\n+    await vi.waitFor(() => expect(onLoad).toHaveBeenCalledTimes(1), { timeout: 20000 });\n+\n+    dotLottie?.setSpeed(3);\n+    dotLottie?.setLoop(false);\n+    dotLottie?.setMode('reverse');\n+    const nextId = dotLottie?.manifest?.animations.find(\n+      ({ id }: { id?: string }) => id !== dotLottie.activeAnimationId,\n+    )?.id;\n+\n+    expect(nextId).toBeDefined();\n+    dotLottie?.loadAnimation(nextId ?? '');\n+\n+    await vi.waitFor(() => {\n+      expect(onLoad).toHaveBeenCalledTimes(2);\n+    });\n+\n+    expect(dotLottie?.speed).toBe(3);\n+    expect(dotLottie?.loop).toBe(false);\n+    expect(dotLottie?.mode).toBe('reverse');\n+  });\n+\n   test('applies the volume prop and its changes', async () => {\n     const dotLottieRefCallback = vi.fn();\n "
+  }
+ ],
+ "test_files": [
+  "packages/react/tests/dotlottie-react.spec.tsx"
+ ]
+}

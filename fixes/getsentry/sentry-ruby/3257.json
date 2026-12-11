@@ -1,0 +1,26 @@
+{
+ "repo": "getsentry/sentry-ruby",
+ "number": 3257,
+ "url": "https://github.com/getsentry/sentry-ruby/pull/3257",
+ "title": "fix(resque): finish the transaction when a job is retried with report_after_job_retries",
+ "merged_at": "2026-12-08T10:50:51Z",
+ "files": [
+  {
+   "filename": "sentry-resque/lib/sentry/resque.rb",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 5,
+   "patch": "@@ -35,9 +35,10 @@ def record(queue, worker, payload, &block)\n \n               finish_transaction(transaction, 200)\n             rescue Exception => exception\n-              raise_if_retries_remain(payload[\"class\"], exception)\n+              unless retries_remain?(payload[\"class\"])\n+                ::Sentry::Resque.capture_exception(exception, hint: { background: false })\n+              end\n \n-              ::Sentry::Resque.capture_exception(exception, hint: { background: false })\n               finish_transaction(transaction, 500)\n               raise\n             end\n@@ -93,13 +94,13 @@ def apply_job_scope(scope, queue, worker, payload)\n           scope.set_transaction_name(name, source: :task)\n         end\n \n-        def raise_if_retries_remain(klass, exception)\n-          return unless Sentry.configuration.resque.report_after_job_retries &&\n+        def retries_remain?(klass)\n+          return false unless Sentry.configuration.resque.report_after_job_retries &&\n             defined?(::Resque::Plugins::Retry) == \"constant\"\n           klass = klass.constantize if klass.respond_to?(:constantize) # Needed for Ruby < 2.7 && Rails < 7.0\n           klass = Object.const_get(klass) unless klass.is_a?(Class)\n \n-          raise exception if klass.is_a?(::Resque::Plugins::Retry) && !klass.retry_limit_reached?\n+          klass.is_a?(::Resque::Plugins::Retry) && !klass.retry_limit_reached?\n         end\n       end\n     end"
+  },
+  {
+   "filename": "sentry-resque/spec/sentry/tracing_spec.rb",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -15,6 +15,17 @@ def self.perform\n     end\n   end\n \n+  class TracingRetriableJob\n+    extend Resque::Plugins::Retry\n+\n+    @queue = :default\n+    @retry_limit = 3\n+\n+    def self.perform\n+      1/0\n+    end\n+  end\n+\n   class MessageJob\n     def self.perform(msg)\n       Sentry.capture_message(msg)\n@@ -65,6 +76,28 @@ def self.perform(msg)\n     expect(tracing_event.dig(:contexts, :trace, :origin)).to eq(\"auto.queue.resque\")\n   end\n \n+  context \"when report_after_job_retries is true and retries remain\" do\n+    before do\n+      Sentry.configuration.resque.report_after_job_retries = true\n+    end\n+\n+    after do\n+      Resque.redis.del(TracingRetriableJob.redis_retry_key)\n+    end\n+\n+    it \"still records the finished transaction without reporting the exception\" do\n+      Resque::Job.create(:default, TracingRetriableJob)\n+\n+      worker.work_one_job(worker.reserve)\n+\n+      expect(transport.events.count).to eq(1)\n+      tracing_event = transport.events.last.to_h\n+      expect(tracing_event[:type]).to eq(\"transaction\")\n+      expect(tracing_event[:transaction]).to eq(\"TracingRetriableJob\")\n+      expect(tracing_event.dig(:contexts, :trace, :status)).to eq(\"internal_error\")\n+    end\n+  end\n+\n   context \"with instrumenter :otel\" do\n     before do\n       perform_basic_setup do |config|"
+  }
+ ],
+ "test_files": [
+  "sentry-resque/spec/sentry/tracing_spec.rb"
+ ]
+}

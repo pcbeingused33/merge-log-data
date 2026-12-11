@@ -1,0 +1,40 @@
+{
+ "repo": "svix/svix-webhooks",
+ "number": 2880,
+ "url": "https://github.com/svix/svix-webhooks/pull/2880",
+ "title": "fix(php): respect numRetries and retryScheduleMs options",
+ "merged_at": "2026-12-11T12:38:04Z",
+ "files": [
+  {
+   "filename": "ChangeLog.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -8,6 +8,7 @@ The Svix Bridge changelog has moved to [bridge/ChangeLog.md](./bridge/ChangeLog.\n ## Unreleased\n * Libs/Ruby: Drop support for Ruby 3.2, which is EOL upstream\n * Libs/PHP: Fix `TypeError` on connection errors when the `debug` option is enabled\n+* Libs/PHP: Respect the `numRetries` and `retryScheduleMs` options, which were previously ignored\n * Libs/Rust: Bump MSRV to 1.89.0\n * Libs/Go, Rust, Java, Kotlin, C#: Use the official Standard Webhooks libraries for webhook signing and verification\n "
+  },
+  {
+   "filename": "php/src/Request/SvixHttpClient.php",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 1,
+   "patch": "@@ -16,7 +16,7 @@\n class SvixHttpClient\n {\n     /** @var int[] Retry schedule in milliseconds - defines sleep time before each retry attempt */\n-    private array $retryScheduleMs = [50, 100];\n+    private array $retryScheduleMs;\n \n     public function __construct(\n         private string $baseUrl,\n@@ -27,6 +27,16 @@ public function __construct(\n         // Strip trailing slashes so that `https://api.svix.com/` does not\n         // produce request URLs such as `https://api.svix.com//api/v1/app`.\n         $this->baseUrl = rtrim($baseUrl, '/');\n+\n+        if ($opts->retryScheduleMs !== null) {\n+            $this->retryScheduleMs = array_values($opts->retryScheduleMs);\n+        } else {\n+            // Exponential backoff starting at 50 ms\n+            $this->retryScheduleMs = [];\n+            for ($i = 0; $i < ($opts->numRetries ?? 2); $i++) {\n+                $this->retryScheduleMs[] = 50 * 2 ** $i;\n+            }\n+        }\n     }\n \n     public function newReq("
+  },
+  {
+   "filename": "php/src/SvixOptions.php",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -32,7 +32,7 @@ public function __construct(\n          * List of delays to wait before each retry attempt.\n          * Takes precedence over `numRetries`.\n          */\n-        public ?array $retryScheduleMs = [60, 120, 240],\n+        public ?array $retryScheduleMs = null,\n     ) {\n     }\n \n@@ -43,7 +43,7 @@ public static function newDefault(string $token): SvixOptions\n             serverUrl: Utils::getServerUrlFromToken($token),\n             timeoutMs: 15000,\n             numRetries: 2,\n-            retryScheduleMs: [60, 120, 240],\n+            retryScheduleMs: null,\n         );\n     }\n }"
+  },
+  {
+   "filename": "php/tests/MockTest.php",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 0,
+   "patch": "@@ -559,6 +559,38 @@ public function testConnectionErrorIsRetriedWithDebugEnabled(): void\n         $this->assertCount(2, $this->requestHistory, 'Expected exactly 2 requests (1 initial + 1 retry)');\n     }\n \n+    public function testNumRetriesOption(): void\n+    {\n+        $this->assertSame(1, $this->countAttempts(new SvixOptions(numRetries: 0)));\n+        $this->assertSame(5, $this->countAttempts(new SvixOptions(numRetries: 4)));\n+    }\n+\n+    public function testRetryScheduleOption(): void\n+    {\n+        $this->assertSame(1, $this->countAttempts(new SvixOptions(retryScheduleMs: [])));\n+        $this->assertSame(4, $this->countAttempts(new SvixOptions(retryScheduleMs: [1, 1, 1])));\n+        // The schedule takes precedence over numRetries\n+        $this->assertSame(2, $this->countAttempts(new SvixOptions(numRetries: 4, retryScheduleMs: [1])));\n+    }\n+\n+    private function countAttempts(SvixOptions $options): int\n+    {\n+        $this->requestHistory = [];\n+        $this->mockHandler->reset();\n+        $this->mockHandler->append(...array_fill(0, 10, new Response(500, [], '{}')));\n+\n+        $svx = new \\Svix\\Svix(\"super_secret\", $options, httpClient: $this->httpClient);\n+\n+        try {\n+            $svx->application->list();\n+            $this->fail('Expected ApiException');\n+        } catch (\\Svix\\Exception\\ApiException $e) {\n+            $this->assertEquals(500, $e->status_code);\n+        }\n+\n+        return count($this->requestHistory);\n+    }\n+\n     public function testEmptyAppPortalAccessInBody(): void\n     {\n         $this->mockHandler->append(new Response(200, [], AppPortalAccessOut));"
+  }
+ ],
+ "test_files": [
+  "php/tests/MockTest.php"
+ ]
+}

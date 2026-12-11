@@ -1,0 +1,26 @@
+{
+ "repo": "gopasspw/gopass",
+ "number": 3767,
+ "url": "https://github.com/gopasspw/gopass/pull/3767",
+ "title": "fix(mount): fail with an error when removing a mount fails",
+ "merged_at": "2026-12-07T08:37:53Z",
+ "files": [
+  {
+   "filename": "internal/action/mount.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -30,7 +30,7 @@ func (s *mountHandler) MountRemove(ctx context.Context, cmd *cli.Command) error\n \t}\n \n \tif err := s.Store.RemoveMount(ctx, cmd.Args().Get(0)); err != nil {\n-\t\tout.Errorf(ctx, \"Failed to remove mount: %s\", err)\n+\t\treturn exit.Error(exit.Mount, err, \"Failed to remove mount: %s\", err)\n \t}\n \n \tout.Printf(ctx, \"Password Store %s umounted\", cmd.Args().Get(0))"
+  },
+  {
+   "filename": "internal/action/mount_test.go",
+   "status": "modified",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -2,16 +2,22 @@ package action\n \n import (\n \t\"bytes\"\n+\t\"context\"\n \t\"os\"\n \t\"path/filepath\"\n+\t\"runtime\"\n \t\"testing\"\n \n+\t\"github.com/blang/semver/v4\"\n+\t\"github.com/gopasspw/gopass/internal/action/exit\"\n+\t\"github.com/gopasspw/gopass/internal/backend\"\n \t\"github.com/gopasspw/gopass/internal/config\"\n \t\"github.com/gopasspw/gopass/internal/out\"\n \t\"github.com/gopasspw/gopass/pkg/ctxutil\"\n \t\"github.com/gopasspw/gopass/tests/gptest\"\n \t\"github.com/stretchr/testify/assert\"\n \t\"github.com/stretchr/testify/require\"\n+\t\"github.com/urfave/cli/v3\"\n )\n \n func TestMounts(t *testing.T) {\n@@ -74,3 +80,49 @@ func TestMounts(t *testing.T) {\n \t\trequire.NoError(t, act.MountsPrint(ctx, gptest.CliCtx(ctx, t)))\n \t})\n }\n+\n+func TestMountRemoveFailure(t *testing.T) {\n+\tif runtime.GOOS == \"windows\" || os.Geteuid() == 0 {\n+\t\tt.Skip(\"cannot make the config file unwritable\")\n+\t}\n+\n+\tu := gptest.NewUnitTester(t)\n+\n+\tcfgDir := t.TempDir()\n+\tcfgFile := filepath.Join(cfgDir, \"gopass.cfg\")\n+\tt.Setenv(\"GOPASS_CONFIG\", cfgFile)\n+\tt.Setenv(\"GOPASS_CONFIG_NO_MIGRATE\", \"true\")\n+\n+\tcfg := config.New()\n+\tctx := ctxutil.WithAlwaysYes(cfg.WithConfig(context.Background()), true)\n+\tctx = ctxutil.WithTerminal(ctx, false)\n+\trequire.NoError(t, cfg.SetPath(u.StoreDir(\"\")))\n+\n+\tact, err := newAction(cfg, semver.Version{}, false)\n+\trequire.NoError(t, err)\n+\tctx = backend.WithCryptoBackend(ctx, backend.Plain)\n+\tctx = backend.WithStorageBackend(ctx, backend.GitFS)\n+\n+\tbuf := &bytes.Buffer{}\n+\tout.Stdout = buf\n+\tout.Stderr = buf\n+\tdefer func() {\n+\t\tout.Stdout = os.Stdout\n+\t\tout.Stderr = os.Stderr\n+\t}()\n+\n+\trequire.NoError(t, u.InitStore(\"mount1\"))\n+\trequire.NoError(t, act.Store.AddMount(ctx, \"mount1\", u.StoreDir(\"mount1\")))\n+\n+\t// make the config unwritable so that removing the mount from it fails\n+\trequire.NoError(t, os.Chmod(cfgFile, 0o400))\n+\trequire.NoError(t, os.Chmod(cfgDir, 0o500))\n+\tdefer func() { _ = os.Chmod(cfgDir, 0o700) }()\n+\n+\terr = act.MountRemove(ctx, gptest.CliCtx(ctx, t, \"mount1\"))\n+\trequire.Error(t, err)\n+\tvar ec cli.ExitCoder\n+\trequire.ErrorAs(t, err, &ec)\n+\tassert.Equal(t, exit.Mount, ec.ExitCode())\n+\tassert.NotContains(t, buf.String(), \"umounted\")\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/action/mount_test.go"
+ ]
+}

@@ -1,0 +1,40 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 812,
+ "url": "https://github.com/labring/aiproxy/pull/812",
+ "title": "fix(gemini): forward stream read errors to OpenAI and Claude clients instead of ending as success",
+ "merged_at": "2026-12-07T09:52:23Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/gemini/claude.go",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -392,8 +392,21 @@ func ClaudeStreamHandler(\n \t\t}\n \t}\n \n+\t// A read failure must not be reported to the client as a completed stream.\n+\t// A stream that already failed left the loop with a break, so its scanner has no error.\n \tif err := scanner.Err(); err != nil {\n \t\tlog.Error(\"error reading stream: \" + err.Error())\n+\n+\t\tstreamErr := readError(meta, err)\n+\t\t// before any output, return the error so the relay can retry\n+\t\tif !sentMessageStart {\n+\t\t\treturn adaptor.DoResponseResult{}, streamErr\n+\t\t}\n+\n+\t\tcloseCurrentBlock()\n+\n+\t\t_ = render.ClaudeEventObjectData(c, \"error\", streamErr)\n+\t\tfailed = true\n \t}\n \n \tusage.WebSearchCount = model.ZeroNullInt64("
+  },
+  {
+   "filename": "core/relay/adaptor/gemini/error.go",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -112,3 +112,14 @@ func streamError(meta *meta.Meta, geminiError *relaymodel.GeminiError) adaptor.E\n \n \treturn relaymodel.WrapperErrorWithMessage(meta.Mode, status, message, opts...)\n }\n+\n+// readError converts a failure to read the upstream stream (for example a\n+// dropped connection) into an upstream error.\n+func readError(meta *meta.Meta, err error) adaptor.Error {\n+\treturn relaymodel.WrapperError(\n+\t\tmeta.Mode,\n+\t\thttp.StatusBadGateway,\n+\t\terr,\n+\t\trelaymodel.WithType(relaymodel.ErrorTypeUpstream),\n+\t)\n+}"
+  },
+  {
+   "filename": "core/relay/adaptor/gemini/openai.go",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -1774,8 +1774,19 @@ func StreamHandler(\n \t\twrited = true\n \t}\n \n+\t// A read failure must not be reported to the client as a completed stream.\n+\t// A stream that already failed left the loop with a break, so its scanner has no error.\n \tif err := scanner.Err(); err != nil {\n \t\tlog.Error(\"error reading stream: \" + err.Error())\n+\n+\t\tstreamErr := readError(meta, err)\n+\t\t// before any output, return the error so the relay can retry\n+\t\tif !writed {\n+\t\t\treturn adaptor.DoResponseResult{}, streamErr\n+\t\t}\n+\n+\t\t_ = render.OpenaiObjectData(c, streamErr)\n+\t\tfailed = true\n \t}\n \n \tif !failed {"
+  },
+  {
+   "filename": "core/relay/adaptor/gemini/stream_error_test.go",
+   "status": "modified",
+   "additions": 97,
+   "deletions": 0,
+   "patch": "@@ -1,6 +1,7 @@\n package gemini_test\n \n import (\n+\t\"errors\"\n \t\"io\"\n \t\"net/http\"\n \t\"net/http/httptest\"\n@@ -156,3 +157,99 @@ func TestStreamHandlerStreamErrorStatus(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+// failingBody returns the given data and then a read error, like a dropped\n+// upstream connection.\n+type failingBody struct {\n+\tdata io.Reader\n+}\n+\n+func (b failingBody) Read(p []byte) (int, error) {\n+\tn, err := b.data.Read(p)\n+\tif errors.Is(err, io.EOF) {\n+\t\treturn n, io.ErrUnexpectedEOF\n+\t}\n+\n+\treturn n, err\n+}\n+\n+func (failingBody) Close() error { return nil }\n+\n+func runGeminiStreamReadError(\n+\tt *testing.T,\n+\thandler geminiStreamHandler,\n+\trequestMode mode.Mode,\n+\tstream string,\n+) (*httptest.ResponseRecorder, error) {\n+\tt.Helper()\n+\n+\trecorder := httptest.NewRecorder()\n+\tc, _ := gin.CreateTestContext(recorder)\n+\tc.Request = httptest.NewRequestWithContext(\n+\t\tt.Context(),\n+\t\thttp.MethodPost,\n+\t\t\"/v1/chat/completions\",\n+\t\tnil,\n+\t)\n+\n+\t_, err := handler(\n+\t\t&meta.Meta{Mode: requestMode, OriginModel: \"gemini-2.5-pro\"},\n+\t\tc,\n+\t\t&http.Response{\n+\t\t\tStatusCode: http.StatusOK,\n+\t\t\tBody:       failingBody{data: strings.NewReader(stream)},\n+\t\t},\n+\t)\n+\n+\treturn recorder, err\n+}\n+\n+func TestStreamHandlersReturnReadErrorBeforeOutput(t *testing.T) {\n+\tfor _, h := range geminiStreamHandlers {\n+\t\tt.Run(h.name, func(t *testing.T) {\n+\t\t\trecorder, err := runGeminiStreamReadError(t, h.handler, h.mode, \"\")\n+\n+\t\t\tvar apiErr adaptor.Error\n+\n+\t\t\trequire.ErrorAs(t, err, &apiErr)\n+\t\t\trequire.Equal(t, http.StatusBadGateway, apiErr.StatusCode())\n+\t\t\trequire.Empty(t, recorder.Body.String())\n+\t\t})\n+\t}\n+}\n+\n+func TestStreamHandlersForwardReadErrorAfterOutput(t *testing.T) {\n+\tfor _, h := range geminiStreamHandlers {\n+\t\tt.Run(h.name, func(t *testing.T) {\n+\t\t\trecorder, err := runGeminiStreamReadError(\n+\t\t\t\tt, h.handler, h.mode, geminiStreamTextChunk,\n+\t\t\t)\n+\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tbody := recorder.Body.String()\n+\t\t\trequire.Contains(t, body, \"Hello\")\n+\t\t\trequire.Contains(t, body, `\"upstream_error\"`)\n+\t\t\trequire.NotContains(t, body, \"[DONE]\")\n+\t\t\trequire.NotContains(t, body, \"message_stop\")\n+\t\t})\n+\t}\n+}\n+\n+func TestStreamHandlersReportStreamErrorOnceWhenReadFailsAfter(t *testing.T) {\n+\tfor _, h := range geminiStreamHandlers {\n+\t\tt.Run(h.name, func(t *testing.T) {\n+\t\t\trecorder, err := runGeminiStreamReadError(\n+\t\t\t\tt, h.handler, h.mode, geminiStreamTextChunk+geminiStreamErrorChunk,\n+\t\t\t)\n+\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tbody := recorder.Body.String()\n+\t\t\trequire.Equal(t, 1, strings.Count(body, \"The model is overloaded\"))\n+\t\t\trequire.NotContains(t, body, \"unexpected EOF\")\n+\t\t\trequire.NotContains(t, body, \"[DONE]\")\n+\t\t\trequire.NotContains(t, body, \"message_stop\")\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/gemini/stream_error_test.go"
+ ]
+}

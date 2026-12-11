@@ -1,0 +1,33 @@
+{
+ "repo": "vatesfr/xen-orchestra",
+ "number": 10997,
+ "url": "https://github.com/vatesfr/xen-orchestra/pull/10997",
+ "title": "perf(web/xo-collection-state): index records by id instead of linear scan",
+ "merged_at": "2026-12-07T11:06:59Z",
+ "files": [
+  {
+   "filename": "@xen-orchestra/web/src/shared/composables/xo-collection-state/use-xo-collection-state.ts",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 5,
+   "patch": "@@ -3,7 +3,7 @@ import type { BaseName, CollectionState, NameConfig } from '@/shared/composables\n import type { ResourceContext } from '@core/packages/remote-resource/types.ts'\n import type { XoRecord } from '@vates/types'\n import { reactify } from '@vueuse/shared'\n-import { type Ref } from 'vue'\n+import { computed, type Ref } from 'vue'\n \n export function useXoCollectionState<TRecord extends Partial<XoRecord>, const TBaseName extends string>(\n   collection: Ref<TRecord[]>,\n@@ -66,25 +66,40 @@ export function useXoCollectionState<TRecord extends XoRecord, TNameConfig exten\n     baseName: TNameConfig\n   }\n ) {\n+  // Index rebuilt only when the collection changes, so lookups are O(1) instead of scanning the whole collection.\n+  const recordsById = computed(\n+    () => new Map(collection.value.map((record, position) => [record.id, { record, position }] as const))\n+  )\n+\n   function getById(id: TRecord['id'] | undefined) {\n     if (id === undefined) {\n       return undefined\n     }\n \n-    return collection.value.find(record => record.id === id)\n+    return recordsById.value.get(id)?.record\n   }\n \n   function getByIds(ids: TRecord['id'][]) {\n-    const idSet = new Set(ids)\n-    return collection.value.filter(record => idSet.has(record.id))\n+    // Deduplicated entries, sorted by position so the records keep the collection order.\n+    const entries = new Set<{ record: TRecord; position: number }>()\n+\n+    for (const id of ids) {\n+      const entry = recordsById.value.get(id)\n+\n+      if (entry !== undefined) {\n+        entries.add(entry)\n+      }\n+    }\n+\n+    return [...entries].sort((first, second) => first.position - second.position).map(entry => entry.record)\n   }\n \n   function hasById(id: TRecord['id'] | undefined) {\n     if (id === undefined) {\n       return false\n     }\n \n-    return collection.value.some(record => record.id === id)\n+    return recordsById.value.has(id)\n   }\n \n   const names = toNameConfig(config.baseName)"
+  },
+  {
+   "filename": "@xen-orchestra/web/src/shared/composables/xo-collection-state/use-xo-collection-state.unit.test.ts",
+   "status": "added",
+   "additions": 86,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,86 @@\n+import { useXoCollectionState } from '@/shared/composables/xo-collection-state/use-xo-collection-state.ts'\n+import { describe, expect, it } from 'vitest'\n+import { computed, ref } from 'vue'\n+\n+type Rec = { id: string; name: string }\n+\n+function setup(initial: Rec[]) {\n+  const records = ref(initial)\n+  const idAccesses = { count: 0 }\n+  const tracked = computed(() =>\n+    records.value.map(record => ({\n+      name: record.name,\n+      get id() {\n+        idAccesses.count++\n+        return record.id\n+      },\n+    }))\n+  )\n+  const state = useXoCollectionState(tracked as any, {\n+    context: { isReady: ref(true), isFetching: ref(false), hasError: ref(false), lastError: ref(undefined) } as any,\n+    baseName: 'vm',\n+  }) as any\n+  return { records, state, idAccesses }\n+}\n+\n+describe('useXoCollectionState', () => {\n+  const data = [\n+    { id: 'a', name: 'A' },\n+    { id: 'b', name: 'B' },\n+    { id: 'c', name: 'C' },\n+  ]\n+\n+  it('getById, hasById and getVmsByIds return the right records', () => {\n+    const { state } = setup(data)\n+    expect(state.getVmById('b').name).toBe('B')\n+    expect(state.getVmById('x')).toBeUndefined()\n+    expect(state.getVmById(undefined)).toBeUndefined()\n+    expect(state.hasVmById('c')).toBe(true)\n+    expect(state.hasVmById('x')).toBe(false)\n+    expect(state.hasVmById(undefined)).toBe(false)\n+    expect(state.getVmsByIds(['a', 'c']).map((r: Rec) => r.id)).toEqual(['a', 'c'])\n+  })\n+\n+  it('getByIds keeps the collection order, deduplicates and ignores unknown ids', () => {\n+    const { state } = setup(data)\n+    expect(state.getVmsByIds(['c', 'a', 'c', 'x']).map((r: Rec) => r.id)).toEqual(['a', 'c'])\n+    expect(state.getVmsByIds([])).toEqual([])\n+  })\n+\n+  it('getByIds does not scan the whole collection', () => {\n+    const { state, idAccesses } = setup(data)\n+    state.getVmsByIds(['a'])\n+    idAccesses.count = 0\n+    for (let i = 0; i < 100; i++) {\n+      state.getVmsByIds(['c', 'b'])\n+    }\n+    expect(idAccesses.count).toBe(0)\n+  })\n+\n+  it('reflects collection changes', () => {\n+    const { records, state } = setup(data)\n+    expect(state.hasVmById('d')).toBe(false)\n+    records.value = [...records.value, { id: 'd', name: 'D' }]\n+    expect(state.hasVmById('d')).toBe(true)\n+  })\n+\n+  it('returns the right records while an in-place removal has not been notified yet', () => {\n+    const { state } = setup(data)\n+    const collection = state.vms.value\n+    state.getVmById('a')\n+    collection.splice(0, 1)\n+    expect(state.getVmById('b').name).toBe('B')\n+    expect(state.getVmsByIds(['c', 'b']).map((r: Rec) => r.name)).toEqual(['B', 'C'])\n+  })\n+\n+  it('does not scan the whole collection on every lookup', () => {\n+    const { state, idAccesses } = setup(data)\n+    state.getVmById('a')\n+    idAccesses.count = 0\n+    for (let i = 0; i < 100; i++) {\n+      state.getVmById('c')\n+      state.hasVmById('c')\n+    }\n+    expect(idAccesses.count).toBe(0)\n+  })\n+})"
+  },
+  {
+   "filename": "CHANGELOG.unreleased.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -29,6 +29,7 @@\n \n > Users must be able to say: \"I had this issue, happy to know it's fixed\"\n \n+- [XO6] Improve VM list responsiveness with many VMs (Issue [#10993](https://github.com/vatesfr/xen-orchestra/issues/10993))\n - [Backup reports] Aborted or interrupted VMs are no longer counted as failed (PR [#10875](https://github.com/vatesfr/xen-orchestra/pull/10875))\n - [Backup/Merge worker] Fix the merge worker exiting with `ENOENT` when a queued task has already been removed (Issue [#10763](https://github.com/vatesfr/xen-orchestra/issues/10763))\n - [Backup] Correctly cleanup the snapshot of a VM without any backed up disk: only a CDROM or only `[NOBAK]` disks (PR [#10789](https://github.com/vatesfr/xen-orchestra/pull/10789))"
+  }
+ ],
+ "test_files": [
+  "@xen-orchestra/web/src/shared/composables/xo-collection-state/use-xo-collection-state.unit.test.ts"
+ ]
+}

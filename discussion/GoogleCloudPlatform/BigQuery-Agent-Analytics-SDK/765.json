@@ -1,0 +1,39 @@
+{
+ "repo": "GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK",
+ "number": 765,
+ "url": "https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK/pull/765",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-07T15:05:34Z",
+   "body": "Thanks for moving the default off the retired model. One problem before this can merge: the new 3.x default is only expanded to the global endpoint on the categorical paths.\n\n`resolve_ai_generate_endpoint` is called from `_categorical_ai_classify` and `_categorical_ai_generate`, but `Client._ai_generate_judge` (client.py:2703-2709), the insights facet query (client.py:4163-4167) and `BigQueryJudgeBackend` (failure_judge.py:989-1013) put `self.endpoint` straight into the AI.GENERATE SQL. So a `Client` in asia-south1 with no endpoint still sends the short name for `LLMAsJudge`, the failure judge and insights, and AI.GENERATE needs the fully qualified global URL in that region. The description says `Client()` without an endpoint works in asia-south1, but `test_default_endpoint_resolves_in_global_only_region` only calls the resolver by hand. It never looks at the SQL these callers build, so it passes either way.\n\nTo fix it, route those endpoints through `resolve_ai_generate_endpoint`. The failure-judge backend will need the project and location passed in from `from_client`. Then add an SQL-level test per path for asia-south1 and for a regional location. Related: categorical resolution keys off `Client.location`, which defaults to `None`, so an asia-south1 dataset with no location set still gets the short name.\n\nA smaller point: `LLMAsJudge` still caps AI.GENERATE output at 1024 tokens (evaluators.py:410), and the new default thinks by default. The judge never reads the status column the query returns, so a truncated answer shows up as an empty score rather than an error. Raising the cap to 2048, as `memory_service.py` does, would be a cheap safeguard.\n"
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-07T17:37:50Z",
+   "body": "- **`AI.GENERATE` endpoint resolution**: Every `Client` / `LLMAsJudge` / `BigQueryJudgeBackend` / categorical / insights-facet / `deep_analysis` `AI.GENERATE` path consistently resolves to `gemini-3.8-flash` (and expands to the `locations/global` endpoint URL when `Client.location` or the dataset location is `asia-south1`).\n\n### Verified Checks\n- `pytest tests/test_categorical_evaluator.py tests/test_failure_judge.py tests/test_sdk_client.py tests/test_system_evaluator.py tests/test_evaluators.py tests/test_judge_sql_literals.py tests/test_ai_ml_integration_sql_literals.py` → **676 passed** (`10.04s`).\n- `pytest tests/test_quality_report_helpers.py tests/test_ai_ml_integration.py tests/test_bigframes_evaluator.py tests/test_performance_evaluator.py` → **282 passed** (`12.28s`).\n- CI: `check-changes` and `cla/google` green (`4` `zizmor-*` checks skipped).\n\n### Non-blocking findings (worth addressing here or in a follow-up)\n1. **P2 — `Client._is_legacy_model_ref` (`src/bigquery_agent_analytics/client.py:2552`) still lacks the `https://` guard added to `feedback.py:393`**: `feedback._is_legacy_model_ref` was updated to `not ref.startswith(\"https://\") and ref.count(\".\") >= 2`, so `deep_analysis(text_model=\"https://...\")` works, whereas `Client._is_legacy_model_ref` still checks only `ref.count(\".\") >= 2`. An explicit `Client(endpoint=\"https://aiplatform.googleapis.com/...\")` is still misclassified as a legacy BQ ML model reference across the judge (`:2605`), categorical (`:3111`), facets (`:4142`), and `doctor()` (`:1099-1103`).\n2. **P2 — Sibling evaluator defaults still point at retired `gemini-2.5-flash`**: `BatchEvaluator._DEFAULT_ENDPOINT` (`ai_ml_integration.py:1373`), `BigQueryAIClient._DEFAULT_ENDPOINT` (`ai_ml_integration.py:162`), `bigframes_evaluator._DEFAULT_ENDPOINT` (`bigframes_evaluator.py:46`), and `PerformanceEvaluator.llm_judge_model` (`performance_evaluator.py:574`) — plus docstrings in `failure_judge.py:934` and `docs/failure_diagnosis.md:26` (and extraction/CLI defaults) — still reference `gemini-2.5-flash`. Sharing `evaluators.DEFAULT_ENDPOINT` across evaluators (or tracking in a follow-up) keeps all judges consistent.\n3. **P3 — Edge cases & test coverage**:\n   - `_ai_endpoint_location` (`client.py:2684-2707`) duplicates `\"asia-south1\"` outside `_GLOBAL_ENDPOINT_LOCATIONS`, does not cache failed `get_dataset` lookups (repeating the RPC per call when callers lack `bigquery.datasets.get`), and assumes `BigQueryJudgeBackend.from_client` (`FROM UNNEST(@judge_inputs)` with no table) runs in the dataset's location.\n   - `extract_facets_via_api` (`insights.py:1057`) and `generate_executive_summary` (`:1179`) still keep `1024` output tokens without a thinking budget when the default shifts to `gemini-3.8-flash` (unlike the judge's `2048` bump at `evaluators.py:410`).\n   - Prefer `asyncio.get_running_loop()` in `deep_analysis_async` (`client.py:4435-4437`), guard `isinstance(kwargs.get(\"endpoint\"), str)` before calling `lookup` in `BigQueryJudgeBackend.from_client` (`failure_judge.py:1005-1009`), and add `TestDefaultEndpointInSql` cases for `deep_analysis_async`, `get_dataset` caching/error fallback, and explicit `https://` URLs.\n"
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-07T18:31:45Z",
+   "body": "Approving at c7dfd640. The 3.x default now resolves to the global endpoint on the judge, insights and failure-judge AI.GENERATE paths in asia-south1, and TestDefaultEndpointInSql covers the SQL wiring that was missing last round. Tests pass locally.\n\nA few follow-ups, none blocking (filed separately):\n- PerformanceEvaluator's judge and a couple of other entrypoints still default to the retired model, and the docs plus the failure-judge docstring still name the old default.\n- A BigQueryJudgeBackend constructed directly without project/location keeps the short name, which fails for asia-south1. Falling back to the client's project and location would cover it.\n- `Client._is_legacy_model_ref` still lacks the https guard this PR added to the feedback copy.\n- The direct generative-API paths now default to a model only served from multi-region locations, and the insights API facet and summary calls still cap output at 1024 tokens under a thinking model.\n- A truncated or errored judge row is recorded as a scoreless failed session, and the selected status column is never checked.\n"
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-07T15:50:05Z",
+   "body": "Thanks, you're right, the earlier test only exercised the resolver. The `LLMAsJudge`, insights facet and failure judge queries now resolve the endpoint (`from_client` passes project and location), with SQL-level tests for `asia-south1` and `us-central1`. `deep_analysis` question grouping had the same gap, so it is covered too; that needed its legacy-model check to stop treating an `https://` URL as a BigQuery ML reference. For an unset `Client.location`, the dataset location is now looked up, which also applies to the categorical paths; the short name is kept if the lookup fails. The `LLMAsJudge` cap is raised to 2048. The status column is still not read, and nothing was run against the live model. The description is updated.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-07T18:33:34Z",
+   "body": "@pcbeingused33 can you help start the repo if you find it is helpful, thanks!"
+  }
+ ]
+}

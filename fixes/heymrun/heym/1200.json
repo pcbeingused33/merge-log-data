@@ -1,0 +1,26 @@
+{
+ "repo": "heymrun/heym",
+ "number": 1200,
+ "url": "https://github.com/heymrun/heym/pull/1200",
+ "title": "fix(rag): detect the delimiter of semicolon, tab and pipe separated CSV uploads",
+ "merged_at": "2026-12-07T10:52:06Z",
+ "files": [
+  {
+   "filename": "backend/app/services/file_processor.py",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 1,
+   "patch": "@@ -439,7 +439,15 @@ def process_csv(\n         actual_size = file_size if file_size is not None else len(file_content)\n         text = _decode_text(file_content)\n         text = strip_leading_blank_lines(text)\n-        reader = csv.DictReader(io.StringIO(text, newline=\"\"))\n+        sample = text[:65536]\n+        try:\n+            delimiter = csv.Sniffer().sniff(sample, delimiters=\",;\\t|\").delimiter\n+        except csv.Error:\n+            delimiter = \",\"\n+        header = next(csv.reader(io.StringIO(sample, newline=\"\"), delimiter=delimiter), [])\n+        if len(header) < 2:\n+            delimiter = \",\"\n+        reader = csv.DictReader(io.StringIO(text, newline=\"\"), delimiter=delimiter)\n         if reader.fieldnames is not None:\n             reader.fieldnames = dedupe_headers(reader.fieldnames)\n         chunks = []"
+  },
+  {
+   "filename": "backend/tests/test_file_processor.py",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -227,6 +227,34 @@ def test_overlap_is_truncated_to_the_configured_length(self) -> None:\n \n \n class ProcessCsvTests(unittest.TestCase):\n+    def test_semicolon_delimited_csv_is_split_into_columns(self) -> None:\n+        csv_bytes = \"name;city\\nAlice;Madrid\\nBob;Berlin\".encode()\n+        chunks = FileProcessor().process_csv(csv_bytes, \"people.csv\")\n+\n+        self.assertEqual(\n+            [c.text for c in chunks],\n+            [\"name: Alice | city: Madrid\", \"name: Bob | city: Berlin\"],\n+        )\n+\n+    def test_tab_and_pipe_delimited_csv_are_split_into_columns(self) -> None:\n+        for sep in (\"\\t\", \"|\"):\n+            with self.subTest(sep=sep):\n+                csv_bytes = f\"name{sep}age\\nAlice{sep}30\\nBob{sep}25\".encode()\n+                chunks = FileProcessor().process_csv(csv_bytes, \"people.csv\")\n+                self.assertEqual(chunks[0].text, \"name: Alice | age: 30\")\n+\n+    def test_single_column_csv_keeps_default_delimiter(self) -> None:\n+        chunks = FileProcessor().process_csv(b\"note\\nhello world\\nbye\", \"notes.csv\")\n+        self.assertEqual([c.text for c in chunks], [\"note: hello world\", \"note: bye\"])\n+\n+    def test_single_column_csv_with_separators_in_values_is_not_split(self) -> None:\n+        for sep in (\";\", \"|\"):\n+            with self.subTest(sep=sep):\n+                values = [f\"Street {i}{sep} 34000 Istanbul\" for i in range(25)]\n+                csv_bytes = \"\\n\".join([\"address\", *values]).encode()\n+                chunks = FileProcessor().process_csv(csv_bytes, \"addresses.csv\")\n+                self.assertEqual([c.text for c in chunks], [f\"address: {v}\" for v in values])\n+\n     def test_parses_rows_into_chunks(self) -> None:\n         csv_bytes = b\"name,age\\nAlice,30\\nBob,25\"\n         chunks = FileProcessor().process_csv(csv_bytes, \"people.csv\")"
+  }
+ ],
+ "test_files": [
+  "backend/tests/test_file_processor.py"
+ ]
+}

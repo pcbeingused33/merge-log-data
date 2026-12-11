@@ -1,0 +1,41 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1729,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1729",
+ "title": "fix(discord): split long replies on rune boundaries",
+ "merged_at": "2026-12-07T19:08:47Z",
+ "files": [
+  {
+   "filename": "internal/channels/discord/discord.go",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 29,
+   "patch": "@@ -271,26 +271,11 @@ func (c *Channel) Send(ctx context.Context, msg bus.OutboundMessage) (err error)\n \tif pID, ok := c.placeholders.Load(placeholderKey); ok {\n \t\tc.placeholders.Delete(placeholderKey)\n \t\tif msgID, ok := pID.(string); ok {\n-\t\t\tconst maxLen = 2000\n-\t\t\teditContent := content\n-\t\t\tremaining := \"\"\n-\n-\t\t\tif len(editContent) > maxLen {\n-\t\t\t\t// Break at a newline if possible\n-\t\t\t\tcutAt := maxLen\n-\t\t\t\tif idx := lastIndexByte(content[:maxLen], '\\n'); idx > maxLen/2 {\n-\t\t\t\t\tcutAt = idx + 1\n-\t\t\t\t}\n-\t\t\t\teditContent = content[:cutAt]\n-\t\t\t\tremaining = content[cutAt:]\n-\t\t\t}\n+\t\t\tchunks := channels.ChunkMarkdown(content, 2000)\n \n-\t\t\tif _, editErr := c.session.ChannelMessageEdit(channelID, msgID, editContent); editErr == nil {\n+\t\t\tif _, editErr := c.session.ChannelMessageEdit(channelID, msgID, chunks[0]); editErr == nil {\n \t\t\t\t// Send remaining content as follow-up messages\n-\t\t\t\tif remaining != \"\" {\n-\t\t\t\t\treturn c.sendChunked(channelID, remaining)\n-\t\t\t\t}\n-\t\t\t\treturn nil\n+\t\t\t\treturn c.sendChunks(channelID, chunks[1:])\n \t\t\t} else {\n \t\t\t\tslog.Warn(\"discord: placeholder edit failed, sending new message\",\n \t\t\t\t\t\"channel_id\", channelID, \"placeholder_id\", msgID, \"error\", editErr)\n@@ -308,7 +293,12 @@ func (c *Channel) Send(ctx context.Context, msg bus.OutboundMessage) (err error)\n func (c *Channel) sendChunked(channelID, content string) error {\n \tconst maxLen = 2000\n \n-\tfor _, chunk := range channels.ChunkMarkdown(content, maxLen) {\n+\treturn c.sendChunks(channelID, channels.ChunkMarkdown(content, maxLen))\n+}\n+\n+// sendChunks sends already-split chunks as consecutive messages.\n+func (c *Channel) sendChunks(channelID string, chunks []string) error {\n+\tfor _, chunk := range chunks {\n \t\tif _, err := c.session.ChannelMessageSend(channelID, chunk); err != nil {\n \t\t\treturn fmt.Errorf(\"send discord message: %w\", err)\n \t\t}\n@@ -317,16 +307,6 @@ func (c *Channel) sendChunked(channelID, content string) error {\n \treturn nil\n }\n \n-// lastIndexByte returns the last index of byte c in s, or -1.\n-func lastIndexByte(s string, c byte) int {\n-\tfor i := len(s) - 1; i >= 0; i-- {\n-\t\tif s[i] == c {\n-\t\t\treturn i\n-\t\t}\n-\t}\n-\treturn -1\n-}\n-\n func (c *Channel) currentTypingCtrl(channelID string) *typing.Controller {\n \tctrl, ok := c.typingCtrls.Load(channelID)\n \tif !ok {"
+  },
+  {
+   "filename": "internal/channels/discord/discord_test.go",
+   "status": "modified",
+   "additions": 85,
+   "deletions": 0,
+   "patch": "@@ -2,10 +2,15 @@ package discord\n \n import (\n \t\"context\"\n+\t\"encoding/json\"\n \t\"net/http\"\n \t\"net/http/httptest\"\n+\t\"os\"\n+\t\"path/filepath\"\n+\t\"strings\"\n \t\"sync/atomic\"\n \t\"testing\"\n+\t\"unicode/utf8\"\n \n \t\"github.com/bwmarrin/discordgo\"\n \n@@ -66,6 +71,86 @@ func TestSendStopsTypingAfterPlaceholderEditSucceeds(t *testing.T) {\n \t}\n }\n \n+// A byte-offset cut inside a multibyte rune reaches Discord as U+FFFD, because\n+// json.Marshal replaces invalid UTF-8, so the assertions compare the received text.\n+func TestSendSplitsPlaceholderReplyOnRuneBoundary(t *testing.T) {\n+\tvar got []string\n+\n+\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tvar body struct {\n+\t\t\tContent string `json:\"content\"`\n+\t\t}\n+\t\tif err := json.NewDecoder(r.Body).Decode(&body); err != nil {\n+\t\t\tt.Errorf(\"decode request: %v\", err)\n+\t\t}\n+\t\tgot = append(got, body.Content)\n+\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\t_, _ = w.Write([]byte(`{\"id\":\"placeholder-1\",\"channel_id\":\"channel-1\"}`))\n+\t}))\n+\tdefer server.Close()\n+\n+\tch := newTestChannel(t, server)\n+\tch.placeholders.Store(\"inbound-1\", \"placeholder-1\")\n+\n+\tcontent := \"a\" + strings.Repeat(\"ệ\", 1000) // 3001 bytes, byte 2000 is mid-rune\n+\terr := ch.Send(context.Background(), bus.OutboundMessage{\n+\t\tChannel:  \"discord\",\n+\t\tChatID:   \"channel-1\",\n+\t\tContent:  content,\n+\t\tMetadata: map[string]string{\"placeholder_key\": \"inbound-1\"},\n+\t})\n+\tif err != nil {\n+\t\tt.Fatalf(\"Send() error = %v\", err)\n+\t}\n+\tif len(got) != 2 {\n+\t\tt.Fatalf(\"got %d messages, want 2\", len(got))\n+\t}\n+\tfor i, m := range got {\n+\t\tif !utf8.ValidString(m) || strings.ContainsRune(m, utf8.RuneError) || len(m) > 2000 {\n+\t\t\tt.Errorf(\"message %d is corrupted or too long (%d bytes)\", i, len(m))\n+\t\t}\n+\t}\n+\tif strings.Join(got, \"\") != content {\n+\t\tt.Error(\"delivered text differs from the reply\")\n+\t}\n+}\n+\n+func TestSendTruncatesMediaCaptionOnRuneBoundary(t *testing.T) {\n+\tvar got string\n+\n+\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tvar body struct {\n+\t\t\tContent string `json:\"content\"`\n+\t\t}\n+\t\tif err := json.Unmarshal([]byte(r.FormValue(\"payload_json\")), &body); err != nil {\n+\t\t\tt.Errorf(\"decode payload_json: %v\", err)\n+\t\t}\n+\t\tgot = body.Content\n+\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\t_, _ = w.Write([]byte(`{\"id\":\"message-1\",\"channel_id\":\"channel-1\"}`))\n+\t}))\n+\tdefer server.Close()\n+\n+\tfile := filepath.Join(t.TempDir(), \"note.txt\")\n+\tif err := os.WriteFile(file, []byte(\"x\"), 0o600); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\n+\tch := newTestChannel(t, server)\n+\terr := ch.Send(context.Background(), bus.OutboundMessage{\n+\t\tChannel: \"discord\",\n+\t\tChatID:  \"channel-1\",\n+\t\tContent: \"a\" + strings.Repeat(\"ệ\", 1000),\n+\t\tMedia:   []bus.MediaAttachment{{URL: file}},\n+\t})\n+\tif err != nil {\n+\t\tt.Fatalf(\"Send() error = %v\", err)\n+\t}\n+\tif want := \"a\" + strings.Repeat(\"ệ\", 666); got != want {\n+\t\tt.Errorf(\"caption = %d bytes, want %d bytes cut on a rune boundary\", len(got), len(want))\n+\t}\n+}\n+\n func TestSendKeepsTypingActiveWhenDeliveryFails(t *testing.T) {\n \tvar stopCalled atomic.Bool\n "
+  },
+  {
+   "filename": "internal/channels/discord/handler_test.go",
+   "status": "modified",
+   "additions": 0,
+   "deletions": 27,
+   "patch": "@@ -268,33 +268,6 @@ func TestTryHandleCommandKnownCommands(t *testing.T) {\n \t}\n }\n \n-// --- lastIndexByte ---\n-\n-func TestLastIndexByte(t *testing.T) {\n-\ttests := []struct {\n-\t\tname string\n-\t\ts    string\n-\t\tc    byte\n-\t\twant int\n-\t}{\n-\t\t{\"found at end\", \"hello\\nworld\", '\\n', 5},\n-\t\t{\"found at start\", \"\\nhello\", '\\n', 0},\n-\t\t{\"not found\", \"hello\", '\\n', -1},\n-\t\t{\"empty string\", \"\", '\\n', -1},\n-\t\t{\"multiple — last one\", \"a\\nb\\nc\", '\\n', 3},\n-\t\t{\"single char match\", \"\\n\", '\\n', 0},\n-\t}\n-\n-\tfor _, tt := range tests {\n-\t\tt.Run(tt.name, func(t *testing.T) {\n-\t\t\tgot := lastIndexByte(tt.s, tt.c)\n-\t\t\tif got != tt.want {\n-\t\t\t\tt.Errorf(\"lastIndexByte(%q, %q) = %d, want %d\", tt.s, tt.c, got, tt.want)\n-\t\t\t}\n-\t\t})\n-\t}\n-}\n-\n // --- classifyMediaType ---\n \n func TestClassifyMediaType(t *testing.T) {"
+  },
+  {
+   "filename": "internal/channels/discord/send_media.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -4,6 +4,7 @@ import (\n \t\"fmt\"\n \t\"os\"\n \t\"path/filepath\"\n+\t\"unicode/utf8\"\n \n \t\"github.com/bwmarrin/discordgo\"\n \n@@ -60,7 +61,11 @@ func (c *Channel) sendMediaMessage(channelID string, content string, mediaList [\n \t// Attach text content if provided (Discord limit: 2000 chars for message with files).\n \tif content != \"\" {\n \t\tif len(content) > 2000 {\n-\t\t\tcontent = content[:2000]\n+\t\t\tcut := 2000\n+\t\t\tfor cut > 0 && !utf8.RuneStart(content[cut]) {\n+\t\t\t\tcut--\n+\t\t\t}\n+\t\t\tcontent = content[:cut]\n \t\t}\n \t\tmsg.Content = content\n \t}"
+  }
+ ],
+ "test_files": [
+  "internal/channels/discord/discord_test.go",
+  "internal/channels/discord/handler_test.go"
+ ]
+}

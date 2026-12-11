@@ -1,0 +1,26 @@
+{
+ "repo": "arcee-ai/mergekit",
+ "number": 735,
+ "url": "https://github.com/arcee-ai/mergekit/pull/735",
+ "title": "fix(tokensurgeon): honor --trust-remote-code when loading tokenizers and configs",
+ "merged_at": "2026-12-07T00:17:14Z",
+ "files": [
+  {
+   "filename": "mergekit/scripts/tokensurgeon.py",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 4,
+   "patch": "@@ -296,6 +296,7 @@ def compute_new_embeddings(\n     token_basis: Optional[Tuple[torch.Tensor, torch.Tensor]],\n     orig_tokenizer: transformers.PreTrainedTokenizerBase,\n     options: TokenSurgeonOptions,\n+    trust_remote_code: bool = False,\n ) -> torch.Tensor:\n     assert all(t in donor_vocab for t in target_tokens)\n     if options.method == ApproximationMethod.MEAN:\n@@ -358,8 +359,8 @@ def compute_new_embeddings(\n                 weight_scheme=options.weight_scheme,\n             )\n         elif options.method == ApproximationMethod.MATCHING_PURSUIT_ROPE:\n-            model_config = options.model.config(trust_remote_code=False)\n-            donor_config = options.donor.config(trust_remote_code=False)\n+            model_config = options.model.config(trust_remote_code=trust_remote_code)\n+            donor_config = options.donor.config(trust_remote_code=trust_remote_code)\n             indices, coeffs, res, in_donor = batch_mp_rope(\n                 targets,\n                 donor_shared_embeds,\n@@ -433,6 +434,7 @@ def build_embedding_matrix(\n     allow_byte: bool,\n     is_lm_head: bool,\n     options: TokenSurgeonOptions,\n+    trust_remote_code: bool = False,\n ) -> torch.Tensor:\n     LOG.info(f\"Building new tensor for {weight_info.name}\")\n     stats = TokenAssignmentStats()\n@@ -508,12 +510,12 @@ def build_embedding_matrix(\n     donor_tokenizer = transformers.AutoTokenizer.from_pretrained(\n         options.donor.model.path,\n         revision=options.donor.model.revision,\n-        trust_remote_code=True,\n+        trust_remote_code=trust_remote_code,\n     )\n     orig_tokenizer = transformers.AutoTokenizer.from_pretrained(\n         options.model.model.path,\n         revision=options.model.model.revision,\n-        trust_remote_code=True,\n+        trust_remote_code=trust_remote_code,\n     )\n \n     LOG.info(stats.pretty_print())\n@@ -536,6 +538,7 @@ def build_embedding_matrix(\n                 token_basis=token_basis,\n                 orig_tokenizer=orig_tokenizer,\n                 options=options,\n+                trust_remote_code=trust_remote_code,\n             )\n             if options.new_vocab_noise:\n                 new_embeds += torch.randn_like(new_embeds) * options.new_vocab_noise\n@@ -754,6 +757,7 @@ def main(\n             allow_byte=byte_match in (AllowMatch.YES, AllowMatch.LM_HEAD_ONLY),\n             is_lm_head=False,\n             options=options,\n+            trust_remote_code=merge_options.trust_remote_code,\n         )\n     else:\n         if not embed_wi.optional:\n@@ -778,6 +782,7 @@ def main(\n             allow_byte=byte_match in (AllowMatch.YES, AllowMatch.EMBED_ONLY),\n             is_lm_head=True,\n             options=options,\n+            trust_remote_code=merge_options.trust_remote_code,\n         )\n     else:\n         if not lm_head_wi.optional:"
+  },
+  {
+   "filename": "tests/test_tokensurgeon_trust_remote_code.py",
+   "status": "added",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,43 @@\n+from unittest import mock\n+\n+import pytest\n+import torch\n+\n+from mergekit.architecture.base import WeightInfo\n+from mergekit.common import ModelReference\n+from mergekit.scripts import tokensurgeon\n+from mergekit.scripts.tokensurgeon import (\n+    ApproximationMethod,\n+    TokenSurgeonOptions,\n+    build_embedding_matrix,\n+)\n+\n+\n+@pytest.mark.parametrize(\"trust_remote_code\", [False, True])\n+def test_build_embedding_matrix_honors_trust_remote_code(trust_remote_code):\n+    options = TokenSurgeonOptions(\n+        model=ModelReference.parse(\"orig\"),\n+        donor=ModelReference.parse(\"donor\"),\n+        out_path=\"unused\",\n+        method=ApproximationMethod.ZERO,\n+    )\n+    weight_info = WeightInfo(name=\"embed_tokens.weight\")\n+    with mock.patch.object(\n+        tokensurgeon.transformers.AutoTokenizer, \"from_pretrained\"\n+    ) as from_pretrained:\n+        build_embedding_matrix(\n+            weight_info,\n+            orig_embed=torch.randn(2, 4),\n+            donor_embed=torch.randn(3, 4),\n+            orig_vocab={\"a\": 0, \"b\": 1},\n+            donor_vocab={\"a\": 0, \"b\": 1, \"c\": 2},\n+            junk_tokens=[],\n+            allow_prefix=False,\n+            allow_byte=False,\n+            is_lm_head=False,\n+            options=options,\n+            trust_remote_code=trust_remote_code,\n+        )\n+    assert from_pretrained.call_count == 2\n+    for call in from_pretrained.call_args_list:\n+        assert call.kwargs[\"trust_remote_code\"] is trust_remote_code"
+  }
+ ],
+ "test_files": [
+  "tests/test_tokensurgeon_trust_remote_code.py"
+ ]
+}

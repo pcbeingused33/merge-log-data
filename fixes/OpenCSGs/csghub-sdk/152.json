@@ -1,0 +1,33 @@
+{
+ "repo": "OpenCSGs/csghub-sdk",
+ "number": 152,
+ "url": "https://github.com/OpenCSGs/csghub-sdk/pull/152",
+ "title": "fix(download): match cached ref names exactly",
+ "merged_at": "2026-12-07T07:25:52Z",
+ "files": [
+  {
+   "filename": "pycsghub/cache.py",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 4,
+   "patch": "@@ -2,12 +2,28 @@\n import json\n import logging\n import os\n+import re\n import tempfile\n from shutil import move, rmtree\n from typing import Dict, Union\n \n logger = logging.getLogger(__name__)\n \n+_COMMIT_HASH_PATTERN = re.compile(r'[0-9a-f]{7,64}')\n+\n+\n+def is_same_revision(cached_revision: str, revision: str) -> bool:\n+    \"\"\"Check whether two revisions refer to the same cached content.\n+\n+    Branch and tag names must match exactly. Only commit hashes may be abbreviated.\n+    \"\"\"\n+    if cached_revision == revision:\n+        return True\n+    if not (_COMMIT_HASH_PATTERN.fullmatch(cached_revision) and _COMMIT_HASH_PATTERN.fullmatch(revision)):\n+        return False\n+    return cached_revision.startswith(revision) or revision.startswith(cached_revision)\n+\n+\n class FileSystemCache(object):\n     KEY_FILE_NAME = '.msc'\n     MODEL_META_FILE_NAME = '.mdl'\n@@ -220,7 +236,7 @@ def get_file_by_path_and_commit_id(self, file_path, commit_id):\n         \"\"\"\n         for cached_file in self.cached_files:\n             if file_path == cached_file['Path'] and \\\n-               (cached_file['Revision'].startswith(commit_id) or commit_id.startswith(cached_file['Revision'])):\n+               is_same_revision(cached_file['Revision'], commit_id):\n                 cached_file_path = os.path.join(self.cache_root_location,\n                                                 cached_file['Path'])\n                 if os.path.exists(cached_file_path):\n@@ -271,9 +287,7 @@ def exists(self, model_file_info):\n         key = self.__get_cache_key(model_file_info)\n         is_exists = False\n         for cached_key in self.cached_files:\n-            if cached_key['Path'] == key['Path'] and (\n-                    cached_key['Revision'].startswith(key['Revision'])\n-                    or key['Revision'].startswith(cached_key['Revision'])):\n+            if cached_key['Path'] == key['Path'] and is_same_revision(cached_key['Revision'], key['Revision']):\n                 is_exists = True\n                 break\n         file_path = os.path.join(self.cache_root_location, model_file_info['Path'])"
+  },
+  {
+   "filename": "pycsghub/snapshot_download.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 3,
+   "patch": "@@ -9,7 +9,7 @@\n from huggingface_hub.utils import filter_repo_objects\n \n from pycsghub import utils\n-from pycsghub.cache import ModelFileSystemCache\n+from pycsghub.cache import ModelFileSystemCache, is_same_revision\n from pycsghub.constants import DEFAULT_REVISION, REPO_TYPE_MODEL, REPO_TYPES\n from pycsghub.errors import NotSupportError\n from pycsghub.file_download import http_get\n@@ -75,8 +75,7 @@ def snapshot_download(\n                 items=(\n                     entry[\"Path\"]\n                     for entry in cache.cached_files\n-                    if entry[\"Revision\"].startswith(cached_revision)\n-                    or cached_revision.startswith(entry[\"Revision\"])\n+                    if is_same_revision(entry[\"Revision\"], cached_revision)\n                 ),\n                 allow_patterns=allow_patterns,\n                 ignore_patterns=ignore_patterns,"
+  },
+  {
+   "filename": "pycsghub/test/cache_test.py",
+   "status": "added",
+   "additions": 47,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,47 @@\n+from pathlib import Path\n+from tempfile import TemporaryDirectory\n+from unittest import TestCase\n+\n+from pycsghub.cache import ModelFileSystemCache\n+from pycsghub.snapshot_download import snapshot_download\n+from pycsghub.utils import pack_repo_file_info\n+\n+FILE_NAME = \"config.json\"\n+COMMIT = \"0123456789abcdef0123456789abcdef01234567\"\n+\n+\n+def cache_file(root: str, revision: str) -> ModelFileSystemCache:\n+    cache = ModelFileSystemCache(root, \"owner\", \"repo\", local_dir=str(Path(root) / \"out\"))\n+    source = Path(root) / \"source\"\n+    source.write_text(\"{}\")\n+    cache.put_file(pack_repo_file_info(FILE_NAME, revision), str(source))\n+    return cache\n+\n+\n+class TestCacheRevisionMatch(TestCase):\n+    def test_ref_name_does_not_match_by_prefix(self):\n+        for cached, requested in [(\"v1\", \"v10\"), (\"v1\", \"v1.1\"), (\"v1.1\", \"v1\"), (\"main\", \"main-dev\")]:\n+            with self.subTest(cached=cached, requested=requested), TemporaryDirectory() as root:\n+                cache = cache_file(root, cached)\n+\n+                self.assertFalse(cache.exists(pack_repo_file_info(FILE_NAME, requested)))\n+                self.assertIsNone(cache.get_file_by_path_and_commit_id(FILE_NAME, requested))\n+                self.assertTrue(cache.exists(pack_repo_file_info(FILE_NAME, cached)))\n+\n+    def test_abbreviated_commit_hash_matches(self):\n+        for cached, requested in [(COMMIT, COMMIT[:7]), (COMMIT[:7], COMMIT)]:\n+            with self.subTest(cached=cached, requested=requested), TemporaryDirectory() as root:\n+                cache = cache_file(root, cached)\n+\n+                self.assertTrue(cache.exists(pack_repo_file_info(FILE_NAME, requested)))\n+\n+    def test_local_dry_run_skips_other_ref_names(self):\n+        with TemporaryDirectory() as root:\n+            cache_file(root, \"v1\")\n+\n+            infos = snapshot_download(\n+                \"owner/repo\", revision=\"v10\", cache_dir=root, local_dir=str(Path(root) / \"out\"),\n+                local_files_only=True, dry_run=True,\n+            )\n+\n+            self.assertEqual(infos, [])"
+  }
+ ],
+ "test_files": [
+  "pycsghub/test/cache_test.py"
+ ]
+}

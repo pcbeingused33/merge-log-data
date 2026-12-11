@@ -1,0 +1,24 @@
+{
+ "repo": "Muvon/octomind",
+ "number": 351,
+ "url": "https://github.com/Muvon/octomind/pull/351",
+ "title": "fix(workflow): count spent cost of timed-out parallel attempts",
+ "merged_at": "2026-12-10T12:54:22Z",
+ "files": [
+  {
+   "filename": "src/workflow/run.rs",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 5,
+   "patch": "@@ -520,7 +520,7 @@ impl Executor {\n \t\t\t\t};\n \t\t\t\tlet max_attempts = r.seq.retries + 1;\n \t\t\t\tlet mut last_err: Option<String> = None;\n-\t\t\t\t// Attempts that ended Empty/NonZero were still billed; carry\n+\t\t\t\t// Attempts that ended Empty/NonZero/Timeout were still billed; carry\n \t\t\t\t// their stats out so the block's spend reaches totals/max_cost.\n \t\t\t\tlet mut failed_attempts: Vec<StepStats> = Vec::new();\n \t\t\t\tfor attempt in 1..=max_attempts {\n@@ -566,10 +566,9 @@ impl Executor {\n \t\t\t\t\t\t\t));\n \t\t\t\t\t\t}\n \t\t\t\t\t\tRunOutcome::Timeout(stats) => {\n-\t\t\t\t\t\t\tlast_err = Some(format!(\n-\t\t\t\t\t\t\t\t\"timed out after {}s (attempt {attempt}/{max_attempts})\",\n-\t\t\t\t\t\t\t\tstats.duration.as_secs()\n-\t\t\t\t\t\t\t));\n+\t\t\t\t\t\t\tlet secs = stats.duration.as_secs();\n+\t\t\t\t\t\t\tfailed_attempts.push(stats);\n+\t\t\t\t\t\t\tlast_err = Some(format!(\"timed out after {secs}s (attempt {attempt}/{max_attempts})\"));\n \t\t\t\t\t\t}\n \t\t\t\t\t\tRunOutcome::SpawnError { source: e, stderr_tail } => {\n \t\t\t\t\t\t\tlast_err = Some(with_stderr(format!(\"spawn error: {e}\"), &stderr_tail));"
+  },
+  {
+   "filename": "src/workflow/run_tests.rs",
+   "status": "modified",
+   "additions": 34,
+   "deletions": 0,
+   "patch": "@@ -1615,6 +1615,40 @@ async fn exec_parallel_counts_cost_of_failed_attempts() {\n \tassert_eq!(ex.totals.input_tokens, 60);\n }\n \n+#[cfg(unix)]\n+#[tokio::test]\n+async fn exec_parallel_counts_cost_of_timed_out_attempts() {\n+\tinstall_step_fixture();\n+\tlet wf: WorkflowDef = toml::from_str(\n+\t\tr#\"\n+\t\tname = \"wf\"\n+\t\t[[steps]]\n+\t\tparallel = true\n+\t\tname = \"fan\"\n+\t\tmin_success = 1\n+\t\t[[steps.run]]\n+\t\tname = \"good\"\n+\t\trole = \"developer:general\"\n+\t\tprompt = \"SUCCEED: alpha\"\n+\t\t[[steps.run]]\n+\t\tname = \"slow\"\n+\t\trole = \"developer:general\"\n+\t\tprompt = \"TIMEOUT: beta\"\n+\t\ttimeout = 1\n+\t\tretries = 1\n+\t\t\"#,\n+\t)\n+\t.expect(\"workflow parses\");\n+\tlet mut ex = executor_for(\"wf\", false);\n+\tex.exec_node(&wf.steps[0], \"DO\")\n+\t\t.await\n+\t\t.expect(\"one success meets min_success\");\n+\t// The successful branch costs $0.01; each of the two timed-out attempts\n+\t// already spent $0.002 before the deadline and must count toward the totals.\n+\tassert!((ex.totals.cost - 0.014).abs() < 1e-9, \"got {}\", ex.totals.cost);\n+\tassert_eq!(ex.totals.input_tokens, 60);\n+}\n+\n #[cfg(unix)]\n #[tokio::test]\n async fn exec_conditional_matched_branch_succeeds_and_skips_the_rest() {"
+  }
+ ],
+ "test_files": []
+}

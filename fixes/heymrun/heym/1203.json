@@ -1,0 +1,41 @@
+{
+ "repo": "heymrun/heym",
+ "number": 1203,
+ "url": "https://github.com/heymrun/heym/pull/1203",
+ "title": "fix(expressions): omit temperature for reasoning models in Expression Builder and Playwright AI steps",
+ "merged_at": "2026-12-07T10:55:17Z",
+ "files": [
+  {
+   "filename": "backend/app/api/expressions.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -29,6 +29,7 @@\n )\n from app.services.global_variables_service import get_global_variables_context\n from app.services.hitl_service import build_public_base_url\n+from app.services.llm_provider import is_reasoning_model\n from app.services.llm_service import execute_llm\n from app.services.llm_trace import LLMTraceContext\n from app.services.model_router import build_router_for_credential\n@@ -315,7 +316,7 @@ async def _generate_expression(\n         model=request.model,\n         system_instruction=system_prompt,\n         user_message=user_message,\n-        temperature=trace_temperature,\n+        temperature=None if is_reasoning_model(request.model) else trace_temperature,\n         max_tokens=EXPRESSION_GENERATE_MAX_OUTPUT_TOKENS,\n         trace_context=trace_ctx,\n         router=router,"
+  },
+  {
+   "filename": "backend/app/api/playwright.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 4,
+   "patch": "@@ -13,6 +13,7 @@\n from app.db.models import LLM_CREDENTIAL_TYPES, Credential, CredentialShare, User\n from app.db.session import get_db\n from app.services.encryption import decrypt_config\n+from app.services.llm_provider import is_reasoning_model\n from app.services.llm_service import execute_llm\n from app.services.llm_trace import LLMTraceContext\n from app.services.model_router import build_router_for_credential\n@@ -302,7 +303,7 @@ async def ai_step(\n             model=model,\n             system_instruction=AI_STEP_SYSTEM_PROMPT,\n             user_message=user_content,\n-            temperature=0.1,\n+            temperature=None if is_reasoning_model(model) else 0.1,\n             response_format=response_format,\n             image_input=image_input,\n             router=router,\n@@ -324,7 +325,7 @@ async def ai_step(\n                     model=model,\n                     system_instruction=AI_STEP_SYSTEM_PROMPT,\n                     user_message=user_content_no_img,\n-                    temperature=0.1,\n+                    temperature=None if is_reasoning_model(model) else 0.1,\n                     response_format=response_format,\n                     image_input=None,\n                     router=router,\n@@ -517,7 +518,7 @@ async def ai_step_heal(\n             model=model,\n             system_instruction=AI_STEP_HEAL_PROMPT,\n             user_message=user_content,\n-            temperature=0.1,\n+            temperature=None if is_reasoning_model(model) else 0.1,\n             response_format=response_format,\n             image_input=image_input,\n             router=router,\n@@ -541,7 +542,7 @@ async def ai_step_heal(\n                     model=model,\n                     system_instruction=AI_STEP_HEAL_PROMPT,\n                     user_message=user_content_no_img,\n-                    temperature=0.1,\n+                    temperature=None if is_reasoning_model(model) else 0.1,\n                     response_format=response_format,\n                     image_input=None,\n                     router=router,"
+  },
+  {
+   "filename": "backend/tests/test_expression_generate.py",
+   "status": "modified",
+   "additions": 34,
+   "deletions": 0,
+   "patch": "@@ -142,6 +142,7 @@ async def test_returns_stripped_expression(self) -> None:\n         self.assertEqual(trace_context.node_id, \"node-1\")\n         self.assertEqual(trace_context.source, \"expression_builder\")\n         self.assertEqual(trace_context.node_label, \"Expression Builder\")\n+        self.assertEqual(execute_mock.await_args.kwargs[\"temperature\"], 0.2)\n \n     async def test_regenerate_prior_attempt_and_temperature(self) -> None:\n         db = AsyncMock()\n@@ -186,6 +187,39 @@ async def test_regenerate_prior_attempt_and_temperature(self) -> None:\n         self.assertIn(\"$bad.old.path\", kwargs[\"user_message\"])\n         self.assertIn(\"Path not found\", kwargs[\"user_message\"])\n \n+    async def test_reasoning_model_omits_temperature(self) -> None:\n+        db = AsyncMock()\n+        user = MagicMock()\n+        user.id = uuid.uuid4()\n+        request = ExpressionGenerateRequest(\n+            description=\"get name\",\n+            workflow_id=uuid.uuid4(),\n+            credential_id=uuid.uuid4(),\n+            model=\"o3-mini\",\n+            node_results=[],\n+        )\n+        cred = self._make_credential()\n+        execute_mock = AsyncMock(return_value={\"text\": \"$good.new.path\"})\n+        wf_patch, gv_patch = self._workflow_and_globals()\n+        with (\n+            patch(\n+                \"app.api.expressions.get_accessible_credential\",\n+                AsyncMock(return_value=cred),\n+            ),\n+            patch(\n+                \"app.api.expressions.decrypt_config\",\n+                return_value={\"api_key\": \"sk-test\"},\n+            ),\n+            wf_patch,\n+            gv_patch,\n+            patch(\n+                \"app.api.expressions.execute_llm\",\n+                execute_mock,\n+            ),\n+        ):\n+            await _generate_expression(db=db, request=request, current_user=user)\n+        self.assertIsNone(execute_mock.await_args.kwargs[\"temperature\"])\n+\n     async def test_invalid_credential_type_raises(self) -> None:\n         db = AsyncMock()\n         user = MagicMock()"
+  },
+  {
+   "filename": "backend/tests/test_playwright_ai_step_traces.py",
+   "status": "modified",
+   "additions": 34,
+   "deletions": 0,
+   "patch": "@@ -8,6 +8,7 @@\n from unittest.mock import AsyncMock, MagicMock, patch\n \n import httpx\n+from openai import UnprocessableEntityError\n \n from app.api import playwright\n from app.db.models import CredentialType\n@@ -162,6 +163,39 @@ async def test_saved_steps_make_no_llm_call(self) -> None:\n         execute.assert_not_awaited()\n \n \n+class AiStepTemperatureTests(unittest.IsolatedAsyncioTestCase):\n+    async def test_temperature_on_first_call_and_retry_without_screenshot(self) -> None:\n+        rejected_image = UnprocessableEntityError(\n+            \"image_url is not supported\",\n+            response=httpx.Response(422, request=httpx.Request(\"POST\", OPENCODE_BASE_URL)),\n+            body=None,\n+        )\n+        credential = _credential()\n+        token = create_token(str(uuid.uuid4()))\n+        for endpoint in (playwright.ai_step, playwright.ai_step_heal):\n+            for model, temperature in ((\"o4-mini\", None), (\"gpt-4o\", 0.1)):\n+                with self.subTest(endpoint=endpoint.__name__, model=model):\n+                    with (\n+                        patch.object(playwright, \"decrypt_config\", return_value={\"api_key\": \"k\"}),\n+                        patch.object(\n+                            playwright,\n+                            \"execute_llm\",\n+                            AsyncMock(side_effect=[rejected_image, {\"text\": STEPS_JSON}]),\n+                        ) as execute,\n+                    ):\n+                        await endpoint(\n+                            _body(credential, model=model, screenshotBase64=\"aGVsbG8=\"),\n+                            x_execution_token=token,\n+                            db=_db_returning(credential),\n+                        )\n+\n+                    first, retry = (call.kwargs for call in execute.await_args_list)\n+                    self.assertIsNotNone(first[\"image_input\"])\n+                    self.assertIsNone(retry[\"image_input\"])\n+                    self.assertEqual(first[\"temperature\"], temperature)\n+                    self.assertEqual(retry[\"temperature\"], temperature)\n+\n+\n class AiStepRecordsTraceTests(unittest.IsolatedAsyncioTestCase):\n     async def test_real_llm_call_records_trace_and_keeps_the_run_session(self) -> None:\n         sessions: list[str] = []"
+  }
+ ],
+ "test_files": [
+  "backend/tests/test_expression_generate.py",
+  "backend/tests/test_playwright_ai_step_traces.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 437,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/437",
+ "title": "fix(serve): follow nextCursor when listing MCP tools",
+ "merged_at": "2026-12-10T05:32:30Z",
+ "files": [
+  {
+   "filename": "npcpy/serve.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 2,
+   "patch": "@@ -324,10 +324,16 @@ async def _connect_async(self, server_spec) -> None:\n             raise ValueError(f\"Invalid MCP server spec: must have 'path', 'command', or 'url'. Got: {server_spec}\")\n         await self.session.initialize()\n         response = await self.session.list_tools()\n+        mcp_tools = list(response.tools or [])\n+        # tools/list is paginated; mcp 1.x names the field nextCursor, 2.x next_cursor\n+        while (cursor := getattr(response, \"nextCursor\", getattr(response, \"next_cursor\", None))) is not None:\n+            from mcp.types import PaginatedRequestParams\n+            response = await self.session.list_tools(params=PaginatedRequestParams(cursor=cursor))\n+            mcp_tools.extend(response.tools or [])\n         self.available_tools_llm = []\n         self.tool_map = {}\n-        if response.tools:\n-            for mcp_tool in response.tools:\n+        if mcp_tools:\n+            for mcp_tool in mcp_tools:\n                 tool_def = {\n                     \"type\": \"function\",\n                     \"function\": {"
+  },
+  {
+   "filename": "tests/test_mcp_and_skills.py",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -198,6 +198,35 @@ async def list_tools(self):\n         monkeypatch.setattr(serve, \"ClientSession\", FakeClientSession)\n         return calls\n \n+    @pytest.mark.parametrize(\"cursor_field\", [\"nextCursor\", \"next_cursor\"])\n+    def test_connect_registers_tools_from_every_page(\n+        self, remote_mcp_fakes, monkeypatch, cursor_field\n+    ):\n+        from npcpy import serve\n+\n+        def page(name, cursor):\n+            tool = types.SimpleNamespace(name=name, description=name, inputSchema=None)\n+            return types.SimpleNamespace(tools=[tool], **{cursor_field: cursor})\n+\n+        async def list_tools(session, params=None):\n+            if params is None:\n+                return page(\"first\", \"page-2\")\n+            assert params.cursor == \"page-2\"\n+            return page(\"second\", None)\n+\n+        monkeypatch.setattr(serve.ClientSession, \"list_tools\", list_tools)\n+        client = serve.MCPClientNPC(debug=False)\n+\n+        try:\n+            assert client.connect_sync({\"url\": \"https://example.test/mcp\"})\n+            assert list(client.tool_map) == [\"first\", \"second\"]\n+            assert [t[\"function\"][\"name\"] for t in client.available_tools_llm] == [\n+                \"first\",\n+                \"second\",\n+            ]\n+        finally:\n+            client.disconnect_sync()\n+\n     @staticmethod\n     async def _connect_and_close(client, server_spec):\n         try:"
+  }
+ ],
+ "test_files": [
+  "tests/test_mcp_and_skills.py"
+ ]
+}

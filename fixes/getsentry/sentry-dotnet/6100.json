@@ -1,0 +1,26 @@
+{
+ "repo": "getsentry/sentry-dotnet",
+ "number": 6100,
+ "url": "https://github.com/getsentry/sentry-dotnet/pull/6100",
+ "title": "fix: automatic heap dumps now run on Windows",
+ "merged_at": "2026-12-08T00:32:23Z",
+ "files": [
+  {
+   "filename": "src/Sentry/Internal/MemoryMonitor.cs",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 7,
+   "patch": "@@ -6,6 +6,7 @@\n  */\n #if MEMORY_DUMP_SUPPORTED\n \n+using System.ComponentModel;\n using Sentry.Extensibility;\n using Sentry.Internal.Extensions;\n \n@@ -90,8 +91,7 @@ internal void CaptureMemoryDump(Action<string> dumpProcessRunner)\n             return;\n         }\n \n-        var command = $\"dotnet-gcdump collect -v -p {Environment.ProcessId} -o '{dumpFile}'\";\n-        dumpProcessRunner.Invoke(command);\n+        dumpProcessRunner.Invoke(dumpFile);\n \n         if (!_options.FileSystem.FileExists(dumpFile))\n         {\n@@ -109,20 +109,28 @@ internal void CaptureMemoryDump(Action<string> dumpProcessRunner)\n     /// <remarks>\n     /// This code hangs the test runners on Windows in CI so must be mocked for testing.\n     /// </remarks>\n-    private void DefaultProcessRunner(string command)\n+    private void DefaultProcessRunner(string dumpFile)\n     {\n-        _options.LogDebug($\"Starting process: {command}\");\n+        _options.LogDebug($\"Starting process: dotnet-gcdump collect -v -p {Environment.ProcessId} -o {dumpFile}\");\n         using var process = new Process();\n         process.StartInfo = new ProcessStartInfo\n         {\n-            FileName = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? \"cmd.exe\" : \"/bin/bash\",\n-            Arguments = $\"-c \\\"{command}\\\"\",\n+            FileName = \"dotnet-gcdump\",\n+            ArgumentList = { \"collect\", \"-v\", \"-p\", Environment.ProcessId.ToString(), \"-o\", dumpFile },\n             RedirectStandardOutput = true,\n             RedirectStandardError = false,\n             UseShellExecute = false,\n             CreateNoWindow = true,\n         };\n-        process.Start();\n+        try\n+        {\n+            process.Start();\n+        }\n+        catch (Win32Exception ex)\n+        {\n+            _options.LogError(ex, \"Unable to start dotnet-gcdump. Is it installed and on the PATH?\");\n+            return;\n+        }\n         while (!process.StandardOutput.EndOfStream)\n         {\n             if (process.StandardOutput.ReadLine() is { } line)"
+  },
+  {
+   "filename": "test/Sentry.Tests/Internals/MemoryMonitorTests.cs",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 0,
+   "patch": "@@ -178,6 +178,24 @@ public void CaptureMemoryDump_CapturesDump()\n         processRunner.Received(1).Invoke(Arg.Any<string>());\n     }\n \n+    [Fact]\n+    public void CaptureMemoryDump_PassesDumpFilePathToRunner()\n+    {\n+        // Arrange\n+        _fixture.Options.EnableHeapDumps(AlwaysTrigger);\n+        _fixture.Options.FileSystem = new FakeFileSystem();\n+        using var sut = _fixture.GetSut();\n+        string received = string.Empty;\n+        void Runner(string arg) => received = arg;\n+\n+        // Act\n+        sut.CaptureMemoryDump(Runner);\n+\n+        // Assert - the runner gets the bare file path (no shell command line to quote)\n+        received.Should().EndWith(\".gcdump\");\n+        received.Should().NotContain(\"dotnet-gcdump\");\n+    }\n+\n     [Fact]\n     public void TryGetDumpLocation_DirectoryCreationFails_ReturnsNull()\n     {"
+  }
+ ],
+ "test_files": [
+  "test/Sentry.Tests/Internals/MemoryMonitorTests.cs"
+ ]
+}

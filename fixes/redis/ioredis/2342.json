@@ -1,0 +1,33 @@
+{
+ "repo": "redis/ioredis",
+ "number": 2342,
+ "url": "https://github.com/redis/ioredis/pull/2342",
+ "title": "fix(cluster): apply natMap to the node key on MOVED/ASK redirections",
+ "merged_at": "2026-12-07T09:52:53Z",
+ "files": [
+  {
+   "filename": "lib/Pipeline.ts",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 5,
+   "patch": "@@ -8,6 +8,7 @@ import Command from \"./Command\";\n import { Callback, PipelineWriteableStream } from \"./types\";\n import { constants } from \"buffer\";\n import { noop } from \"./utils\";\n+import { getNodeKey } from \"./cluster/util\";\n import Commander from \"./utils/Commander\";\n import { interceptHimportPipeline } from \"./himport/HimportCoordinator\";\n \n@@ -203,21 +204,26 @@ class Pipeline extends Commander<{ type: \"pipeline\" }> {\n         const cluster = this.redis as Cluster;\n         cluster.handleError(commonError, this.leftRedirections, {\n           moved: function (slot: number, key: string) {\n-            _this.preferKey = key;\n+            const mapped = cluster[\"natMapper\"](key);\n+            const mappedKey = getNodeKey(mapped);\n+            cluster[\"connectionPool\"].findOrCreate(mapped);\n+            _this.preferKey = mappedKey;\n             if (cluster.slots[slot]) {\n-              if (cluster.slots[slot][0] !== key) {\n-                cluster.slots[slot] = [key];\n+              if (cluster.slots[slot][0] !== mappedKey) {\n+                cluster.slots[slot] = [mappedKey];\n               }\n             } else {\n-              cluster.slots[slot] = [key];\n+              cluster.slots[slot] = [mappedKey];\n             }\n             cluster._groupsBySlot[slot] =\n               cluster._groupsIds[cluster.slots[slot].join(\";\")];\n             cluster.refreshSlotsCache();\n             _this.exec();\n           },\n           ask: function (_slot: string, key: string) {\n-            _this.preferKey = key;\n+            const mapped = cluster[\"natMapper\"](key);\n+            cluster[\"connectionPool\"].findOrCreate(mapped);\n+            _this.preferKey = getNodeKey(mapped);\n             _this.exec();\n           },\n           tryagain: exec,"
+  },
+  {
+   "filename": "lib/cluster/index.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 4,
+   "patch": "@@ -713,15 +713,15 @@ class Cluster<\n           moved: function (slot, key) {\n             debug(\"command %s is moved to %s\", command.name, key);\n             targetSlot = Number(slot);\n+            const mapped = _this.natMapper(key);\n+            const mappedKey = getNodeKey(mapped);\n             if (_this.slots[slot]) {\n-              _this.slots[slot][0] = key;\n+              _this.slots[slot][0] = mappedKey;\n             } else {\n-              _this.slots[slot] = [key];\n+              _this.slots[slot] = [mappedKey];\n             }\n             _this._groupsBySlot[slot] =\n               _this._groupsIds[_this.slots[slot].join(\";\")];\n-            const mapped = _this.natMapper(key);\n-            const mappedKey = getNodeKey(mapped);\n             if (\n               lastRedis &&\n               getNodeKey(lastRedis.options as RedisOptions) === mappedKey &&"
+  },
+  {
+   "filename": "test/functional/cluster/nat.ts",
+   "status": "modified",
+   "additions": 52,
+   "deletions": 1,
+   "patch": "@@ -139,6 +139,9 @@ describe(\"NAT\", () => {\n       30002,\n       ([command, arg]) => {\n         if (command === \"get\" && arg === \"foo\") {\n+          expect(cluster.slots[calculateSlot(\"foo\")][0]).to.eql(\n+            \"127.0.0.1:30002\"\n+          );\n           cluster.disconnect();\n           done();\n         }\n@@ -161,7 +164,55 @@ describe(\"NAT\", () => {\n       }\n     );\n \n-    cluster.get(\"foo\");\n+    cluster.once(\"ready\", () => {\n+      // Keep the slot cache as the MOVED handler left it.\n+      sinon.stub(cluster, \"refreshSlotsCache\");\n+      cluster.get(\"foo\");\n+    });\n+  });\n+\n+  it(\"works for moved in a pipeline\", (done) => {\n+    const slotTable = [[0, 16383, [\"192.168.1.1\", 30001]]];\n+\n+    let cluster;\n+    new MockServer(\n+      30001,\n+      ([command]) => {\n+        // A transaction is retried as a whole by the pipeline itself.\n+        if ([\"multi\", \"get\", \"exec\"].includes(command)) {\n+          return new Error(\n+            \"MOVED \" + calculateSlot(\"foo\") + \" 192.168.1.2:30001\"\n+          );\n+        }\n+      },\n+      slotTable\n+    );\n+    new MockServer(\n+      30002,\n+      ([command, arg]) => {\n+        if (command === \"get\" && arg === \"foo\") {\n+          expect(cluster.slots[calculateSlot(\"foo\")][0]).to.eql(\n+            \"127.0.0.1:30002\"\n+          );\n+          cluster.disconnect();\n+          done();\n+        }\n+      },\n+      slotTable\n+    );\n+\n+    cluster = new Cluster([{ host: \"127.0.0.1\", port: 30001 }], {\n+      natMap: {\n+        \"192.168.1.1:30001\": { host: \"127.0.0.1\", port: 30001 },\n+        \"192.168.1.2:30001\": { host: \"127.0.0.1\", port: 30002 },\n+      },\n+    });\n+\n+    cluster.once(\"ready\", () => {\n+      // Keep the slot cache as the MOVED handler left it.\n+      sinon.stub(cluster, \"refreshSlotsCache\");\n+      cluster.pipeline().multi().get(\"foo\").exec().exec();\n+    });\n   });\n \n   it(\"works for ask\", (done) => {"
+  }
+ ],
+ "test_files": [
+  "test/functional/cluster/nat.ts"
+ ]
+}

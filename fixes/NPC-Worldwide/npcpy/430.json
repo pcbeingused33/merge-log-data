@@ -1,0 +1,26 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 430,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/430",
+ "title": "fix(agent): keep reasoning on Agent.run tool-call turns",
+ "merged_at": "2026-12-07T03:40:20Z",
+ "files": [
+  {
+   "filename": "npcpy/npc_compiler.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 2,
+   "patch": "@@ -4024,7 +4024,11 @@ def extract_tc(tc):\n             extracted = [extract_tc(tc) for tc in tool_calls]\n             log(f\"[agent:{self.name}] tool_calls: {[name for _, name, _ in extracted]}\")\n \n-            messages.append({\n+            # get_llm_response already stored this turn with the model's\n+            # reasoning (DeepSeek reasoning_content / Anthropic thinking_blocks),\n+            # which thinking-mode providers require on the next request. Replace\n+            # that turn instead of appending a second one that drops it.\n+            assistant_turn = {\n                 \"role\": \"assistant\",\n                 \"content\": None,\n                 \"tool_calls\": [\n@@ -4035,7 +4039,13 @@ def extract_tc(tc):\n                     }\n                     for tc_id, name, args in extracted\n                 ],\n-            })\n+            }\n+            if messages and messages[-1].get(\"role\") == \"assistant\" and \"tool_calls\" in messages[-1]:\n+                prev_turn = messages.pop()\n+                for _key in (\"reasoning_content\", \"thinking_blocks\"):\n+                    if prev_turn.get(_key):\n+                        assistant_turn[_key] = prev_turn[_key]\n+            messages.append(assistant_turn)\n \n             for tc_id, name, args in extracted:\n                 if not ask(name, args):"
+  },
+  {
+   "filename": "tests/test_agent_run_reasoning_replay.py",
+   "status": "added",
+   "additions": 60,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,60 @@\n+\"\"\"Agent.run (non-stream) must keep the model's reasoning on the tool-call turn.\n+\n+DeepSeek thinking mode rejects the follow-up request when the assistant\n+message carrying ``tool_calls`` lacks its ``reasoning_content``.\n+\"\"\"\n+\n+from npcpy import llm_funcs\n+from npcpy.npc_compiler import Agent\n+\n+TC = {\"id\": \"t1\", \"type\": \"function\", \"function\": {\"name\": \"noop\", \"arguments\": \"{}\"}}\n+\n+\n+def _run(monkeypatch, stored_turn):\n+    sent = []\n+    calls = [0]\n+\n+    def fake(prompt, messages=None, **kwargs):\n+        sent.append([dict(m) for m in messages or []])\n+        calls[0] += 1\n+        if calls[0] == 1:\n+            return {\n+                \"response\": None,\n+                \"output\": None,\n+                \"tool_calls\": [TC],\n+                \"messages\": list(messages or []) + [stored_turn],\n+            }\n+        return {\"response\": \"done\", \"output\": \"done\", \"messages\": messages}\n+\n+    monkeypatch.setattr(llm_funcs, \"get_llm_response\", fake)\n+    agent = Agent(\n+        name=\"a\", primary_directive=\"d\", model=\"deepseek-reasoner\", provider=\"deepseek\"\n+    )\n+    agent.tool_map = {\"noop\": lambda **kw: \"ok\"}\n+    assert agent.run(\"hi\", require_permission=False) == \"done\"\n+    return [m for m in sent[1] if m.get(\"role\") == \"assistant\"]\n+\n+\n+def test_reasoning_content_is_replayed(monkeypatch):\n+    turn = {\"role\": \"assistant\", \"content\": None, \"tool_calls\": [TC],\n+            \"reasoning_content\": \"I should call noop.\"}\n+    assistants = _run(monkeypatch, turn)\n+    assert len(assistants) == 1\n+    assert assistants[0][\"reasoning_content\"] == \"I should call noop.\"\n+\n+\n+def test_thinking_blocks_are_replayed(monkeypatch):\n+    blocks = [{\"type\": \"thinking\", \"thinking\": \"hmm\", \"signature\": \"sig\"}]\n+    turn = {\"role\": \"assistant\", \"content\": None, \"tool_calls\": [TC],\n+            \"thinking_blocks\": blocks}\n+    assistants = _run(monkeypatch, turn)\n+    assert len(assistants) == 1\n+    assert assistants[0][\"thinking_blocks\"] == blocks\n+\n+\n+def test_no_reasoning_keys_when_absent(monkeypatch):\n+    turn = {\"role\": \"assistant\", \"content\": None, \"tool_calls\": [TC]}\n+    assistants = _run(monkeypatch, turn)\n+    assert len(assistants) == 1\n+    assert \"reasoning_content\" not in assistants[0]\n+    assert \"thinking_blocks\" not in assistants[0]"
+  }
+ ],
+ "test_files": [
+  "tests/test_agent_run_reasoning_replay.py"
+ ]
+}

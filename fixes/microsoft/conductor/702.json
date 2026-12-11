@@ -1,0 +1,33 @@
+{
+ "repo": "microsoft/conductor",
+ "number": 702,
+ "url": "https://github.com/microsoft/conductor/pull/702",
+ "title": "fix(mcp): follow tools/list pagination during tool discovery",
+ "merged_at": "2026-12-07T14:33:37Z",
+ "files": [
+  {
+   "filename": "changelog.d/+mcp-tools-list-pagination.fixed.md",
+   "status": "added",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,2 @@\n+**MCP tool discovery follows `tools/list` pagination**: servers that return their\n+tools over several pages no longer expose only the first page to workflows."
+  },
+  {
+   "filename": "src/conductor/mcp/manager.py",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 3,
+   "patch": "@@ -49,13 +49,14 @@\n try:\n     from mcp import ClientSession\n     from mcp.client.stdio import StdioServerParameters, stdio_client\n-    from mcp.types import TextContent\n+    from mcp.types import PaginatedRequestParams, TextContent\n \n except ImportError:\n     ClientSession = None  # type: ignore[misc, assignment]\n     StdioServerParameters = None  # type: ignore[misc, assignment]\n     stdio_client = None  # type: ignore[misc, assignment]\n     TextContent = None  # type: ignore[misc, assignment]\n+    PaginatedRequestParams = None  # type: ignore[misc, assignment]\n \n MCP_SDK_AVAILABLE = ClientSession is not None\n \n@@ -107,6 +108,20 @@ def _mcp_field(model: Any, current_name: str, legacy_name: str) -> Any:\n     return value\n \n \n+async def _list_all_tools(session: Any) -> list[Any]:\n+    \"\"\"Return every tool a server advertises, following ``tools/list`` pagination.\"\"\"\n+    response = await session.list_tools()\n+    tools = list(response.tools)\n+    seen: set[str] = set()\n+    while isinstance(cursor := _mcp_field(response, \"next_cursor\", \"nextCursor\"), str):\n+        if cursor in seen:\n+            raise RuntimeError(\"MCP server repeated a tools/list pagination cursor\")\n+        seen.add(cursor)\n+        response = await session.list_tools(params=PaginatedRequestParams(cursor=cursor))\n+        tools.extend(response.tools)\n+    return tools\n+\n+\n # Marker constants. The generic hint is embedded by the manager and replaced\n # with the fs hint by Claude's agentic loop when filesystem-like tools are\n # available. No placeholder mechanism is used; callers replace the exact\n@@ -404,9 +419,8 @@ async def own_connection_lifecycle() -> None:\n                         owner.resources.append(session)\n                         await session.initialize()\n \n-                        response = await session.list_tools()\n                         tools: list[dict[str, Any]] = []\n-                        for tool in response.tools:\n+                        for tool in await _list_all_tools(session):\n                             prefixed_name = f\"{name}__{tool.name}\"\n                             tools.append(\n                                 {"
+  },
+  {
+   "filename": "tests/test_mcp/test_manager.py",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -600,6 +600,35 @@ async def test_connect_server_cwd_defaults_to_none(self, manager: Any) -> None:\n         assert mock_params_cls.call_args.kwargs[\"cwd\"] is None\n \n \n+class TestMCPManagerToolPagination:\n+    async def test_connect_server_collects_every_tools_list_page(self) -> None:\n+        \"\"\"Requirement: tools on later ``tools/list`` pages are discovered and routable.\"\"\"\n+        from mcp.types import ListToolsResult, Tool\n+\n+        pages = {\n+            None: ListToolsResult(tools=[Tool(name=\"first\", inputSchema={})], nextCursor=\"p2\"),\n+            \"p2\": ListToolsResult(tools=[Tool(name=\"second\", inputSchema={})]),\n+        }\n+\n+        async def list_tools(*, params: Any = None) -> ListToolsResult:\n+            return pages[params.cursor if params else None]\n+\n+        session = AsyncMock()\n+        session.list_tools = list_tools\n+        session_context = MagicMock()\n+        session_context.__aenter__ = AsyncMock(return_value=session)\n+        session_context.__aexit__ = AsyncMock(return_value=False)\n+\n+        async with _task_affine_manager() as (manager, _environment):\n+            with patch(\"conductor.mcp.manager.ClientSession\", return_value=session_context):\n+                tools = await manager.connect_server(\"paged\", \"server\", [])\n+            try:\n+                assert [tool[\"name\"] for tool in tools] == [\"paged__first\", \"paged__second\"]\n+                assert manager.tool_to_server[\"paged__second\"] == \"paged\"\n+            finally:\n+                await manager.close()\n+\n+\n class TestMCPManagerTaskAffinity:\n     async def test_worker_connect_parent_close_uses_lifecycle_owner_task(self) -> None:\n         # Requirement: parent shutdown exits MCP contexts in the task that entered them."
+  }
+ ],
+ "test_files": [
+  "tests/test_mcp/test_manager.py"
+ ]
+}

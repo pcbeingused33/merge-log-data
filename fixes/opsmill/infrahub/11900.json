@@ -1,0 +1,70 @@
+{
+ "repo": "opsmill/infrahub",
+ "number": 11900,
+ "url": "https://github.com/opsmill/infrahub/pull/11900",
+ "title": "fix: read every branch when refreshing the branch registry",
+ "merged_at": "2026-12-10T14:28:32Z",
+ "files": [
+  {
+   "filename": "backend/infrahub/core/branch/tasks.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -777,7 +777,7 @@ async def post_process_branch_merge(\n             return\n \n         # send diff update requests for every active branch-tracking diff\n-        active_branches = await Branch.get_list(db=db)\n+        active_branches = await Branch.get_list(db=db, limit=None)\n         active_branch_names = {branch.name for branch in active_branches}\n         diff_roots = await diff_repository.get_roots_metadata(base_branch_names=[target_branch])\n         for diff_root in diff_roots:"
+  },
+  {
+   "filename": "backend/infrahub/core/initialization.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -109,7 +109,7 @@ async def initialize_registry(db: InfrahubDatabase, initialize: bool = False) ->\n     # ---------------------------------------------------\n     # Load existing branches into the registry\n     # ---------------------------------------------------\n-    branches: list[Branch] = await Branch.get_list(db=db)\n+    branches: list[Branch] = await Branch.get_list(db=db, limit=None)\n     for branch in branches:\n         registry.branch[branch.name] = branch\n "
+  },
+  {
+   "filename": "backend/infrahub/core/registry.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -234,7 +234,7 @@ async def purge_inactive_branches(\n         self, db: InfrahubDatabase, active_branches: list[Branch] | None = None\n     ) -> set[str]:\n         \"\"\"Return a list of branches that were purged from the registry.\"\"\"\n-        active_branches = active_branches or await self.branch_object.get_list(db=db)\n+        active_branches = active_branches or await self.branch_object.get_list(db=db, limit=None)\n         active_branch_names = [branch.name for branch in active_branches]\n         purged_branches: set[str] = set()\n "
+  },
+  {
+   "filename": "backend/infrahub/tasks/registry.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -99,7 +99,7 @@ async def refresh_branches(db: InfrahubDatabase) -> None:\n     \"\"\"\n     async with lock.registry.local_schema_lock():\n         cached_before_read = dict(registry.branch)\n-        active_branches = await registry.branch_object.get_list(db=db)\n+        active_branches = await registry.branch_object.get_list(db=db, limit=None)\n         for active_branch in active_branches:\n             if active_branch.name == GLOBAL_BRANCH_NAME:\n                 # Avoid processing updates for the global branch as it doesn't"
+  },
+  {
+   "filename": "backend/tests/component/cli/test_mark_branches_needing_rebase.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 4,
+   "patch": "@@ -4,6 +4,7 @@\n from infrahub.core.graph import GRAPH_VERSION\n from infrahub.core.initialization import create_branch\n from infrahub.database import InfrahubDatabase\n+from tests.helpers.bulk_branches import create_branches_in_bulk\n \n \n async def test_mark_branches_needing_rebase_skips_terminal_branches(\n@@ -38,10 +39,7 @@ async def test_mark_branches_needing_rebase_skips_terminal_branches(\n \n async def test_branches_past_the_default_page_size_need_rebase(db: InfrahubDatabase, default_branch: Branch) -> None:\n     expected_names = {f\"stale-branch-{index}\" for index in range(1001)}\n-    for name in expected_names:\n-        branch = await create_branch(branch_name=name, db=db)\n-        branch.graph_version = GRAPH_VERSION - 1\n-        await branch.save(db=db)\n+    await create_branches_in_bulk(db=db, names=expected_names, graph_version=GRAPH_VERSION - 1)\n \n     reported = await get_branches_needing_rebase(db=db)\n     flagged = await mark_branches_needing_rebase(db=db)"
+  },
+  {
+   "filename": "backend/tests/component/tasks/test_registry.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -10,10 +10,26 @@\n from infrahub.core.timestamp import Timestamp\n from infrahub.database import InfrahubDatabase\n from infrahub.tasks.registry import refresh_branches\n+from tests.helpers.bulk_branches import create_branches_in_bulk\n from tests.helpers.log import find_logged_events\n from tests.helpers.paused_branch_list import PausedBranchList\n \n \n+async def test_refresh_branches_keeps_branches_past_the_default_page_size(\n+    db: InfrahubDatabase,\n+    default_branch: Branch,\n+) -> None:\n+    branch_names = {f\"paged-branch-{index}\" for index in range(1001)}\n+    # Cached without a schema copy, so the refresh only updates them and does not load a schema per branch\n+    for branch in await create_branches_in_bulk(db=db, names=branch_names):\n+        registry.branch[branch.name] = branch\n+\n+    await refresh_branches(db=db)\n+\n+    assert branch_names <= set(registry.branch)\n+    assert await registry.purge_inactive_branches(db=db) == set()\n+\n+\n async def test_refresh_branches_continues_past_a_branch_it_cannot_refresh(\n     db: InfrahubDatabase,\n     default_branch: Branch,"
+  },
+  {
+   "filename": "backend/tests/helpers/bulk_branches.py",
+   "status": "added",
+   "additions": 36,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,36 @@\n+from collections.abc import Iterable\n+from typing import Any\n+\n+from infrahub.core import registry\n+from infrahub.core.branch import Branch\n+from infrahub.core.branch.enums import BranchStatus\n+from infrahub.database import InfrahubDatabase\n+\n+\n+async def create_branches_in_bulk(db: InfrahubDatabase, names: Iterable[str], **fields: Any) -> list[Branch]:\n+    \"\"\"Store open branches in one query, sharing the default branch schema hash, without loading their schemas.\"\"\"\n+    schema_hash = registry.schema.get_schema_branch(name=registry.default_branch).get_hash_full()\n+    branches = [\n+        Branch(\n+            name=name,\n+            status=BranchStatus.OPEN,\n+            hierarchy_level=2,\n+            description=f\"Branch {name}\",\n+            is_default=False,\n+            sync_with_git=False,\n+            is_isolated=True,\n+            schema_hash=schema_hash,\n+            **fields,\n+        )\n+        for name in names\n+    ]\n+    await db.execute_query(\n+        query=\"\"\"\n+        MATCH (root:Root)\n+        UNWIND $props AS prop\n+        CREATE (n:Branch)-[:IS_PART_OF]->(root)\n+        SET n = prop\n+        \"\"\",\n+        params={\"props\": [branch.to_db() for branch in branches]},\n+    )\n+    return branches"
+  },
+  {
+   "filename": "changelog/+branch-registry-refresh-limit.fixed.md",
+   "status": "added",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1 @@\n+Fixed the branch registry refresh, the startup branch load and the post-merge diff update only considering the first 1000 branches."
+  }
+ ],
+ "test_files": [
+  "backend/tests/component/cli/test_mark_branches_needing_rebase.py",
+  "backend/tests/component/tasks/test_registry.py",
+  "backend/tests/helpers/bulk_branches.py"
+ ]
+}

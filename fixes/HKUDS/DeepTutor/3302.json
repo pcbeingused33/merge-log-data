@@ -1,0 +1,40 @@
+{
+ "repo": "HKUDS/DeepTutor",
+ "number": 3302,
+ "url": "https://github.com/HKUDS/DeepTutor/pull/3302",
+ "title": "fix(voice): default Gemini TTS to gemini-3.8-flash-tts",
+ "merged_at": "2026-12-07T23:40:39Z",
+ "files": [
+  {
+   "filename": "deeptutor/services/config/provider_runtime.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -467,7 +467,7 @@ class VoiceProviderSpec:\n         label=\"Google Gemini\",\n         default_api_base=\"https://generativelanguage.googleapis.com/v1beta\",\n         adapter=\"gemini\",\n-        default_model=\"gemini-2.5-flash-preview-tts\",\n+        default_model=\"gemini-3.8-flash-tts\",\n     ),\n     \"openrouter\": VoiceProviderSpec(\n         label=\"OpenRouter\","
+  },
+  {
+   "filename": "deeptutor/services/voice/adapters/gemini.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 5,
+   "patch": "@@ -34,7 +34,7 @@ def _model_id(model: str) -> str:\n         if stripped.startswith(prefix):\n             stripped = stripped[len(prefix) :]\n     if not stripped:\n-        raise VoiceProviderError(\"Enter a Gemini TTS model such as gemini-2.5-flash-preview-tts.\")\n+        raise VoiceProviderError(\"Enter a Gemini TTS model such as gemini-3.8-flash-tts.\")\n     return stripped\n \n \n@@ -67,11 +67,14 @@ async def synthesize(self, text: str, config: TTSConfig) -> tuple[bytes, str]:\n             raise VoiceProviderError(\"Gemini TTS supports WAV or PCM in this adapter.\")\n         if config.speed is not None:\n             raise VoiceProviderError(\"Gemini TTS has no speed parameter; use voice instructions.\")\n-        # Style control is prompt-level: the documented way to steer delivery is\n-        # to lead the input text with a natural-language direction.\n-        spoken = f\"{config.instructions}: {text}\" if config.instructions else text\n+        part: dict[str, Any] = {\"text\": text}\n+        if config.instructions:\n+            if model_id in {\"gemini-3.8-flash-tts\", \"gemini-3.8-flash-lite-tts\"}:\n+                part[\"speechMetadata\"] = {\"style\": config.instructions}\n+            else:\n+                part[\"text\"] = f\"{config.instructions}: {text}\"\n         payload: dict[str, Any] = {\n-            \"contents\": [{\"parts\": [{\"text\": spoken}]}],\n+            \"contents\": [{\"parts\": [part]}],\n             \"generationConfig\": {\n                 \"responseModalities\": [\"AUDIO\"],\n                 \"speechConfig\": {\"voiceConfig\": {\"prebuiltVoiceConfig\": {\"voiceName\": voice}}},"
+  },
+  {
+   "filename": "deeptutor/services/voice/options.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -148,6 +148,8 @@ def _tts_models(provider: str) -> tuple[list[dict], str]:\n                 ),\n             )\n             for model in [\n+                \"gemini-3.8-flash-tts\",\n+                \"gemini-3.8-flash-lite-tts\",\n                 \"gemini-2.5-flash-preview-tts\",\n                 \"gemini-2.5-pro-preview-tts\",\n                 \"gemini-3.1-flash-tts-preview\","
+  },
+  {
+   "filename": "tests/services/test_gemini_voice.py",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 2,
+   "patch": "@@ -13,12 +13,12 @@\n import httpx\n \n from deeptutor.services.config.model_catalog import ModelCatalogService\n-from deeptutor.services.config.provider_runtime import resolve_tts_runtime_config\n+from deeptutor.services.config.provider_runtime import TTS_PROVIDERS, resolve_tts_runtime_config\n from deeptutor.services.voice.adapters import get_tts_adapter\n from deeptutor.services.voice.adapters.gemini import GeminiTTSAdapter\n from deeptutor.services.voice.base import VoiceProviderError, VoiceProviderHTTPError\n from deeptutor.services.voice.config import TTSConfig\n-from deeptutor.services.voice.options import voice_model_options\n+from deeptutor.services.voice.options import voice_model_options, voice_options\n \n API_ROOT = \"https://generativelanguage.googleapis.com/v1beta\"\n \n@@ -123,6 +123,13 @@ async def test_instructions_prefix_and_pcm_passthrough(self) -> None:\n             \"Say cheerfully: 你好\",\n         )\n \n+    async def test_transcript_models_separate_style_from_spoken_text(self) -> None:\n+        for model in (\"gemini-3.8-flash-tts\", \"google/gemini-3.8-flash-lite-tts\"):\n+            config = self.config(model=model, instructions=\"Speak slowly\")\n+            _, requests = await self.invoke(config, gemini_response([b\"ab\"]))\n+            parts = json.loads(requests[0].content)[\"contents\"][0][\"parts\"]\n+            self.assertEqual(parts, [{\"text\": \"你好\", \"speechMetadata\": {\"style\": \"Speak slowly\"}}])\n+\n     async def test_multi_part_audio_is_concatenated(self) -> None:\n         chunks = [b\"\\x00\\x01\", b\"\\x02\\x03\", b\"\\x04\\x05\"]\n         result, _ = await self.invoke(self.config(), gemini_response(chunks))\n@@ -254,6 +261,15 @@ def test_linked_catalog_selects_native_adapter_and_defaults(self) -> None:\n         self.assertIn(\"wav\", options[\"formats\"])\n         self.assertTrue(options[\"instructions\"])\n \n+    def test_default_model_is_not_a_retiring_preview(self) -> None:\n+        # gemini-2.5-flash-preview-tts shuts down on 2026-12-18; Google lists\n+        # gemini-3.8-flash-tts as its replacement.\n+        default = TTS_PROVIDERS[\"gemini\"].default_model\n+        self.assertEqual(default, \"gemini-3.8-flash-tts\")\n+        model_ids = [item[\"id\"] for item in voice_options(\"gemini\", \"tts\")[\"models\"]]\n+        self.assertIn(default, model_ids)\n+        self.assertIn(\"gemini-3.8-flash-lite-tts\", model_ids)\n+\n \n if __name__ == \"__main__\":\n     unittest.main()"
+  }
+ ],
+ "test_files": [
+  "tests/services/test_gemini_voice.py"
+ ]
+}

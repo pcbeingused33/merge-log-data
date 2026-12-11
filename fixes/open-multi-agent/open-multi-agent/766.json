@@ -1,0 +1,40 @@
+{
+ "repo": "open-multi-agent/open-multi-agent",
+ "number": 766,
+ "url": "https://github.com/open-multi-agent/open-multi-agent/pull/766",
+ "title": "fix(core): report an AI SDK stream without a finish part as incomplete",
+ "merged_at": "2026-12-08T14:17:11Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -17,6 +17,12 @@\n   `StructuredOutputRejectedError`, so custom adapters can honor a response\n   format and fall back the same way.\n \n+### Fixed\n+\n+- `AISdkAdapter.stream()` ends in `error` instead of `done` when the AI SDK\n+  stream stops without a `finish` part, as an aborted call does. An aborted\n+  stream's error carries the caller's abort reason.\n+\n ## 1.27.0 - 2026-12-04\n \n ### Breaking changes"
+  },
+  {
+   "filename": "docs/streaming.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -186,9 +186,9 @@ Every implementation ends with exactly one `done` carrying a complete\n tool arguments arrive in fragments, `tool_use` is always emitted after that\n call's arguments are complete, never as a partial block.\n \n-The OpenAI, OpenAI-compatible, Azure OpenAI, Copilot, Gemini, and Bedrock\n+The OpenAI, OpenAI-compatible, Azure OpenAI, Copilot, Gemini, Bedrock, and AI SDK\n adapters end in `error` rather than `done` when the stream stops before the\n-provider's terminal signal (`finish_reason`, `finishReason`, or `messageStop`),\n+provider's terminal signal (`finish_reason`, `finishReason`, `messageStop`, or the AI SDK `finish` part),\n so a dropped connection is never reported as a complete answer and a\n half-received tool call is never emitted. If the caller's `abortSignal` fired,\n the `error` carries that signal's reason; otherwise it is an error whose"
+  },
+  {
+   "filename": "packages/core/src/llm/ai-sdk.ts",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 1,
+   "patch": "@@ -22,7 +22,7 @@ import type {\n   ToolUseBlock,\n } from '../types.js'\n import { normalizeFinishReason } from './openai-common.js'\n-import { UnsupportedContentBlockError } from '../errors.js'\n+import { incompleteStreamError, UnsupportedContentBlockError } from '../errors.js'\n import { assertValidMessages } from './validate.js'\n import {\n   reasoningBlockToInlineText,\n@@ -348,6 +348,7 @@ export class AISdkAdapter implements LLMAdapter {\n     let fullReasoning = ''\n     const toolBlocks: ToolUseBlock[] = []\n     let finishReason = 'stop'\n+    let sawFinish = false\n     let usage: TokenUsage = { input_tokens: 0, output_tokens: 0 }\n     let responseId = ''\n     let responseModel = ''\n@@ -398,9 +399,19 @@ export class AISdkAdapter implements LLMAdapter {\n         } else if (part.type === 'finish') {\n           finishReason = part.finishReason\n           usage = usageToOma(part.totalUsage)\n+          sawFinish = true\n         }\n       }\n \n+      // An aborted call ends the AI SDK stream with an 'abort' part and no\n+      // 'finish', the same quiet end a dropped connection has.\n+      if (!sawFinish) {\n+        throw incompleteStreamError(\n+          'AI SDK stream ended without a finish part; the response is incomplete.',\n+          options.abortSignal,\n+        )\n+      }\n+\n       const meta = await result.response\n       responseId = meta.id ?? ''\n       responseModel = meta.modelId ?? ''"
+  },
+  {
+   "filename": "packages/core/tests/ai-sdk-adapter.test.ts",
+   "status": "modified",
+   "additions": 48,
+   "deletions": 0,
+   "patch": "@@ -374,4 +374,52 @@ describe('AISdkAdapter', () => {\n       output_tokens: 2,\n     })\n   })\n+\n+  it('reports an error instead of done when the stream ends without a finish part', async () => {\n+    streamTextMock.mockReturnValue({\n+      fullStream: (async function* () {\n+        yield { type: 'text-delta', id: 't1', text: 'partial' }\n+      })(),\n+      response: Promise.resolve({ id: 's1', modelId: 'stream-model' }),\n+      totalUsage: Promise.resolve({ inputTokens: 1, outputTokens: 2, totalTokens: 3 }),\n+    })\n+\n+    const adapter = new AISdkAdapter(dummyModel)\n+    const events: Array<{ type: string; data?: unknown }> = []\n+    for await (const ev of adapter.stream([{ role: 'user', content: [{ type: 'text', text: 'Go' }] }], {\n+      model: 'stream-model',\n+    })) {\n+      events.push(ev)\n+    }\n+\n+    expect(events.map(e => e.type)).toEqual(['text', 'error'])\n+    expect((events[1]!.data as Error).message).toMatch(/without a finish part/)\n+  })\n+\n+  it('surfaces the caller abort reason when an abort part ends the stream', async () => {\n+    const controller = new AbortController()\n+    const reason = new Error('timed out')\n+    reason.name = 'TimeoutError'\n+    controller.abort(reason)\n+    streamTextMock.mockReturnValue({\n+      fullStream: (async function* () {\n+        yield { type: 'text-delta', id: 't1', text: 'partial' }\n+        yield { type: 'abort' }\n+      })(),\n+      response: Promise.resolve({ id: 's1', modelId: 'stream-model' }),\n+      totalUsage: Promise.resolve({ inputTokens: 1, outputTokens: 2, totalTokens: 3 }),\n+    })\n+\n+    const adapter = new AISdkAdapter(dummyModel)\n+    const events: Array<{ type: string; data?: unknown }> = []\n+    for await (const ev of adapter.stream([{ role: 'user', content: [{ type: 'text', text: 'Go' }] }], {\n+      model: 'stream-model',\n+      abortSignal: controller.signal,\n+    })) {\n+      events.push(ev)\n+    }\n+\n+    expect(events.map(e => e.type)).toEqual(['text', 'error'])\n+    expect(events[1]!.data).toBe(reason)\n+  })\n })"
+  }
+ ],
+ "test_files": [
+  "packages/core/tests/ai-sdk-adapter.test.ts"
+ ]
+}

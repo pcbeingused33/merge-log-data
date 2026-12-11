@@ -1,0 +1,33 @@
+{
+ "repo": "getsentry/symbolic",
+ "number": 1224,
+ "url": "https://github.com/getsentry/symbolic/pull/1224",
+ "title": "fix(cfi): Skip PE functions with unreadable unwind info",
+ "merged_at": "2026-12-07T09:41:57Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -1,5 +1,11 @@\n # Changelog\n \n+## Unreleased\n+\n+**Fixes**\n+\n+- Skip only the affected function in `AsciiCfiWriter` when the unwind info of a PE function cannot be read, instead of aborting CFI generation for the rest of the module. ([#1224](https://github.com/getsentry/symbolic/pull/1224))\n+\n ## 14.0.0-alpha.6\n \n **Breaking Changes**"
+  },
+  {
+   "filename": "symbolic-cfi/src/lib.rs",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 3,
+   "patch": "@@ -1127,9 +1127,11 @@ impl<W: Write> AsciiCfiWriter<W> {\n                     break;\n                 };\n \n-                let unwind_info = exception_data\n-                    .get_unwind_info(next, sections)\n-                    .map_err(|e| CfiError::new(CfiErrorKind::BadDebugInfo, e))?;\n+                // Unwind info that cannot be read (e.g. an unsupported version) only affects this\n+                // function. Other functions in this object file can be valid, so skip it.\n+                let Ok(unwind_info) = exception_data.get_unwind_info(next, sections) else {\n+                    continue 'functions;\n+                };\n \n                 unwind_codes.clear();\n                 for code_result in unwind_info.unwind_codes() {"
+  },
+  {
+   "filename": "symbolic-cfi/tests/test_cfi.rs",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 0,
+   "patch": "@@ -162,6 +162,30 @@ fn cfi_from_pe_arm64() -> Result<(), Error> {\n     Ok(())\n }\n \n+#[test]\n+fn cfi_from_pe_unreadable_unwind_info_skips_only_that_function() -> Result<(), Error> {\n+    // The unwind info of the function at RVA 0x1190 (file offset 0x2008, not shared with any other\n+    // function) is changed from version 1 to the unsupported version 3.\n+    const UNWIND_INFO_OFFSET: usize = 0x2008;\n+\n+    let mut data = std::fs::read(fixture(\"windows/CrashWithException.exe\"))?;\n+    assert_eq!(data[UNWIND_INFO_OFFSET] & 0x7, 1);\n+    data[UNWIND_INFO_OFFSET] = (data[UNWIND_INFO_OFFSET] & !0x7) | 3;\n+\n+    let object = Object::parse(&data)?;\n+    let buf: Vec<u8> = AsciiCfiWriter::transform(&object)?;\n+    let cfi = str::from_utf8(&buf)?;\n+\n+    // 41 functions in the unpatched file, minus the one with unreadable unwind info.\n+    assert_eq!(cfi.matches(\"STACK CFI INIT\").count(), 40);\n+    assert!(!cfi.contains(\"STACK CFI INIT 1190 \"));\n+    // Functions before and after the unreadable one are still present.\n+    assert!(cfi.contains(\"STACK CFI INIT 1170 \"));\n+    assert!(cfi.contains(\"STACK CFI INIT 11bc \"));\n+\n+    Ok(())\n+}\n+\n #[test]\n fn cfi_process_pe_self_loop_terminates() {\n     let (tx, rx) = mpsc::channel();"
+  }
+ ],
+ "test_files": [
+  "symbolic-cfi/tests/test_cfi.rs"
+ ]
+}

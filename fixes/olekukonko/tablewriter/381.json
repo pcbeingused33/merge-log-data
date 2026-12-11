@@ -1,0 +1,26 @@
+{
+ "repo": "olekukonko/tablewriter",
+ "number": 381,
+ "url": "https://github.com/olekukonko/tablewriter/pull/381",
+ "title": "fix: render fields promoted from unexported embedded structs",
+ "merged_at": "2026-12-06T06:54:04Z",
+ "files": [
+  {
+   "filename": "struct.go",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 7,
+   "patch": "@@ -51,13 +51,16 @@ func (t *Table) extractFieldsAndValuesFromStruct(sample interface{}) ([]string,\n // first field, used to keep embedded structs' per-column config (alignment,\n // width, padding) addressed correctly within the parent's column layout.\n func (t *Table) extractFieldsAndValuesFromStructWithOffset(sample interface{}, colOffset int) ([]string, []string) {\n-\treturn t.extractStructFields(sample, colOffset, make(map[reflect.Type]bool))\n+\treturn t.extractStructFields(reflect.ValueOf(sample), colOffset, make(map[reflect.Type]bool))\n }\n \n // nilTypes prevents recursive embedded pointer types from expanding forever\n // when their missing values are replaced with zero structs for the schema.\n-func (t *Table) extractStructFields(sample interface{}, colOffset int, nilTypes map[reflect.Type]bool) ([]string, []string) {\n-\tv := reflect.ValueOf(sample)\n+// It works on reflect.Value rather than interface{} so that an unexported\n+// embedded struct can be walked: its exported fields are promoted and can be\n+// read, even though the embedded value itself cannot be turned into an\n+// interface.\n+func (t *Table) extractStructFields(v reflect.Value, colOffset int, nilTypes map[reflect.Type]bool) ([]string, []string) {\n \tif v.Kind() == reflect.Ptr {\n \t\tif v.IsNil() {\n \t\t\treturn nil, nil\n@@ -84,8 +87,10 @@ func (t *Table) extractStructFields(sample interface{}, colOffset int, nilTypes\n \t\tfield := typ.Field(i)\n \t\tfieldValue := v.Field(i)\n \n-\t\t// Skip unexported fields\n-\t\tif field.PkgPath != \"\" {\n+\t\t// Skip unexported fields, except embedded structs whose exported\n+\t\t// fields are promoted (as encoding/json does). Embedded pointers to\n+\t\t// unexported structs stay skipped: their fields cannot be read.\n+\t\tif field.PkgPath != \"\" && !(field.Anonymous && field.Type.Kind() == reflect.Struct) {\n \t\t\tcontinue\n \t\t}\n \n@@ -124,14 +129,14 @@ func (t *Table) extractStructFields(sample interface{}, colOffset int, nilTypes\n \t\t\tfieldType = fieldType.Elem()\n \t\t}\n \t\tif field.Anonymous && fieldType.Kind() == reflect.Struct {\n-\t\t\tembedded := fieldValue.Interface()\n+\t\t\tembedded := fieldValue\n \t\t\tnilEmbedded := fieldValue.Kind() == reflect.Ptr && fieldValue.IsNil()\n \t\t\tif nilEmbedded {\n \t\t\t\tif nilTypes[fieldValue.Type()] {\n \t\t\t\t\tcontinue\n \t\t\t\t}\n \t\t\t\tnilTypes[fieldValue.Type()] = true\n-\t\t\t\tembedded = reflect.Zero(fieldType).Interface()\n+\t\t\t\tembedded = reflect.Zero(fieldType)\n \t\t\t}\n \t\t\th, val := t.extractStructFields(embedded, colOffset+len(headers), nilTypes)\n \t\t\tif nilEmbedded {"
+  },
+  {
+   "filename": "tests/struct_test.go",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -530,6 +530,33 @@ func TestStructEmbeddedScalar(t *testing.T) {\n \t}\n }\n \n+func TestStructUnexportedEmbedded(t *testing.T) {\n+\ttype base struct {\n+\t\tID     int\n+\t\tsecret string\n+\t}\n+\trow := struct {\n+\t\tbase\n+\t\tName string\n+\t}{base: base{ID: 7, secret: \"x\"}, Name: \"a\"}\n+\n+\tvar buf bytes.Buffer\n+\ttable := tablewriter.NewTable(&buf)\n+\ttable.Configure(func(cfg *tablewriter.Config) {\n+\t\tcfg.Behavior.Structs.AutoHeader = tw.On\n+\t})\n+\tif err := table.Append(row); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tif err := table.Render(); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\twant := \"┌────┬──────┐\\n│ ID │ NAME │\\n├────┼──────┤\\n│ 7  │ a    │\\n└────┴──────┘\\n\"\n+\tif got := buf.String(); got != want {\n+\t\tt.Fatalf(\"exported fields promoted from an unexported embedded struct must render:\\ngot:\\n%swant:\\n%s\", got, want)\n+\t}\n+}\n+\n func TestStructSkipsTaggedEmbeddedFields(t *testing.T) {\n \ttype Hidden struct {\n \t\tSecret string"
+  }
+ ],
+ "test_files": [
+  "tests/struct_test.go"
+ ]
+}

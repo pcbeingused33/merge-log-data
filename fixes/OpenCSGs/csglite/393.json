@@ -1,0 +1,34 @@
+{
+ "repo": "OpenCSGs/csglite",
+ "number": 393,
+ "url": "https://github.com/OpenCSGs/csglite/pull/393",
+ "title": "fix(inference): read delta.reasoning in OpenAI-compatible streams",
+ "merged_at": "2026-12-08T00:09:26Z",
+ "files": [
+  {
+   "filename": "internal/inference/openai.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -382,7 +382,12 @@ func (e *openAIEngine) handleStreamWithCacheUsage(body io.Reader, onToken TokenC\n \t\t}\n \n \t\tdelta := chatResp.Choices[0].Delta\n-\t\tif reasoning := openAIContentString(delta.ReasoningContent); reasoning != \"\" {\n+\t\treasoning := openAIContentString(delta.ReasoningContent)\n+\t\tif reasoning == \"\" {\n+\t\t\t// Some providers stream thinking as delta.reasoning.\n+\t\t\treasoning = delta.Reasoning\n+\t\t}\n+\t\tif reasoning != \"\" {\n \t\t\tif !reasoningOpen {\n \t\t\t\treasoningOpen = true\n \t\t\t\tfull.WriteString(\"<think>\")"
+  },
+  {
+   "filename": "internal/inference/openai_stream_reasoning_field_test.go",
+   "status": "added",
+   "additions": 46,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,46 @@\n+package inference\n+\n+import (\n+\t\"strings\"\n+\t\"testing\"\n+)\n+\n+func TestHandleStreamReadsReasoningField(t *testing.T) {\n+\t// Some OpenAI-compatible backends (e.g. OpenRouter, vLLM) stream the\n+\t// thinking in delta.reasoning instead of delta.reasoning_content.\n+\tstream := strings.Join([]string{\n+\t\t`data: {\"choices\":[{\"delta\":{\"reasoning\":\"let me \"}}]}`,\n+\t\t`data: {\"choices\":[{\"delta\":{\"reasoning\":\"think\"}}]}`,\n+\t\t`data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}`,\n+\t\t`data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}`,\n+\t\t`data: [DONE]`,\n+\t\t``,\n+\t}, \"\\n\")\n+\n+\te := &openAIEngine{}\n+\tvar tokens []string\n+\tgot, err := e.handleStream(strings.NewReader(stream), func(s string) { tokens = append(tokens, s) })\n+\tif err != nil {\n+\t\tt.Fatalf(\"handleStream: %v\", err)\n+\t}\n+\twant := \"<think>let me think</think>answer\"\n+\tif got != want {\n+\t\tt.Fatalf(\"got %q, want %q\", got, want)\n+\t}\n+\tif strings.Join(tokens, \"\") != want {\n+\t\tt.Fatalf(\"streamed %q, want %q\", strings.Join(tokens, \"\"), want)\n+\t}\n+}\n+\n+func TestHandleStreamPrefersReasoningContent(t *testing.T) {\n+\tstream := `data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"A\",\"reasoning\":\"A\"}}]}` + \"\\n\" +\n+\t\t`data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}` + \"\\n\" + \"data: [DONE]\\n\"\n+\te := &openAIEngine{}\n+\tgot, err := e.handleStream(strings.NewReader(stream), func(string) {})\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tif got != \"<think>A</think>x\" {\n+\t\tt.Fatalf(\"got %q\", got)\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/server/handlers_stream_reasoning_field_test.go",
+   "status": "added",
+   "additions": 67,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,67 @@\n+package server\n+\n+import (\n+\t\"encoding/json\"\n+\t\"fmt\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/opencsgs/csglite/internal/config\"\n+\t\"github.com/opencsgs/csglite/internal/inference\"\n+\t\"github.com/opencsgs/csglite/pkg/api\"\n+)\n+\n+// A backend that streams thinking in delta.reasoning reaches clients in two\n+// shapes: /v1/chat/completions forwards the upstream SSE as is, while\n+// /api/chat goes through Engine.Chat and wraps it in <think> tags.\n+func TestStreamedDeltaReasoningPerEndpoint(t *testing.T) {\n+\tconst reasoningChunk = `data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"let me think\"}}]}`\n+\tupstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {\n+\t\tw.Header().Set(\"Content-Type\", \"text/event-stream\")\n+\t\tfmt.Fprint(w, reasoningChunk+\"\\n\\n\")\n+\t\tfmt.Fprint(w, `data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"}}]}`+\"\\n\\n\")\n+\t\tfmt.Fprint(w, \"data: [DONE]\\n\\n\")\n+\t}))\n+\tdefer upstream.Close()\n+\n+\tuseIsolatedStorageHome(t)\n+\ts := newTestServerWithConfig(t, &config.Config{ModelDir: t.TempDir()})\n+\ts.engines[\"test/model\"] = &managedEngine{engine: inference.NewOpenAICompatibleEngine(upstream.URL, \"test/model\", \"\")}\n+\n+\tpost := func(path string, handler http.HandlerFunc) string {\n+\t\tbody := `{\"model\":\"test/model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}`\n+\t\treq := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))\n+\t\treq.Header.Set(\"Accept\", \"text/event-stream\")\n+\t\tw := httptest.NewRecorder()\n+\t\thandler(w, req)\n+\t\tif w.Code != http.StatusOK {\n+\t\t\tt.Fatalf(\"%s: status = %d body=%s\", path, w.Code, w.Body.String())\n+\t\t}\n+\t\treturn w.Body.String()\n+\t}\n+\n+\tif got := post(\"/v1/chat/completions\", s.handleOpenAIChatCompletions); !strings.Contains(got, reasoningChunk) {\n+\t\tt.Errorf(\"/v1/chat/completions did not forward delta.reasoning: %s\", got)\n+\t}\n+\n+\tvar reply strings.Builder\n+\tfor _, line := range strings.Split(post(\"/api/chat\", s.handleChat), \"\\n\") {\n+\t\tdata, ok := strings.CutPrefix(line, \"data: \")\n+\t\tif !ok {\n+\t\t\tcontinue\n+\t\t}\n+\t\tvar chunk api.ChatResponse\n+\t\tif err := json.Unmarshal([]byte(data), &chunk); err != nil {\n+\t\t\tt.Fatalf(\"decode /api/chat chunk %q: %v\", data, err)\n+\t\t}\n+\t\tif chunk.Message != nil {\n+\t\t\tcontent, _ := chunk.Message.Content.(string)\n+\t\t\treply.WriteString(content)\n+\t\t}\n+\t}\n+\tif got, want := reply.String(), \"<think>let me think</think>answer\"; got != want {\n+\t\tt.Errorf(\"/api/chat reply = %q, want %q\", got, want)\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/inference/openai_stream_reasoning_field_test.go",
+  "internal/server/handlers_stream_reasoning_field_test.go"
+ ]
+}

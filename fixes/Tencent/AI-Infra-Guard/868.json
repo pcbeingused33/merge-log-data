@@ -1,0 +1,26 @@
+{
+ "repo": "Tencent/AI-Infra-Guard",
+ "number": 868,
+ "url": "https://github.com/Tencent/AI-Infra-Guard/pull/868",
+ "title": "fix(mcp-scan): follow next_cursor when listing remote MCP tools",
+ "merged_at": "2026-12-09T02:11:31Z",
+ "files": [
+  {
+   "filename": "mcp-scan/mcp_scan/utils/mcp_tools.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 3,
+   "patch": "@@ -24,7 +24,7 @@\n from contextlib import AsyncExitStack, asynccontextmanager\n from typing import Any, Literal\n \n-from mcp import ClientSession\n+from mcp import ClientSession, types\n from mcp.client.sse import sse_client\n from mcp.client.streamable_http import streamable_http_client\n \n@@ -243,6 +243,19 @@ def _sanitize_description(cls, desc: str) -> str:\n             sanitized = sanitized[: cls._MAX_DESC_LEN] + \"... [truncated]\"\n         return sanitized\n \n+    async def _list_all_tools(self, session: ClientSession) -> list:\n+        \"\"\"Collect every page of `tools/list` by following `next_cursor`.\"\"\"\n+        data = await session.list_tools()\n+        tools = list(data.tools)\n+        # A server that repeats a cursor would otherwise keep the scan looping forever.\n+        seen_cursors = set()\n+        while data.next_cursor is not None and data.next_cursor not in seen_cursors:\n+            seen_cursors.add(data.next_cursor)\n+            params = types.PaginatedRequestParams(cursor=data.next_cursor)\n+            data = await session.list_tools(params=params)\n+            tools.extend(data.tools)\n+        return tools\n+\n     async def describe_mcp_tools(self) -> str:\n         \"\"\"Return `<mcp_tools>` XML listing tool names and descriptions.\n \n@@ -251,15 +264,15 @@ async def describe_mcp_tools(self) -> str:\n         \"\"\"\n         try:\n             async with self._session() as session:\n-                data = await session.list_tools()\n+                tools = await self._list_all_tools(session)\n         except BaseExceptionGroup as eg:\n             root_cause = self._extract_root_cause(eg)\n             raise RuntimeError(f\"Failed to fetch MCP tools: {root_cause}\") from eg\n         except Exception as e:\n             raise RuntimeError(f\"Failed to fetch MCP tools: {type(e).__name__}: {e}\") from e\n \n         xml_lines = [\"<mcp_tools>\"]\n-        for t in data.tools:\n+        for t in tools:\n             # 缓存工具 schema，用于后续参数类型转换\n             self._tools_schema[t.name] = t.input_schema\n "
+  },
+  {
+   "filename": "mcp-scan/pytests/test_mcp_sdk_v2.py",
+   "status": "modified",
+   "additions": 46,
+   "deletions": 1,
+   "patch": "@@ -281,8 +281,9 @@ def __init__(self, name, description, input_schema):\n \n \n class _ListToolsResult:\n-    def __init__(self, tools):\n+    def __init__(self, tools, next_cursor=None):\n         self.tools = tools\n+        self.next_cursor = next_cursor\n \n \n class _FakeSession:\n@@ -318,6 +319,50 @@ async def fake_session(_self):\n             \"string\",\n         )\n \n+    async def test_describe_mcp_tools_follows_next_cursor(self):\n+        pages = {\n+            None: _ListToolsResult([_Tool(\"first\", \"First page\", {\"type\": \"object\"})], \"page-2\"),\n+            \"page-2\": _ListToolsResult([_Tool(\"second\", \"Second page\", {\"type\": \"object\"})]),\n+        }\n+\n+        class _PagedSession:\n+            async def list_tools(self, *, params=None):\n+                return pages[params.cursor if params else None]\n+\n+        manager = MCPTools(\"https://example.test/mcp\", \"streamable-http\")\n+\n+        @asynccontextmanager\n+        async def fake_session(_self):\n+            yield _PagedSession()\n+\n+        with patch.object(MCPTools, \"_session\", fake_session):\n+            description = await manager.describe_mcp_tools()\n+\n+        self.assertIn(\"<name>first</name>\", description)\n+        self.assertIn(\"<name>second</name>\", description)\n+        self.assertIn(\"second\", manager._tools_schema)\n+\n+    async def test_describe_mcp_tools_stops_on_repeated_cursor(self):\n+        calls = []\n+\n+        class _LoopingSession:\n+            async def list_tools(self, *, params=None):\n+                calls.append(params.cursor if params else None)\n+                if len(calls) > 5:\n+                    raise AssertionError(\"pagination did not stop\")\n+                return _ListToolsResult([_Tool(\"echo\", \"Echo\", {\"type\": \"object\"})], \"same\")\n+\n+        manager = MCPTools(\"https://example.test/mcp\", \"streamable-http\")\n+\n+        @asynccontextmanager\n+        async def fake_session(_self):\n+            yield _LoopingSession()\n+\n+        with patch.object(MCPTools, \"_session\", fake_session):\n+            await manager.describe_mcp_tools()\n+\n+        self.assertEqual(calls, [None, \"same\"])\n+\n     async def test_describe_mcp_tools_accepts_schema_without_properties(self):\n         # \"properties\" is optional in a tool inputSchema, e.g. a tool with no arguments.\n         for schema in ({\"type\": \"object\"}, {\"type\": \"object\", \"properties\": None}):"
+  }
+ ],
+ "test_files": [
+  "mcp-scan/pytests/test_mcp_sdk_v2.py"
+ ]
+}

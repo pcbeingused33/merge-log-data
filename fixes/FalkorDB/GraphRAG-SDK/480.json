@@ -1,0 +1,33 @@
+{
+ "repo": "FalkorDB/GraphRAG-SDK",
+ "number": 480,
+ "url": "https://github.com/FalkorDB/GraphRAG-SDK/pull/480",
+ "title": "fix(ingestion): keep chunk text, index and id over chunker metadata",
+ "merged_at": "2026-12-10T13:19:51Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n \n ### Fixed\n \n+- **Chunker metadata no longer overwrites a Chunk's own fields**\n+  ([#462](https://github.com/FalkorDB/GraphRAG-SDK/issues/462)). A custom\n+  chunker returning `text`, `index` or `id` in `TextChunk.metadata` replaced the\n+  stored passage, position or node id. The chunk's values are now kept.\n+  The same applies to `DocumentInfo.metadata`: `id`, `path` and `content_hash`\n+  no longer replace the Document's own values.\n - **`FixedSizeChunking` and `SentenceTokenCapChunking` reject a negative\n   overlap** (`chunk_overlap`, `overlap_sentences`) with a `ValueError` instead\n   of accepting it and silently dropping text between chunks."
+  },
+  {
+   "filename": "graphrag_sdk/src/graphrag_sdk/ingestion/lexical_graph.py",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 14,
+   "patch": "@@ -66,6 +66,17 @@ def _reported_short(reported: Any, expected: int) -> bool:\n     return isinstance(reported, int) and not isinstance(reported, bool) and reported < expected\n \n \n+def _node_properties(metadata: dict[str, Any], **own: Any) -> dict[str, Any]:\n+    \"\"\"Node properties from caller metadata plus the node's own fields.\n+\n+    The node's own fields win over same-named metadata, and an ``id`` key is\n+    dropped: it would re-key the node its edges are matched on.\n+    \"\"\"\n+    properties = {**metadata, **own}\n+    properties.pop(\"id\", None)\n+    return properties\n+\n+\n class LexicalGraphWriter:\n     \"\"\"Writes the Document to Chunk provenance chain, and entity mentions.\n \n@@ -114,11 +125,10 @@ async def _build_lexical_graph(\n         description of the shortfall for the caller to record.\n         \"\"\"\n         # Document node\n-        doc_node = GraphNode(\n-            id=doc_info.uid,\n-            label=\"Document\",\n-            properties={\"path\": doc_info.path or \"\", **doc_info.metadata},\n-        )\n+        doc_properties = _node_properties(doc_info.metadata, path=doc_info.path or \"\")\n+        # Only _mark_content_hash may record this, once the run is complete.\n+        doc_properties.pop(\"content_hash\", None)\n+        doc_node = GraphNode(id=doc_info.uid, label=\"Document\", properties=doc_properties)\n         await self.graph_store.upsert_nodes([doc_node])\n \n         # Chunk nodes + PART_OF relationships\n@@ -129,15 +139,8 @@ async def _build_lexical_graph(\n         prev_chunk_id: str | None = None\n \n         for chunk in chunks.chunks:\n-            chunk_node = GraphNode(\n-                id=chunk.uid,\n-                label=\"Chunk\",\n-                properties={\n-                    \"text\": chunk.text,\n-                    \"index\": chunk.index,\n-                    **chunk.metadata,\n-                },\n-            )\n+            properties = _node_properties(chunk.metadata, text=chunk.text, index=chunk.index)\n+            chunk_node = GraphNode(id=chunk.uid, label=\"Chunk\", properties=properties)\n             chunk_nodes.append(chunk_node)\n \n             # Document -[PART_OF]-> Chunk"
+  },
+  {
+   "filename": "graphrag_sdk/tests/test_lexical_graph_chunk_metadata.py",
+   "status": "added",
+   "additions": 49,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,49 @@\n+\"\"\"Metadata must not replace a Chunk or Document node's own fields (#462).\"\"\"\n+\n+from __future__ import annotations\n+\n+from graphrag_sdk.core.models import DocumentInfo, TextChunk, TextChunks\n+from graphrag_sdk.ingestion.lexical_graph import LexicalGraphWriter\n+\n+\n+async def test_chunk_metadata_does_not_overwrite_chunk_fields(ctx, mock_graph_store):\n+    writer = LexicalGraphWriter()\n+    writer.graph_store = mock_graph_store\n+    chunk = TextChunk(\n+        uid=\"chunk-0\",\n+        text=\"Original passage.\",\n+        index=0,\n+        metadata={\"id\": \"other-id\", \"text\": \"Other metadata.\", \"index\": 99, \"page\": 3},\n+    )\n+\n+    await writer._build_lexical_graph(DocumentInfo(uid=\"doc\"), TextChunks(chunks=[chunk]), ctx)\n+\n+    (node,) = [\n+        n\n+        for call in mock_graph_store.upsert_nodes.call_args_list\n+        for n in call[0][0]\n+        if n.label == \"Chunk\"\n+    ]\n+    assert node.id == \"chunk-0\"\n+    assert node.properties == {\"text\": \"Original passage.\", \"index\": 0, \"page\": 3}\n+\n+\n+async def test_document_metadata_does_not_overwrite_document_fields(ctx, mock_graph_store):\n+    writer = LexicalGraphWriter()\n+    writer.graph_store = mock_graph_store\n+    doc_info = DocumentInfo(\n+        uid=\"doc\",\n+        path=\"report.pdf\",\n+        metadata={\"id\": \"other-id\", \"path\": \"other.pdf\", \"content_hash\": \"abc\", \"page_count\": 3},\n+    )\n+\n+    await writer._build_lexical_graph(doc_info, TextChunks(chunks=[]), ctx)\n+\n+    (node,) = [\n+        n\n+        for call in mock_graph_store.upsert_nodes.call_args_list\n+        for n in call[0][0]\n+        if n.label == \"Document\"\n+    ]\n+    assert node.id == \"doc\"\n+    assert node.properties == {\"path\": \"report.pdf\", \"page_count\": 3}"
+  }
+ ],
+ "test_files": [
+  "graphrag_sdk/tests/test_lexical_graph_chunk_metadata.py"
+ ]
+}

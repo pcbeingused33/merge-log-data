@@ -1,0 +1,26 @@
+{
+ "repo": "nextdns/nextdns",
+ "number": 1196,
+ "url": "https://github.com/nextdns/nextdns/pull/1196",
+ "title": "bug: keep the interface condition in saved profile rules",
+ "merged_at": "2026-12-11T06:52:58Z",
+ "files": [
+  {
+   "filename": "config/profile.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 16,
+   "patch": "@@ -12,6 +12,7 @@ type profile struct {\n \tID      string\n \tPrefix  *net.IPNet\n \tMAC     net.HardwareAddr\n+\tIface   string\n \tDestIPs []net.IP\n \tUser    string\n }\n@@ -49,6 +50,7 @@ func newConfig(v string) (profile, error) {\n \t} else if mac, err := net.ParseMAC(cond); err == nil {\n \t\tc.MAC = mac\n \t} else if iface, _ := net.InterfaceByName(cond); iface != nil {\n+\t\tc.Iface = cond\n \t\taddrs, _ := iface.Addrs()\n \t\tfor _, addr := range addrs {\n \t\t\tif ipnet, ok := addr.(*net.IPNet); ok {\n@@ -87,7 +89,8 @@ func (p profile) Match(sourceIP, destIP net.IP, mac net.HardwareAddr, user strin\n \t\t\treturn false\n \t\t}\n \t}\n-\tif len(p.DestIPs) > 0 {\n+\t// An interface rule with no address matches nothing.\n+\tif p.Iface != \"\" {\n \t\tif destIP == nil {\n \t\t\treturn false\n \t\t}\n@@ -102,7 +105,7 @@ func (p profile) Match(sourceIP, destIP net.IP, mac net.HardwareAddr, user strin\n }\n \n func (p profile) isDefault() bool {\n-\treturn p.Prefix == nil && len(p.MAC) == 0 && len(p.DestIPs) == 0 && p.User == \"\"\n+\treturn p.Prefix == nil && len(p.MAC) == 0 && p.Iface == \"\" && p.User == \"\"\n }\n \n func (p profile) String() string {\n@@ -115,6 +118,9 @@ func (p profile) String() string {\n \tif p.Prefix != nil {\n \t\treturn fmt.Sprintf(\"%s=%s\", p.Prefix, p.ID)\n \t}\n+\tif p.Iface != \"\" {\n+\t\treturn fmt.Sprintf(\"%s=%s\", p.Iface, p.ID)\n+\t}\n \treturn p.ID\n }\n \n@@ -180,25 +186,13 @@ func (ps *Profiles) Set(value string) error {\n \tfor i, _p := range *ps {\n \t\tif (p.User != \"\" && p.User == _p.User) ||\n \t\t\t(p.MAC != nil && _p.MAC != nil && bytes.Equal(p.MAC, _p.MAC)) ||\n-\t\t\t(p.DestIPs != nil && _p.DestIPs != nil && ipListEqual(p.DestIPs, _p.DestIPs)) ||\n+\t\t\t(p.Iface != \"\" && p.Iface == _p.Iface) ||\n \t\t\t(p.Prefix != nil && _p.Prefix != nil && p.Prefix.String() == _p.Prefix.String()) ||\n-\t\t\t(p.MAC == nil && p.Prefix == nil && p.DestIPs == nil && p.User == \"\" && _p.MAC == nil && _p.Prefix == nil && _p.DestIPs == nil && _p.User == \"\") {\n+\t\t\t(p.isDefault() && _p.isDefault()) {\n \t\t\t(*ps)[i] = p\n \t\t\treturn nil\n \t\t}\n \t}\n \t*ps = append(*ps, p)\n \treturn nil\n }\n-\n-func ipListEqual(a, b []net.IP) bool {\n-\tif len(a) != len(b) {\n-\t\treturn false\n-\t}\n-\tfor i := range a {\n-\t\tif !a[i].Equal(b[i]) {\n-\t\t\treturn false\n-\t\t}\n-\t}\n-\treturn true\n-}"
+  },
+  {
+   "filename": "config/profile_test.go",
+   "status": "modified",
+   "additions": 36,
+   "deletions": 0,
+   "patch": "@@ -2,6 +2,7 @@ package config\n \n import (\n \t\"net\"\n+\t\"reflect\"\n \t\"testing\"\n )\n \n@@ -143,3 +144,38 @@ func TestProfiles_Set_ReplacesUserRule(t *testing.T) {\n \t\tt.Fatalf(\"Profiles.GetWithUser() = %v, want %v\", got, \"profile2\")\n \t}\n }\n+\n+func TestProfiles_InterfaceRuleRoundTrip(t *testing.T) {\n+\tifaces, err := net.Interfaces()\n+\tif err != nil {\n+\t\tt.Fatalf(\"net.Interfaces() = Err %v\", err)\n+\t}\n+\tvar name string\n+\tfor _, iface := range ifaces {\n+\t\tif addrs, _ := iface.Addrs(); iface.Flags&net.FlagLoopback != 0 && len(addrs) > 0 {\n+\t\t\tname = iface.Name\n+\t\t\tbreak\n+\t\t}\n+\t}\n+\tif name == \"\" {\n+\t\tt.Skip(\"no loopback interface with addresses\")\n+\t}\n+\n+\tvar ps Profiles\n+\tfor _, v := range []string{\"default\", name + \"=first\", name + \"=second\"} {\n+\t\tif err := ps.Set(v); err != nil {\n+\t\t\tt.Fatalf(\"Profiles.Set(%s) = Err %v\", v, err)\n+\t\t}\n+\t}\n+\twant := []string{\"default\", name + \"=second\"}\n+\tif got := ps.Strings(); !reflect.DeepEqual(got, want) {\n+\t\tt.Errorf(\"Profiles.Strings() = %q, want %q\", got, want)\n+\t}\n+}\n+\n+func TestProfiles_InterfaceWithoutAddressDoesNotMatch(t *testing.T) {\n+\tps := Profiles{{ID: \"default\"}, {ID: \"vpn\", Iface: \"tun0\"}}\n+\tif got := ps.Get(nil, net.ParseIP(\"192.0.2.1\"), nil); got != \"default\" {\n+\t\tt.Errorf(\"Profiles.Get() = %q, want %q\", got, \"default\")\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "config/profile_test.go"
+ ]
+}

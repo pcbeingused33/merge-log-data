@@ -1,0 +1,26 @@
+{
+ "repo": "docker/docker-agent",
+ "number": 5141,
+ "url": "https://github.com/docker/docker-agent/pull/5141",
+ "title": "fix(chat): do not treat text as binary when the 8KB sniff splits a rune",
+ "merged_at": "2026-12-08T17:52:13Z",
+ "files": [
+  {
+   "filename": "pkg/chat/chat.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 14,
+   "patch": "@@ -2,9 +2,9 @@ package chat\n \n import (\n \t\"fmt\"\n+\t\"io\"\n \t\"os\"\n \t\"path/filepath\"\n-\t\"slices\"\n \t\"strings\"\n \t\"unicode/utf8\"\n \n@@ -469,20 +469,21 @@ func isTextByContent(filePath string) bool {\n \t}\n \tdefer f.Close()\n \n-\tbuf := make([]byte, 8*1024)\n-\tn, _ := f.Read(buf)\n-\tif n == 0 {\n-\t\t// Empty files are treated as text\n-\t\treturn true\n-\t}\n-\n+\t// Read far enough past the sniffed block to complete a rune that starts\n+\t// inside it.\n+\tconst sniffLen = 8 * 1024\n+\tbuf := make([]byte, sniffLen+utf8.UTFMax-1)\n+\tn, _ := io.ReadFull(f, buf)\n \tdata := buf[:n]\n \n-\t// Check for null bytes (strong binary indicator)\n-\tif slices.Contains(data, 0) {\n-\t\treturn false\n+\t// Empty files are treated as text.\n+\tfor i := 0; i < min(n, sniffLen); {\n+\t\tr, size := utf8.DecodeRune(data[i:])\n+\t\t// Null bytes are a strong binary indicator\n+\t\tif r == 0 || (r == utf8.RuneError && size == 1) {\n+\t\t\treturn false\n+\t\t}\n+\t\ti += size\n \t}\n-\n-\t// Check if the content is valid UTF-8\n-\treturn utf8.Valid(data)\n+\treturn true\n }"
+  },
+  {
+   "filename": "pkg/chat/chat_test.go",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -5,6 +5,7 @@ import (\n \t\"fmt\"\n \t\"os\"\n \t\"path/filepath\"\n+\t\"strings\"\n \t\"testing\"\n \n \t\"github.com/stretchr/testify/assert\"\n@@ -118,6 +119,34 @@ func TestIsTextFile_KnownBinaryExtensions(t *testing.T) {\n \t}\n }\n \n+func TestIsTextFile_RuneSplitAtSniffBoundary(t *testing.T) {\n+\tt.Parallel()\n+\ttmpDir := t.TempDir()\n+\tprefix := strings.Repeat(\"a\", 8*1024-1)\n+\n+\ttests := []struct {\n+\t\tname    string\n+\t\tcontent string\n+\t\twant    bool\n+\t}{\n+\t\t{name: \"2-byte rune across boundary\", content: prefix + \"ñ and more text\", want: true},\n+\t\t{name: \"4-byte rune across boundary\", content: prefix[2:] + \"🐳 and more text\", want: true},\n+\t\t{name: \"invalid byte at boundary\", content: prefix + \"\\xff and more text\", want: false},\n+\t\t{name: \"file ending in a truncated rune\", content: prefix + \"\\xc3\", want: false},\n+\t\t{name: \"invalid continuation past boundary\", content: prefix + \"\\xc3\\x00\", want: false},\n+\t\t{name: \"crossing rune truncated at EOF\", content: prefix + \"\\xe2\\x82\", want: false},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\t\t\tfile := filepath.Join(tmpDir, strings.ReplaceAll(tt.name, \" \", \"_\")+\".custom\")\n+\t\t\trequire.NoError(t, os.WriteFile(file, []byte(tt.content), 0o644))\n+\t\t\tassert.Equal(t, tt.want, IsTextFile(file))\n+\t\t})\n+\t}\n+}\n+\n func TestIsTextFile_ByteSniffing(t *testing.T) {\n \tt.Parallel()\n \ttmpDir := t.TempDir()"
+  }
+ ],
+ "test_files": [
+  "pkg/chat/chat_test.go"
+ ]
+}

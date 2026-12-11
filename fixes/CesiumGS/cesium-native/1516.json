@@ -1,0 +1,41 @@
+{
+ "repo": "CesiumGS/cesium-native",
+ "number": 1516,
+ "url": "https://github.com/CesiumGS/cesium-native/pull/1516",
+ "title": "fix(spz): use the file's SH degree for the per-splat stride",
+ "merged_at": "2026-12-10T21:28:17Z",
+ "files": [
+  {
+   "filename": "CHANGES.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -6,6 +6,7 @@\n \n - Fixed a crash that occurred when the same `GeoJsonDocumentRasterOverlay` was attached to a tileset multiple times.\n - `QuantizedMeshLoader` now rejects quantized-mesh tiles with out-of-range triangle or edge indices instead of reading and writing out of bounds. It also handles empty edges and guards against overflow in vertex and index counts.\n+- Fixed a bug where, in SPZ files with spherical harmonics of degree 2 or 3, the lower-degree coefficients of every splat except the first were read from the wrong splat, resulting in noisy view-dependent colors.\n \n ##### Deprecated :hourglass_flowing_sand:\n "
+  },
+  {
+   "filename": "CesiumGltfReader/src/decodeSpz.cpp",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 11,
+   "patch": "@@ -134,17 +134,16 @@ void copyShCoeff(\n     const spz::GaussianCloud& gaussian,\n     int degree,\n     int coeffIndex) {\n-  size_t base = 0;\n-  size_t stride = 0;\n-  if (degree == 1) {\n-    stride = 9;\n-  } else if (degree == 2) {\n-    stride = 24;\n-    base = 9;\n-  } else if (degree == 3) {\n-    stride = 45;\n-    base = 24;\n-  }\n+  // Each splat stores the coefficients of every degree up to\n+  // `gaussian.shDegree`, so the distance between splats depends on the file's\n+  // SH degree, not on the degree being copied. A degree `d` has `2d + 1`\n+  // coefficients, and all degrees up to `d` add up to `(d + 1)^2 - 1`, each\n+  // made of 3 floats.\n+  const size_t base = static_cast<size_t>(degree * degree - 1) * 3;\n+  const size_t stride =\n+      static_cast<size_t>(\n+          (gaussian.shDegree + 1) * (gaussian.shDegree + 1) - 1) *\n+      3;\n \n   CesiumGltf::Accessor* pAccessor = findAccessor(\n       readGltf,"
+  },
+  {
+   "filename": "CesiumGltfReader/test/TestGltfReader.cpp",
+   "status": "modified",
+   "additions": 46,
+   "deletions": 0,
+   "patch": "@@ -2082,6 +2082,52 @@ TEST_CASE(\"SPZ decoding works properly\") {\n     REQUIRE(opacityView.size() == 1);\n     CHECK(opacityView[0] == 0.00784329232f);\n   }\n+\n+  SUBCASE(\"Spherical harmonics of every degree are read for each splat\") {\n+    // Two splats with shDegree 3. Each splat stores 15 RGB coefficients\n+    // (3 for degree 1, 5 for degree 2 and 7 for degree 3), and the quantized\n+    // value of coefficient `j` of splat `i` for channel `c` is\n+    // `2 + (i * 15 + j) * 8 + c`, so every coefficient is unique.\n+    GltfReader reader;\n+    GltfReaderResult result = reader.readGltf(readFile(\n+        std::filesystem::path(CesiumGltfReader_TEST_DATA_DIR) / \"SpzSplat\" /\n+        \"sh-degree-3.glb\"));\n+    REQUIRE(result.model);\n+    const Model& model = result.model.value();\n+\n+    REQUIRE(model.meshes.size() == 1);\n+    REQUIRE(model.meshes[0].primitives.size() == 1);\n+\n+    const std::unordered_map<std::string, int32_t>& attributes =\n+        model.meshes[0].primitives[0].attributes;\n+\n+    const int32_t coefficientsPerSplat = 15;\n+    for (int32_t degree = 1; degree <= 3; ++degree) {\n+      for (int32_t coeff = 0; coeff < 2 * degree + 1; ++coeff) {\n+        const std::string name = fmt::format(\n+            \"KHR_gaussian_splatting:SH_DEGREE_{}_COEF_{}\",\n+            degree,\n+            coeff);\n+        CAPTURE(name);\n+        REQUIRE(attributes.contains(name));\n+        AccessorView<glm::vec3> view(model, attributes.at(name));\n+        REQUIRE(view.status() == AccessorViewStatus::Valid);\n+        REQUIRE(view.size() == 2);\n+\n+        const int32_t j = degree * degree - 1 + coeff;\n+        for (int32_t i = 0; i < 2; ++i) {\n+          CAPTURE(i);\n+          const float quantized =\n+              static_cast<float>(2 + (i * coefficientsPerSplat + j) * 8);\n+          const glm::vec3 expected(\n+              (quantized - 128.0f) / 128.0f,\n+              (quantized + 1.0f - 128.0f) / 128.0f,\n+              (quantized + 2.0f - 128.0f) / 128.0f);\n+          CHECK(view[i] == expected);\n+        }\n+      }\n+    }\n+  }\n }\n \n TEST_CASE(\"Replaces an illegal Draco indices accessor componentType\") {"
+  },
+  {
+   "filename": "CesiumGltfReader/test/data/SpzSplat/sh-degree-3.glb",
+   "status": "added",
+   "additions": 0,
+   "deletions": 0,
+   "patch": null
+  }
+ ],
+ "test_files": [
+  "CesiumGltfReader/test/TestGltfReader.cpp",
+  "CesiumGltfReader/test/data/SpzSplat/sh-degree-3.glb"
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 436,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/436",
+ "title": "fix(mcp): keep every content block of an MCP tool result",
+ "merged_at": "2026-12-10T05:34:34Z",
+ "files": [
+  {
+   "filename": "npcpy/serve.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -116,6 +116,7 @@ def _fail_with_undefined_error(self, *args, **kwargs):\n     create_chat_stream,\n     create_tool_agent_stream,\n     accumulate_tool_call_deltas,\n+    mcp_content_text,\n     create_jinx_stream,\n )\n import json\n@@ -5394,7 +5395,7 @@ def _execute_tool():\n                                     print(f\"[MCP] Raw result type: {type(result)}, value: {result}\")\n                                     if hasattr(result, 'content'):\n                                         if result.content and len(result.content) > 0:\n-                                            content = str(result.content[0].text)\n+                                            content = mcp_content_text(result.content)\n                                         else:\n                                             content = str(result)\n                                     else:"
+  },
+  {
+   "filename": "npcpy/streaming.py",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 1,
+   "patch": "@@ -310,6 +310,15 @@ def resolve_npc_tools(npc, mcp_clients_cache: dict = None,\n     return tools_for_llm, tool_executors\n \n \n+def mcp_content_text(blocks) -> str:\n+    \"\"\"Join the text of every MCP content block, naming the non-text ones.\"\"\"\n+    return \"\\n\".join(\n+        str(block.text) if hasattr(block, 'text')\n+        else \"[{} content]\".format(getattr(block, 'type', 'non-text'))\n+        for block in blocks\n+    )\n+\n+\n def execute_tool(tool_name: str, tool_args: dict, tool_id: str,\n                  tool_executors: dict, npc=None) -> StreamEvent:\n     \"\"\"Execute a single tool and return a StreamEvent (tool_result or tool_error).\"\"\"\n@@ -339,7 +348,7 @@ def execute_tool(tool_name: str, tool_args: dict, tool_id: str,\n             tool_func = executor.get('tool_func')\n             result = tool_func(**(tool_args if isinstance(tool_args, dict) else {}))\n             if hasattr(result, 'content') and result.content and len(result.content) > 0:\n-                tool_content = str(result.content[0].text)\n+                tool_content = mcp_content_text(result.content)\n             else:\n                 tool_content = str(result) if result is not None else \"Tool returned no result\"\n "
+  },
+  {
+   "filename": "tests/test_mcp_multi_block_result.py",
+   "status": "added",
+   "additions": 95,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,95 @@\n+\"\"\"An MCP tool result can carry several content blocks; none may be dropped.\"\"\"\n+\n+import copy\n+from types import SimpleNamespace as NS\n+\n+import pytest\n+\n+from npcpy import serve\n+from npcpy.streaming import execute_tool\n+\n+\n+def _text(value):\n+    return NS(type=\"text\", text=value)\n+\n+\n+IMAGE = NS(type=\"image\", data=\"aGk=\", mimeType=\"image/png\")\n+\n+\n+@pytest.mark.parametrize(\n+    \"blocks, expected\",\n+    [\n+        ([_text(\"a\"), _text(\"b\")], \"a\\nb\"),\n+        ([IMAGE, _text(\"caption\")], \"[image content]\\ncaption\"),\n+    ],\n+)\n+def test_execute_tool_keeps_every_mcp_content_block(blocks, expected):\n+    executors = {\"t\": {\"type\": \"mcp\", \"tool_func\": lambda **kw: NS(content=blocks)}}\n+\n+    event = execute_tool(\"t\", {}, \"id1\", executors)\n+\n+    assert event.type == \"tool_result\", event.data\n+    assert event.data[\"result\"] == expected\n+\n+\n+class _FakeMCPClient:\n+    available_tools_llm = [\n+        {\n+            \"type\": \"function\",\n+            \"function\": {\n+                \"name\": \"chat\",\n+                \"description\": \"n\",\n+                \"parameters\": {\"type\": \"object\", \"properties\": {}},\n+            },\n+        }\n+    ]\n+    tool_map = {\"chat\": lambda **kw: NS(content=[_text(\"a\"), _text(\"b\")])}\n+\n+    def connect_sync(self, path):\n+        return True\n+\n+    def is_connected(self):\n+        return True\n+\n+\n+def _delta(content=None, tool_calls=None):\n+    return NS(\n+        choices=[NS(delta=NS(content=content, reasoning_content=None, tool_calls=tool_calls))],\n+        usage=None,\n+    )\n+\n+\n+def test_tool_agent_stream_sends_every_mcp_content_block(monkeypatch):\n+    call = NS(index=0, id=\"t1\", type=\"function\", function=NS(name=\"chat\", arguments=\"{}\"))\n+    turns = iter([[_delta(tool_calls=[call])]])\n+    sent = []\n+\n+    def fake_llm(**kwargs):\n+        sent.append(copy.deepcopy(kwargs[\"messages\"]))\n+        return {\"response\": iter(next(turns, [_delta(content=\"done\")])), \"usage\": {}}\n+\n+    monkeypatch.setattr(serve, \"get_llm_response_with_handling\", fake_llm)\n+    monkeypatch.setattr(serve, \"resolve_mcp_server_path\", lambda *a, **k: \"/fake/mcp.py\")\n+    monkeypatch.setattr(serve, \"MCPClientNPC\", _FakeMCPClient)\n+    if hasattr(serve.app, \"mcp_clients_cache\"):\n+        monkeypatch.setattr(serve.app, \"mcp_clients_cache\", {})\n+    monkeypatch.setitem(serve.app.config, \"TESTING\", True)\n+\n+    with serve.app.test_client() as client:\n+        client.post(\n+            \"/api/stream\",\n+            json={\n+                \"commandstr\": \"hi\",\n+                \"conversationId\": \"conv-mcp-multi-block\",\n+                \"model\": \"m\",\n+                \"provider\": \"openai\",\n+                \"executionMode\": \"tool_agent\",\n+                \"mcpServerPath\": \"/fake/mcp.py\",\n+                \"maxAgentIterations\": 2,\n+                \"extractMemories\": False,\n+            },\n+        ).get_data()\n+\n+    assert len(sent) >= 2\n+    results = [m[\"content\"] for m in sent[1] if m.get(\"role\") == \"tool\"]\n+    assert results == [\"a\\nb\"]"
+  }
+ ],
+ "test_files": [
+  "tests/test_mcp_multi_block_result.py"
+ ]
+}

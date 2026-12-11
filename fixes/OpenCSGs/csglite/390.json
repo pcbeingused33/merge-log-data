@@ -1,0 +1,41 @@
+{
+ "repo": "OpenCSGs/csglite",
+ "number": 390,
+ "url": "https://github.com/OpenCSGs/csglite/pull/390",
+ "title": "fix(server): read message.reasoning when converting to Anthropic and Responses output",
+ "merged_at": "2026-12-08T00:32:50Z",
+ "files": [
+  {
+   "filename": "internal/server/handlers_anthropic.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 1,
+   "patch": "@@ -518,10 +518,14 @@ func streamOpenAIChatAsAnthropic(w http.ResponseWriter, body io.Reader) (promptT\n \t\t\treturn nil\n \t\t}\n \t\tdelta := choice.Delta\n+\t\t// Chunks are not trimmed: whitespace can be split across them.\n \t\treasoning := delta.ReasoningContent\n \t\tif reasoning == \"\" {\n \t\t\treasoning = delta.Thinking\n \t\t}\n+\t\tif reasoning == \"\" {\n+\t\t\treasoning = delta.Reasoning\n+\t\t}\n \t\twriteTextDelta(\"thinking\", reasoning)\n \t\twriteTextDelta(\"text\", anthropicContentText(delta.Content))\n \n@@ -1316,9 +1320,19 @@ func anthropicContentText(content interface{}) string {\n \t}\n }\n \n+// openAIMessageReasoning returns the reasoning text of a complete\n+// OpenAI-compatible message. Backends report it either as reasoning_content or\n+// as reasoning; a blank reasoning_content counts as absent.\n+func openAIMessageReasoning(msg *api.Message) string {\n+\tif strings.TrimSpace(msg.ReasoningContent) != \"\" {\n+\t\treturn msg.ReasoningContent\n+\t}\n+\treturn msg.Reasoning\n+}\n+\n func anthropicContentBlocksFromOpenAIMessage(msg *api.Message) []api.AnthropicContentBlock {\n \tblocks := make([]api.AnthropicContentBlock, 0, 2+len(msg.ToolCalls))\n-\tif reasoning := strings.TrimSpace(msg.ReasoningContent); reasoning != \"\" {\n+\tif reasoning := strings.TrimSpace(openAIMessageReasoning(msg)); reasoning != \"\" {\n \t\tblocks = append(blocks, api.AnthropicContentBlock{\n \t\t\tType:     \"thinking\",\n \t\t\tThinking: reasoning,"
+  },
+  {
+   "filename": "internal/server/handlers_anthropic_test.go",
+   "status": "modified",
+   "additions": 80,
+   "deletions": 0,
+   "patch": "@@ -1157,3 +1157,83 @@ func TestAnthropicRequestToProxyBody_OmitsUnsetSamplingParams(t *testing.T) {\n \t\t}\n \t})\n }\n+\n+func TestAnthropicMessageResponseFromOpenAI_UsesReasoningField(t *testing.T) {\n+\topenAIResp := api.OpenAIChatResponse{\n+\t\tModel: \"test/model\",\n+\t\tChoices: []api.OpenAIChoice{{\n+\t\t\tMessage: &api.Message{\n+\t\t\t\tRole:      \"assistant\",\n+\t\t\t\tReasoning: \"hidden reasoning\",\n+\t\t\t\tContent:   \"visible answer\",\n+\t\t\t},\n+\t\t}},\n+\t}\n+\n+\tgot, err := anthropicMessageResponseFromOpenAI(\"msg_test\", \"test/model\", openAIResp, 5)\n+\tif err != nil {\n+\t\tt.Fatalf(\"anthropicMessageResponseFromOpenAI returned error: %v\", err)\n+\t}\n+\tif len(got.Content) != 2 || got.Content[0].Type != \"thinking\" || got.Content[0].Thinking != \"hidden reasoning\" {\n+\t\tt.Fatalf(\"expected thinking block from message.reasoning, got %#v\", got.Content)\n+\t}\n+}\n+\n+func TestHandleAnthropicMessagesProxyStreamsReasoningField(t *testing.T) {\n+\tengine := &fakeChatCompletionEngine{\n+\t\tresp: api.OpenAIChatResponse{\n+\t\t\tID:      \"chatcmpl-test\",\n+\t\t\tObject:  \"chat.completion\",\n+\t\t\tCreated: 123,\n+\t\t\tModel:   \"test/model\",\n+\t\t\tChoices: []api.OpenAIChoice{{\n+\t\t\t\tMessage: &api.Message{\n+\t\t\t\t\tRole:      \"assistant\",\n+\t\t\t\t\tReasoning: \"stream hidden reasoning\",\n+\t\t\t\t\tContent:   \"stream visible answer\",\n+\t\t\t\t},\n+\t\t\t}},\n+\t\t},\n+\t}\n+\ts := newAnthropicProxyTestServer(t, engine)\n+\n+\tbody := `{\"model\":\"test/model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}`\n+\treq := httptest.NewRequest(http.MethodPost, \"/v1/messages\", strings.NewReader(body))\n+\treq.Header.Set(\"Anthropic-Version\", \"2023-06-01\")\n+\tw := httptest.NewRecorder()\n+\n+\ts.handleAnthropicMessages(w, req)\n+\n+\tif w.Code != http.StatusOK {\n+\t\tt.Fatalf(\"unexpected status code: %d body=%s\", w.Code, w.Body.String())\n+\t}\n+\tif !strings.Contains(w.Body.String(), `\"thinking\":\"stream hidden reasoning\"`) {\n+\t\tt.Fatalf(\"expected thinking delta from delta.reasoning, got %s\", w.Body.String())\n+\t}\n+}\n+\n+func TestStreamOpenAIChatAsAnthropicPrefersThinkingOverReasoning(t *testing.T) {\n+\tbody := `data: {\"choices\":[{\"index\":0,\"delta\":{\"thinking\":\"from thinking\",\"reasoning\":\"from reasoning\"}}]}` + \"\\n\\ndata: [DONE]\\n\\n\"\n+\tw := httptest.NewRecorder()\n+\n+\tif _, _, _, err := streamOpenAIChatAsAnthropic(w, strings.NewReader(body)); err != nil {\n+\t\tt.Fatalf(\"stream conversion failed: %v\", err)\n+\t}\n+\n+\tgot := w.Body.String()\n+\tif !strings.Contains(got, `\"thinking\":\"from thinking\"`) || strings.Contains(got, \"from reasoning\") {\n+\t\tt.Fatalf(\"expected thinking delta from delta.thinking, got %s\", got)\n+\t}\n+}\n+\n+func TestAnthropicContentBlocksSkipsBlankReasoningContent(t *testing.T) {\n+\tblocks := anthropicContentBlocksFromOpenAIMessage(&api.Message{\n+\t\tRole:             \"assistant\",\n+\t\tReasoningContent: \"\\n\\n\",\n+\t\tReasoning:        \"hidden reasoning\",\n+\t\tContent:          \"visible answer\",\n+\t})\n+\tif len(blocks) != 2 || blocks[0].Type != \"thinking\" || blocks[0].Thinking != \"hidden reasoning\" {\n+\t\tt.Fatalf(\"expected thinking block from message.reasoning, got %#v\", blocks)\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/server/handlers_responses.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -939,7 +939,7 @@ func responsesOutputFromOpenAIChatResponse(resp api.OpenAIChatResponse) ([]inter\n \tmsg := resp.Choices[0].Message\n \toutput := make([]interface{}, 0, 2+len(msg.ToolCalls))\n \toutputText := strings.TrimSpace(normalizeResponsesVisibleText(contentAsString(msg.Content)))\n-\tif reasoning := strings.TrimSpace(msg.ReasoningContent); reasoning != \"\" {\n+\tif reasoning := strings.TrimSpace(openAIMessageReasoning(msg)); reasoning != \"\" {\n \t\toutput = append(output, buildResponsesReasoningItem(fmt.Sprintf(\"rs_%d\", time.Now().UnixNano()), reasoning, \"completed\"))\n \t}\n \tif outputText != \"\" || len(msg.ToolCalls) == 0 {"
+  },
+  {
+   "filename": "internal/server/handlers_responses_test.go",
+   "status": "modified",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -289,3 +289,46 @@ func TestResponsesInputPreservesInputImageParts(t *testing.T) {\n \t\tt.Fatalf(\"text-only inference content = %#v, want plain string\", messages[1].Content)\n \t}\n }\n+\n+func TestResponsesOutputFromOpenAIChatResponseUsesReasoningField(t *testing.T) {\n+\tresp := api.OpenAIChatResponse{\n+\t\tChoices: []api.OpenAIChoice{{\n+\t\t\tMessage: &api.Message{\n+\t\t\t\tRole:      \"assistant\",\n+\t\t\t\tContent:   \"visible answer\",\n+\t\t\t\tReasoning: \"hidden reasoning\",\n+\t\t\t},\n+\t\t}},\n+\t}\n+\n+\toutput, _ := responsesOutputFromOpenAIChatResponse(resp)\n+\tif len(output) != 2 {\n+\t\tt.Fatalf(\"len(output) = %d, want reasoning and message items\", len(output))\n+\t}\n+\treasoning, ok := output[0].(map[string]interface{})\n+\tif !ok || reasoning[\"type\"] != \"reasoning\" || responsesReasoningItemText(reasoning) != \"hidden reasoning\" {\n+\t\tt.Fatalf(\"reasoning item = %#v, want hidden reasoning\", output[0])\n+\t}\n+}\n+\n+func TestResponsesOutputFromOpenAIChatResponseSkipsBlankReasoningContent(t *testing.T) {\n+\tresp := api.OpenAIChatResponse{\n+\t\tChoices: []api.OpenAIChoice{{\n+\t\t\tMessage: &api.Message{\n+\t\t\t\tRole:             \"assistant\",\n+\t\t\t\tContent:          \"visible answer\",\n+\t\t\t\tReasoningContent: \"\\n\\n\",\n+\t\t\t\tReasoning:        \"hidden reasoning\",\n+\t\t\t},\n+\t\t}},\n+\t}\n+\n+\toutput, _ := responsesOutputFromOpenAIChatResponse(resp)\n+\tif len(output) != 2 {\n+\t\tt.Fatalf(\"len(output) = %d, want reasoning and message items\", len(output))\n+\t}\n+\treasoning, ok := output[0].(map[string]interface{})\n+\tif !ok || responsesReasoningItemText(reasoning) != \"hidden reasoning\" {\n+\t\tt.Fatalf(\"reasoning item = %#v, want hidden reasoning\", output[0])\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/server/handlers_anthropic_test.go",
+  "internal/server/handlers_responses_test.go"
+ ]
+}
