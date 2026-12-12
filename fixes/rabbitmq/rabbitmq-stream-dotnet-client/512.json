@@ -1,0 +1,26 @@
+{
+ "repo": "rabbitmq/rabbitmq-stream-dotnet-client",
+ "number": 512,
+ "url": "https://github.com/rabbitmq/rabbitmq-stream-dotnet-client/pull/512",
+ "title": "Don't cache the routes of a failed super stream route query",
+ "merged_at": "2026-12-09T09:01:02Z",
+ "files": [
+  {
+   "filename": "RabbitMQ.Stream.Client/RawSuperStreamProducer.cs",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -457,7 +457,13 @@ public async Task<List<string>> Route(Message message, List<string> partitions)\n         }\n \n         var c = await _routingKeyQFunc(_superStream, key).ConfigureAwait(false);\n+        if (c.ResponseCode != ResponseCode.Ok)\n+        {\n+            throw new QueryException($\"route query failed code: {c.ResponseCode}\");\n+        }\n+\n         _cacheStream[key] = c.Streams;\n+\n         return (from resultStream in c.Streams\n                 where partitions.Contains(resultStream)\n                 select new List<string>() { resultStream }).FirstOrDefault();"
+  },
+  {
+   "filename": "Tests/KeyRoutingStrategyTests.cs",
+   "status": "added",
+   "additions": 34,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,34 @@\n+﻿// This source code is dual-licensed under the Apache License, version\n+// 2.0, and the Mozilla Public License, version 2.0.\n+// Copyright (c) 2017-2023 Broadcom. All Rights Reserved. The term \"Broadcom\" refers to Broadcom Inc. and/or its subsidiaries.\n+\n+using System.Collections.Generic;\n+using System.Threading.Tasks;\n+using RabbitMQ.Stream.Client;\n+using Xunit;\n+\n+namespace Tests;\n+\n+public class KeyRoutingStrategyTests\n+{\n+    [Fact]\n+    public async Task QueriesTheRouteAgainAfterAFailedQuery()\n+    {\n+        var responses = new Queue<RouteQueryResponse>(new[]\n+        {\n+            new RouteQueryResponse(1, ResponseCode.StreamNotAvailable, new List<string>()),\n+            new RouteQueryResponse(2, ResponseCode.Ok, new List<string> { \"invoices-italy\" })\n+        });\n+        var strategy = new KeyRoutingStrategy(_ => \"italy\",\n+            (_, _) => Task.FromResult(responses.Dequeue()), \"invoices\");\n+        var message = new Message(new byte[] { 1 });\n+        var partitions = new List<string> { \"invoices-italy\" };\n+\n+        var ex = await Assert.ThrowsAsync<QueryException>(async () =>\n+            await strategy.Route(message, partitions));\n+        Assert.Contains(ResponseCode.StreamNotAvailable.ToString(), ex.Message);\n+        Assert.Equal(partitions, await strategy.Route(message, partitions));\n+        // the successful answer is cached: a third query would find the queue empty\n+        Assert.Equal(partitions, await strategy.Route(message, partitions));\n+    }\n+}"
+  }
+ ],
+ "test_files": [
+  "Tests/KeyRoutingStrategyTests.cs"
+ ]
+}

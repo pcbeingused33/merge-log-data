@@ -1,0 +1,48 @@
+{
+ "repo": "umbraco/Umbraco-CMS",
+ "number": 24989,
+ "url": "https://github.com/umbraco/Umbraco-CMS/pull/24989",
+ "title": "Users: Allow any username characters when `AllowedUserNameCharacters` is empty",
+ "merged_at": "2026-12-08T10:13:03Z",
+ "files": [
+  {
+   "filename": "src/Umbraco.Core/Configuration/Models/SecuritySettings.cs",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -155,7 +155,9 @@ public class SecuritySettings\n     public bool MemberRequireUniqueEmail { get; set; } = StaticMemberRequireUniqueEmail;\n \n     /// <summary>\n-    ///     Gets or sets the set of allowed characters for a username\n+    ///     Gets or sets the characters allowed in the usernames of back-office users and members.\n+    ///     Set to an empty string to allow any character, matching ASP.NET Core Identity's\n+    ///     <c>UserOptions.AllowedUserNameCharacters</c>.\n     /// </summary>\n     [DefaultValue(StaticAllowedUserNameCharacters)]\n     public string AllowedUserNameCharacters { get; set; } = StaticAllowedUserNameCharacters;"
+  },
+  {
+   "filename": "src/Umbraco.Core/Services/UserService.cs",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -913,7 +913,8 @@ private async Task<UserOperationStatus> ValidateUserCreateModel(UserCreateModel\n         // User names can only contain the configured allowed characters. This is validated by ASP.NET Identity on create\n         // as the setting is applied to the BackOfficeIdentityOptions, but we need to check ourselves for updates.\n         var allowedUserNameCharacters = _securitySettings.AllowedUserNameCharacters;\n-        if (model.UserName.Any(c => allowedUserNameCharacters.Contains(c) == false))\n+        if (string.IsNullOrEmpty(allowedUserNameCharacters) is false &&\n+            model.UserName.Any(c => allowedUserNameCharacters.Contains(c) == false))\n         {\n             scope.Complete();\n             return Attempt.FailWithStatus<IUser?, UserOperationStatus>(UserOperationStatus.InvalidUserName, existingUser);"
+  },
+  {
+   "filename": "src/Umbraco.Infrastructure/Services/MemberEditingService.cs",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -407,7 +407,8 @@ private async Task<MemberEditingOperationStatus> ValidateMemberDataAsync(MemberE\n         // User names can only contain the configured allowed characters. This is validated by ASP.NET Identity on create\n         // as the setting is applied to the BackOfficeIdentityOptions, but we need to check ourselves for updates.\n         var allowedUserNameCharacters = _securitySettings.AllowedUserNameCharacters;\n-        if (model.Username.Any(c => allowedUserNameCharacters.Contains(c) == false))\n+        if (string.IsNullOrEmpty(allowedUserNameCharacters) is false &&\n+            model.Username.Any(c => allowedUserNameCharacters.Contains(c) == false))\n         {\n             return MemberEditingOperationStatus.InvalidUsername;\n         }"
+  },
+  {
+   "filename": "tests/Umbraco.Tests.Integration/Umbraco.Core/Services/UserServiceCrudTests.Update.cs",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -153,6 +153,33 @@ public async Task Can_Update_User_Name()\n         });\n     }\n \n+    [TestCase(\"\", true)]\n+    [TestCase(\"abcdefghijklmnopqrstuvwxyz@.\", false)]\n+    public async Task User_Name_Characters_Are_Validated_Unless_Allowed_Characters_Is_Empty(string allowedUserNameCharacters, bool shouldSucceed)\n+    {\n+        const string userName = \"tëst!#\";\n+        var userService = CreateUserService(securitySettings: new SecuritySettings\n+        {\n+            UsernameIsEmail = false,\n+            AllowedUserNameCharacters = allowedUserNameCharacters,\n+        });\n+\n+        var (updateModel, _) = await CreateUserForUpdate(userService);\n+        updateModel.UserName = userName;\n+\n+        var result = await userService.UpdateAsync(Constants.Security.SuperUserKey, updateModel);\n+\n+        if (shouldSucceed is false)\n+        {\n+            Assert.IsFalse(result.Success);\n+            Assert.AreEqual(UserOperationStatus.InvalidUserName, result.Status);\n+            return;\n+        }\n+\n+        Assert.IsTrue(result.Success);\n+        Assert.AreEqual(userName, result.Result!.Username);\n+    }\n+\n     [Test]\n     public async Task Cannot_Update_User_To_Have_No_Groups()\n     {"
+  },
+  {
+   "filename": "tests/Umbraco.Tests.Integration/Umbraco.Infrastructure/Services/MemberEditingServiceTests.cs",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 0,
+   "patch": "@@ -2,6 +2,7 @@\n using Microsoft.Extensions.DependencyInjection;\n using NUnit.Framework;\n using Umbraco.Cms.Core;\n+using Umbraco.Cms.Core.Configuration.Models;\n using Umbraco.Cms.Core.DependencyInjection;\n using Umbraco.Cms.Core.Models;\n using Umbraco.Cms.Core.Models.ContentEditing;\n@@ -12,6 +13,7 @@\n using Umbraco.Cms.Infrastructure.Security;\n using Umbraco.Cms.Tests.Common.Builders;\n using Umbraco.Cms.Tests.Common.Testing;\n+using Umbraco.Cms.Tests.Integration.Attributes;\n using Umbraco.Cms.Tests.Integration.Testing;\n \n namespace Umbraco.Cms.Tests.Integration.Umbraco.Infrastructure.Services;\n@@ -121,6 +123,29 @@ public async Task Can_Update_Member()\n         Assert.AreEqual(\"The updated author value\", member.GetValue<string>(\"author\"));\n     }\n \n+    public static void ConfigureAllowAnyUsernameCharacters(IUmbracoBuilder builder)\n+        => builder.Services.Configure<SecuritySettings>(settings => settings.AllowedUserNameCharacters = string.Empty);\n+\n+    [Test]\n+    [ConfigureBuilder(ActionName = nameof(ConfigureAllowAnyUsernameCharacters))]\n+    public async Task Can_Update_Member_Username_With_Any_Characters_When_Allowed_Characters_Is_Empty()\n+    {\n+        var member = await CreateMemberAsync();\n+\n+        var updateModel = new MemberUpdateModel\n+        {\n+            Email = member.Email,\n+            Username = \"tëst!#\",\n+            IsApproved = true,\n+            Variants = [new VariantModel { Name = member.Name! }],\n+        };\n+\n+        var result = await MemberEditingService.UpdateAsync(member.Key, updateModel, SuperUser());\n+        Assert.IsTrue(result.Success);\n+        Assert.AreEqual(MemberEditingOperationStatus.Success, result.Status.MemberEditingOperationStatus);\n+        Assert.AreEqual(\"tëst!#\", result.Result.Content!.Username);\n+    }\n+\n     [Test]\n     public async Task Can_Change_Member_Password()\n     {"
+  }
+ ],
+ "test_files": [
+  "tests/Umbraco.Tests.Integration/Umbraco.Core/Services/UserServiceCrudTests.Update.cs",
+  "tests/Umbraco.Tests.Integration/Umbraco.Infrastructure/Services/MemberEditingServiceTests.cs"
+ ]
+}

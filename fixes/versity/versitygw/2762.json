@@ -1,0 +1,49 @@
+{
+ "repo": "versity/versitygw",
+ "number": 2762,
+ "url": "https://github.com/versity/versitygw/pull/2762",
+ "title": "fix: handle max-parts=0 in azure and posix ListParts",
+ "merged_at": "2026-12-10T22:12:31Z",
+ "files": [
+  {
+   "filename": "backend/azure/azure.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -2021,6 +2021,16 @@ func (az *Azure) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3res\n \tif input.MaxParts != nil {\n \t\tmaxParts = *input.MaxParts\n \t}\n+\tif maxParts == 0 {\n+\t\t// S3 answers max-parts=0 with an empty page that isn't truncated.\n+\t\treturn s3response.ListPartsResult{\n+\t\t\tBucket:           *input.Bucket,\n+\t\t\tKey:              *input.Key,\n+\t\t\tParts:            []s3response.Part{},\n+\t\t\tPartNumberMarker: partNumberMarker,\n+\t\t\tStorageClass:     types.StorageClassStandard,\n+\t\t}, nil\n+\t}\n \n \tresp, blockListErr := client.GetBlockList(ctx, blockblob.BlockListTypeUncommitted, nil)\n \tif blockListErr != nil {"
+  },
+  {
+   "filename": "backend/azure/list_parts_test.go",
+   "status": "added",
+   "additions": 75,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,75 @@\n+// Copyright 2026 Versity Software\n+// This file is licensed under the Apache License, Version 2.0\n+// (the \"License\"); you may not use this file except in compliance\n+// with the License.  You may obtain a copy of the License at\n+//\n+//   http://www.apache.org/licenses/LICENSE-2.0\n+//\n+// Unless required by applicable law or agreed to in writing,\n+// software distributed under the License is distributed on an\n+// \"AS IS\" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY\n+// KIND, either express or implied.  See the License for the\n+// specific language governing permissions and limitations\n+// under the License.\n+\n+package azure\n+\n+import (\n+\t\"context\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"testing\"\n+\n+\t\"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob\"\n+\t\"github.com/aws/aws-sdk-go-v2/service/s3\"\n+)\n+\n+func TestListPartsZeroMaxParts(t *testing.T) {\n+\ttests := []struct {\n+\t\tname       string\n+\t\tmarker     string\n+\t\twantMarker int\n+\t}{\n+\t\t{name: \"no marker\", marker: \"\", wantMarker: 0},\n+\t\t{name: \"marker 1\", marker: \"1\", wantMarker: 1},\n+\t}\n+\n+\tfor _, tc := range tests {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\t\t\tswitch {\n+\t\t\t\tcase r.Method == http.MethodHead:\n+\t\t\t\t\t// checkIfMpExists issues GetProperties (HEAD) on the sgwtmp blob.\n+\t\t\t\t\tw.WriteHeader(http.StatusOK)\n+\t\t\t\tdefault:\n+\t\t\t\t\t// max-parts=0 must not read the block list or the zero-byte parts.\n+\t\t\t\t\tt.Errorf(\"unexpected request: %s %s\", r.Method, r.URL)\n+\t\t\t\t\thttp.Error(w, \"unexpected request\", http.StatusInternalServerError)\n+\t\t\t\t}\n+\t\t\t}))\n+\t\t\tt.Cleanup(srv.Close)\n+\n+\t\t\tclient, err := azblob.NewClientWithNoCredential(srv.URL+\"/\", nil)\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatalf(\"init client: %v\", err)\n+\t\t\t}\n+\t\t\taz := &Azure{client: client, serviceURL: srv.URL}\n+\n+\t\t\tres, err := az.ListParts(context.Background(), &s3.ListPartsInput{\n+\t\t\t\tBucket:           ptr(\"bkt\"),\n+\t\t\t\tKey:              ptr(\"obj\"),\n+\t\t\t\tUploadId:         ptr(\"upload\"),\n+\t\t\t\tPartNumberMarker: ptr(tc.marker),\n+\t\t\t\tMaxParts:         new(int32),\n+\t\t\t})\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatalf(\"list parts: %v\", err)\n+\t\t\t}\n+\t\t\tif len(res.Parts) != 0 || res.IsTruncated || res.NextPartNumberMarker != 0 ||\n+\t\t\t\tres.MaxParts != 0 || res.PartNumberMarker != tc.wantMarker {\n+\t\t\t\tt.Errorf(\"got parts=%v truncated=%v nextMarker=%v maxParts=%v marker=%v; want empty, complete page with maxParts=0 marker=%v\",\n+\t\t\t\t\tres.Parts, res.IsTruncated, res.NextPartNumberMarker, res.MaxParts, res.PartNumberMarker, tc.wantMarker)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "backend/posix/posix.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -4118,7 +4118,7 @@ func (p *Posix) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3resp\n \t\tfunc(i int, j int) bool { return parts[i].PartNumber < parts[j].PartNumber })\n \n \toldLen := len(parts)\n-\tif maxParts > 0 && len(parts) > maxParts {\n+\tif len(parts) > maxParts {\n \t\tparts = parts[:maxParts]\n \t}\n \tnewLen := len(parts)\n@@ -4130,7 +4130,7 @@ func (p *Posix) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3resp\n \n \treturn s3response.ListPartsResult{\n \t\tBucket:               bucket,\n-\t\tIsTruncated:          oldLen != newLen,\n+\t\tIsTruncated:          maxParts != 0 && oldLen != newLen,\n \t\tKey:                  object,\n \t\tMaxParts:             maxParts,\n \t\tNextPartNumberMarker: nextpart,"
+  },
+  {
+   "filename": "tests/integration/ListParts.go",
+   "status": "modified",
+   "additions": 63,
+   "deletions": 0,
+   "patch": "@@ -258,6 +258,69 @@ func ListParts_exceeding_max_parts(s *S3Conf) error {\n \t})\n }\n \n+func ListParts_zero_max_parts(s *S3Conf) error {\n+\ttestName := \"ListParts_zero_max_parts\"\n+\treturn actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {\n+\t\tobj := \"my-obj\"\n+\t\tout, err := createMp(s3client, bucket, obj)\n+\t\tif err != nil {\n+\t\t\treturn err\n+\t\t}\n+\n+\t\t_, _, err = uploadParts(s3client, 100, 2, bucket, obj, *out.UploadId)\n+\t\tif err != nil {\n+\t\t\treturn err\n+\t\t}\n+\n+\t\tfor _, tc := range []struct {\n+\t\t\tmarker     *string\n+\t\t\twantMarker string\n+\t\t}{\n+\t\t\t{marker: nil, wantMarker: \"0\"},\n+\t\t\t{marker: getPtr(\"1\"), wantMarker: \"1\"},\n+\t\t} {\n+\t\t\tctx, cancel := context.WithTimeout(context.Background(), shortTimeout)\n+\t\t\tres, err := s3client.ListParts(ctx, &s3.ListPartsInput{\n+\t\t\t\tBucket:           &bucket,\n+\t\t\t\tKey:              &obj,\n+\t\t\t\tUploadId:         out.UploadId,\n+\t\t\t\tMaxParts:         getPtr(int32(0)),\n+\t\t\t\tPartNumberMarker: tc.marker,\n+\t\t\t})\n+\t\t\tcancel()\n+\t\t\tif err != nil {\n+\t\t\t\treturn err\n+\t\t\t}\n+\n+\t\t\tif len(res.Parts) != 0 {\n+\t\t\t\treturn fmt.Errorf(\"marker %v: expected 0 parts, instead got %v\", tc.wantMarker, len(res.Parts))\n+\t\t\t}\n+\t\t\tif res.IsTruncated == nil {\n+\t\t\t\treturn fmt.Errorf(\"marker %v: unexpected nil is-truncated\", tc.wantMarker)\n+\t\t\t}\n+\t\t\tif *res.IsTruncated {\n+\t\t\t\treturn fmt.Errorf(\"marker %v: expected is-truncated to be false\", tc.wantMarker)\n+\t\t\t}\n+\t\t\tif res.MaxParts == nil {\n+\t\t\t\treturn fmt.Errorf(\"marker %v: unexpected nil max-parts\", tc.wantMarker)\n+\t\t\t}\n+\t\t\tif *res.MaxParts != 0 {\n+\t\t\t\treturn fmt.Errorf(\"marker %v: expected max-parts to be 0, instead got %v\", tc.wantMarker, *res.MaxParts)\n+\t\t\t}\n+\t\t\tif getString(res.NextPartNumberMarker) != \"0\" {\n+\t\t\t\treturn fmt.Errorf(\"marker %v: expected next part number marker to be 0, instead got %v\",\n+\t\t\t\t\ttc.wantMarker, getString(res.NextPartNumberMarker))\n+\t\t\t}\n+\t\t\tif getString(res.PartNumberMarker) != tc.wantMarker {\n+\t\t\t\treturn fmt.Errorf(\"marker %v: expected part number marker to be %v, instead got %v\",\n+\t\t\t\t\ttc.wantMarker, tc.wantMarker, getString(res.PartNumberMarker))\n+\t\t\t}\n+\t\t}\n+\n+\t\treturn nil\n+\t})\n+}\n+\n func ListParts_truncated(s *S3Conf) error {\n \ttestName := \"ListParts_truncated\"\n \treturn actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {"
+  },
+  {
+   "filename": "tests/integration/group-tests.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -601,6 +601,7 @@ func TestListParts(ts *TestState) {\n \tts.Run(ListParts_invalid_part_number_marker)\n \tts.Run(ListParts_default_max_parts)\n \tts.Run(ListParts_exceeding_max_parts)\n+\tts.Run(ListParts_zero_max_parts)\n \tts.Run(ListParts_truncated)\n \t//TODO: remove the condition after implementing checksums in azure\n \tif !ts.conf.azureTests {\n@@ -3724,6 +3725,7 @@ func GetIntTests() IntTests {\n \t\t\"ListParts_invalid_max_parts\":                                                      ListParts_invalid_max_parts,\n \t\t\"ListParts_invalid_part_number_marker\":                                             ListParts_invalid_part_number_marker,\n \t\t\"ListParts_default_max_parts\":                                                      ListParts_default_max_parts,\n+\t\t\"ListParts_zero_max_parts\":                                                         ListParts_zero_max_parts,\n \t\t\"ListParts_truncated\":                                                              ListParts_truncated,\n \t\t\"ListParts_with_checksums\":                                                         ListParts_with_checksums,\n \t\t\"ListParts_null_checksums\":                                                         ListParts_null_checksums,"
+  }
+ ],
+ "test_files": [
+  "backend/azure/list_parts_test.go",
+  "tests/integration/ListParts.go",
+  "tests/integration/group-tests.go"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "dataease/SQLBot",
+ "number": 1551,
+ "url": "https://github.com/dataease/SQLBot/pull/1551",
+ "title": "fix(datasource): honor connection pool sizes below 10 for driver datasources",
+ "merged_at": "2026-12-09T08:37:18Z",
+ "files": [
+  {
+   "filename": "backend/apps/db/db.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 3,
+   "patch": "@@ -296,10 +296,12 @@ def get_driver_connection(ds: CoreDatasource | AssistantOutDsSchema, db_config:\n         return KerberosPool(conf.model_dump()) if use_pool else KerberosConnection(conf.model_dump())\n     extra_config_dict = get_extra_config(conf)\n \n+    pool_size = conf.poolSize if conf.poolSize else 5\n     pool_config = {\n-        'maxconnections': conf.poolSize if conf.poolSize else 5,\n-        'mincached': 5,\n-        'maxcached': 10,\n+        'maxconnections': pool_size,\n+        # DBUtils raises maxconnections to mincached/maxcached if they are larger\n+        'mincached': min(5, pool_size),\n+        'maxcached': min(10, pool_size),\n         'blocking': True,\n         'maxusage': 100,\n         'ping': 1,"
+  },
+  {
+   "filename": "backend/tests/test_doris_starrocks_connection.py",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 1,
+   "patch": "@@ -7,6 +7,7 @@\n from unittest.mock import Mock\n \n import pytest\n+from dbutils.pooled_db import PooledDB\n \n from apps.datasource.models.datasource import DatasourceConf\n \n@@ -127,9 +128,30 @@ def test_pooled_connection_preserves_parameters(\n         autocommit=True,\n         maxconnections=8,\n         mincached=5,\n-        maxcached=10,\n+        maxcached=8,\n         blocking=True,\n         maxusage=100,\n         ping=1,\n     )\n     connect.assert_not_called()\n+\n+\n+@pytest.mark.parametrize(\n+    (\"pool_size\", \"initial\", \"max_idle\"),\n+    [(1, 1, 1), (2, 2, 2), (5, 5, 5), (8, 5, 8), (20, 5, 10)],\n+)\n+def test_pool_limits_follow_configured_pool_size(\n+    driver_connection, pool_size, initial, max_idle\n+):\n+    get_connection, _, pool, _ = driver_connection\n+    datasource = _datasource(\"doris\", False, \"\")\n+    configuration = json.loads(datasource.configuration) | {\"poolSize\": pool_size}\n+    datasource.configuration = json.dumps(configuration)\n+    get_connection(datasource, use_pool=True)\n+\n+    creator = Mock(threadsafety=1)\n+    real_pool = PooledDB(**(pool.call_args.kwargs | {\"creator\": creator}))\n+\n+    assert real_pool._maxconnections == pool_size\n+    assert real_pool._maxcached == max_idle\n+    assert creator.connect.call_count == initial"
+  }
+ ],
+ "test_files": [
+  "backend/tests/test_doris_starrocks_connection.py"
+ ]
+}

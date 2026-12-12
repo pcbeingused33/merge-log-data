@@ -1,0 +1,26 @@
+{
+ "repo": "docker/model-runner",
+ "number": 1126,
+ "url": "https://github.com/docker/model-runner/pull/1126",
+ "title": "fix(cli): don't silently stop requests --follow on long records",
+ "merged_at": "2026-12-08T09:35:47Z",
+ "files": [
+  {
+   "filename": "cmd/cli/commands/requests.go",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 3,
+   "patch": "@@ -2,6 +2,7 @@ package commands\n \n import (\n \t\"bufio\"\n+\t\"errors\"\n \t\"fmt\"\n \t\"io\"\n \t\"strings\"\n@@ -36,23 +37,32 @@ func newRequestsCmd() *cobra.Command {\n \t\t\tdefer cancel()\n \n \t\t\tif follow {\n-\t\t\t\tscanner := bufio.NewScanner(responseBody)\n+\t\t\t\t// Each data line carries whole requests and responses, so\n+\t\t\t\t// don't use bufio.Scanner and its line length limit.\n+\t\t\t\treader := bufio.NewReader(responseBody)\n \t\t\t\tcmd.Println(\"Connected to request stream. Press Ctrl+C to stop.\")\n \t\t\t\tvar currentEvent string\n-\t\t\t\tfor scanner.Scan() {\n+\t\t\t\tfor {\n+\t\t\t\t\tline, readErr := reader.ReadString('\\n')\n+\t\t\t\t\tif readErr != nil && !errors.Is(readErr, io.EOF) {\n+\t\t\t\t\t\treturn fmt.Errorf(\"failed to read request stream: %w\", readErr)\n+\t\t\t\t\t}\n \t\t\t\t\tselect {\n \t\t\t\t\tcase <-cmd.Context().Done():\n \t\t\t\t\t\treturn nil\n \t\t\t\t\tdefault:\n \t\t\t\t\t}\n-\t\t\t\t\tline := scanner.Text()\n+\t\t\t\t\tline = strings.TrimSuffix(strings.TrimSuffix(line, \"\\n\"), \"\\r\")\n \t\t\t\t\tif strings.HasPrefix(line, \"event: \") {\n \t\t\t\t\t\tcurrentEvent = strings.TrimPrefix(line, \"event: \")\n \t\t\t\t\t} else if strings.HasPrefix(line, \"data: \") &&\n \t\t\t\t\t\t(currentEvent == \"new_request\" || currentEvent == \"existing_request\") {\n \t\t\t\t\t\tdata := strings.TrimPrefix(line, \"data: \")\n \t\t\t\t\t\tcmd.Println(data)\n \t\t\t\t\t}\n+\t\t\t\t\tif readErr != nil {\n+\t\t\t\t\t\tbreak\n+\t\t\t\t\t}\n \t\t\t\t}\n \t\t\t\tcmd.Println(\"Stream closed by server.\")\n \t\t\t} else {"
+  },
+  {
+   "filename": "cmd/cli/commands/requests_test.go",
+   "status": "added",
+   "additions": 70,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,70 @@\n+package commands\n+\n+import (\n+\t\"bytes\"\n+\t\"errors\"\n+\t\"io\"\n+\t\"net/http\"\n+\t\"strings\"\n+\t\"testing\"\n+\t\"testing/iotest\"\n+\n+\t\"github.com/docker/model-runner/cmd/cli/desktop\"\n+\tmockdesktop \"github.com/docker/model-runner/cmd/cli/mocks\"\n+\t\"github.com/stretchr/testify/require\"\n+\t\"go.uber.org/mock/gomock\"\n+)\n+\n+func TestRequestsFollow(t *testing.T) {\n+\t// A recorded request and response is sent as a single data line, which\n+\t// can be far larger than bufio.Scanner's 64 KiB token limit.\n+\tlarge := `[{\"model\":\"m\",\"records\":\"` + strings.Repeat(\"a\", 2*1024*1024) + `\"}]`\n+\treadErr := errors.New(\"connection reset\")\n+\n+\ttests := []struct {\n+\t\tname    string\n+\t\tbody    io.Reader\n+\t\twant    string\n+\t\twantErr error\n+\t}{\n+\t\t{\n+\t\t\tname: \"large event\",\n+\t\t\tbody: strings.NewReader(\"event: new_request\\ndata: \" + large + \"\\n\\n\"),\n+\t\t\twant: large + \"\\nStream closed by server.\\n\",\n+\t\t},\n+\t\t{\n+\t\t\tname: \"read error\",\n+\t\t\tbody: io.MultiReader(\n+\t\t\t\tstrings.NewReader(\"event: new_request\\ndata: [1]\\n\\n\"),\n+\t\t\t\tiotest.ErrReader(readErr),\n+\t\t\t),\n+\t\t\twant:    \"[1]\\n\",\n+\t\t\twantErr: readErr,\n+\t\t},\n+\t}\n+\n+\tfor _, test := range tests {\n+\t\tt.Run(test.name, func(t *testing.T) {\n+\t\t\tctrl := gomock.NewController(t)\n+\t\t\tclient := mockdesktop.NewMockDockerHttpClient(ctrl)\n+\t\t\tclient.EXPECT().Do(gomock.Any()).Return(&http.Response{\n+\t\t\t\tStatusCode: http.StatusOK,\n+\t\t\t\tBody:       io.NopCloser(test.body),\n+\t\t\t}, nil)\n+\n+\t\t\toriginalClient := desktopClient\n+\t\t\tdesktopClient = desktop.New(desktop.NewContextForMock(client))\n+\t\t\tdefer func() { desktopClient = originalClient }()\n+\n+\t\t\tvar out bytes.Buffer\n+\t\t\tcmd := newRequestsCmd()\n+\t\t\tcmd.SetOut(&out)\n+\t\t\tcmd.SetErr(io.Discard)\n+\t\t\tcmd.SetArgs([]string{\"--follow\"})\n+\n+\t\t\terr := cmd.Execute()\n+\t\t\trequire.ErrorIs(t, err, test.wantErr)\n+\t\t\trequire.Contains(t, out.String(), test.want)\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "cmd/cli/commands/requests_test.go"
+ ]
+}

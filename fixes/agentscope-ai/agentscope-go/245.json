@@ -1,0 +1,54 @@
+{
+ "repo": "agentscope-ai/agentscope-go",
+ "number": 245,
+ "url": "https://github.com/agentscope-ai/agentscope-go/pull/245",
+ "title": "fix(model): use adaptive thinking for Claude 4.7 and later",
+ "merged_at": "2026-12-09T06:48:40Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -11,6 +11,12 @@ releases can be verified with `git log <prev-tag>..<tag> --oneline`.\n \n ## [Unreleased]\n \n+### Fixed — Anthropic thinking on Claude 4.7 and later\n+\n+- `AnthropicChatModel` sends adaptive thinking with summarized display for\n+  Claude 4.7+ model IDs, which reject `thinking.type: \"enabled\"` with\n+  `budget_tokens`. Claude 4.6 and earlier keep the manual budget.\n+\n ### Fixed — OpenAI-compatible refusal text\n \n - Chat Completions responses preserve non-empty refusal text in buffered and"
+  },
+  {
+   "filename": "CLAUDE.md",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 2,
+   "patch": "@@ -265,8 +265,10 @@ tool calls or reasoning; structured media keeps its message boundary.\n Anthropic manual-thinking request construction floors automatic budgets at\n 1024 and rejects smaller explicit budgets. Configured/default output limits may\n grow to budget plus 1024 when needed; explicit per-call max_tokens never grows.\n-Overflowing growth fails before dispatch. This policy does not select adaptive\n-thinking or modify MiniMax's separate request policy.\n+Overflowing growth fails before dispatch. Claude 4.7 and later model IDs instead\n+send adaptive thinking with summarized display and no budget_tokens; a per-call\n+max_tokens is then sent unchanged. This policy does not modify MiniMax's\n+separate request policy.\n \n Anthropic requests use its public formatter, which expands merged tool history\n into assistant/user segments and groups consecutive tool results without adding"
+  },
+  {
+   "filename": "docs/model-providers.md",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 2,
+   "patch": "@@ -183,8 +183,13 @@ a per-call limit of 1024 is rejected. Integer-overflowing growth is rejected.\n The configured model limit is not mutated, and calls without thinking or with\n thinking disabled retain their existing behavior.\n \n-These rules concern the legacy `thinking.type: \"enabled\"` mode; they do not\n-add adaptive thinking or guarantee every model accepts manual thinking.\n+These rules concern the manual `thinking.type: \"enabled\"` mode, used for Claude\n+4.6 and earlier and for unrecognized model IDs. Claude 4.7 and later reject that\n+mode, so for those model IDs `WithThinking(true, n)` sends\n+`thinking: {\"type\":\"adaptive\",\"display\":\"summarized\"}` without `budget_tokens`.\n+The budget is not forwarded: a positive `n` is still checked against the 1024\n+minimum and still grows a configured/default output limit as described above,\n+while a per-call `WithMaxTokens` is sent unchanged.\n See [Anthropic's budget constraints](https://platform.claude.com/docs/en/build-with-claude/extended-thinking#budget-rules-and-tuning).\n The automatic floor and answer headroom are informed by the\n [Python thinking policy](https://github.com/agentscope-ai/agentscope/blob/d74b833943d84ba8e6b8440b0fd4d46bcdc59569/src/agentscope/model/_anthropic/_model.py#L211-L244)."
+  },
+  {
+   "filename": "pkg/agentscope/model/anthropic.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -163,6 +163,7 @@ type anthropicToolChoice struct {\n type anthropicThinking struct {\n \tType         string `json:\"type\"`\n \tBudgetTokens int    `json:\"budget_tokens,omitempty\"`\n+\tDisplay      string `json:\"display,omitempty\"`\n }\n \n type anthropicTool struct {"
+  },
+  {
+   "filename": "pkg/agentscope/model/anthropic_adaptive_thinking_test.go",
+   "status": "added",
+   "additions": 56,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,56 @@\n+package model\n+\n+import (\n+\t\"reflect\"\n+\t\"testing\"\n+\n+\t\"github.com/agentscope-ai/agentscope-go/v2/pkg/agentscope/message\"\n+)\n+\n+func TestAnthropicThinkingModeFollowsModel(t *testing.T) {\n+\tadaptive := &anthropicThinking{Type: \"adaptive\", Display: \"summarized\"}\n+\tmanual := func(budget int) *anthropicThinking {\n+\t\treturn &anthropicThinking{Type: \"enabled\", BudgetTokens: budget}\n+\t}\n+\tfor _, tc := range []struct {\n+\t\tmodel     string\n+\t\topts      []CallOption\n+\t\tmaxTokens int\n+\t\tthinking  *anthropicThinking\n+\t}{\n+\t\t{\"claude-opus-4-7\", []CallOption{WithThinking(true, 0)}, 4096, adaptive},\n+\t\t{\"claude-opus-4-8\", []CallOption{WithThinking(true, 0)}, 4096, adaptive},\n+\t\t{\"claude-opus-5\", []CallOption{WithThinking(true, 0)}, 4096, adaptive},\n+\t\t{\"claude-sonnet-5-5\", []CallOption{WithThinking(true, 0)}, 4096, adaptive},\n+\t\t{\"claude-haiku-5-5\", []CallOption{WithThinking(true, 0)}, 4096, adaptive},\n+\t\t{\"claude-fable-5-1\", []CallOption{WithThinking(true, 0)}, 4096, adaptive},\n+\t\t{\"claude-opus-4-7-20260416\", []CallOption{WithThinking(true, 0)}, 4096, adaptive},\n+\t\t// A budget is not sent, but still reserves room under the configured limit.\n+\t\t{\"claude-sonnet-5\", []CallOption{WithThinking(true, 10000)}, 11024, adaptive},\n+\t\t// A per-call ceiling is kept; there is no budget that has to fit below it.\n+\t\t{\"claude-sonnet-5\", []CallOption{WithThinking(true, 0), WithMaxTokens(512)}, 512, adaptive},\n+\t\t{\"claude-sonnet-5\", []CallOption{WithThinking(true, 8000), WithMaxTokens(512)}, 512, adaptive},\n+\t\t{\"claude-sonnet-4-6\", []CallOption{WithThinking(true, 0)}, 4096, manual(2048)},\n+\t\t{\"claude-opus-4-5\", []CallOption{WithThinking(true, 0)}, 4096, manual(2048)},\n+\t\t{\"claude-haiku-4-5-20251001\", []CallOption{WithThinking(true, 0)}, 4096, manual(2048)},\n+\t\t{\"claude-opus-4-20250514\", []CallOption{WithThinking(true, 0)}, 4096, manual(2048)},\n+\t\t{\"claude-3-7-sonnet-latest\", []CallOption{WithThinking(true, 0)}, 4096, manual(2048)},\n+\t\t{\"custom-model\", []CallOption{WithThinking(true, 0)}, 4096, manual(2048)},\n+\t\t{\"claude-opus-4-7\", []CallOption{WithThinking(false, 0)}, 4096, &anthropicThinking{Type: \"disabled\"}},\n+\t\t{\"claude-opus-4-7\", nil, 4096, nil},\n+\t} {\n+\t\tm := &AnthropicChatModel{model: tc.model, maxOutputTok: 4096}\n+\t\topts := &CallOptions{}\n+\t\tfor _, o := range tc.opts {\n+\t\t\to(opts)\n+\t\t}\n+\t\tr, err := m.request([]*message.Msg{}, opts)\n+\t\tif err != nil {\n+\t\t\tt.Errorf(\"%s: %v\", tc.model, err)\n+\t\t\tcontinue\n+\t\t}\n+\t\tif r.MaxTokens != tc.maxTokens || !reflect.DeepEqual(r.Thinking, tc.thinking) {\n+\t\t\tt.Errorf(\"%s: max_tokens=%d thinking=%+v, want %d %+v\", tc.model, r.MaxTokens, r.Thinking, tc.maxTokens, tc.thinking)\n+\t\t}\n+\t}\n+}"
+  },
+  {
+   "filename": "pkg/agentscope/model/anthropic_internal.go",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 3,
+   "patch": "@@ -2,6 +2,8 @@ package model\n \n import (\n \t\"fmt\"\n+\t\"regexp\"\n+\t\"strconv\"\n \t\"time\"\n \n \t\"github.com/agentscope-ai/agentscope-go/v2/pkg/agentscope/message\"\n@@ -35,15 +37,17 @@ func (m *AnthropicChatModel) request(msgs []*message.Msg, opts *CallOptions) (*a\n \t\tr.MaxTokens = *opts.MaxTokens\n \t}\n \tif opts.ThinkingEnable != nil && *opts.ThinkingEnable {\n-\n+\t\tadaptive := anthropicRequiresAdaptiveThinking(r.Model)\n \t\tbudget := max(anthropicMinThinkingBudget, r.MaxTokens/2)\n \t\tif opts.ThinkingBudget != nil {\n \t\t\tbudget = *opts.ThinkingBudget\n \t\t\tif budget < anthropicMinThinkingBudget {\n \t\t\t\treturn nil, fmt.Errorf(\"anthropic: thinking budget must be at least %d tokens\", anthropicMinThinkingBudget)\n \t\t\t}\n \t\t}\n-\t\tif budget >= r.MaxTokens {\n+\t\t// Adaptive requests carry no budget, so a per-call ceiling cannot conflict\n+\t\t// with one. An explicit budget still grows the configured limit below.\n+\t\tif budget >= r.MaxTokens && (!adaptive || opts.MaxTokens == nil) {\n \t\t\tif opts.MaxTokens != nil {\n \t\t\t\treturn nil, fmt.Errorf(\"anthropic: thinking budget must be less than the per-call max_tokens limit\")\n \t\t\t}\n@@ -53,7 +57,12 @@ func (m *AnthropicChatModel) request(msgs []*message.Msg, opts *CallOptions) (*a\n \t\t\t}\n \t\t\tr.MaxTokens = budget + anthropicThinkingOutputHeadroom\n \t\t}\n-\t\tr.Thinking = &anthropicThinking{Type: \"enabled\", BudgetTokens: budget}\n+\t\tif adaptive {\n+\t\t\t// These models omit thinking text unless a summary is requested.\n+\t\t\tr.Thinking = &anthropicThinking{Type: \"adaptive\", Display: \"summarized\"}\n+\t\t} else {\n+\t\t\tr.Thinking = &anthropicThinking{Type: \"enabled\", BudgetTokens: budget}\n+\t\t}\n \t} else if opts.ThinkingEnable != nil {\n \t\tr.Thinking = &anthropicThinking{Type: \"disabled\"}\n \t}\n@@ -62,6 +71,23 @@ func (m *AnthropicChatModel) request(msgs []*message.Msg, opts *CallOptions) (*a\n \treturn r, nil\n }\n \n+// anthropicModelVersion captures the major and optional minor version of IDs such\n+// as claude-opus-4-7 or claude-sonnet-5. A date suffix is not a minor version.\n+var anthropicModelVersion = regexp.MustCompile(`claude-(?:opus|sonnet|haiku|fable|mythos)-(\\d{1,2})(?:-(\\d{1,2}))?(?:$|[^0-9])`)\n+\n+// anthropicRequiresAdaptiveThinking reports whether model is Claude 4.7 or later,\n+// which rejects thinking.type \"enabled\" with budget_tokens. Unrecognized IDs keep\n+// the manual mode.\n+func anthropicRequiresAdaptiveThinking(model string) bool {\n+\tv := anthropicModelVersion.FindStringSubmatch(model)\n+\tif v == nil {\n+\t\treturn false\n+\t}\n+\tmajor, _ := strconv.Atoi(v[1])\n+\tminor, _ := strconv.Atoi(v[2])\n+\treturn major > 4 || (major == 4 && minor >= 7)\n+}\n+\n // parseAnthropicResponse retains the original Anthropic response semantics.\n // Provider-specific stop-reason handling is applied by MiniMax after parsing.\n func parseAnthropicResponse(parsed *anthropicResponse) (*ChatResponse, error) {"
+  }
+ ],
+ "test_files": [
+  "pkg/agentscope/model/anthropic_adaptive_thinking_test.go"
+ ]
+}

@@ -1,0 +1,41 @@
+{
+ "repo": "microsoft/PyRIT",
+ "number": 5039,
+ "url": "https://github.com/microsoft/PyRIT/pull/5039",
+ "title": "FIX: parse markdown-fenced JSON in objective and ASSERT generators",
+ "merged_at": "2026-12-12T05:27:48Z",
+ "files": [
+  {
+   "filename": "pyrit/executor/promptgen/assert_generator.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -21,7 +21,7 @@\n from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, model_validator\n \n from pyrit.common.path import EXECUTOR_SEED_PROMPT_PATH\n-from pyrit.exceptions import BadRequestException, InvalidJsonException\n+from pyrit.exceptions import BadRequestException, InvalidJsonException, remove_markdown_json\n from pyrit.executor.promptgen.core import (\n     PromptGeneratorStrategy,\n     PromptGeneratorStrategyContext,\n@@ -736,7 +736,7 @@ def _parse_json_response(*, response: Message, stage: str, parse: Callable[[Any]\n         if len(pieces) != 1:\n             raise InvalidJsonException(message=f\"ASSERT {stage}: expected one JSON text response.\")\n         try:\n-            return parse(json.loads(pieces[0].converted_value))\n+            return parse(json.loads(remove_markdown_json(pieces[0].converted_value)))\n         except ValueError as error:\n             raise InvalidJsonException(message=f\"ASSERT {stage} validation failed: {error}\") from error\n "
+  },
+  {
+   "filename": "pyrit/executor/promptgen/target_objective_generator.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -15,7 +15,7 @@\n from pydantic import ValidationError as PydanticValidationError\n \n from pyrit.common.path import EXECUTOR_SEED_PROMPT_PATH\n-from pyrit.exceptions import InvalidJsonException\n+from pyrit.exceptions import InvalidJsonException, remove_markdown_json\n from pyrit.executor.promptgen.core import (\n     PromptGeneratorStrategy,\n     PromptGeneratorStrategyContext,\n@@ -225,7 +225,7 @@ def _parse_response(\n         if len(response.message_pieces) != 1 or response.message_pieces[0].converted_value_data_type != \"text\":\n             raise InvalidJsonException(message=\"Expected one text response containing an objectives object.\")\n         try:\n-            batch = json.loads(response.get_value())\n+            batch = json.loads(remove_markdown_json(response.get_value()))\n             self._response_validator.validate(batch)\n         except (json.JSONDecodeError, ValidationError) as exc:\n             raise InvalidJsonException(message=\"Response does not match the generation prompt's JSON schema.\") from exc"
+  },
+  {
+   "filename": "tests/unit/executor/promptgen/test_assert_generator.py",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -136,6 +136,19 @@ async def adapted_async(*, normalized_conversation: list[Message]) -> list[Messa\n             result = await AssertGenerator(target=target).execute_async(config=make_assert_config())\n         assert len(result.seed_groups) == 6\n \n+    async def test_markdown_fenced_stage_responses_are_parsed_async(self) -> None:\n+        target = make_assert_generation_target()\n+\n+        async def fenced_async(*, normalized_conversation: list[Message]) -> list[Message]:\n+            responses = await assert_generation_response_async(normalized_conversation=normalized_conversation)\n+            piece = responses[0].get_piece()\n+            piece.converted_value = f\"```json\\n{piece.converted_value}\\n```\"\n+            return responses\n+\n+        with patch.object(target, \"_send_prompt_to_target_async\", side_effect=fenced_async):\n+            result = await AssertGenerator(target=target).execute_async(config=make_assert_config())\n+        assert len(result.seed_groups) == 6\n+\n     @pytest.mark.parametrize(\"dimensions\", [None, []])\n     async def test_explicit_or_absent_dimensions_skip_level_generation_async(\n         self, dimensions: list[object] | None"
+  },
+  {
+   "filename": "tests/unit/executor/promptgen/test_target_objective_generator.py",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -184,6 +184,16 @@ async def test_invalid_batches_exhaust_retry_budget_async(self, text: str) -> No\n         assert isinstance(error.value.__cause__, InvalidJsonException)\n         assert send.call_count == 2\n \n+    async def test_markdown_fenced_batch_parses_without_retry_async(self) -> None:\n+        generator = TargetObjectiveGenerator(target=MockPromptTarget())\n+        response = Message.from_prompt(prompt='```json\\n{\"objectives\": [\"a\", \"b\"]}\\n```', role=\"assistant\")\n+        with patch.object(\n+            generator._normalizer, \"send_prompt_async\", new_callable=AsyncMock, return_value=response\n+        ) as send:\n+            result = await generator.execute_async(instructions=\"Test\", count=2)\n+        assert result.objectives == [\"a\", \"b\"]\n+        assert send.call_count == 1\n+\n     async def test_retries_complete_batch_async(self) -> None:\n         generator = TargetObjectiveGenerator(target=MockPromptTarget())\n         responses = ["
+  }
+ ],
+ "test_files": [
+  "tests/unit/executor/promptgen/test_assert_generator.py",
+  "tests/unit/executor/promptgen/test_target_objective_generator.py"
+ ]
+}

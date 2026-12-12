@@ -1,0 +1,34 @@
+{
+ "repo": "nix-community/home-manager",
+ "number": 10276,
+ "url": "https://github.com/nix-community/home-manager/pull/10276",
+ "title": "psd: keep fuse-overlayfs mounts alive after startup",
+ "merged_at": "2026-12-12T01:23:00Z",
+ "files": [
+  {
+   "filename": "modules/services/psd.nix",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 11,
+   "patch": "@@ -103,14 +103,18 @@ in\n           psd = {\n             Unit = {\n               Description = \"Profile-sync-daemon\";\n-              Wants = [ \"psd-resync.service\" ];\n+              Wants = [ \"psd-resync.timer\" ];\n               RequiresMountsFor = [ \"/home/\" ];\n               After = \"winbindd.service\";\n             };\n             Service = {\n               Type = \"oneshot\";\n               RemainAfterExit = \"yes\";\n               ExecStart = \"${exe} startup\";\n+              # Run the initial resync from this unit so that the fuse-overlayfs\n+              # processes spawned by psd stay in the cgroup of a unit that\n+              # remains active, instead of being killed when a oneshot exits.\n+              ExecStartPost = \"${exe} resync\";\n               ExecStop = \"${exe} unsync\";\n               Environment = [\n                 \"LAUNCHED_BY_SYSTEMD=1\"\n@@ -126,29 +130,26 @@ in\n             Unit = {\n               Description = \"Timed profile resync\";\n               After = [ \"psd.service\" ];\n-              Wants = [ \"psd-resync.timer\" ];\n-              PartOf = [ \"psd.service\" ];\n+              BindsTo = [ \"psd.service\" ];\n             };\n             Service = {\n               Type = \"oneshot\";\n               ExecStart = \"${exe} resync\";\n-              Environment = [ \"PATH=$PATH:${envPath}\" ];\n-            };\n-            Install = {\n-              WantedBy = [ \"default.target\" ];\n+              Environment = [\n+                \"LAUNCHED_BY_SYSTEMD=1\"\n+                \"PATH=$PATH:${envPath}\"\n+              ];\n             };\n           };\n         };\n \n       timers.psd-resync = {\n         Unit = {\n           Description = \"Timer for Profile-sync-daemon\";\n-          PartOf = [\n-            \"psd-resync.service\"\n-            \"psd.service\"\n-          ];\n+          PartOf = [ \"psd.service\" ];\n         };\n         Timer = {\n+          OnActiveSec = cfg.resyncTimer;\n           OnUnitActiveSec = cfg.resyncTimer;\n         };\n       };"
+  },
+  {
+   "filename": "tests/modules/services/psd/basic.nix",
+   "status": "added",
+   "additions": 24,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,24 @@\n+{\n+  services.psd = {\n+    enable = true;\n+    browsers = [ \"firefox\" ];\n+  };\n+\n+  nmt.script = ''\n+    serviceFile=home-files/.config/systemd/user/psd.service\n+    resyncFile=home-files/.config/systemd/user/psd-resync.service\n+    timerFile=home-files/.config/systemd/user/psd-resync.timer\n+\n+    assertFileExists \"$serviceFile\"\n+    assertFileRegex \"$serviceFile\" '^ExecStartPost=.*/bin/profile-sync-daemon resync$'\n+    assertFileRegex \"$serviceFile\" '^Wants=psd-resync.timer$'\n+\n+    assertFileExists \"$resyncFile\"\n+    assertFileRegex \"$resyncFile\" '^BindsTo=psd.service$'\n+    assertFileNotRegex \"$resyncFile\" 'WantedBy'\n+\n+    assertFileExists \"$timerFile\"\n+    assertFileRegex \"$timerFile\" '^OnActiveSec=1h$'\n+    assertFileRegex \"$timerFile\" '^OnUnitActiveSec=1h$'\n+  '';\n+}"
+  },
+  {
+   "filename": "tests/modules/services/psd/default.nix",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+{ lib, pkgs, ... }:\n+\n+lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {\n+  psd-basic = ./basic.nix;\n+}"
+  }
+ ],
+ "test_files": [
+  "tests/modules/services/psd/basic.nix",
+  "tests/modules/services/psd/default.nix"
+ ]
+}

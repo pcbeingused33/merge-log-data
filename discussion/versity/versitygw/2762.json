@@ -1,0 +1,99 @@
+{
+ "repo": "versity/versitygw",
+ "number": 2762,
+ "url": "https://github.com/versity/versitygw/pull/2762",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-08T19:05:29Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-09T10:49:56Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-10T20:10:57Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-10T22:12:20Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "backend/azure/azure.go",
+   "created_at": "2026-12-08T19:03:43Z",
+   "body": "The result matches S3: I checked AWS, and `max-parts=0` returns no parts, `IsTruncated=false`, `NextPartNumberMarker=0` and `MaxParts=0`, with or without a marker.\n\nPlease add an integration test, `ListParts_zero_max_parts` in `tests/integration/ListParts.go`, registered in `TestListParts` and in the `GetIntTests` map in `group-tests.go`. The azurite workflow runs `full-flow --azure`, so it exercises this fix against a real blob API, which the fake endpoint in the unit test doesn't. Upload two parts, list with `MaxParts: 0` once without a marker and once with `PartNumberMarker: \"1\"`, and expect the values above.\n\nThat test fails on posix today, because posix returns every part for `max-parts=0`. The suite runs on all backends, so please fix posix here too (`ListParts` in `backend/posix/posix.go`):\n\n```go\nif len(parts) > maxParts {\n\tparts = parts[:maxParts]\n}\n...\nIsTruncated: maxParts != 0 && oldLen != newLen,\n```\n\nand retitle the PR, since it is no longer azure only."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/azure/list_parts_test.go",
+   "created_at": "2026-12-08T19:04:10Z",
+   "body": "This covers one of three ways to reach the panic. Please make it table-driven and add:\n- a `PartNumberMarker` with parts after it (two blocks, marker `1`)\n- an upload whose only part is zero-byte: those come from the `Zerobytesparts` metadata on the sgwtmp blob (`getZeroByteParts`), not from the block list, and main panics there too\n- an upload with no parts\n\nAlso assert `res.MaxParts == 0` and the echoed `res.PartNumberMarker`."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/azure/list_parts_test.go",
+   "created_at": "2026-12-08T19:04:29Z",
+   "body": "Nit: every request other than the block list gets a 200 with an empty body, and that is the only reason `checkIfMpExists` and `getZeroByteParts` (both `GetProperties` on the sgwtmp blob) succeed. Please say so in a comment or match those requests explicitly, so it is clear the test depends on it."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/azure/list_parts_test.go",
+   "created_at": "2026-12-08T19:04:44Z",
+   "body": "Nit: CI runs staticcheck only, which doesn't flag the unchecked `Fprintf`, so this directive isn't needed. If you keep it, use the trailing form like the other tests in the repo."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/azure/azure.go",
+   "created_at": "2026-12-08T19:05:25Z",
+   "body": "By this point the request has already done `GetBlockList` and a second `GetProperties` (`getZeroByteParts`), then decoded and sorted every part, only to drop them. Returning the empty result right after `checkIfMpExists` and the marker parsing would skip both calls and leave the truncation branch untouched. Either way, please reword the comment to say what it mirrors, e.g. `// S3 answers max-parts=0 with an empty page that isn't truncated`."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/azure/list_parts_test.go",
+   "created_at": "2026-12-09T10:30:47Z",
+   "body": "Nit, and my doing: with the early return, `ListParts` answers before it reads the block list or the zero-byte parts, so every case here sends one `HEAD` and nothing else. `blocks`, `zeroByteParts`, `noBlockBlobYet` and the block list branch of the handler are never used, and \"single block\", \"zero-byte part only\" and \"no parts\" run the same path. Please trim the table to the two cases that differ (no marker, marker `1`), drop those fields and the block list branch, and have the `default` branch call `t.Errorf`. That way the test also checks that no block list request is made."
+  },
+  {
+   "role": "contributor",
+   "path": "tests/integration/ListParts.go",
+   "created_at": "2026-12-09T10:33:20Z",
+   "body": "Nit: the upload is never completed, so the parts don't need to be 5 MiB. `uploadParts(s3client, 100, 2, ...)` is enough and keeps 10 MiB out of every run of the suite. It would also help to put the marker in the error messages, so a failure says which of the two cases it was."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/azure/azure.go",
+   "created_at": "2026-12-09T10:33:46Z",
+   "body": "Nit: `NextPartNumberMarker: 0`, `IsTruncated: false` and `MaxParts: 0` are the zero values, and the comment above already says what the page is. They can go."
+  }
+ ],
+ "comments": [
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-08T13:22:09Z",
+   "body": "This won't automatically run in continuous integration without approval. A member of the Versity organization must allow it."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-08T22:42:26Z",
+   "body": "Thanks for the thorough review! All points have been addressed:\n- `backend/azure/azure.go`: moved the `maxParts == 0` early return right after `checkIfMpExists` and marker parsing (skipping `GetBlockList` and `getZeroByteParts`), left the truncation branch untouched, and reworded the comment.\n- `backend/azure/list_parts_test.go`: made `TestListPartsZeroMaxParts` table-driven covering single block, marker with parts after it, zero-byte part only (`X-Ms-Meta-Zerobytesparts`), and no parts; asserted `MaxParts == 0` and echoed `PartNumberMarker`; matched `HEAD` and `GET ?comp=blocklist` explicitly with a comment; removed `//nolint:errcheck`.\n- `backend/posix/posix.go`: fixed `ListParts` for `max-parts=0` (`len(parts) > maxParts` and `IsTruncated: maxParts != 0 && oldLen != newLen`).\n- `tests/integration/ListParts.go` & `tests/integration/group-tests.go`: added `ListParts_zero_max_parts` (two parts, with and without `PartNumberMarker: \"1\"`) and registered it in `TestListParts` and `GetIntTests`.\n- Retitled the PR to cover both azure and posix.\n\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-09T11:26:24Z",
+   "body": "Applied the four nits: two-case table with t.Errorf in the default branch, uploadParts of 100, marker included in the error cases, and zero values dropped.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

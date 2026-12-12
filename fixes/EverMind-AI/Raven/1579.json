@@ -1,0 +1,49 @@
+{
+ "repo": "EverMind-AI/Raven",
+ "number": 1579,
+ "url": "https://github.com/EverMind-AI/Raven/pull/1579",
+ "title": "fix(providers): default function tool strict to false on OpenAI Responses",
+ "merged_at": "2026-12-09T03:42:03Z",
+ "files": [
+  {
+   "filename": "raven/providers/openai_codex_provider.py",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 9,
+   "patch": "@@ -215,7 +215,7 @@ async def _request_codex(\n             return await _consume_sse(response, idle_timeout or timeout, usage_sink=usage_sink, first_byte=first_byte)\n \n \n-def _convert_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:\n+def _convert_tools(tools: list[dict[str, Any]], *, default_strict: bool | None = None) -> list[dict[str, Any]]:\n     \"\"\"Convert OpenAI function-calling schema to Codex flat format.\"\"\"\n     converted: list[dict[str, Any]] = []\n     for tool in tools:\n@@ -224,14 +224,16 @@ def _convert_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:\n         if not name:\n             continue\n         params = fn.get(\"parameters\") or {}\n-        converted.append(\n-            {\n-                \"type\": \"function\",\n-                \"name\": name,\n-                \"description\": fn.get(\"description\") or \"\",\n-                \"parameters\": params if isinstance(params, dict) else {},\n-            }\n-        )\n+        entry: dict[str, Any] = {\n+            \"type\": \"function\",\n+            \"name\": name,\n+            \"description\": fn.get(\"description\") or \"\",\n+            \"parameters\": params if isinstance(params, dict) else {},\n+        }\n+        if default_strict is not None:\n+            strict = fn.get(\"strict\")\n+            entry[\"strict\"] = strict if isinstance(strict, bool) else default_strict\n+        converted.append(entry)\n     return converted\n \n "
+  },
+  {
+   "filename": "raven/providers/openai_responses_provider.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -148,7 +148,7 @@ def _build_request(\n         if instructions:\n             body[\"prompt_cache_key\"] = _prompt_cache_key(instructions, stored_model)\n         if tools:\n-            body[\"tools\"] = _convert_tools(tools)\n+            body[\"tools\"] = _convert_tools(tools, default_strict=False)\n             body[\"tool_choice\"] = _convert_tool_choice(tool_choice) or \"auto\"\n             body[\"parallel_tool_calls\"] = True\n "
+  },
+  {
+   "filename": "tests/test_openai_codex_provider.py",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 0,
+   "patch": "@@ -540,6 +540,23 @@ async def test_named_tool_choice_reaches_the_codex_request_in_responses_shape(\n     assert bodies[0][\"tool_choice\"] == {\"type\": \"function\", \"name\": \"emit_worker_table\"}\n \n \n+async def test_the_codex_request_omits_strict_whatever_the_tool_declares(monkeypatch: pytest.MonkeyPatch) -> None:\n+    bodies = _capture_body(monkeypatch)\n+    parameters = {\"type\": \"object\", \"properties\": {}}\n+    tools = [\n+        {\"type\": \"function\", \"function\": {\"name\": \"undeclared\", \"parameters\": parameters}},\n+        {\"type\": \"function\", \"function\": {\"name\": \"strict\", \"strict\": True, \"parameters\": parameters}},\n+        {\"type\": \"function\", \"function\": {\"name\": \"non_strict\", \"strict\": False, \"parameters\": parameters}},\n+    ]\n+\n+    await OpenAICodexProvider(default_model=\"openai-codex/gpt-5.6-sol\").chat(\n+        [{\"role\": \"user\", \"content\": \"x\"}], tools=tools\n+    )\n+\n+    assert [tool[\"name\"] for tool in bodies[0][\"tools\"]] == [\"undeclared\", \"strict\", \"non_strict\"]\n+    assert all(\"strict\" not in tool for tool in bodies[0][\"tools\"])\n+\n+\n async def test_the_cache_key_is_stable_while_the_conversation_grows(monkeypatch: pytest.MonkeyPatch) -> None:\n     \"\"\"Keyed on the transcript, it changed every turn -- so requests sharing a\n     cached prefix never landed on the same cache, which is the only thing the key"
+  },
+  {
+   "filename": "tests/test_openai_responses_provider.py",
+   "status": "modified",
+   "additions": 58,
+   "deletions": 0,
+   "patch": "@@ -240,3 +240,61 @@ async def fake_iter(response, timeout, first_byte=0.0):\n \n     assert seen == [(7, 3)], \"the stream must read the idle budget and the first-byte budget it was given\"\n     assert deltas[-1].finish_reason == \"unknown\"\n+\n+\n+def test_responses_tools_default_strict_false_and_preserve_explicit_strict():\n+    provider = mod.OpenAIResponsesProvider(api_key=\"k\", default_model=\"openai/gpt-4.1\")\n+    tools = [\n+        {\n+            \"type\": \"function\",\n+            \"function\": {\n+                \"name\": \"search\",\n+                \"description\": \"Search docs\",\n+                \"parameters\": {\n+                    \"type\": \"object\",\n+                    \"properties\": {\n+                        \"query\": {\"type\": \"string\"},\n+                        \"limit\": {\"type\": \"integer\"},\n+                    },\n+                    \"required\": [\"query\"],\n+                },\n+            },\n+        },\n+        {\n+            \"type\": \"function\",\n+            \"function\": {\n+                \"name\": \"strict_lookup\",\n+                \"description\": \"Strict lookup\",\n+                \"strict\": True,\n+                \"parameters\": {\n+                    \"type\": \"object\",\n+                    \"properties\": {\"id\": {\"type\": \"string\"}},\n+                    \"required\": [\"id\"],\n+                    \"additionalProperties\": False,\n+                },\n+            },\n+        },\n+        {\n+            \"type\": \"function\",\n+            \"function\": {\n+                \"name\": \"explicit_non_strict\",\n+                \"description\": \"Explicit false\",\n+                \"strict\": False,\n+                \"parameters\": {\"type\": \"object\", \"properties\": {}},\n+            },\n+        },\n+    ]\n+\n+    _, body, _ = provider._build_request(\n+        messages=[{\"role\": \"user\", \"content\": \"hi\"}],\n+        tools=tools,\n+        stored_model=\"openai/gpt-4.1\",\n+        max_tokens=None,\n+        temperature=0.7,\n+        reasoning_effort=None,\n+        tool_choice=None,\n+    )\n+\n+    assert body[\"tools\"][0][\"strict\"] is False\n+    assert body[\"tools\"][1][\"strict\"] is True\n+    assert body[\"tools\"][2][\"strict\"] is False"
+  },
+  {
+   "filename": "tests/test_provider_protocol.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -1345,6 +1345,7 @@ async def test_responses_adapter_fields_written_after_overrides_win(monkeypatch)\n             \"name\": \"noop\",\n             \"description\": \"nothing\",\n             \"parameters\": {\"type\": \"object\", \"properties\": {}},\n+            \"strict\": False,\n         }\n     ]\n     assert body[\"tool_choice\"] == \"auto\""
+  }
+ ],
+ "test_files": [
+  "tests/test_openai_codex_provider.py",
+  "tests/test_openai_responses_provider.py",
+  "tests/test_provider_protocol.py"
+ ]
+}

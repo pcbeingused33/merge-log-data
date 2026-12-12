@@ -1,0 +1,26 @@
+{
+ "repo": "dynamiq-ai/dynamiq",
+ "number": 1207,
+ "url": "https://github.com/dynamiq-ai/dynamiq/pull/1207",
+ "title": "fix(weaviate): negate a NOT filter nested inside another NOT",
+ "merged_at": "2026-12-10T12:11:04Z",
+ "files": [
+  {
+   "filename": "dynamiq/storages/vector/weaviate/filters.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -45,7 +45,7 @@ def convert_filters(filters: dict[str, Any]) -> FilterReturn:\n     \"not in\": \"in\",\n     \"AND\": \"OR\",\n     \"OR\": \"AND\",\n-    \"NOT\": \"OR\",\n+    \"NOT\": \"AND\",\n }\n \n \n@@ -73,7 +73,8 @@ def _invert_condition(filters: dict[str, Any]) -> dict[str, Any]:\n         )\n         raise VectorStoreFilterException(msg)\n     inverted_condition[\"operator\"] = OPERATOR_INVERSE[operator]\n-    if \"conditions\" in filters:\n+    # NOT means \"not all of\", so negating it gives back the AND of its untouched conditions.\n+    if \"conditions\" in filters and operator != \"NOT\":\n         inverted_condition[\"conditions\"] = []\n         for condition in filters[\"conditions\"]:\n             inverted_condition[\"conditions\"].append(_invert_condition(condition))\n@@ -117,7 +118,7 @@ def _parse_logical_condition(condition: dict[str, Any]) -> FilterReturn:\n                 operands.append(_parse_comparison_condition(c))\n         return LOGICAL_OPERATORS[operator](operands)\n     elif operator == \"NOT\":\n-        inverted_conditions = _invert_condition(condition)\n+        inverted_conditions = _invert_condition({**condition, \"operator\": \"AND\"})\n         return _parse_logical_condition(inverted_conditions)\n     else:\n         msg = f\"Unknown logical operator '{operator}'\""
+  },
+  {
+   "filename": "tests/unit/storages/vector/weaviate/test_weaviate_filters.py",
+   "status": "modified",
+   "additions": 44,
+   "deletions": 0,
+   "patch": "@@ -54,3 +54,47 @@ def test_not_wrapping_contains_raises_clear_error(operator):\n     }\n     with pytest.raises(VectorStoreFilterException, match=\"cannot be used inside a 'NOT' filter\"):\n         convert_filters(filters)\n+\n+\n+def _as_tree(result):\n+    # Weaviate's logical filter classes do not implement equality.\n+    if hasattr(result, \"filters\"):\n+        return type(result).__name__, [_as_tree(child) for child in result.filters]\n+    return result\n+\n+\n+A_EQUALS = {\"field\": \"a\", \"operator\": \"==\", \"value\": 1}\n+B_EQUALS = {\"field\": \"b\", \"operator\": \"==\", \"value\": 2}\n+\n+\n+@pytest.mark.parametrize(\n+    \"filters, equivalent\",\n+    [\n+        (\n+            {\"operator\": \"NOT\", \"conditions\": [{\"operator\": \"NOT\", \"conditions\": [A_EQUALS]}]},\n+            {\"operator\": \"OR\", \"conditions\": [{\"operator\": \"AND\", \"conditions\": [A_EQUALS]}]},\n+        ),\n+        (\n+            {\n+                \"operator\": \"NOT\",\n+                \"conditions\": [\n+                    {\"operator\": \"AND\", \"conditions\": [A_EQUALS, {\"operator\": \"NOT\", \"conditions\": [B_EQUALS]}]}\n+                ],\n+            },\n+            {\n+                \"operator\": \"OR\",\n+                \"conditions\": [\n+                    {\n+                        \"operator\": \"OR\",\n+                        \"conditions\": [\n+                            {\"field\": \"a\", \"operator\": \"!=\", \"value\": 1},\n+                            {\"operator\": \"AND\", \"conditions\": [B_EQUALS]},\n+                        ],\n+                    }\n+                ],\n+            },\n+        ),\n+    ],\n+)\n+def test_nested_not_is_negated(filters, equivalent):\n+    assert _as_tree(convert_filters(filters)) == _as_tree(convert_filters(equivalent))"
+  }
+ ],
+ "test_files": [
+  "tests/unit/storages/vector/weaviate/test_weaviate_filters.py"
+ ]
+}

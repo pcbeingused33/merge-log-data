@@ -1,0 +1,33 @@
+{
+ "repo": "OpenCSGs/csghub-sdk",
+ "number": 157,
+ "url": "https://github.com/OpenCSGs/csghub-sdk/pull/157",
+ "title": "fix(upload): keep large-folder resume progress per destination",
+ "merged_at": "2026-12-09T08:13:04Z",
+ "files": [
+  {
+   "filename": "pycsghub/test/upload_large_folder_test.py",
+   "status": "modified",
+   "additions": 55,
+   "deletions": 0,
+   "patch": "@@ -2,6 +2,7 @@\n import requests\n \n from pycsghub.upload_large_folder import slices, workers\n+from pycsghub.upload_large_folder import main as upload_main\n from pycsghub.upload_large_folder.consts import LFS_COMPLETE_MAX_FAILURES, REPO_LFS_TYPE\n from pycsghub.upload_large_folder.local_folder import (\n     LocalUploadFileMetadata,\n@@ -132,3 +133,57 @@ def test_corrupted_metadata_is_removed_and_ignored(tmp_path, content):\n \n     assert metadata == LocalUploadFileMetadata(size=64)\n     assert not paths.metadata_path.exists()\n+\n+\n+@pytest.mark.parametrize(\n+    \"changed\",\n+    [\n+        {\"repo_id\": \"owner/b\"},\n+        {\"revision\": \"dev\"},\n+        {\"repo_type\": \"dataset\"},\n+        {\"endpoint\": \"https://other.example.test\"},\n+    ],\n+)\n+def test_resume_progress_is_kept_per_destination(tmp_path, monkeypatch, changed):\n+    (tmp_path / REL_PATH).write_bytes(b\"x\" * 64)\n+    seen = []\n+\n+    class _Stop(Exception):\n+        pass\n+\n+    def fake_status(items):\n+        paths, metadata = items[0]\n+        seen.append(metadata.is_committed)\n+        # leave the upload interrupted after this file has been committed\n+        metadata.upload_mode = REPO_LFS_TYPE\n+        metadata.is_uploaded = True\n+        metadata.is_committed = True\n+        metadata.save(paths)\n+        raise _Stop\n+\n+    monkeypatch.setattr(upload_main, \"create_repo\", lambda **kwargs: None)\n+    monkeypatch.setattr(upload_main, \"LargeUploadStatus\", fake_status)\n+\n+    def upload(**overrides):\n+        kwargs = {\n+            \"repo_id\": \"owner/a\",\n+            \"local_path\": str(tmp_path),\n+            \"repo_type\": \"model\",\n+            \"revision\": \"main\",\n+            \"endpoint\": \"https://example.test\",\n+            \"token\": \"token\",\n+            \"allow_patterns\": None,\n+            \"ignore_patterns\": None,\n+            \"num_workers\": 1,\n+            \"print_report\": False,\n+            \"print_report_every\": 60,\n+        }\n+        kwargs.update(overrides)\n+        with pytest.raises(_Stop):\n+            upload_main.upload_large_folder_internal(**kwargs)\n+\n+    upload()\n+    upload(**changed)\n+    upload()\n+\n+    assert seen == [False, False, True]"
+  },
+  {
+   "filename": "pycsghub/upload_large_folder/local_folder.py",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 4,
+   "patch": "@@ -1,3 +1,4 @@\n+import hashlib\n import logging\n import os\n import time\n@@ -79,8 +80,8 @@ def save(self, paths: LocalUploadFilePaths) -> None:\n             save_properties(paths.metadata_path, metadata)\n             self.timestamp = new_timestamp\n \n-def read_upload_metadata(local_dir: Path, filename: str) -> LocalUploadFileMetadata:\n-    paths = get_local_upload_paths(local_dir, filename)\n+def read_upload_metadata(local_dir: Path, filename: str, target: str = \"\") -> LocalUploadFileMetadata:\n+    paths = get_local_upload_paths(local_dir, filename, target)\n     with WeakFileLock(paths.lock_path):\n         if paths.metadata_path.exists():\n             try:\n@@ -161,7 +162,13 @@ def save_properties(file_path: str, data: dict) -> None:\n     with open(file_path, 'w', encoding='utf-8') as f:\n         config.write(f, space_around_delimiters=False)\n \n-def get_local_upload_paths(local_dir: Path, filename: str) -> LocalUploadFilePaths:\n+def get_upload_target(endpoint: str, repo_type: str, repo_id: str, revision: str) -> str:\n+    \"\"\"Key that keeps the upload progress of one destination apart from the others.\"\"\"\n+    target = \"\\n\".join([endpoint, repo_type, repo_id, revision])\n+    return hashlib.sha256(target.encode(\"utf-8\")).hexdigest()[:16]\n+\n+\n+def get_local_upload_paths(local_dir: Path, filename: str, target: str = \"\") -> LocalUploadFilePaths:\n     sanitized_filename = os.path.join(*filename.split(\"/\"))\n     if os.name == \"nt\":\n         if sanitized_filename.startswith(\"..\\\\\") or \"\\\\..\\\\\" in sanitized_filename:\n@@ -170,7 +177,7 @@ def get_local_upload_paths(local_dir: Path, filename: str) -> LocalUploadFilePat\n                 \" owner to rename this file.\"\n             )\n     file_path = local_dir / sanitized_filename\n-    metadata_path = csghub_dir(local_dir) / \"upload\" / f\"{sanitized_filename}.metadata\"\n+    metadata_path = csghub_dir(local_dir) / \"upload\" / target / f\"{sanitized_filename}.metadata\"\n     lock_path = metadata_path.with_suffix(\".lock\")\n \n     # Some Windows versions do not allow for paths longer than 255 characters."
+  },
+  {
+   "filename": "pycsghub/upload_large_folder/main.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -10,7 +10,7 @@\n from pycsghub.constants import REPO_TYPE_MODEL, REPO_TYPE_DATASET, REPO_TYPE_SPACE, REPO_TYPE_CODE, REPO_TYPE_MCPSERVER, REPO_TYPE_SKILL\n from pycsghub.utils import get_endpoint\n from .path import filter_repo_objects\n-from .local_folder import get_local_upload_paths, read_upload_metadata\n+from .local_folder import get_local_upload_paths, get_upload_target, read_upload_metadata\n from .workers import _worker_job\n from .status import LargeUploadStatus\n from .consts import DEFAULT_IGNORE_PATTERNS\n@@ -65,10 +65,11 @@ def upload_large_folder_internal(\n             ignore_patterns=ignore_patterns,\n         )\n         \n-        paths_list = [get_local_upload_paths(folder_path, relpath) for relpath in filtered_paths_list]\n+        target = get_upload_target(api_endpoint, repo_type, repo_id, revision)\n+        paths_list = [get_local_upload_paths(folder_path, relpath, target) for relpath in filtered_paths_list]\n         \n         items = [\n-            (paths, read_upload_metadata(folder_path, paths.path_in_repo))\n+            (paths, read_upload_metadata(folder_path, paths.path_in_repo, target))\n             for paths in tqdm(paths_list, desc=f\"recovering from cache metadata from {folder_path}/f{cache_path}\")\n         ]\n         "
+  }
+ ],
+ "test_files": [
+  "pycsghub/test/upload_large_folder_test.py"
+ ]
+}

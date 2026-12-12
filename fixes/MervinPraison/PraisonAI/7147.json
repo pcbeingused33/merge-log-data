@@ -1,0 +1,33 @@
+{
+ "repo": "MervinPraison/PraisonAI",
+ "number": 7147,
+ "url": "https://github.com/MervinPraison/PraisonAI/pull/7147",
+ "title": "fix(praisonai-ts): respect maxRetries: 0 instead of falling back via ||",
+ "merged_at": "2026-12-08T12:06:51Z",
+ "files": [
+  {
+   "filename": "src/praisonai-ts/src/llm/providers/ai-sdk/backend.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -175,7 +175,7 @@ export class AISDKBackend implements LLMProvider {\n     \n     // Execute with retry logic\n     let lastError: unknown;\n-    const maxRetries = this.config.maxRetries || SAFE_DEFAULTS.maxRetries;\n+    const maxRetries = this.config.maxRetries ?? SAFE_DEFAULTS.maxRetries;\n     \n     for (let attempt = 0; attempt <= maxRetries; attempt++) {\n       // Caller cancellation is terminal — never spend a retry (and its\n@@ -383,7 +383,7 @@ export class AISDKBackend implements LLMProvider {\n       maxOutputTokens: options.maxTokens || this.config.maxOutputTokens,\n       maxTokens: options.maxTokens || this.config.maxOutputTokens,\n       temperature: options.temperature,\n-      maxRetries: options.maxRetries || this.config.maxRetries,\n+      maxRetries: options.maxRetries ?? this.config.maxRetries,\n     };\n     \n     // Add telemetry settings if configured"
+  },
+  {
+   "filename": "src/praisonai-ts/src/llm/providers/base.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -48,7 +48,7 @@ export abstract class BaseProvider implements LLMProvider {\n    */\n   protected async withRetry<T>(\n     fn: () => Promise<T>,\n-    maxRetries: number = this.config.maxRetries || 3\n+    maxRetries: number = this.config.maxRetries ?? 3\n   ): Promise<T> {\n     let lastError: Error | undefined;\n     for (let attempt = 0; attempt <= maxRetries; attempt++) {"
+  },
+  {
+   "filename": "src/praisonai-ts/tests/unit/llm/max-retries-zero.test.ts",
+   "status": "added",
+   "additions": 107,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,107 @@\n+import { describe, it, expect, jest, beforeEach } from '@jest/globals';\n+import { BaseProvider } from '../../../src/llm/providers/base';\n+import type {\n+  GenerateTextOptions,\n+  GenerateTextResult,\n+  StreamTextOptions,\n+  StreamChunk,\n+  GenerateObjectOptions,\n+  GenerateObjectResult,\n+  Message,\n+  ToolDefinition,\n+} from '../../../src/llm/providers/types';\n+\n+class TestProvider extends BaseProvider {\n+  readonly providerId = 'test';\n+\n+  async generateText(_options: GenerateTextOptions): Promise<GenerateTextResult> {\n+    return { text: '', usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, finishReason: 'stop' };\n+  }\n+\n+  async streamText(_options: StreamTextOptions): Promise<AsyncIterable<StreamChunk>> {\n+    return {\n+      async *[Symbol.asyncIterator]() {\n+        // empty\n+      },\n+    };\n+  }\n+\n+  async generateObject<T = any>(_options: GenerateObjectOptions<T>): Promise<GenerateObjectResult<T>> {\n+    return { object: {} as T, usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } };\n+  }\n+\n+  protected formatTools(tools: ToolDefinition[]): any[] {\n+    return tools;\n+  }\n+\n+  protected formatMessages(messages: Message[]): any[] {\n+    return messages;\n+  }\n+\n+  public runWithRetry<T>(fn: () => Promise<T>, maxRetries?: number): Promise<T> {\n+    return this.withRetry(fn, maxRetries);\n+  }\n+}\n+\n+const mockGenerateText = jest.fn<any>();\n+const mockGenerateObject = jest.fn<any>();\n+\n+jest.mock('ai', () => ({\n+  generateText: (...args: any[]) => mockGenerateText(...args),\n+  generateObject: (...args: any[]) => mockGenerateObject(...args),\n+}));\n+\n+import { AISDKBackend } from '../../../src/llm/providers/ai-sdk/backend';\n+\n+describe('maxRetries: 0 is respected (not overridden by || fallback)', () => {\n+  beforeEach(() => {\n+    mockGenerateText.mockReset();\n+    mockGenerateObject.mockReset();\n+  });\n+\n+  it('BaseProvider.withRetry does not retry on 429/5xx when config.maxRetries is 0', async () => {\n+    const provider = new TestProvider('test-model', { maxRetries: 0 });\n+    const fn = jest.fn<() => Promise<string>>().mockRejectedValue(\n+      Object.assign(new Error('Rate limited'), { status: 429 })\n+    );\n+\n+    await expect(provider.runWithRetry(fn)).rejects.toThrow('Rate limited');\n+    expect(fn).toHaveBeenCalledTimes(1);\n+  });\n+\n+  it('AISDKBackend.generateText does not retry on retryable error when config.maxRetries is 0', async () => {\n+    const backend = new AISDKBackend('openai/gpt-4o', { maxRetries: 0 });\n+    (backend as any).model = { modelId: 'gpt-4o' };\n+\n+    mockGenerateText.mockRejectedValue(\n+      new Error('503 Service unavailable')\n+    );\n+\n+    await expect(\n+      backend.generateText({\n+        messages: [{ role: 'user', content: 'hello' }],\n+      })\n+    ).rejects.toThrow();\n+\n+    expect(mockGenerateText).toHaveBeenCalledTimes(1);\n+  });\n+\n+  it('AISDKBackend.generateObject forwards options.maxRetries: 0 instead of config.maxRetries', async () => {\n+    const backend = new AISDKBackend('openai/gpt-4o', { maxRetries: 3 });\n+    (backend as any).model = { modelId: 'gpt-4o' };\n+\n+    mockGenerateObject.mockResolvedValue({\n+      object: { ok: true },\n+      usage: { promptTokens: 1, completionTokens: 1 },\n+    });\n+\n+    await backend.generateObject({\n+      messages: [{ role: 'user', content: 'hello' }],\n+      schema: { type: 'object', properties: { ok: { type: 'boolean' } } },\n+      maxRetries: 0,\n+    });\n+\n+    expect(mockGenerateObject).toHaveBeenCalledTimes(1);\n+    expect((mockGenerateObject.mock.calls[0][0] as any).maxRetries).toBe(0);\n+  });\n+});"
+  }
+ ],
+ "test_files": [
+  "src/praisonai-ts/tests/unit/llm/max-retries-zero.test.ts"
+ ]
+}

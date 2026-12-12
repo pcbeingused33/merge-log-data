@@ -1,0 +1,33 @@
+{
+ "repo": "StarTrail-org/LEANN",
+ "number": 539,
+ "url": "https://github.com/StarTrail-org/LEANN/pull/539",
+ "title": "fix(apps): honor --force-export in the WeChat RAG example",
+ "merged_at": "2026-12-09T09:09:52Z",
+ "files": [
+  {
+   "filename": "apps/history_data/wechat_history.py",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 2,
+   "patch": "@@ -733,12 +733,15 @@ def export_wechat_chat_history(self, export_dir: str = \"./wechat_export_direct\")\n             print(\"Please ensure WeChat is running and WeChatTweak is installed.\")\n             return None\n \n-    def find_or_export_wechat_data(self, export_dir: str = \"./wechat_export_direct\") -> list[Path]:\n+    def find_or_export_wechat_data(\n+        self, export_dir: str = \"./wechat_export_direct\", force_export: bool = False\n+    ) -> list[Path]:\n         \"\"\"\n         Find existing WeChat exports or create new ones.\n \n         Args:\n             export_dir: Directory to save exported chat history if needed\n+            force_export: Export again into export_dir instead of reusing existing exports\n \n         Returns:\n             List of Path objects pointing to WeChat export directories\n@@ -755,14 +758,19 @@ def find_or_export_wechat_data(self, export_dir: str = \"./wechat_export_direct\")\n             Path(\"./chat_export\"),\n         ]\n \n+        if force_export:\n+            possible_export_dirs = []\n+\n         for export_dir_path in possible_export_dirs:\n             if export_dir_path.exists() and any(export_dir_path.glob(\"*.json\")):\n                 export_dirs.append(export_dir_path)\n                 print(f\"Found existing export: {export_dir_path}\")\n \n         # If no existing exports, try to export automatically\n         if not export_dirs:\n-            print(\"No existing WeChat exports found. Starting direct export...\")\n+            if not force_export:\n+                print(\"No existing WeChat exports found.\")\n+            print(\"Starting direct export...\")\n \n             # Try to export using wechat-exporter\n             exported_path = self.export_wechat_chat_history(export_dir)"
+  },
+  {
+   "filename": "apps/wechat_rag.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -98,7 +98,9 @@ async def load_data(self, args) -> list[dict[str, Any]]:\n         reader = WeChatHistoryReader()\n \n         # Find existing exports or create new ones using the centralized method\n-        export_dirs = reader.find_or_export_wechat_data(args.export_dir)\n+        export_dirs = reader.find_or_export_wechat_data(\n+            args.export_dir, force_export=args.force_export\n+        )\n         if not export_dirs:\n             print(\"Failed to find or export WeChat data. Trying to find any existing exports...\")\n             # Try to find any existing exports in common locations"
+  },
+  {
+   "filename": "tests/test_wechat_force_export.py",
+   "status": "added",
+   "additions": 77,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,77 @@\n+import argparse\n+import asyncio\n+import importlib.util\n+import sys\n+import types\n+from pathlib import Path\n+from typing import Any\n+\n+import pytest\n+\n+REPO_ROOT = Path(__file__).parents[1]\n+\n+\n+def _stub_module(monkeypatch, name: str, **attrs: Any) -> None:\n+    module = types.ModuleType(name)\n+    module.__dict__.update(attrs)\n+    monkeypatch.setitem(sys.modules, name, module)\n+\n+\n+@pytest.fixture\n+def wechat_rag(monkeypatch):\n+    monkeypatch.syspath_prepend(str(REPO_ROOT))\n+    # load_data() needs neither the index machinery nor llama-index itself.\n+    _stub_module(monkeypatch, \"base_rag_example\", BaseRAGExample=object)\n+    try:\n+        import llama_index.core  # noqa: F401\n+    except ModuleNotFoundError:\n+        _stub_module(monkeypatch, \"llama_index\")\n+        _stub_module(monkeypatch, \"llama_index.core\", Document=object)\n+        _stub_module(monkeypatch, \"llama_index.core.readers\")\n+        _stub_module(monkeypatch, \"llama_index.core.readers.base\", BaseReader=object)\n+\n+    spec = importlib.util.spec_from_file_location(\n+        \"apps.wechat_rag_under_test\", REPO_ROOT / \"apps/wechat_rag.py\"\n+    )\n+    assert spec is not None and spec.loader is not None\n+    module = importlib.util.module_from_spec(spec)\n+    spec.loader.exec_module(module)\n+    return module\n+\n+\n+@pytest.mark.parametrize(\n+    \"force_export,expected_exports,expected_dir\",\n+    [(False, [], \"wechat_export\"), (True, [\"fresh\"], \"fresh\")],\n+)\n+def test_force_export_controls_reuse_of_existing_exports(\n+    wechat_rag, monkeypatch, tmp_path, force_export, expected_exports, expected_dir\n+):\n+    monkeypatch.chdir(tmp_path)\n+    (tmp_path / \"wechat_export\").mkdir()\n+    (tmp_path / \"wechat_export\" / \"Alice.json\").write_text(\"[]\")\n+\n+    exported, loaded = [], []\n+\n+    def fake_export(self, export_dir):\n+        exported.append(export_dir)\n+        return Path(export_dir)\n+\n+    def fake_load(self, **kwargs):\n+        loaded.append(kwargs[\"wechat_export_dir\"])\n+        return []\n+\n+    reader = wechat_rag.WeChatHistoryReader\n+    monkeypatch.setattr(reader, \"export_wechat_chat_history\", fake_export)\n+    monkeypatch.setattr(reader, \"load_data\", fake_load)\n+    args = argparse.Namespace(\n+        export_dir=\"fresh\",\n+        force_export=force_export,\n+        max_items=-1,\n+        chunk_size=192,\n+        chunk_overlap=64,\n+    )\n+\n+    asyncio.run(wechat_rag.WeChatRAG.load_data(object.__new__(wechat_rag.WeChatRAG), args))\n+\n+    assert exported == expected_exports\n+    assert loaded == [expected_dir]"
+  }
+ ],
+ "test_files": [
+  "tests/test_wechat_force_export.py"
+ ]
+}

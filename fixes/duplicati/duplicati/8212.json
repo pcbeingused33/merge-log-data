@@ -1,0 +1,26 @@
+{
+ "repo": "duplicati/duplicati",
+ "number": 8212,
+ "url": "https://github.com/duplicati/duplicati/pull/8212",
+ "title": "fix(telegram): wait for the report to be sent before returning",
+ "merged_at": "2026-12-07T19:10:54Z",
+ "files": [
+  {
+   "filename": "Duplicati/Library/Modules/Builtin/SendTelegramMessage.cs",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 1,
+   "patch": "@@ -232,7 +232,16 @@ protected override string ReplaceTemplate(string input, object result, Exception\n     /// </summary>\n     /// <param name=\"subject\">Header to add to message</param>\n     /// <param name=\"body\">Body of message</param>\n-    protected override async void SendMessage(string subject, string body)\n+    protected override void SendMessage(string subject, string body)\n+        // The process may exit once the report module returns, so wait for the report to be sent\n+        => SendMessageAsync(subject, body).Await();\n+\n+    /// <summary>\n+    /// Sends the message to telegram, in as many parts as needed\n+    /// </summary>\n+    /// <param name=\"subject\">Header to add to message</param>\n+    /// <param name=\"body\">Body of message</param>\n+    private async Task SendMessageAsync(string subject, string body)\n     {\n         try\n         {"
+  },
+  {
+   "filename": "Duplicati/UnitTest/SendTelegramMessageTests.cs",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 9,
+   "patch": "@@ -63,11 +63,13 @@ private sealed class StubTelegram : HttpMessageHandler, IHttpClientFactory\n         {\n             public ConcurrentQueue<string> Texts { get; } = new();\n             public ConcurrentQueue<ReceivedRequest> Requests { get; } = new();\n+            public TimeSpan Delay { get; set; }\n \n             public HttpClient CreateClient(string name) => new HttpClient(this, false);\n \n             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)\n             {\n+                await Task.Delay(Delay, cancellationToken).ConfigureAwait(false);\n                 var body = request.Content == null ? string.Empty : await request.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);\n                 var form = body.Split('&', StringSplitOptions.RemoveEmptyEntries)\n                     .Select(x => x.Split('=', 2))\n@@ -137,13 +139,6 @@ private static string WithoutPartHeader(string text)\n             var sent = Environment.NewLine + body;\n             new TestableTelegramModule().Send(body);\n \n-            // The module does not report when it is done, so wait for the whole report to arrive\n-            Assert.IsTrue(SpinWait.SpinUntil(() =>\n-            {\n-                var texts = m_telegram.Texts.ToArray();\n-                return (texts.Length == 1 ? texts[0].Length : texts.Sum(x => WithoutPartHeader(x).Length)) >= sent.Length;\n-            }, TimeSpan.FromSeconds(10)), \"The report was not sent in full\");\n-\n             return (sent, m_telegram.Texts.ToArray());\n         }\n \n@@ -215,7 +210,6 @@ public void TheReportIsSentAsAFormInThePostBody()\n             var body = \"バックアップが完了しました & 100% done = ok?\\n😀\";\n             new TestableTelegramModule(topicId: \"42\").Send(body);\n \n-            Assert.IsTrue(SpinWait.SpinUntil(() => !m_telegram.Requests.IsEmpty, TimeSpan.FromSeconds(10)), \"Nothing was sent\");\n             var request = m_telegram.Requests.Single();\n \n             Assert.AreEqual(HttpMethod.Post, request.Method);\n@@ -227,6 +221,19 @@ public void TheReportIsSentAsAFormInThePostBody()\n             Assert.AreEqual(Environment.NewLine + body, request.Form[\"text\"]);\n         }\n \n+        /// <summary>\n+        /// The process may exit as soon as the module returns, so every part must have been sent by then\n+        /// </summary>\n+        [Test]\n+        public void EveryPartIsSentBeforeTheModuleReturns()\n+        {\n+            m_telegram.Delay = TimeSpan.FromMilliseconds(200);\n+\n+            new TestableTelegramModule().Send(CreateBody(2 * TELEGRAM_MAX_LENGTH));\n+\n+            Assert.AreEqual(3, m_telegram.Texts.Count);\n+        }\n+\n         /// <summary>\n         /// Without a topic, the form has no thread id\n         /// </summary>\n@@ -235,7 +242,6 @@ public void TheFormHasNoThreadIdWithoutATopic()\n         {\n             new TestableTelegramModule().Send(\"report\");\n \n-            Assert.IsTrue(SpinWait.SpinUntil(() => !m_telegram.Requests.IsEmpty, TimeSpan.FromSeconds(10)), \"Nothing was sent\");\n             Assert.IsFalse(m_telegram.Requests.Single().Form.ContainsKey(\"message_thread_id\"));\n         }\n     }"
+  }
+ ],
+ "test_files": [
+  "Duplicati/UnitTest/SendTelegramMessageTests.cs"
+ ]
+}

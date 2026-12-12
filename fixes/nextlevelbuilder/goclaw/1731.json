@@ -1,0 +1,61 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1731,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1731",
+ "title": "fix(providers): read native Ollama replies on OpenAI-compatible providers",
+ "merged_at": "2026-12-08T01:08:53Z",
+ "files": [
+  {
+   "filename": "internal/providers/ollama.go",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 0,
+   "patch": "@@ -38,6 +38,10 @@ type OllamaProvider struct {\n \t// should ask Ollama to emit visible reasoning/thinking tokens.\n \t// nil = default off (see buildRequest).\n \tthinkingEnabled *bool\n+\n+\t// honorThinkingLevel stops a request that asks for a thinking level from\n+\t// being sent with think=false. Set for OpenAI-compat providers only.\n+\thonorThinkingLevel bool\n }\n \n // NewOllamaProvider creates an OllamaProvider.\n@@ -340,6 +344,11 @@ func (p *OllamaProvider) buildRequest(ctx context.Context, req ChatRequest, stre\n \t\tthinkingEnabled = *p.thinkingEnabled\n \t}\n \tollamaReq.Think = &ollamaapi.ThinkValue{Value: thinkingEnabled}\n+\tif p.thinkingEnabled == nil && p.honorThinkingLevel {\n+\t\tif level, _ := req.Options[OptThinkingLevel].(string); level != \"\" && level != \"off\" {\n+\t\t\tollamaReq.Think = nil // leave the model's own default in place\n+\t\t}\n+\t}\n \n \t// Inject tools.\n \tfor _, td := range req.Tools {"
+  },
+  {
+   "filename": "internal/providers/openai_chat.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -14,6 +14,9 @@ import (\n )\n \n func (p *OpenAIProvider) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, error) {\n+\tif p.isOllamaEndpoint() {\n+\t\treturn p.chatOllamaNative(ctx, req)\n+\t}\n \tmodel := p.resolveModel(req.Model)\n \tbody := p.buildRequestBody(model, req, false)\n \tbody = ApplyMiddlewares(body, p.middlewares, p.middlewareConfig(model, req))\n@@ -62,6 +65,9 @@ func (p *OpenAIProvider) chatRequestFn(ctx context.Context, body map[string]any,\n }\n \n func (p *OpenAIProvider) ChatStream(ctx context.Context, req ChatRequest, onChunk func(StreamChunk)) (*ChatResponse, error) {\n+\tif p.isOllamaEndpoint() {\n+\t\treturn p.chatStreamOllamaNative(ctx, req, onChunk)\n+\t}\n \tcfg := p.retryConfig\n \tif cfg.Attempts <= 0 {\n \t\tcfg.Attempts = 1"
+  },
+  {
+   "filename": "internal/providers/openai_config.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -3,6 +3,7 @@ package providers\n import (\n \t\"net/http\"\n \t\"strings\"\n+\t\"sync\"\n )\n \n // OpenAIProvider implements Provider for OpenAI-compatible APIs\n@@ -25,6 +26,10 @@ type OpenAIProvider struct {\n \tnoAuthHeader    bool              // when true, doRequest() skips setting Authorization (e.g. Vertex OAuth transport injects its own)\n \tollamaNumCtx    *int              // optional Ollama options.num_ctx override (nil = use queried or default value)\n \tthinkingEnabled *bool             // provider-level override for \"think\" on Ollama endpoints (nil = default off)\n+\n+\t// Native client used when the endpoint is Ollama, built on first request.\n+\tollamaOnce   sync.Once\n+\tollamaNative *OllamaProvider\n }\n \n func NewOpenAIProvider(name, apiKey, apiBase, defaultModel string) *OpenAIProvider {"
+  },
+  {
+   "filename": "internal/providers/openai_endpoints.go",
+   "status": "modified",
+   "additions": 0,
+   "deletions": 9,
+   "patch": "@@ -63,15 +63,6 @@ func (p *OpenAIProvider) dashScopePassthroughKeys() bool {\n \treturn p.isDashScope()\n }\n \n-// ollamaNativeURL returns the full URL for Ollama's native /api/chat endpoint.\n-// Ollama's OpenAI-compat shim at /v1/chat/completions silently ignores options.num_ctx,\n-// while the native /api/chat endpoint honors it. The apiBase may include a /v1 suffix\n-// (e.g. \"http://localhost:11434/v1\") — it is stripped before appending /api/chat.\n-func (p *OpenAIProvider) ollamaNativeURL() string {\n-\tbase := strings.TrimRight(strings.TrimSuffix(strings.TrimRight(p.apiBase, \"/\"), \"/v1\"), \"/\")\n-\treturn base + \"/api/chat\"\n-}\n-\n // isDashScope returns true when this provider routes requests to DashScope/Bailian\n // (supports cache_control:ephemeral wire format - verified live 2026-05-08).\n // Uses 3-source detection (URL + providerType + name) to handle reverse-proxied"
+  },
+  {
+   "filename": "internal/providers/openai_http.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 7,
+   "patch": "@@ -27,13 +27,7 @@ func (p *OpenAIProvider) doRequest(ctx context.Context, body any) (io.ReadCloser\n \t\treturn nil, fmt.Errorf(\"%s: marshal request: %w\", p.name, err)\n \t}\n \n-\t// Ollama: route to native /api/chat so options.num_ctx is honored.\n-\t// The OpenAI-compat shim at /v1/chat/completions silently ignores options.num_ctx.\n-\turl := p.apiBase + p.chatPath\n-\tif p.isOllamaEndpoint() {\n-\t\turl = p.ollamaNativeURL()\n-\t}\n-\thttpReq, err := http.NewRequestWithContext(ctx, \"POST\", url, bytes.NewReader(data))\n+\thttpReq, err := http.NewRequestWithContext(ctx, \"POST\", p.apiBase+p.chatPath, bytes.NewReader(data))\n \tif err != nil {\n \t\treturn nil, fmt.Errorf(\"%s: create request: %w\", p.name, err)\n \t}"
+  },
+  {
+   "filename": "internal/providers/openai_ollama.go",
+   "status": "added",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,52 @@\n+package providers\n+\n+import \"context\"\n+\n+// Ollama endpoints are served by the native /api/chat API, because the\n+// OpenAI-compat shim ignores options.num_ctx. Its request and response formats\n+// differ from OpenAI's (NDJSON instead of SSE, \"message\" instead of \"choices\"),\n+// so these calls go through OllamaProvider rather than the OpenAI codec.\n+\n+func (p *OpenAIProvider) ollamaProvider() *OllamaProvider {\n+\tp.ollamaOnce.Do(func() {\n+\t\tnative := NewOllamaProvider(p.name, p.apiBase, p.defaultModel, p.ollamaNumCtx, p.client).\n+\t\t\tWithAPIKey(p.apiKey).\n+\t\t\tWithThinkingEnabled(p.thinkingEnabled)\n+\t\tnative.retryConfig = p.retryConfig\n+\t\tnative.honorThinkingLevel = true\n+\t\tp.ollamaNative = native\n+\t})\n+\treturn p.ollamaNative\n+}\n+\n+func (p *OpenAIProvider) chatOllamaNative(ctx context.Context, req ChatRequest) (*ChatResponse, error) {\n+\treq.Model = p.resolveModel(req.Model)\n+\tresp, err := p.ollamaProvider().Chat(ctx, req)\n+\tif strip, _ := req.Options[OptStripThinking].(bool); strip && resp != nil {\n+\t\tresp.Thinking = \"\"\n+\t}\n+\treturn resp, err\n+}\n+\n+func (p *OpenAIProvider) chatStreamOllamaNative(ctx context.Context, req ChatRequest, onChunk func(StreamChunk)) (*ChatResponse, error) {\n+\treq.Model = p.resolveModel(req.Model)\n+\tstrip, _ := req.Options[OptStripThinking].(bool)\n+\tresp, err := p.ollamaProvider().ChatStream(ctx, req, func(chunk StreamChunk) {\n+\t\tif strip {\n+\t\t\tchunk.Thinking = \"\"\n+\t\t}\n+\t\tif onChunk != nil && (chunk.Content != \"\" || chunk.Thinking != \"\") {\n+\t\t\tonChunk(chunk)\n+\t\t}\n+\t})\n+\tif err != nil {\n+\t\treturn nil, err\n+\t}\n+\tif strip && resp != nil {\n+\t\tresp.Thinking = \"\"\n+\t}\n+\tif onChunk != nil {\n+\t\tonChunk(StreamChunk{Done: true})\n+\t}\n+\treturn resp, nil\n+}"
+  },
+  {
+   "filename": "internal/providers/openai_ollama_test.go",
+   "status": "added",
+   "additions": 64,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,64 @@\n+package providers\n+\n+import (\n+\t\"context\"\n+\t\"encoding/json\"\n+\t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"testing\"\n+\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+// An OpenAI-compat provider detected as Ollama talks to /api/chat, so it has to\n+// read that API's NDJSON replies rather than OpenAI's.\n+func TestOpenAIProviderOllamaNativeResponses(t *testing.T) {\n+\tvar path string\n+\tvar body map[string]any\n+\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tpath = r.URL.Path\n+\t\traw, _ := io.ReadAll(r.Body)\n+\t\tbody = nil\n+\t\t_ = json.Unmarshal(raw, &body)\n+\t\tw.Header().Set(\"Content-Type\", \"application/x-ndjson\")\n+\t\t_, _ = io.WriteString(w, `{\"message\":{\"role\":\"assistant\",\"content\":\"hola\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":5,\"eval_count\":2}`+\"\\n\")\n+\t}))\n+\tdefer srv.Close()\n+\n+\tp := NewOpenAIProvider(\"ollama\", \"\", srv.URL+\"/v1\", \"qwen3\").WithOllamaNumCtx(4096)\n+\treq := ChatRequest{\n+\t\tMessages: []Message{\n+\t\t\t{Role: \"user\", Content: \"hi\"},\n+\t\t\t{Role: \"assistant\", ToolCalls: []ToolCall{{ID: \"c1\", Name: \"f\", Arguments: map[string]any{\"a\": \"b\"}}}},\n+\t\t\t{Role: \"tool\", ToolCallID: \"c1\", Content: \"ok\"},\n+\t\t},\n+\t\tOptions: map[string]any{OptMaxTokens: 64},\n+\t}\n+\tcheck := func(t *testing.T, resp *ChatResponse) {\n+\t\tt.Helper()\n+\t\tassert.Equal(t, \"/api/chat\", path)\n+\t\tassert.Equal(t, \"hola\", resp.Content)\n+\t\trequire.NotNil(t, resp.Usage)\n+\t\tassert.Equal(t, 7, resp.Usage.TotalTokens)\n+\t\topts, _ := body[\"options\"].(map[string]any)\n+\t\tassert.EqualValues(t, 4096, opts[\"num_ctx\"])\n+\t\tassert.EqualValues(t, 64, opts[\"num_predict\"])\n+\t\tassert.Equal(t, false, body[\"think\"])\n+\t}\n+\n+\tt.Run(\"chat\", func(t *testing.T) {\n+\t\tresp, err := p.Chat(context.Background(), req)\n+\t\trequire.NoError(t, err)\n+\t\tcheck(t, resp)\n+\t})\n+\n+\tt.Run(\"stream\", func(t *testing.T) {\n+\t\tvar chunks []StreamChunk\n+\t\tresp, err := p.ChatStream(context.Background(), req, func(c StreamChunk) { chunks = append(chunks, c) })\n+\t\trequire.NoError(t, err)\n+\t\tcheck(t, resp)\n+\t\tassert.Equal(t, []StreamChunk{{Content: \"hola\"}, {Done: true}}, chunks)\n+\t})\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/providers/openai_ollama_test.go"
+ ]
+}

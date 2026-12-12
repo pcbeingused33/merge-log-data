@@ -1,0 +1,76 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 4753,
+ "url": "https://github.com/dagucloud/dagu/pull/4753",
+ "title": "fix(llm): accept SSE data lines without space after colon",
+ "merged_at": "2026-12-10T11:27:10Z",
+ "files": [
+  {
+   "filename": "internal/llm/providers/anthropic/anthropic.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 4,
+   "patch": "@@ -22,7 +22,6 @@ const (\n \tproviderName               = \"anthropic\"\n \tdefaultMessagesPath        = \"/v1/messages\"\n \tanthropicAPIVersion        = \"2023-06-01\"\n-\tstreamPrefix               = \"data: \"\n \tanthropicWebSearchToolType = \"web_search_20260209\"\n \n \t// Thinking types: a fixed token budget, or adaptive thinking whose depth\n@@ -495,12 +494,11 @@ func (p *Provider) streamResponse(ctx context.Context, body io.ReadCloser, event\n \t\t}\n \n \t\t// Anthropic uses event/data format\n-\t\tif !strings.HasPrefix(line, streamPrefix) {\n+\t\tdata, ok := llm.ParseSSEDataLine(line)\n+\t\tif !ok {\n \t\t\tcontinue\n \t\t}\n \n-\t\tdata := strings.TrimPrefix(line, streamPrefix)\n-\n \t\tvar event streamEvent\n \t\tif err := json.Unmarshal([]byte(data), &event); err != nil {\n \t\t\tcontinue"
+  },
+  {
+   "filename": "internal/llm/providers/gemini/gemini.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 5,
+   "patch": "@@ -22,7 +22,6 @@ const (\n \t// Endpoint format: /models/{model}:generateContent\n \tgenerateContentPath = \"/models/%s:generateContent\"\n \tstreamContentPath   = \"/models/%s:streamGenerateContent\"\n-\tstreamPrefix        = \"data: \"\n )\n \n func init() {\n@@ -513,13 +512,12 @@ func (p *Provider) streamResponse(ctx context.Context, body io.ReadCloser, event\n \t\t\tcontinue\n \t\t}\n \n-\t\t// Gemini streaming uses SSE format with \"data: \" prefix\n-\t\tif !strings.HasPrefix(line, streamPrefix) {\n+\t\t// Gemini streaming uses SSE format\n+\t\tdata, ok := llm.ParseSSEDataLine(line)\n+\t\tif !ok {\n \t\t\tcontinue\n \t\t}\n \n-\t\tdata := strings.TrimPrefix(line, streamPrefix)\n-\n \t\tvar chunk generateContentResponse\n \t\tif err := json.Unmarshal([]byte(data), &chunk); err != nil {\n \t\t\tcontinue"
+  },
+  {
+   "filename": "internal/llm/providers/local/local.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 4,
+   "patch": "@@ -21,7 +21,6 @@ import (\n const (\n \tproviderName        = \"local\"\n \tdefaultChatEndpoint = \"/chat/completions\"\n-\tstreamPrefix        = \"data: \"\n \tstreamDoneMarker    = \"[DONE]\"\n )\n \n@@ -241,11 +240,10 @@ func (p *Provider) streamResponse(ctx context.Context, body io.ReadCloser, event\n \t\t\tcontinue\n \t\t}\n \n-\t\tif !strings.HasPrefix(line, streamPrefix) {\n+\t\tdata, ok := llm.ParseSSEDataLine(line)\n+\t\tif !ok {\n \t\t\tcontinue\n \t\t}\n-\n-\t\tdata := strings.TrimPrefix(line, streamPrefix)\n \t\tif data == streamDoneMarker {\n \t\t\tevents <- llm.StreamEvent{Done: true, Usage: usage}\n \t\t\treturn"
+  },
+  {
+   "filename": "internal/llm/providers/local/local_test.go",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 0,
+   "patch": "@@ -97,3 +97,27 @@ func TestNew_TrimsTrailingSlashFromBaseURL(t *testing.T) {\n \tassert.Equal(t, \"ok\", resp.Content)\n \tassert.Equal(t, \"/v1/chat/completions\", gotPath)\n }\n+\n+// SSE allows \"data:\" without a following space. The chunk after the marker\n+// must not be emitted, which proves \"data:[DONE]\" ends the stream.\n+func TestStreamResponse_NoSpaceAfterColon(t *testing.T) {\n+\tt.Parallel()\n+\n+\tstream := `data:{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}` + \"\\n\\n\" +\n+\t\t\"data:[DONE]\\n\\n\" +\n+\t\t`data:{\"choices\":[{\"delta\":{\"content\":\"after done\"}}]}` + \"\\n\\n\"\n+\n+\tprovider := &Provider{}\n+\tevents := make(chan llm.StreamEvent)\n+\tgo provider.streamResponse(context.Background(), io.NopCloser(strings.NewReader(stream)), events)\n+\n+\tvar got []llm.StreamEvent\n+\tfor event := range events {\n+\t\tgot = append(got, event)\n+\t}\n+\n+\trequire.Len(t, got, 2)\n+\tassert.Equal(t, \"hi\", got[0].Delta)\n+\tassert.True(t, got[1].Done)\n+\tassert.NoError(t, got[1].Error)\n+}"
+  },
+  {
+   "filename": "internal/llm/providers/openai/openai.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 5,
+   "patch": "@@ -11,7 +11,6 @@ import (\n \t\"fmt\"\n \t\"io\"\n \t\"strconv\"\n-\t\"strings\"\n \n \t\"github.com/dagucloud/dagu/v2/internal/llm\"\n \t\"github.com/dagucloud/dagu/v2/internal/llm/providers/chatcontent\"\n@@ -21,7 +20,6 @@ import (\n const (\n \tproviderName        = \"openai\"\n \tdefaultChatEndpoint = \"/chat/completions\"\n-\tstreamPrefix        = \"data: \"\n \tstreamDoneMarker    = \"[DONE]\"\n )\n \n@@ -268,11 +266,10 @@ func (p *Provider) streamResponse(ctx context.Context, body io.ReadCloser, event\n \t\t\tcontinue\n \t\t}\n \n-\t\tif !strings.HasPrefix(line, streamPrefix) {\n+\t\tdata, ok := llm.ParseSSEDataLine(line)\n+\t\tif !ok {\n \t\t\tcontinue\n \t\t}\n-\n-\t\tdata := strings.TrimPrefix(line, streamPrefix)\n \t\tif data == streamDoneMarker {\n \t\t\tevents <- llm.StreamEvent{Done: true, Usage: usage}\n \t\t\treturn"
+  },
+  {
+   "filename": "internal/llm/providers/openrouter/openrouter.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 5,
+   "patch": "@@ -12,7 +12,6 @@ import (\n \t\"fmt\"\n \t\"io\"\n \t\"net/http\"\n-\t\"strings\"\n \n \t\"github.com/dagucloud/dagu/v2/internal/llm\"\n \t\"github.com/dagucloud/dagu/v2/internal/llm/claudemodel\"\n@@ -23,7 +22,6 @@ import (\n const (\n \tproviderName        = \"openrouter\"\n \tdefaultChatEndpoint = \"/chat/completions\"\n-\tstreamPrefix        = \"data: \"\n \tstreamDoneMarker    = \"[DONE]\"\n )\n \n@@ -332,11 +330,10 @@ func (p *Provider) streamResponse(ctx context.Context, body io.ReadCloser, event\n \t\t\tcontinue\n \t\t}\n \n-\t\tif !strings.HasPrefix(line, streamPrefix) {\n+\t\tdata, ok := llm.ParseSSEDataLine(line)\n+\t\tif !ok {\n \t\t\tcontinue\n \t\t}\n-\n-\t\tdata := strings.TrimPrefix(line, streamPrefix)\n \t\tif data == streamDoneMarker {\n \t\t\tevents <- llm.StreamEvent{Done: true, Usage: usage, FinishReason: finishReason}\n \t\t\treturn"
+  },
+  {
+   "filename": "internal/llm/providers/zai/zai.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 5,
+   "patch": "@@ -12,7 +12,6 @@ import (\n \t\"encoding/json\"\n \t\"fmt\"\n \t\"io\"\n-\t\"strings\"\n \n \t\"github.com/dagucloud/dagu/v2/internal/llm\"\n \t\"github.com/dagucloud/dagu/v2/internal/llm/providers/chatcontent\"\n@@ -22,7 +21,6 @@ import (\n const (\n \tproviderName        = \"zai\"\n \tdefaultChatEndpoint = \"/chat/completions\"\n-\tstreamPrefix        = \"data: \"\n \tstreamDoneMarker    = \"[DONE]\"\n )\n \n@@ -241,11 +239,10 @@ func (p *Provider) streamResponse(ctx context.Context, body io.ReadCloser, event\n \t\t\tcontinue\n \t\t}\n \n-\t\tif !strings.HasPrefix(line, streamPrefix) {\n+\t\tdata, ok := llm.ParseSSEDataLine(line)\n+\t\tif !ok {\n \t\t\tcontinue\n \t\t}\n-\n-\t\tdata := strings.TrimPrefix(line, streamPrefix)\n \t\tif data == streamDoneMarker {\n \t\t\tevents <- llm.StreamEvent{Done: true, Usage: usage, ToolCalls: toolCalls, FinishReason: finishReason}\n \t\t\treturn"
+  },
+  {
+   "filename": "internal/llm/sse.go",
+   "status": "added",
+   "additions": 19,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,19 @@\n+// Copyright (C) 2026 Yota Hamada\n+// SPDX-License-Identifier: GPL-3.0-or-later\n+\n+package llm\n+\n+import \"strings\"\n+\n+const sseDataPrefix = \"data:\"\n+\n+// ParseSSEDataLine extracts the payload from an SSE data field line.\n+// Per the WHATWG Server-Sent Events specification, a single leading U+0020\n+// space after the colon is optional and stripped when present.\n+func ParseSSEDataLine(line string) (string, bool) {\n+\trest, ok := strings.CutPrefix(line, sseDataPrefix)\n+\tif !ok {\n+\t\treturn \"\", false\n+\t}\n+\treturn strings.TrimPrefix(rest, \" \"), true\n+}"
+  },
+  {
+   "filename": "internal/llm/sse_test.go",
+   "status": "added",
+   "additions": 85,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,85 @@\n+// Copyright (C) 2026 Yota Hamada\n+// SPDX-License-Identifier: GPL-3.0-or-later\n+\n+package llm\n+\n+import (\n+\t\"testing\"\n+\n+\t\"github.com/stretchr/testify/assert\"\n+)\n+\n+func TestParseSSEDataLine(t *testing.T) {\n+\tt.Parallel()\n+\n+\ttests := []struct {\n+\t\tname     string\n+\t\tline     string\n+\t\twantData string\n+\t\twantOK   bool\n+\t}{\n+\t\t{\n+\t\t\tname:     \"with single space\",\n+\t\t\tline:     `data: {\"choices\":[]}`,\n+\t\t\twantData: `{\"choices\":[]}`,\n+\t\t\twantOK:   true,\n+\t\t},\n+\t\t{\n+\t\t\tname:     \"without space\",\n+\t\t\tline:     `data:{\"choices\":[]}`,\n+\t\t\twantData: `{\"choices\":[]}`,\n+\t\t\twantOK:   true,\n+\t\t},\n+\t\t{\n+\t\t\tname:     \"done marker without space\",\n+\t\t\tline:     `data:[DONE]`,\n+\t\t\twantData: `[DONE]`,\n+\t\t\twantOK:   true,\n+\t\t},\n+\t\t{\n+\t\t\tname:     \"only single leading space stripped\",\n+\t\t\tline:     `data:  indented`,\n+\t\t\twantData: ` indented`,\n+\t\t\twantOK:   true,\n+\t\t},\n+\t\t{\n+\t\t\tname:     \"empty data with space\",\n+\t\t\tline:     `data: `,\n+\t\t\twantData: ``,\n+\t\t\twantOK:   true,\n+\t\t},\n+\t\t{\n+\t\t\tname:     \"empty data without space\",\n+\t\t\tline:     `data:`,\n+\t\t\twantData: ``,\n+\t\t\twantOK:   true,\n+\t\t},\n+\t\t{\n+\t\t\tname:     \"non-data event line\",\n+\t\t\tline:     `event: message`,\n+\t\t\twantData: ``,\n+\t\t\twantOK:   false,\n+\t\t},\n+\t\t{\n+\t\t\tname:     \"comment line\",\n+\t\t\tline:     `: keepalive`,\n+\t\t\twantData: ``,\n+\t\t\twantOK:   false,\n+\t\t},\n+\t\t{\n+\t\t\tname:     \"other field starting with data\",\n+\t\t\tline:     `data-extra: value`,\n+\t\t\twantData: ``,\n+\t\t\twantOK:   false,\n+\t\t},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\t\t\tgot, ok := ParseSSEDataLine(tt.line)\n+\t\t\tassert.Equal(t, tt.wantOK, ok)\n+\t\t\tassert.Equal(t, tt.wantData, got)\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/llm/providers/local/local_test.go",
+  "internal/llm/sse_test.go"
+ ]
+}

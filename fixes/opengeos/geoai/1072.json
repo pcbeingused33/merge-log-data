@@ -1,0 +1,26 @@
+{
+ "repo": "opengeos/geoai",
+ "number": 1072,
+ "url": "https://github.com/opengeos/geoai/pull/1072",
+ "title": "fix(esrgan): honor manual_seed=0",
+ "merged_at": "2026-12-08T20:35:29Z",
+ "files": [
+  {
+   "filename": "geoai/esrgan.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -875,7 +875,7 @@ def to_tensor(\n             os.makedirs(save_dir, exist_ok=True)\n         shards_index: list[tuple[str, str, int]] = []\n \n-        if manual_seed:\n+        if manual_seed is not None:\n             rng = np.random.default_rng(manual_seed)\n         else:\n             rng = np.random.default_rng()\n@@ -1022,8 +1022,8 @@ def __init__(\n         self.model_path = os.path.join(model_path, f\"band_{self.band}\")\n         if not os.path.exists(self.model_path):\n             os.makedirs(self.model_path, exist_ok=True)\n-        if manual_seed:\n-            self.manual_seed = manual_seed\n+        self.manual_seed = manual_seed\n+        if manual_seed is not None:\n             torch.manual_seed(manual_seed)\n         self.metrics = {}\n         self.losses = {}"
+  },
+  {
+   "filename": "tests/test_esrgan.py",
+   "status": "modified",
+   "additions": 53,
+   "deletions": 0,
+   "patch": "@@ -3,10 +3,13 @@\n \"\"\"Tests for `geoai.esrgan` module.\"\"\"\n \n import inspect\n+import os\n+import tempfile\n import unittest\n from unittest.mock import MagicMock, patch\n \n import numpy as np\n+import torch\n \n \n class TestEsrganImport(unittest.TestCase):\n@@ -155,6 +158,56 @@ def test_match_nulls_resample_shape(self):\n         self.assertTrue(np.any(out1 == 0))\n \n \n+class TestEsrganManualSeedZero(unittest.TestCase):\n+    \"\"\"``manual_seed=0`` is a valid seed and must not be treated as unset.\"\"\"\n+\n+    def _to_tensor_with_seed_zero(self, out_dir):\n+        from geoai.esrgan import ESRGANDataPreprocess\n+\n+        pre = ESRGANDataPreprocess.__new__(ESRGANDataPreprocess)\n+        pre.output_dir = out_dir\n+        pre.tile_size = 8\n+        pre.scale_factor = 2\n+\n+        def fake_array(path, resolution, band):\n+            size = resolution[0] * resolution[1]\n+            return np.arange(1, size + 1, dtype=np.float32).reshape(resolution)\n+\n+        # The augmentation noise draws from the global NumPy state, so skip it\n+        # to compare only the order chosen by the seeded generator.\n+        with (\n+            patch.object(pre, \"_get_as_array\", side_effect=fake_array),\n+            patch.object(pre, \"_noise\", side_effect=lambda arr: arr),\n+        ):\n+            return pre.to_tensor(save_tensor=False, manual_seed=0, verbose=False)\n+\n+    def test_to_tensor_seed_zero_is_reproducible(self):\n+        with tempfile.TemporaryDirectory() as tmp:\n+            for sub in (\"target\", \"input\"):\n+                os.makedirs(os.path.join(tmp, sub, \"1\"))\n+                for name in (\"a.tif\", \"b.tif\"):\n+                    open(os.path.join(tmp, sub, \"1\", name), \"w\").close()\n+\n+            x1, y1 = self._to_tensor_with_seed_zero(tmp)\n+            x2, y2 = self._to_tensor_with_seed_zero(tmp)\n+\n+        self.assertTrue(torch.equal(x1, x2))\n+        self.assertTrue(torch.equal(y1, y2))\n+\n+    def test_esrgan_init_applies_seed_zero(self):\n+        from geoai.esrgan import ESRGAN\n+\n+        with tempfile.TemporaryDirectory() as tmp, torch.random.fork_rng(devices=[]):\n+            torch.manual_seed(123)\n+            unseeded = ESRGAN(model_path=tmp)\n+            self.assertIsNone(unseeded.manual_seed)\n+            self.assertEqual(torch.initial_seed(), 123)\n+\n+            seeded = ESRGAN(manual_seed=0, model_path=tmp)\n+            self.assertEqual(seeded.manual_seed, 0)\n+            self.assertEqual(torch.initial_seed(), 0)\n+\n+\n class TestPredictGeotiffSuperres(unittest.TestCase):\n     def test_predict_geotiff_superres_writes_scaled_raster(self):\n         try:"
+  }
+ ],
+ "test_files": [
+  "tests/test_esrgan.py"
+ ]
+}

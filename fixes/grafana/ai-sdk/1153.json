@@ -1,0 +1,33 @@
+{
+ "repo": "grafana/ai-sdk",
+ "number": 1153,
+ "url": "https://github.com/grafana/ai-sdk/pull/1153",
+ "title": "fix(openai-compatible): map cache_write_tokens to input cacheWrite usage",
+ "merged_at": "2026-12-11T12:50:47Z",
+ "files": [
+  {
+   "filename": "providers/openai-compatible/api_types.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -201,7 +201,8 @@ func (u *openAIUsage) UnmarshalJSON(data []byte) error {\n }\n \n type promptTokensDetails struct {\n-\tCachedTokens *int `json:\"cached_tokens,omitempty\"`\n+\tCachedTokens     *int `json:\"cached_tokens,omitempty\"`\n+\tCacheWriteTokens *int `json:\"cache_write_tokens,omitempty\"`\n }\n \n type completionTokensDetails struct {"
+  },
+  {
+   "filename": "providers/openai-compatible/convert_response.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 3,
+   "patch": "@@ -141,8 +141,10 @@ func convertUsage(usage *openAIUsage) provider.Usage {\n \tinputTotal := intValue(usage.PromptTokens)\n \toutputTotal := intValue(usage.CompletionTokens)\n \tcacheRead := 0\n+\tvar cacheWrite *int\n \tif usage.PromptTokensDetails != nil {\n \t\tcacheRead = intValue(usage.PromptTokensDetails.CachedTokens)\n+\t\tcacheWrite = usage.PromptTokensDetails.CacheWriteTokens\n \t}\n \treasoning := 0\n \tif usage.CompletionTokensDetails != nil {\n@@ -155,9 +157,10 @@ func convertUsage(usage *openAIUsage) provider.Usage {\n \t}\n \treturn provider.Usage{\n \t\tInputTokens: provider.InputTokenUsage{\n-\t\t\tTotal:     ptr(inputTotal),\n-\t\t\tNoCache:   ptr(inputTotal - cacheRead),\n-\t\t\tCacheRead: ptr(cacheRead),\n+\t\t\tTotal:      ptr(inputTotal),\n+\t\t\tNoCache:    ptr(inputTotal - cacheRead - intValue(cacheWrite)),\n+\t\t\tCacheRead:  ptr(cacheRead),\n+\t\t\tCacheWrite: cacheWrite,\n \t\t},\n \t\tOutputTokens: provider.OutputTokenUsage{\n \t\t\tTotal:     ptr(outputTotal),"
+  },
+  {
+   "filename": "providers/openai-compatible/usage_test.go",
+   "status": "added",
+   "additions": 85,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,85 @@\n+package openaicompatible\n+\n+import (\n+\t\"encoding/json\"\n+\t\"fmt\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"testing\"\n+\n+\t\"github.com/grafana/ai-sdk/provider\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestConvertUsage_CacheWriteTokens(t *testing.T) {\n+\tfor _, tc := range []struct {\n+\t\tname, details string\n+\t\tnoCache       int\n+\t\tcacheRead     int\n+\t\tcacheWrite    *int\n+\t}{\n+\t\t{\"write only\", `{\"cache_write_tokens\":40}`, 60, 0, ptr(40)},\n+\t\t{\"read and write\", `{\"cached_tokens\":30,\"cache_write_tokens\":40}`, 30, 30, ptr(40)},\n+\t\t{\"zero\", `{\"cache_write_tokens\":0}`, 100, 0, ptr(0)},\n+\t\t{\"null\", `{\"cache_write_tokens\":null}`, 100, 0, nil},\n+\t\t{\"absent\", `{}`, 100, 0, nil},\n+\t} {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tvar usage openAIUsage\n+\t\t\trequire.NoError(t, json.Unmarshal([]byte(`{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":`+tc.details+`}`), &usage))\n+\n+\t\t\tgot := convertUsage(&usage).InputTokens\n+\n+\t\t\tassert.Equal(t, ptr(100), got.Total)\n+\t\t\tassert.Equal(t, ptr(tc.noCache), got.NoCache)\n+\t\t\tassert.Equal(t, ptr(tc.cacheRead), got.CacheRead)\n+\t\t\tassert.Equal(t, tc.cacheWrite, got.CacheWrite)\n+\t\t})\n+\t}\n+}\n+\n+func TestModel_CacheWriteTokens(t *testing.T) {\n+\tconst usage = `\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":30,\"cache_write_tokens\":40}}`\n+\tcall := provider.CallOptions{Prompt: []provider.Message{provider.UserText(\"hi\")}}\n+\tassertUsage := func(t *testing.T, got provider.Usage) {\n+\t\tt.Helper()\n+\t\tassert.Equal(t, ptr(30), got.InputTokens.NoCache)\n+\t\tassert.Equal(t, ptr(30), got.InputTokens.CacheRead)\n+\t\tassert.Equal(t, ptr(40), got.InputTokens.CacheWrite)\n+\t}\n+\tnewModel := func(t *testing.T, body string) provider.LanguageModel {\n+\t\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {\n+\t\t\t_, err := fmt.Fprint(w, body)\n+\t\t\tassert.NoError(t, err)\n+\t\t}))\n+\t\tt.Cleanup(server.Close)\n+\t\treturn New(\"test\", WithBaseURL(server.URL))\n+\t}\n+\n+\tt.Run(\"generate\", func(t *testing.T) {\n+\t\tm := newModel(t, `{\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],`+usage+`}`)\n+\n+\t\tresult, err := m.DoGenerate(t.Context(), call)\n+\n+\t\trequire.NoError(t, err)\n+\t\tassertUsage(t, result.Usage)\n+\t})\n+\n+\tt.Run(\"stream\", func(t *testing.T) {\n+\t\tm := newModel(t, `data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],`+usage+\"}\\n\\ndata: [DONE]\\n\\n\")\n+\n+\t\tresult, err := m.DoStream(t.Context(), call)\n+\n+\t\trequire.NoError(t, err)\n+\t\tfinishes := 0\n+\t\tfor part := range result.Stream {\n+\t\t\tif part.Type == provider.PartFinish {\n+\t\t\t\tfinishes++\n+\t\t\t\trequire.NotNil(t, part.Usage)\n+\t\t\t\tassertUsage(t, *part.Usage)\n+\t\t\t}\n+\t\t}\n+\t\tassert.Equal(t, 1, finishes)\n+\t})\n+}"
+  }
+ ],
+ "test_files": [
+  "providers/openai-compatible/usage_test.go"
+ ]
+}

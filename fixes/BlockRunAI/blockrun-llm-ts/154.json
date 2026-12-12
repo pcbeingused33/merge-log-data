@@ -1,0 +1,33 @@
+{
+ "repo": "BlockRunAI/blockrun-llm-ts",
+ "number": 154,
+ "url": "https://github.com/BlockRunAI/blockrun-llm-ts/pull/154",
+ "title": "fix(cache): include nested body fields in the cache key",
+ "merged_at": "2026-12-11T23:21:25Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -8,6 +8,11 @@\n   (declared on its params type but dropped by `create()`); `ChatOptions` and\n   `ChatCompletionOptions` gain `frequencyPenalty` / `presencePenalty`, sent on the\n   gateway body only when set.\n+- Response cache key no longer ignores nested request fields: `cacheKey`\n+  serialized the body with a top-level key allow-list, which dropped every\n+  nested value, so requests such as `{ query: { q: 'a' } }` and\n+  `{ query: { q: 'b' } }` shared one cache entry. Keys are now built from a\n+  recursively key-sorted serialization.\n \n ## [4.9.0] - 2026-12-04\n "
+  },
+  {
+   "filename": "src/cache.ts",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 1,
+   "patch": "@@ -41,8 +41,18 @@ function getTtl(endpoint: string): number {\n   return 3600 * 1000;\n }\n \n+/** JSON.stringify with object keys sorted recursively, so key order never changes the result. */\n+function stableStringify(value: unknown): string {\n+  return JSON.stringify(value, (_key, val) => {\n+    if (val && typeof val === 'object' && !Array.isArray(val)) {\n+      return Object.fromEntries(Object.entries(val).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));\n+    }\n+    return val;\n+  });\n+}\n+\n function cacheKey(endpoint: string, body: Record<string, unknown>): string {\n-  const keyData = JSON.stringify({ endpoint, body }, Object.keys({ endpoint, body }).sort());\n+  const keyData = stableStringify({ endpoint, body });\n   return crypto.createHash('sha256').update(keyData).digest('hex').slice(0, 16);\n }\n "
+  },
+  {
+   "filename": "test/unit/cache.test.ts",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -66,6 +66,19 @@ describe('Cache Module', () => {\n       saveToCache(endpoint, {}, { images: [] });\n       expect(getCachedByRequest(endpoint, {})).toBeNull();\n     });\n+\n+    it('should not collide for bodies that differ only in nested values', () => {\n+      const endpoint = '/v1/search';\n+      saveToCache(endpoint, { query: { q: 'apples' } }, { r: 'apples' });\n+      expect(getCachedByRequest(endpoint, { query: { q: 'oranges' } })).toBeNull();\n+      expect(getCachedByRequest(endpoint, { query: { q: 'apples' } })).toEqual({ r: 'apples' });\n+    });\n+\n+    it('should produce the same key regardless of key order', () => {\n+      const endpoint = '/v1/search';\n+      saveToCache(endpoint, { a: 1, nested: { x: 1, y: 2 } }, { ok: true });\n+      expect(getCachedByRequest(endpoint, { nested: { y: 2, x: 1 }, a: 1 })).toEqual({ ok: true });\n+    });\n   });\n \n   describe('clearCache', () => {"
+  }
+ ],
+ "test_files": [
+  "test/unit/cache.test.ts"
+ ]
+}

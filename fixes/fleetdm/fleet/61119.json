@@ -1,0 +1,56 @@
+{
+ "repo": "fleetdm/fleet",
+ "number": 61119,
+ "url": "https://github.com/fleetdm/fleet/pull/61119",
+ "title": "Fix fleetctl gitops rejecting yara_rules path entries",
+ "merged_at": "2026-12-08T19:27:48Z",
+ "files": [
+  {
+   "filename": "changes/60866-gitops-yara-rules-path",
+   "status": "added",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1 @@\n+- Fixed `fleetctl gitops` rejecting `org_settings.yara_rules[].path` as an unknown key."
+  },
+  {
+   "filename": "cmd/fleetctl/fleetctl/gitops_test.go",
+   "status": "modified",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -205,6 +205,58 @@ org_settings:\n \tassert.Empty(t, enrolledSecrets)\n }\n \n+func TestGitOpsGlobalYaraRules(t *testing.T) {\n+\t_, ds := testing_utils.RunServerWithMockedDS(t)\n+\n+\tsetupEmptyGitOpsMocks(ds)\n+\n+\tvar savedAppConfig *fleet.AppConfig\n+\tds.AppConfigFunc = func(ctx context.Context) (*fleet.AppConfig, error) {\n+\t\treturn &fleet.AppConfig{}, nil\n+\t}\n+\tds.SaveAppConfigFunc = func(ctx context.Context, config *fleet.AppConfig) error {\n+\t\tsavedAppConfig = config\n+\t\treturn nil\n+\t}\n+\tds.ApplyEnrollSecretsFunc = func(ctx context.Context, teamID *uint, secrets []*fleet.EnrollSecret) error {\n+\t\treturn nil\n+\t}\n+\tvar appliedRules []fleet.YaraRule\n+\tds.ApplyYaraRulesFunc = func(ctx context.Context, rules []fleet.YaraRule) error {\n+\t\tappliedRules = rules\n+\t\treturn nil\n+\t}\n+\n+\tconst ruleContents = \"rule test { condition: true }\"\n+\tdir := t.TempDir()\n+\trequire.NoError(t, os.WriteFile(filepath.Join(dir, \"rule1.yar\"), []byte(ruleContents), 0o600))\n+\tdefaultFile := filepath.Join(dir, \"default.yml\")\n+\trequire.NoError(t, os.WriteFile(defaultFile, []byte(`\n+controls:\n+queries:\n+policies:\n+agent_options:\n+org_settings:\n+  server_settings:\n+    server_url: https://fleet.example.com\n+  org_info:\n+    contact_url: https://example.com/contact\n+    org_name: GitOps Test\n+  secrets:\n+  yara_rules:\n+    - path: ./rule1.yar\n+`), 0o600))\n+\n+\t_ = runAppForTest(t, []string{\"gitops\", \"-f\", defaultFile, \"--dry-run\"})\n+\tassert.Nil(t, savedAppConfig)\n+\n+\t_ = runAppForTest(t, []string{\"gitops\", \"-f\", defaultFile})\n+\twant := []fleet.YaraRule{{Name: \"rule1.yar\", Contents: ruleContents}}\n+\trequire.NotNil(t, savedAppConfig)\n+\tassert.Equal(t, want, savedAppConfig.YaraRules)\n+\tassert.Equal(t, want, appliedRules)\n+}\n+\n func TestGitOpsGlobalGoogleWorkspaceRequiresPremium(t *testing.T) {\n \t// Cannot run t.Parallel() because it sets environment variables.\n "
+  },
+  {
+   "filename": "pkg/spec/gitops.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -445,6 +445,9 @@ type GitOpsOrgSettings struct {\n \t// rather than under controls to match every other credential in GitOps: it is applied through its own endpoint,\n \t// exactly like certificate_authorities above.\n \tMicrosoftGraphCredentials any `json:\"microsoft_graph_credentials\"`\n+\t// YaraRules lists each YARA rule file by path. It shadows fleet.AppConfig.YaraRules,\n+\t// whose name and contents are filled in from that file.\n+\tYaraRules []fleet.YaraRuleSpec `json:\"yara_rules\"`\n }\n \n // GitOpsOrgInfo extends fleet.OrgInfo with gitops-only path keys for uploading"
+  },
+  {
+   "filename": "pkg/spec/gitops_test.go",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -1560,6 +1560,22 @@ secrets:\n \t\tassert.Equal(t, filepath.Join(tmpDir, \"docs/terms.md\"), mdm[\"windows_eula\"])\n \t})\n \n+\tt.Run(\"yara_rules paths resolve relative to nested file\", func(t *testing.T) {\n+\t\tgitops, tmpDir := setup(t, `\n+server_settings:\n+  server_url: https://fleet.example.com\n+org_info:\n+  contact_url: https://example.com/contact\n+  org_name: Test Org\n+yara_rules:\n+  - path: ../lib/rule1.yar\n+secrets:\n+`)\n+\t\trules := gitops.OrgSettings[\"yara_rules\"].([]any)\n+\t\trequire.Len(t, rules, 1)\n+\t\tassert.Equal(t, filepath.Join(tmpDir, \"lib/rule1.yar\"), rules[0].(map[string]any)[\"path\"])\n+\t})\n+\n \tt.Run(\"absolute paths in nested file are untouched\", func(t *testing.T) {\n \t\tabs := \"/etc/fleet/logo.png\"\n \t\tgitops, _ := setup(t, fmt.Sprintf(`"
+  },
+  {
+   "filename": "tools/gitops-auto-complete/extra_data.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -115,7 +115,7 @@ var requiredKeys = []requiredKeyRule{\n \t\tvalidKeyCombinations: [][]string{{\"days\", \"time\"}},\n \t},\n \t{\n-\t\tdefinition:           \"YaraRule\",\n+\t\tdefinition:           \"YaraRuleSpec\",\n \t\tmessage:              \"A yara_rules entry must set path.\",\n \t\tvalidKeyCombinations: [][]string{{\"path\"}},\n \t},"
+  },
+  {
+   "filename": "tools/gitops-auto-complete/main.go",
+   "status": "modified",
+   "additions": 0,
+   "deletions": 15,
+   "patch": "@@ -90,7 +90,6 @@ With an output-file, writes the schema there; otherwise prints to stdout.`)\n \tmergeCommandLineFlags(schemaKeys, commandLineFlags)\n \n \tmergeMissingMDMKeys(schemaKeys, spec.GitOpsMDM{})\n-\tfixYaraRules(schemaKeys)\n \n \t// Order matters. annotate and addGitOpsKeyNotes read types that relaxNulls\n \t// later strips, so they run first. addPathReferences also runs before relaxNulls\n@@ -560,20 +559,6 @@ func addGitOpsKeyNotes(schemaKeys map[string]any) {\n \t}\n }\n \n-// fixYaraRules rewrites the reflected YaraRule shape. AppConfig.YaraRules reflects to\n-// {name, contents}, but gitops org_settings.yara_rules items are {path} file references\n-// (fleet.YaraRuleSpec), so swap the properties to match what gitops accepts.\n-func fixYaraRules(schemaKeys map[string]any) {\n-\tdefinition, ok := definitionByName(schemaKeys, \"YaraRule\")\n-\tif !ok {\n-\t\treturn\n-\t}\n-\n-\tdefinition[\"properties\"] = map[string]any{\"path\": map[string]any{\"type\": \"string\"}}\n-\tdefinition[\"additionalProperties\"] = false\n-\tdelete(definition, \"required\")\n-}\n-\n // addPathReferences adds the file-reference keys the Go structs don't model, so a real\n // GitOps file using e.g. `- path: ./lib/foo.yml` doesn't light up with \"Property path\n // is not allowed\". `path` is one external file, and `paths` is a single glob string."
+  }
+ ],
+ "test_files": [
+  "cmd/fleetctl/fleetctl/gitops_test.go",
+  "pkg/spec/gitops.go",
+  "pkg/spec/gitops_test.go"
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "zhayujie/CowAgent",
+ "number": 4288,
+ "url": "https://github.com/zhayujie/CowAgent/pull/4288",
+ "title": "fix(embedding): allow a custom provider without an API key",
+ "merged_at": "2026-12-09T03:02:56Z",
+ "files": [
+  {
+   "filename": "agent/memory/embedding/factory.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -187,7 +187,8 @@ def _init_explicit_provider(provider_key: str):\n     api_key = _resolve_api_key(provider_key)\n     api_base = _resolve_api_base(provider_key, meta[\"default_base_url\"])\n \n-    if not api_key:\n+    # Custom endpoints may need no auth (e.g. Ollama, LM Studio).\n+    if not api_key and not provider_key.startswith(\"custom:\"):\n         logger.error(\n             f\"[EmbeddingFactory] embedding_provider='{provider_key}' is set but its \"\n             f\"API key is missing. Memory will run in keyword-only mode.\""
+  },
+  {
+   "filename": "agent/memory/embedding/provider.py",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 4,
+   "patch": "@@ -182,7 +182,7 @@ def dimensions(self) -> int:\n         \"max_batch_size\": 64,\n     },\n     # Custom provider — any OpenAI-compatible /embeddings endpoint. The\n-    # user must supply api_key + api_base + model via the web console\n+    # user must supply api_base + model (api_key is optional) via the web console\n     # (stored in custom_providers list or legacy custom_api_key / custom_api_base).\n     # Dimensions defaults to 1024 but can be overridden via config's\n     # embedding_dimensions. No dim-param support assumption — safest\n@@ -230,11 +230,12 @@ def __init__(\n         query_instruction: str = \"\",\n         max_batch_size: int = 256,\n         source_tagged: Optional[bool] = None,\n+        require_api_key: bool = True,\n     ):\n         \"\"\"\n         Args:\n             model: Model name (e.g. text-embedding-3-small, text-embedding-v4, embedding-3)\n-            api_key: API key (required)\n+            api_key: API key (required unless require_api_key is False)\n             api_base: API base URL (defaults to OpenAI)\n             extra_headers: Optional extra HTTP headers\n             dimensions: Target output dimension. Required when supports_dim_param\n@@ -245,6 +246,8 @@ def __init__(\n             query_instruction: Optional prefix prepended to query texts only\n             max_batch_size: Max items per /embeddings request; embed_batch\n                 auto-paginates above this.\n+            require_api_key: False for endpoints that may need no auth; no\n+                Authorization header is sent when the key is empty.\n         \"\"\"\n         self.model = model\n         self.api_key = api_key\n@@ -260,7 +263,7 @@ def __init__(\n         self.query_instruction = query_instruction or \"\"\n         self.max_batch_size = max(1, int(max_batch_size or 1))\n \n-        if not self.api_key or self.api_key in [\"\", \"YOUR API KEY\", \"YOUR_API_KEY\"]:\n+        if require_api_key and (not self.api_key or self.api_key in [\"\", \"YOUR API KEY\", \"YOUR_API_KEY\"]):\n             raise ValueError(\"Embedding API key is not configured\")\n \n         if dimensions is not None and dimensions > 0:\n@@ -300,9 +303,10 @@ def _call_api(self, input_data, timeout: float = EMBEDDING_HTTP_TIMEOUT):\n         url = f\"{self.api_base}/embeddings\"\n         headers = {\n             \"Content-Type\": \"application/json\",\n-            \"Authorization\": f\"Bearer {self.api_key}\",\n             **self._request_headers(),\n         }\n+        if self.api_key:\n+            headers = {\"Authorization\": f\"Bearer {self.api_key}\", **headers}\n         data = {\n             \"input\": self._sanitize_input(input_data),\n             \"model\": self.model,\n@@ -602,4 +606,5 @@ def create_embedding_provider(\n         query_instruction=meta[\"query_instruction\"],\n         max_batch_size=meta.get(\"max_batch_size\", 256),\n         source_tagged=source_tagged,\n+        require_api_key=provider != \"custom\",\n     )"
+  },
+  {
+   "filename": "tests/test_embedding_keyless_custom.py",
+   "status": "added",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,52 @@\n+\"\"\"An explicit custom embedding provider works without an API key (e.g. Ollama, LM Studio).\"\"\"\n+import os\n+import sys\n+from unittest import mock\n+\n+import pytest\n+\n+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))\n+\n+import config  # noqa: E402\n+from agent.memory.embedding import factory  # noqa: E402\n+from agent.memory.embedding.provider import create_embedding_provider  # noqa: E402\n+\n+\n+def _build(monkeypatch, entry):\n+    values = {\n+        \"embedding_provider\": \"custom:local01\",\n+        \"embedding_model\": \"nomic-embed-text\",\n+        \"custom_providers\": [dict(entry, id=\"local01\")],\n+    }\n+    cfg = lambda: dict(values)  # noqa: E731\n+    monkeypatch.setattr(\"models.custom_provider.conf\", cfg)\n+    with mock.patch.object(config, \"conf\", cfg):\n+        return factory.create_default_embedding_provider()\n+\n+\n+def _sent_headers(provider):\n+    with mock.patch(\"requests.post\") as post:\n+        post.return_value.json.return_value = {\"data\": [{\"index\": 0, \"embedding\": [1.0, 0.0]}]}\n+        provider.embed(\"hello\")\n+    return post.call_args.kwargs[\"headers\"]\n+\n+\n+@pytest.mark.parametrize(\"entry\", [{\"api_key\": \"\"}, {}])\n+def test_keyless_custom_provider_sends_no_authorization(monkeypatch, entry):\n+    provider = _build(monkeypatch, dict(entry, api_base=\"http://localhost:11434/v1\"))\n+    assert provider is not None\n+    assert \"Authorization\" not in _sent_headers(provider)\n+\n+\n+def test_custom_provider_key_is_still_sent(monkeypatch):\n+    provider = _build(monkeypatch, {\"api_key\": \"sk-test\", \"api_base\": \"http://localhost:11434/v1\"})\n+    assert _sent_headers(provider)[\"Authorization\"] == \"Bearer sk-test\"\n+\n+\n+def test_keyless_custom_provider_without_api_base_stays_disabled(monkeypatch):\n+    assert _build(monkeypatch, {\"api_key\": \"\"}) is None\n+\n+\n+def test_builtin_vendor_still_requires_a_key():\n+    with pytest.raises(ValueError):\n+        create_embedding_provider(provider=\"openai\", api_key=\"\")"
+  }
+ ],
+ "test_files": [
+  "tests/test_embedding_keyless_custom.py"
+ ]
+}

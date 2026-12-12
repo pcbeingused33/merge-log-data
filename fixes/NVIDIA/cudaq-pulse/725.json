@@ -1,0 +1,33 @@
+{
+ "repo": "NVIDIA/cudaq-pulse",
+ "number": 725,
+ "url": "https://github.com/NVIDIA/cudaq-pulse/pull/725",
+ "title": "fix(backends): call a registered factory without the registry lock",
+ "merged_at": "2026-12-08T02:06:56Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -2189,6 +2189,11 @@ release's `## [X.Y.Z] - Unreleased`, in the pull request that makes it.\n \n ### Fixed\n \n+- **A backend factory may use the registry.** `backends.get` no longer holds\n+  the registry's lock while it calls a registered factory, so a factory that\n+  calls `backends.available` or `backends.get` returns instead of hanging,\n+  and a slow one no longer makes other threads wait. Threads that ask for a\n+  new name at once may each call its factory; all get the same backend.\n - **`get_drive_line(q, line=...)` names the qudit and its lines when no\n   line has that name.** On a control system none of whose lines has a\n   name, transition or Rabi scale, or with no control system,"
+  },
+  {
+   "filename": "core/frontend/cudaq_pulse/backends/__init__.py",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 5,
+   "patch": "@@ -221,6 +221,10 @@ def get(name: str) -> Backend:\n     of the formats this cudaq-pulse exports. An error a registered factory\n     raises is passed on as it is.\n \n+    A factory may call ``available`` and ``get``. Threads that ask for a\n+    name at once may each call its factory, and all get the backend that\n+    was kept first.\n+\n     Example::\n \n         backends.register(\"text\", TextBackend)\n@@ -229,13 +233,18 @@ def get(name: str) -> Backend:\n     \"\"\"\n     if not isinstance(name, str):\n         raise InvalidTypeError(f\"a backend name is a str, got {name!r}\")\n+    key = (name, \"registered\")\n     with _lock:\n         factory = _registered.get(name)\n-        key = (name, \"registered\")\n-        if factory is not None:\n-            if key not in _loaded:\n-                _loaded[key] = _instance(name, factory)\n-            return _loaded[key]\n+        backend = _loaded.get(key)\n+    if factory is not None:\n+        if backend is None:\n+            backend = _instance(name, factory)\n+            with _lock:\n+                # Not kept if register or unregister changed the name meanwhile.\n+                if _registered.get(name) is factory:\n+                    backend = _loaded.setdefault(key, backend)\n+        return backend\n     found = _entry_points().get(name)\n     if found is None:\n         installed = \", \".join(available()) or \"none\""
+  },
+  {
+   "filename": "tests/test_backends.py",
+   "status": "modified",
+   "additions": 75,
+   "deletions": 0,
+   "patch": "@@ -8,6 +8,7 @@\n import json\n import subprocess\n import sys\n+import threading\n from pathlib import Path\n \n import cudaq_pulse as pulse\n@@ -135,6 +136,80 @@ def test_unregistering_a_name_never_registered_does_nothing(installed):\n     assert type(backends.get(\"dummy\")).__name__ == \"DummyBackend\"\n \n \n+class _Text:\n+    name = \"text\"\n+\n+    def control_system(self):\n+        return pulse.ControlSystem()\n+\n+    def emit(self, program):\n+        return \"\"\n+\n+    def run(self, artifact, *, shots_count=1):\n+        return artifact\n+\n+\n+@pytest.fixture\n+def empty_registry(monkeypatch):\n+    \"\"\"A registry of its own, so that a ``get`` that never returns cannot\n+    hold the lock the other tests take.\"\"\"\n+    monkeypatch.setattr(backends, \"_lock\", threading.Lock())\n+    monkeypatch.setattr(backends, \"_registered\", {})\n+    monkeypatch.setattr(backends, \"_loaded\", {})\n+\n+\n+def _start_get(name: str, got: list) -> threading.Thread:\n+    thread = threading.Thread(target=lambda: got.append(backends.get(name)), daemon=True)\n+    thread.start()\n+    return thread\n+\n+\n+def test_a_registered_factory_may_ask_the_registry(empty_registry):\n+    def factory():\n+        assert \"text\" in backends.available()\n+        return backends.get(\"inner\")\n+\n+    backends.register(\"inner\", _Text)\n+    backends.register(\"text\", factory)\n+    got: list = []\n+    _start_get(\"text\", got).join(10)\n+    assert len(got) == 1  # nothing came back: the factory is still waiting\n+    assert got[0] is backends.get(\"inner\")\n+\n+\n+def test_a_factory_replaced_while_it_runs_is_not_cached(empty_registry):\n+    first, second = _Text(), _Text()\n+\n+    def factory():\n+        backends.register(\"text\", lambda: second)\n+        return first\n+\n+    backends.register(\"text\", factory)\n+    got: list = []\n+    _start_get(\"text\", got).join(10)\n+    assert got == [first]  # empty while register waits for the lock get holds\n+    assert backends.get(\"text\") is second\n+\n+\n+def test_threads_asking_at_once_get_the_same_backend(empty_registry):\n+    entered, release = threading.Semaphore(0), threading.Event()\n+\n+    def factory():\n+        entered.release()\n+        release.wait(10)\n+        return _Text()\n+\n+    backends.register(\"text\", factory)\n+    got: list = []\n+    threads = [_start_get(\"text\", got) for _ in range(2)]\n+    both_entered = entered.acquire(timeout=5) and entered.acquire(timeout=5)\n+    release.set()\n+    for thread in threads:\n+        thread.join(10)\n+    assert both_entered\n+    assert len(got) == 2 and got[0] is got[1] is backends.get(\"text\")\n+\n+\n def test_register_and_get_validate_name_and_factory(installed):\n     registered_before = dict(backends._registered)\n     available_before = backends.available()"
+  }
+ ],
+ "test_files": [
+  "tests/test_backends.py"
+ ]
+}

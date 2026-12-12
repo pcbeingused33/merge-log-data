@@ -1,0 +1,26 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1737,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1737",
+ "title": "fix(http): encode chat completions error bodies as JSON",
+ "merged_at": "2026-12-08T22:08:44Z",
+ "files": [
+  {
+   "filename": "internal/http/chat_completions.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -138,7 +138,7 @@ func (h *ChatCompletionsHandler) ServeHTTP(w http.ResponseWriter, r *http.Reques\n \n \tloop, err := h.agents.Get(r.Context(), agentID)\n \tif err != nil {\n-\t\thttp.Error(w, fmt.Sprintf(`{\"error\":{\"message\":\"%s\"}}`, i18n.T(locale, i18n.MsgNotFound, \"agent\", agentID)), http.StatusNotFound)\n+\t\twriteJSON(w, http.StatusNotFound, map[string]any{\"error\": map[string]string{\"message\": i18n.T(locale, i18n.MsgNotFound, \"agent\", agentID)}})\n \t\treturn\n \t}\n \n@@ -188,7 +188,7 @@ func (h *ChatCompletionsHandler) handleNonStream(w http.ResponseWriter, r *http.\n \n \tif err != nil {\n \t\tlocale := store.LocaleFromContext(r.Context())\n-\t\thttp.Error(w, fmt.Sprintf(`{\"error\":{\"message\":\"%s\"}}`, i18n.T(locale, i18n.MsgInternalError, err.Error())), http.StatusInternalServerError)\n+\t\twriteJSON(w, http.StatusInternalServerError, map[string]any{\"error\": map[string]string{\"message\": i18n.T(locale, i18n.MsgInternalError, err.Error())}})\n \t\treturn\n \t}\n "
+  },
+  {
+   "filename": "internal/http/chat_completions_error_test.go",
+   "status": "added",
+   "additions": 85,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,85 @@\n+package http\n+\n+import (\n+\t\"context\"\n+\t\"encoding/json\"\n+\t\"errors\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/google/uuid\"\n+\n+\t\"github.com/nextlevelbuilder/goclaw/internal/agent\"\n+\t\"github.com/nextlevelbuilder/goclaw/internal/providers\"\n+)\n+\n+type failingChatAgent struct{ err error }\n+\n+func (a failingChatAgent) ID() string                   { return \"default\" }\n+func (a failingChatAgent) UUID() uuid.UUID              { return uuid.Nil }\n+func (a failingChatAgent) OtherConfig() json.RawMessage { return nil }\n+func (a failingChatAgent) Run(context.Context, agent.RunRequest) (*agent.RunResult, error) {\n+\treturn nil, a.err\n+}\n+func (a failingChatAgent) IsRunning() bool              { return false }\n+func (a failingChatAgent) Model() string                { return \"test\" }\n+func (a failingChatAgent) ProviderName() string         { return \"test\" }\n+func (a failingChatAgent) Provider() providers.Provider { return nil }\n+\n+func TestChatCompletionsErrorBodyIsValidJSON(t *testing.T) {\n+\tsetupTestToken(t, \"\") // dev mode: no auth required\n+\n+\trunErr := errors.New(\"status 400: {\\\"error\\\":\\\"bad \\\\ request\\\"}\\nretry later\")\n+\trouter := agent.NewRouter()\n+\trouter.SetResolver(func(_ context.Context, id string) (agent.Agent, error) {\n+\t\tif id != \"default\" {\n+\t\t\treturn nil, errors.New(\"not found\")\n+\t\t}\n+\t\treturn failingChatAgent{err: runErr}, nil\n+\t})\n+\th := NewChatCompletionsHandler(router, nil, false)\n+\n+\ttests := []struct {\n+\t\tname   string\n+\t\tmodel  string\n+\t\tstatus int\n+\t\twant   string\n+\t}{\n+\t\t{\"run error\", \"agent:default\", http.StatusInternalServerError, runErr.Error()},\n+\t\t{\"unknown agent\", `agent:no\"such`, http.StatusNotFound, `no\"such`},\n+\t}\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tbody, err := json.Marshal(map[string]any{\n+\t\t\t\t\"model\":    tt.model,\n+\t\t\t\t\"messages\": []map[string]string{{\"role\": \"user\", \"content\": \"hi\"}},\n+\t\t\t})\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\t\t\treq := httptest.NewRequest(http.MethodPost, \"/v1/chat/completions\", strings.NewReader(string(body)))\n+\t\t\tw := httptest.NewRecorder()\n+\t\t\th.ServeHTTP(w, req)\n+\n+\t\t\tif w.Code != tt.status {\n+\t\t\t\tt.Fatalf(\"status = %d, want %d (body %q)\", w.Code, tt.status, w.Body.String())\n+\t\t\t}\n+\t\t\tvar got struct {\n+\t\t\t\tError struct {\n+\t\t\t\t\tMessage string `json:\"message\"`\n+\t\t\t\t} `json:\"error\"`\n+\t\t\t}\n+\t\t\tif err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {\n+\t\t\t\tt.Fatalf(\"body is not valid JSON: %v (body %q)\", err, w.Body.String())\n+\t\t\t}\n+\t\t\tif !strings.Contains(got.Error.Message, tt.want) {\n+\t\t\t\tt.Errorf(\"message = %q, want it to contain %q\", got.Error.Message, tt.want)\n+\t\t\t}\n+\t\t\tif ct := w.Header().Get(\"Content-Type\"); ct != \"application/json\" {\n+\t\t\t\tt.Errorf(\"Content-Type = %q, want application/json\", ct)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/http/chat_completions_error_test.go"
+ ]
+}

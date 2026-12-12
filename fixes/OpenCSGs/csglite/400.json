@@ -1,0 +1,47 @@
+{
+ "repo": "OpenCSGs/csglite",
+ "number": 400,
+ "url": "https://github.com/OpenCSGs/csglite/pull/400",
+ "title": "fix(server): honor options.num_predict on /api/chat and /api/generate",
+ "merged_at": "2026-12-09T03:32:41Z",
+ "files": [
+  {
+   "filename": "internal/server/handlers.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -878,6 +878,8 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {\n \t\t}\n \t\tif req.Options.MaxTokens > 0 {\n \t\t\topts.MaxTokens = req.Options.MaxTokens\n+\t\t} else if req.Options.NumPredict > 0 {\n+\t\t\topts.MaxTokens = req.Options.NumPredict\n \t\t}\n \t\tif req.Options.Seed != nil {\n \t\t\topts.Seed = *req.Options.Seed\n@@ -1025,6 +1027,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {\n \t\t}\n \t\tif req.Options.MaxTokens > 0 {\n \t\t\topts.MaxTokens = req.Options.MaxTokens\n+\t\t} else if req.Options.NumPredict > 0 {\n+\t\t\topts.MaxTokens = req.Options.NumPredict\n \t\t}\n \t\tif req.Options.Seed != nil {\n \t\t\topts.Seed = *req.Options.Seed"
+  },
+  {
+   "filename": "internal/server/handlers_num_predict_test.go",
+   "status": "added",
+   "additions": 82,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,82 @@\n+package server\n+\n+import (\n+\t\"context\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/opencsgs/csglite/internal/config\"\n+\t\"github.com/opencsgs/csglite/internal/inference\"\n+)\n+\n+type captureMaxTokensEngine struct {\n+\tmaxTokens int\n+}\n+\n+func (e *captureMaxTokensEngine) Generate(_ context.Context, _ string, opts inference.Options, _ inference.TokenCallback) (string, error) {\n+\te.maxTokens = opts.MaxTokens\n+\treturn \"ok\", nil\n+}\n+\n+func (e *captureMaxTokensEngine) Chat(_ context.Context, _ []inference.Message, opts inference.Options, _ inference.TokenCallback) (string, error) {\n+\te.maxTokens = opts.MaxTokens\n+\treturn \"ok\", nil\n+}\n+\n+func (e *captureMaxTokensEngine) Close() error { return nil }\n+\n+func (e *captureMaxTokensEngine) ModelName() string { return \"test/model\" }\n+\n+func TestOllamaEndpointsForwardNumPredictOption(t *testing.T) {\n+\tdefaultMaxTokens := inference.DefaultOptions().MaxTokens\n+\tendpoints := []struct {\n+\t\tpath    string\n+\t\tinput   string\n+\t\thandler func(*Server) http.HandlerFunc\n+\t}{\n+\t\t{\"/api/chat\", `\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]`,\n+\t\t\tfunc(s *Server) http.HandlerFunc { return s.handleChat }},\n+\t\t{\"/api/generate\", `\"prompt\":\"hi\"`,\n+\t\t\tfunc(s *Server) http.HandlerFunc { return s.handleGenerate }},\n+\t}\n+\tcases := []struct {\n+\t\tname    string\n+\t\toptions string\n+\t\twant    int\n+\t}{\n+\t\t{\"num_predict_positive\", `{\"num_predict\":5}`, 5},\n+\t\t{\"max_tokens_positive\", `{\"max_tokens\":12}`, 12},\n+\t\t{\"max_tokens_precedence\", `{\"max_tokens\":12,\"num_predict\":5}`, 12},\n+\t\t{\"num_predict_zero\", `{\"num_predict\":0}`, defaultMaxTokens},\n+\t\t{\"num_predict_negative\", `{\"num_predict\":-1}`, defaultMaxTokens},\n+\t\t{\"omitted\", `{}`, defaultMaxTokens},\n+\t}\n+\tfor _, ep := range endpoints {\n+\t\tfor _, tc := range cases {\n+\t\t\tt.Run(ep.path+\"/\"+tc.name, func(t *testing.T) {\n+\t\t\t\tuseIsolatedStorageHome(t)\n+\t\t\t\t// Keep New() from probing installed app CLIs: they can still be\n+\t\t\t\t// writing into the temp HOME when it is removed.\n+\t\t\t\tt.Setenv(\"PATH\", \"\")\n+\t\t\t\tt.Setenv(\"APPDATA\", \"\")\n+\t\t\t\teng := &captureMaxTokensEngine{}\n+\t\t\t\ts := newTestServerWithConfig(t, &config.Config{ModelDir: t.TempDir()})\n+\t\t\t\ts.engines[\"test/model\"] = &managedEngine{engine: eng, numCtx: 8192, numParallel: 1}\n+\n+\t\t\t\tbody := `{\"model\":\"test/model\",\"stream\":false,` + ep.input + `,\"options\":` + tc.options + `}`\n+\t\t\t\treq := httptest.NewRequest(http.MethodPost, ep.path, strings.NewReader(body))\n+\t\t\t\tw := httptest.NewRecorder()\n+\t\t\t\tep.handler(s)(w, req)\n+\n+\t\t\t\tif w.Code != http.StatusOK {\n+\t\t\t\t\tt.Fatalf(\"status = %d, want 200; body=%s\", w.Code, w.Body.String())\n+\t\t\t\t}\n+\t\t\t\tif eng.maxTokens != tc.want {\n+\t\t\t\t\tt.Errorf(\"maxTokens = %d, want %d\", eng.maxTokens, tc.want)\n+\t\t\t\t}\n+\t\t\t})\n+\t\t}\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/server/static/openapi/local-api.json",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -15166,6 +15166,9 @@\n           \"max_tokens\": {\n             \"type\": \"integer\"\n           },\n+          \"num_predict\": {\n+            \"type\": \"integer\"\n+          },\n           \"seed\": {\n             \"type\": \"integer\"\n           },"
+  },
+  {
+   "filename": "openapi/local-api.json",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -15166,6 +15166,9 @@\n           \"max_tokens\": {\n             \"type\": \"integer\"\n           },\n+          \"num_predict\": {\n+            \"type\": \"integer\"\n+          },\n           \"seed\": {\n             \"type\": \"integer\"\n           },"
+  },
+  {
+   "filename": "pkg/api/types.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -565,6 +565,7 @@ type ModelOptions struct {\n \tTopP        *float64            `json:\"top_p,omitempty\"`\n \tTopK        int                 `json:\"top_k,omitempty\"`\n \tMaxTokens   int                 `json:\"max_tokens,omitempty\"`\n+\tNumPredict  int                 `json:\"num_predict,omitempty\"`\n \tSeed        *int                `json:\"seed,omitempty\"`\n \tNumCtx      int                 `json:\"num_ctx,omitempty\"`\n \tNumParallel int                 `json:\"num_parallel,omitempty\"`"
+  }
+ ],
+ "test_files": [
+  "internal/server/handlers_num_predict_test.go"
+ ]
+}

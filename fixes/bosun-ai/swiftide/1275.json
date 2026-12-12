@@ -1,0 +1,17 @@
+{
+ "repo": "bosun-ai/swiftide",
+ "number": 1275,
+ "url": "https://github.com/bosun-ai/swiftide/pull/1275",
+ "title": "fix(integrations): read the first text block in Anthropic prompt responses",
+ "merged_at": "2026-12-09T15:13:13Z",
+ "files": [
+  {
+   "filename": "swiftide-integrations/src/anthropic/simple_prompt.rs",
+   "status": "modified",
+   "additions": 36,
+   "deletions": 7,
+   "patch": "@@ -80,16 +80,19 @@ impl SimplePrompt for Anthropic {\n \n         let content = response\n             .content\n-            .and_then(|content| content.into_iter().next())\n+            .filter(|content| !content.is_empty())\n             .context(\"No messages in response\")\n             .map_err(LanguageModelError::permanent)?;\n \n-        let MessageContent::Text(text) = content else {\n-            return Err(LanguageModelError::permanent(anyhow::anyhow!(\n-                \"No text in response\"\n-            )));\n-        };\n-        Ok(text.text)\n+        // Thinking blocks can precede the text, so look for the first text block\n+        content\n+            .into_iter()\n+            .find_map(|block| match block {\n+                MessageContent::Text(text) => Some(text.text),\n+                _ => None,\n+            })\n+            .context(\"No text in response\")\n+            .map_err(LanguageModelError::permanent)\n     }\n }\n \n@@ -135,4 +138,30 @@ mod tests {\n         // Assert the result\n         assert_eq!(result, \"mocked response\");\n     }\n+\n+    #[tokio::test]\n+    async fn test_simple_prompt_skips_thinking_blocks() {\n+        let mock_server = MockServer::start().await;\n+\n+        Mock::given(method(\"POST\"))\n+            .and(path(\"/v1/messages\"))\n+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({\n+                \"content\": [\n+                    {\"type\": \"thinking\", \"thinking\": \"\", \"signature\": \"sig\"},\n+                    {\"type\": \"text\", \"text\": \"mocked response\"}\n+                ]\n+            })))\n+            .mount(&mock_server)\n+            .await;\n+\n+        let client = async_anthropic::Client::builder()\n+            .base_url(mock_server.uri())\n+            .build()\n+            .unwrap();\n+        let client = Anthropic::builder().client(client).build().unwrap();\n+\n+        let result = client.prompt(\"hello\".into()).await.unwrap();\n+\n+        assert_eq!(result, \"mocked response\");\n+    }\n }"
+  }
+ ],
+ "test_files": []
+}

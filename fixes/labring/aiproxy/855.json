@@ -1,0 +1,26 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 855,
+ "url": "https://github.com/labring/aiproxy/pull/855",
+ "title": "fix(web): buffer partial SSE lines in channel preview test stream",
+ "merged_at": "2026-12-08T16:43:28Z",
+ "files": [
+  {
+   "filename": "web/src/api/channel.test.ts",
+   "status": "added",
+   "additions": 51,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,51 @@\n+import { afterEach, describe, expect, it, vi } from 'vitest'\n+import { channelApi } from './channel'\n+\n+vi.mock('./index', () => ({ get: vi.fn(), post: vi.fn(), put: vi.fn(), del: vi.fn() }))\n+vi.mock('@/store/auth', () => ({ useAuthStore: { getState: () => ({ token: null }) } }))\n+\n+const run = async (chunks: Uint8Array[]) => {\n+    const body = new ReadableStream<Uint8Array>({\n+        start(controller) {\n+            chunks.forEach(chunk => controller.enqueue(chunk))\n+            controller.close()\n+        },\n+    })\n+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body)))\n+\n+    const onResult = vi.fn()\n+    const onError = vi.fn()\n+    await new Promise<void>(resolve => {\n+        channelApi.testChannelPreviewAllStream(\n+            { type: 1, key: 'k', models: ['m'] },\n+            onResult,\n+            resolve,\n+            onError,\n+        )\n+    })\n+    expect(onError).not.toHaveBeenCalled()\n+    return onResult\n+}\n+\n+describe('testChannelPreviewAllStream', () => {\n+    afterEach(() => {\n+        vi.unstubAllGlobals()\n+    })\n+\n+    const result = { success: false, message: '模型不可用' }\n+    const bytes = new TextEncoder().encode(`data: ${JSON.stringify(result)}\\n\\ndata: [DONE]\\n\\n`)\n+\n+    it('keeps a result that is split across two reads', async () => {\n+        const onResult = await run([bytes.slice(0, 20), bytes.slice(20)])\n+\n+        expect(onResult).toHaveBeenCalledTimes(1)\n+        expect(onResult).toHaveBeenCalledWith(result)\n+    })\n+\n+    it('handles a last line without a trailing newline', async () => {\n+        const onResult = await run([new TextEncoder().encode(`data: ${JSON.stringify(result)}`)])\n+\n+        expect(onResult).toHaveBeenCalledTimes(1)\n+        expect(onResult).toHaveBeenCalledWith(result)\n+    })\n+})"
+  },
+  {
+   "filename": "web/src/api/channel.ts",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 7,
+   "patch": "@@ -213,16 +213,14 @@ export const channelApi = {\n             }\n \n             const decoder = new TextDecoder()\n+            let buffer = ''\n \n             const readChunk = () => {\n                 reader.read().then(({ done, value }) => {\n-                    if (done) {\n-                        onComplete()\n-                        return\n-                    }\n-\n-                    const chunk = decoder.decode(value, { stream: true })\n-                    const lines = chunk.split('\\n')\n+                    // 一次读取不一定按行对齐，保留未结束的行等下一个分块\n+                    buffer += done ? decoder.decode() + '\\n' : decoder.decode(value, { stream: true })\n+                    const lines = buffer.split('\\n')\n+                    buffer = lines.pop() ?? ''\n \n                     for (const line of lines) {\n                         if (line.startsWith('data: ')) {\n@@ -240,6 +238,11 @@ export const channelApi = {\n                         }\n                     }\n \n+                    if (done) {\n+                        onComplete()\n+                        return\n+                    }\n+\n                     readChunk()\n                 }).catch(err => {\n                     if (err.name !== 'AbortError') {"
+  }
+ ],
+ "test_files": [
+  "web/src/api/channel.test.ts"
+ ]
+}

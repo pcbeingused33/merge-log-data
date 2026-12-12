@@ -1,0 +1,26 @@
+{
+ "repo": "StarTrail-org/LEANN",
+ "number": 530,
+ "url": "https://github.com/StarTrail-org/LEANN/pull/530",
+ "title": "fix(api): reject mismatched dimensions in build_index",
+ "merged_at": "2026-12-09T09:07:23Z",
+ "files": [
+  {
+   "filename": "packages/leann-core/src/leann/api.py",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 9,
+   "patch": "@@ -655,6 +655,20 @@ def build_index(self, index_path: str):\n                     provider_options=self.embedding_options,\n                 )[0]\n             )\n+        texts_to_embed = [c[\"text\"] for c in self.chunks]\n+        embeddings = compute_embeddings(\n+            texts_to_embed,\n+            self.embedding_model,\n+            self.embedding_mode,\n+            use_server=False,\n+            is_build=True,\n+            provider_options=self.embedding_options,\n+        )\n+        # Check before writing, so a rejected build leaves any existing index untouched\n+        if self.dimensions != embeddings.shape[1]:\n+            raise ValueError(\n+                f\"Dimension mismatch: expected {self.dimensions}, got {embeddings.shape[1]}\"\n+            )\n         path = Path(index_path)\n         index_dir = path.parent\n         index_name = path.name\n@@ -685,15 +699,6 @@ def build_index(self, index_path: str):\n                 offset_map[chunk[\"id\"]] = offset\n         with open(offset_file, \"wb\") as f:\n             pickle.dump(offset_map, f)\n-        texts_to_embed = [c[\"text\"] for c in self.chunks]\n-        embeddings = compute_embeddings(\n-            texts_to_embed,\n-            self.embedding_model,\n-            self.embedding_mode,\n-            use_server=False,\n-            is_build=True,\n-            provider_options=self.embedding_options,\n-        )\n         string_ids = [chunk[\"id\"] for chunk in self.chunks]\n         # Persist ID map alongside index so backends that return integer labels can remap to passage IDs\n         try:"
+  },
+  {
+   "filename": "tests/test_build_index_dimensions.py",
+   "status": "added",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,29 @@\n+\"\"\"LeannBuilder.build_index must reject a dimensions value the model does not produce.\"\"\"\n+\n+from unittest.mock import Mock\n+\n+import numpy as np\n+import pytest\n+\n+\n+@pytest.mark.parametrize(\"dimensions\", [4, 16])\n+def test_build_index_rejects_dimension_mismatch(tmp_path, monkeypatch, dimensions):\n+    from leann import api\n+\n+    backend = Mock()\n+    monkeypatch.setitem(api.BACKEND_REGISTRY, \"dim-test\", backend)\n+    monkeypatch.setattr(\n+        api,\n+        \"compute_embeddings\",\n+        lambda texts, *args, **kwargs: np.zeros((len(texts), 8), dtype=np.float32),\n+    )\n+    passages = tmp_path / \"index.leann.passages.jsonl\"\n+    passages.write_text(\"existing\\n\", encoding=\"utf-8\")\n+\n+    builder = api.LeannBuilder(backend_name=\"dim-test\", dimensions=dimensions)\n+    builder.add_text(\"Alpha document\")\n+    with pytest.raises(ValueError, match=f\"expected {dimensions}, got 8\"):\n+        builder.build_index(str(tmp_path / \"index.leann\"))\n+\n+    backend.builder.return_value.build.assert_not_called()\n+    assert passages.read_text(encoding=\"utf-8\") == \"existing\\n\""
+  }
+ ],
+ "test_files": [
+  "tests/test_build_index_dimensions.py"
+ ]
+}

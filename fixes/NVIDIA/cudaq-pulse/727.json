@@ -1,0 +1,33 @@
+{
+ "repo": "NVIDIA/cudaq-pulse",
+ "number": 727,
+ "url": "https://github.com/NVIDIA/cudaq-pulse/pull/727",
+ "title": "fix(units): raise UnitError for a time with a NumPy array in +, - and /",
+ "merged_at": "2026-12-08T02:38:11Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -2201,6 +2201,10 @@ release's `## [X.Y.Z] - Unreleased`, in the pull request that makes it.\n \n ### Fixed\n \n+- **A time with a NumPy array and `+`, `-` or `/` is a `UnitError`.** With\n+  the array on either side, the message names the time and the operation.\n+  `+` raised NumPy's \"truth value of an array is ambiguous\" `ValueError`,\n+  and `-` and `/` a `TypeError` that did not mention times.\n - **`doctor --setup-editor` reads every way of writing a table's header.** A\n   `pyproject.toml` whose `[tool.mypy]` or `[tool.ruff]` header had a comment\n   after it, or spaces inside the brackets, ended in a bare `AssertionError`;"
+  },
+  {
+   "filename": "core/frontend/cudaq_pulse/_units.py",
+   "status": "modified",
+   "additions": 36,
+   "deletions": 2,
+   "patch": "@@ -81,6 +81,11 @@ def _is_number(value: Any) -> bool:\n     return isinstance(value, numbers.Real) and not isinstance(value, (bool, Time))\n \n \n+def _is_array(value: Any) -> bool:\n+    numpy = sys.modules.get(\"numpy\")\n+    return numpy is not None and isinstance(value, numpy.ndarray)\n+\n+\n class UnitError(TypeError):\n     \"\"\"Arithmetic that mixes a time with a number of cycles, or makes\n     something other than a time.\"\"\"\n@@ -195,28 +200,42 @@ def __truediv__(self, other: Any) -> Any:\n             if n == 0:\n                 raise ZeroDivisionError(f\"{self} / {other!r} divides a time by zero\")\n             return _make(*_reduced(self._n * d, self._d * n))\n+        if _is_array(other):\n+            raise UnitError(\n+                f\"{self} / a NumPy array would hold bare numbers, not times; divide by \"\n+                \"its elements instead: [t / x for x in array]\"\n+            )\n         return NotImplemented\n \n     def __rtruediv__(self, other: Any) -> Any:\n         if _is_number(other):\n             raise UnitError(f\"{other!r} / {self} is a number over a time, which is not a time\")\n+        if _is_array(other):\n+            raise UnitError(\n+                f\"a NumPy array / {self}: the array holds bare numbers, and a number over \"\n+                \"a time is not a time\"\n+            )\n         return NotImplemented\n \n     def __add__(self, other: Any) -> Time:\n         if other.__class__ is Time:\n             b, d = self._d, other._d\n             return _make(*_reduced(self._n * d + other._n * b, b * d))\n-        if other == 0 and other.__class__ is int:\n+        if other.__class__ is int and other == 0:\n             return self\n         if _is_number(other):\n             raise _mixed(self, \"+\", other)\n+        if _is_array(other):\n+            raise _with_array(f\"{self} + a NumPy array\", \"add to its elements\", \"t + x * pulse.ns\")\n         return NotImplemented\n \n     def __radd__(self, other: Any) -> Time:\n-        if other == 0 and other.__class__ is int:\n+        if other.__class__ is int and other == 0:\n             return self\n         if _is_number(other):\n             raise _mixed(other, \"+\", self)\n+        if _is_array(other):\n+            raise _with_array(f\"a NumPy array + {self}\", \"add to its elements\", \"x * pulse.ns + t\")\n         return NotImplemented\n \n     def __sub__(self, other: Any) -> Time:\n@@ -225,11 +244,19 @@ def __sub__(self, other: Any) -> Time:\n             return _make(*_reduced(self._n * d - other._n * b, b * d))\n         if _is_number(other):\n             raise _mixed(self, \"-\", other)\n+        if _is_array(other):\n+            raise _with_array(\n+                f\"{self} - a NumPy array\", \"subtract its elements\", \"t - x * pulse.ns\"\n+            )\n         return NotImplemented\n \n     def __rsub__(self, other: Any) -> Any:\n         if _is_number(other):\n             raise _mixed(other, \"-\", self)\n+        if _is_array(other):\n+            raise _with_array(\n+                f\"a NumPy array - {self}\", \"subtract from its elements\", \"x * pulse.ns - t\"\n+            )\n         return NotImplemented\n \n     def __neg__(self) -> Time:\n@@ -364,6 +391,13 @@ def _mixed(left: Any, op: str, right: Any) -> UnitError:\n     )\n \n \n+def _with_array(expression: str, advice: str, element: str) -> UnitError:\n+    return UnitError(\n+        f\"{expression} would hold bare numbers, not times; {advice} instead: \"\n+        f\"[{element} for x in array]\"\n+    )\n+\n+\n def as_nanoseconds(value: Any) -> Any:\n     \"\"\"A time a parameter takes in ns, given as a number or a ``Time``: a\n     ``Time`` as its float of nanoseconds, anything else as it is, for the"
+  },
+  {
+   "filename": "tests/test_units.py",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 0,
+   "patch": "@@ -146,6 +146,26 @@ def test_a_numpy_number_on_the_left_follows_the_same_rules(number):\n         _ = ns * np.array([number])\n \n \n+@pytest.mark.parametrize(\n+    (\"expression\", \"message\"),\n+    [\n+        (lambda t, a: t + a, r\"20 ns \\+ a NumPy array .*\\[t \\+ x \\* pulse\\.ns for x in array\\]\"),\n+        (lambda t, a: a + t, r\"a NumPy array \\+ 20 ns .*\\[x \\* pulse\\.ns \\+ t for x in array\\]\"),\n+        (lambda t, a: t - a, r\"20 ns - a NumPy array .*\\[t - x \\* pulse\\.ns for x in array\\]\"),\n+        (lambda t, a: a - t, r\"a NumPy array - 20 ns .*\\[x \\* pulse\\.ns - t for x in array\\]\"),\n+        (lambda t, a: t / a, r\"20 ns / a NumPy array .*\\[t / x for x in array\\]\"),\n+        (lambda t, a: a / t, r\"a NumPy array / 20 ns: .*a number over a time is not a time\"),\n+    ],\n+    ids=[\"t+a\", \"a+t\", \"t-a\", \"a-t\", \"t/a\", \"a/t\"],\n+)\n+@pytest.mark.parametrize(\"array\", [np.array([1, 2]), np.array(0)], ids=[\"1d\", \"0d\"])\n+def test_a_time_with_a_numpy_array_is_a_unit_error(expression, message, array):\n+    with pytest.raises(TypeError, match=message) as error:\n+        expression(20 * ns, array)\n+    assert error.type.__name__ == \"UnitError\"\n+    assert \"bare numbers\" in str(error.value)\n+\n+\n def test_a_time_never_hashes_like_a_number():\n     times = [20 * ns, 0 * ns, -3 * us, 0.1 * us, 1 / 3 * ns]\n     for t in times:"
+  }
+ ],
+ "test_files": [
+  "tests/test_units.py"
+ ]
+}

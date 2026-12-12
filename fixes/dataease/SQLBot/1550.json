@@ -1,0 +1,26 @@
+{
+ "repo": "dataease/SQLBot",
+ "number": 1550,
+ "url": "https://github.com/dataease/SQLBot/pull/1550",
+ "title": "fix(datasource): allow '=' inside extra connection parameter values",
+ "merged_at": "2026-12-09T08:36:28Z",
+ "files": [
+  {
+   "filename": "backend/apps/db/db.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -103,7 +103,7 @@ def get_extra_config(conf: DatasourceConf):\n     if conf.extraJdbc:\n         config_arr = conf.extraJdbc.split(\"&\")\n         for config in config_arr:\n-            kv = config.split(\"=\")\n+            kv = config.split(\"=\", 1)\n             if len(kv) == 2 and kv[0] and kv[1]:\n                 # Never allow driver options to enable server-requested local file reads.\n                 if urllib.parse.unquote_plus(kv[0]).lower() in {\"local_infile\", \"read_default_file\", \"read_default_group\"}:"
+  },
+  {
+   "filename": "backend/tests/test_datasource_extra_params.py",
+   "status": "added",
+   "additions": 61,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,61 @@\n+\"\"\"Regression coverage for extra datasource parameters whose value contains '='.\"\"\"\n+\n+import ast\n+from pathlib import Path\n+\n+import pytest\n+from fastapi import HTTPException\n+\n+from apps.datasource.models.datasource import DatasourceConf\n+\n+SOURCE = Path(__file__).parents[1] / \"apps\" / \"db\" / \"db.py\"\n+\n+\n+@pytest.fixture\n+def functions():\n+    \"\"\"Load production functions without importing unrelated database drivers.\"\"\"\n+    nodes = ast.parse(SOURCE.read_text(encoding=\"utf-8\")).body\n+    selected = [\n+        node\n+        for node in nodes\n+        if isinstance(node, ast.FunctionDef)\n+        and node.name in {\"get_extra_config\", \"checkParams\"}\n+    ]\n+    namespace = {\n+        \"DatasourceConf\": DatasourceConf,\n+        \"HTTPException\": HTTPException,\n+        \"List\": list,\n+    }\n+    exec(\n+        compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE), \"exec\"),\n+        namespace,\n+    )\n+    return namespace\n+\n+\n+def test_extra_config_keeps_equals_sign_in_value(functions):\n+    conf = DatasourceConf(\n+        extraJdbc=\"init_command=SET query_timeout=600&charset=utf8mb4\"\n+    )\n+\n+    assert functions[\"get_extra_config\"](conf) == {\n+        \"init_command\": \"SET query_timeout=600\",\n+        \"charset\": \"utf8mb4\",\n+    }\n+\n+\n+@pytest.mark.parametrize(\"extra\", [\"charset\", \"charset=\", \"=utf8mb4\"])\n+def test_extra_config_rejects_malformed_param(functions, extra):\n+    with pytest.raises(Exception, match=\"is error\"):\n+        functions[\"get_extra_config\"](DatasourceConf(extraJdbc=extra))\n+\n+\n+def test_check_params_accepts_equals_sign_in_value(functions):\n+    functions[\"checkParams\"](\"init_command=SET query_timeout=600\", [\"local_infile\"])\n+\n+\n+def test_check_params_rejects_illegal_key_with_equals_sign_in_value(functions):\n+    with pytest.raises(HTTPException) as error:\n+        functions[\"checkParams\"](\"local_infile=1=1\", [\"local_infile\"])\n+\n+    assert error.value.detail == \"Illegal Parameter: local_infile\""
+  }
+ ],
+ "test_files": [
+  "backend/tests/test_datasource_extra_params.py"
+ ]
+}

@@ -1,0 +1,62 @@
+{
+ "repo": "dundee/gdu",
+ "number": 835,
+ "url": "https://github.com/dundee/gdu/pull/835",
+ "title": "fix(webui): sort files by apparent size when it is shown",
+ "merged_at": "2026-12-08T16:41:03Z",
+ "files": [
+  {
+   "filename": "internal/webui/dist/assets/index-ByDS0Goo.js",
+   "status": "renamed",
+   "additions": 1,
+   "deletions": 1,
+   "patch": null
+  },
+  {
+   "filename": "internal/webui/dist/index.html",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -23,7 +23,7 @@\n         history.replaceState(history.state, '', url);\n       })();\n     </script>\n-    <script type=\"module\" crossorigin src=\"./assets/index-Cb4p74hL.js\"></script>\n+    <script type=\"module\" crossorigin src=\"./assets/index-ByDS0Goo.js\"></script>\n     <link rel=\"stylesheet\" crossorigin href=\"./assets/index-B8M-4gsf.css\">\n   </head>\n   <body>"
+  },
+  {
+   "filename": "internal/webui/frontend/src/App.test.tsx",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -340,6 +340,17 @@ describe('treemap actions', () => {\n     expect(screen.getByText('Reveal selected item')).toBeTruthy();\n   });\n \n+  it('asks for the order of the size metric being shown', async () => {\n+    render(<App />);\n+    const toggle = await screen.findByRole('button', { name: 'Disk usage' });\n+    await waitFor(() => expect(api.fetchNode).toHaveBeenLastCalledWith(root, 'size', 'desc'));\n+\n+    fireEvent.click(toggle);\n+    await waitFor(() =>\n+      expect(api.fetchNode).toHaveBeenLastCalledWith(root, 'apparentSize', 'desc'),\n+    );\n+  });\n+\n   it('opens a directory only on double-click', async () => {\n     render(<App />);\n     fireEvent.click(await screen.findByRole('button', { name: 'Treemap' }));"
+  },
+  {
+   "filename": "internal/webui/frontend/src/api.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -45,7 +45,7 @@ export function fetchStatus(): Promise<Status> {\n \n export function fetchNode(\n   path: string,\n-  sort: SortKey,\n+  sort: SortKey | 'apparentSize',\n   order: SortOrder,\n ): Promise<NodeResponse> {\n   const params = new URLSearchParams({ path, sort, order });"
+  },
+  {
+   "filename": "internal/webui/frontend/src/model.tsx",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 3,
+   "patch": "@@ -245,13 +245,17 @@ export function useGduModelState() {\n     }\n   }, [status, currentPath]);\n \n+  const effectiveApparent = apparent ?? status?.showApparentSize ?? false;\n+  // The server orders the children, so a size sort has to name the metric shown.\n+  const nodeSort = sort === 'size' && effectiveApparent ? 'apparentSize' : sort;\n+\n   // Load the current node whenever the path, sort, or scan completion changes.\n   useEffect(() => {\n     if (currentPath === null) {\n       return;\n     }\n     let cancelled = false;\n-    fetchNode(currentPath, sort, order)\n+    fetchNode(currentPath, nodeSort, order)\n       .then((resp) => {\n         if (!cancelled) {\n           setNodeResp(resp);\n@@ -266,7 +270,7 @@ export function useGduModelState() {\n     return () => {\n       cancelled = true;\n     };\n-  }, [currentPath, sort, order, status?.state, reloadKey]);\n+  }, [currentPath, nodeSort, order, status?.state, reloadKey]);\n \n   // Data loaded while the classification ran lacks cleanup candidates:\n   // reload it once the classification is done.\n@@ -296,7 +300,6 @@ export function useGduModelState() {\n     return () => window.removeEventListener('keydown', onKeyDown);\n   }, []);\n \n-  const effectiveApparent = apparent ?? status?.showApparentSize ?? false;\n   const useSIPrefix = status?.useSIPrefix ?? false;\n   const children = nodeResp?.children ?? [];\n "
+  },
+  {
+   "filename": "internal/webui/tree.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -316,6 +316,8 @@ func parseSort(sortParam, orderParam string) (fs.SortBy, fs.SortOrder) {\n \t\tsortBy = fs.SortByMtime\n \tcase \"size\", \"\":\n \t\tsortBy = fs.SortBySize\n+\tcase \"apparentSize\":\n+\t\tsortBy = fs.SortByApparentSize\n \t}\n \n \tconst sortOrderAsc = \"asc\""
+  },
+  {
+   "filename": "internal/webui/tree_test.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -167,6 +167,7 @@ func TestParseSort(t *testing.T) {\n \t\t{\"itemCount\", \"desc\", fs.SortByItemCount, fs.SortDesc},\n \t\t{\"mtime\", \"asc\", fs.SortByMtime, fs.SortAsc},\n \t\t{\"size\", \"asc\", fs.SortBySize, fs.SortAsc},\n+\t\t{\"apparentSize\", \"desc\", fs.SortByApparentSize, fs.SortDesc},\n \t}\n \tfor _, c := range cases {\n \t\tgotBy, gotOrder := parseSort(c.sort, c.order)\n@@ -175,6 +176,20 @@ func TestParseSort(t *testing.T) {\n \t}\n }\n \n+func TestNodeChildrenSortedByApparentSize(t *testing.T) {\n+\tdir := &analyze.Dir{File: &analyze.File{Name: \"root\"}}\n+\t// sparse is larger by apparent size, dense is larger by disk usage\n+\tdir.AddFile(&analyze.File{Name: \"dense\", Size: 5000, Usage: 8192, Parent: dir})\n+\tdir.AddFile(&analyze.File{Name: \"sparse\", Size: 1000000, Usage: 4096, Parent: dir})\n+\n+\tsortBy, order := parseSort(\"apparentSize\", \"desc\")\n+\tresp := buildNodeResponse(dir, sortBy, order, nil)\n+\n+\trequire.Len(t, resp.Children, 2)\n+\tassert.Equal(t, \"sparse\", resp.Children[0].Name)\n+\tassert.Equal(t, \"dense\", resp.Children[1].Name)\n+}\n+\n func TestToNodeJSONFlag(t *testing.T) {\n \tparent := &analyze.Dir{File: &analyze.File{Name: \"root\"}}\n "
+  }
+ ],
+ "test_files": [
+  "internal/webui/frontend/src/App.test.tsx",
+  "internal/webui/tree_test.go"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "Tencent/AI-Infra-Guard",
+ "number": 869,
+ "url": "https://github.com/Tencent/AI-Infra-Guard/pull/869",
+ "title": "fix(api_checker): extract text block and raise max_tokens for Anthropic sampling",
+ "merged_at": "2026-12-09T02:11:41Z",
+ "files": [
+  {
+   "filename": "services/api_checker/algorithms/common.py",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 3,
+   "patch": "@@ -311,11 +311,21 @@ def _call_api_for_number(api_type, base_url, api_key, model, no_think=False):\n             \"x-api-key\": api_key,\n             \"anthropic-version\": \"2023-06-01\",\n         })\n-        body = {\"model\": model, \"max_tokens\": 10,\n-                \"messages\": [{\"role\": \"user\", \"content\": RANDOM_PROMPT}], \"temperature\": 1.0}\n+        body = {\"model\": model, \"max_tokens\": 2048,\n+                \"messages\": [{\"role\": \"user\", \"content\": RANDOM_PROMPT}]}\n         _, data = http_post_json(f\"{base}/messages\", headers, body)\n         if \"error\" not in data:\n-            return data[\"content\"][0][\"text\"].strip()\n+            content = data.get(\"content\")\n+            if isinstance(content, list):\n+                text = \"\".join(\n+                    block[\"text\"]\n+                    for block in content\n+                    if isinstance(block, dict)\n+                    and block.get(\"type\") == \"text\"\n+                    and isinstance(block.get(\"text\"), str)\n+                ).strip()\n+                if text:\n+                    return text\n     elif api_type == \"openai-responses\":\n         headers = _ua_headers({\n             \"Content-Type\": \"application/json\","
+  },
+  {
+   "filename": "services/api_checker/tests/test_common.py",
+   "status": "added",
+   "additions": 57,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,57 @@\n+import unittest\n+from unittest.mock import patch\n+\n+from services.api_checker.algorithms import common\n+\n+\n+class CallApiForNumberAnthropicTests(unittest.TestCase):\n+    def test_anthropic_extracts_text_block_after_thinking_block(self):\n+        captured = {}\n+\n+        def fake_post(url, headers, body):\n+            captured[\"url\"] = url\n+            captured[\"body\"] = body\n+            return 200, {\n+                \"content\": [\n+                    {\"type\": \"thinking\", \"thinking\": \"Choosing a random number...\"},\n+                    {\"type\": \"text\", \"text\": \" 42\\n\"},\n+                ]\n+            }\n+\n+        with patch.object(common, \"http_post_json\", side_effect=fake_post):\n+            result = common._call_api_for_number(\n+                \"anthropic\", \"https://api.anthropic.com/v1\", \"test-key\", \"claude-sonnet-5\"\n+            )\n+\n+        self.assertEqual(\"42\", result)\n+        self.assertGreaterEqual(captured[\"body\"][\"max_tokens\"], 1024)\n+        self.assertNotIn(\"thinking\", captured[\"body\"])\n+        self.assertNotIn(\"temperature\", captured[\"body\"])\n+\n+    def test_anthropic_returns_none_when_only_thinking_block_present(self):\n+        with patch.object(\n+            common,\n+            \"http_post_json\",\n+            return_value=(200, {\"content\": [{\"type\": \"thinking\", \"thinking\": \"...\"}]}),\n+        ):\n+            result = common._call_api_for_number(\n+                \"anthropic\", \"https://api.anthropic.com/v1\", \"test-key\", \"claude-sonnet-5\"\n+            )\n+\n+        self.assertIsNone(result)\n+\n+    def test_anthropic_plain_text_block_still_works(self):\n+        with patch.object(\n+            common,\n+            \"http_post_json\",\n+            return_value=(200, {\"content\": [{\"type\": \"text\", \"text\": \"123\"}]}),\n+        ):\n+            result = common._call_api_for_number(\n+                \"anthropic\", \"https://api.anthropic.com/v1\", \"test-key\", \"claude-sonnet-4\"\n+            )\n+\n+        self.assertEqual(\"123\", result)\n+\n+\n+if __name__ == \"__main__\":\n+    unittest.main()"
+  }
+ ],
+ "test_files": [
+  "services/api_checker/tests/test_common.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1735,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1735",
+ "title": "fix(webhooks): apply the attempt cap to 429 callback responses",
+ "merged_at": "2026-12-08T13:09:00Z",
+ "files": [
+  {
+   "filename": "internal/webhooks/worker.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -579,6 +579,11 @@ func (w *WebhookWorker) classifyAndUpdate(\n \t\t}\n \n \tcase code == http.StatusTooManyRequests:\n+\t\t// A 429 counts toward the attempt cap like any other retryable failure.\n+\t\tif newAttempts >= MaxAttempts {\n+\t\t\tw.handleSendError(ctx, call, tenantID, newAttempts, lease, fmt.Sprintf(\"http %d\", code), nil)\n+\t\t\treturn\n+\t\t}\n \t\t// Respect Retry-After header if provided.\n \t\tdelay := DelayFor(newAttempts)\n \t\tif ra := resp.Header.Get(\"Retry-After\"); ra != \"\" {"
+  },
+  {
+   "filename": "internal/webhooks/worker_test.go",
+   "status": "modified",
+   "additions": 37,
+   "deletions": 0,
+   "patch": "@@ -634,6 +634,43 @@ func TestFiveConsecutive5xxLeadsToDead(t *testing.T) {\n \t}\n }\n \n+// TestFifth429LeadsToDead verifies the MaxAttempts cap also applies to 429 responses.\n+func TestFifth429LeadsToDead(t *testing.T) {\n+\tsecurity.SetAllowLoopbackForTest(true)\n+\tdefer security.SetAllowLoopbackForTest(false)\n+\n+\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tw.Header().Set(\"Retry-After\", \"60\")\n+\t\tw.WriteHeader(http.StatusTooManyRequests)\n+\t}))\n+\tdefer srv.Close()\n+\n+\tagentID := uuid.New()\n+\tcall := newTestCall(srv.URL, &agentID)\n+\tprevResp, _ := json.Marshal(callbackPayload{Output: \"output\"})\n+\tcall.Response = prevResp\n+\tcall.Attempts = MaxAttempts - 1\n+\n+\twh, _ := newTestWebhook(call.WebhookID, testEncKey)\n+\tcallStore := newStubCallStore(call)\n+\twhStore := &stubWebhookStore{wh: wh}\n+\tw := newTestWorker(callStore, whStore)\n+\n+\tw.execute(context.Background(), call, call.TenantID, \"test-lease\")\n+\n+\tif callStore.lastUpdate == nil {\n+\t\tt.Fatal(\"UpdateStatusCAS never called\")\n+\t}\n+\tgotStatus, _ := callStore.lastUpdate[\"status\"].(string)\n+\tif gotStatus != \"dead\" {\n+\t\tt.Errorf(\"5th 429: status=%q, want dead\", gotStatus)\n+\t}\n+\tgotAttempts, _ := callStore.lastUpdate[\"attempts\"].(int)\n+\tif gotAttempts != MaxAttempts {\n+\t\tt.Errorf(\"5th 429: attempts=%d, want %d\", gotAttempts, MaxAttempts)\n+\t}\n+}\n+\n // TestPanicInExecuteRecovered verifies a panic inside execute is recovered and the\n // row is retried (not left in running state).\n func TestPanicInExecuteRecovered(t *testing.T) {"
+  }
+ ],
+ "test_files": [
+  "internal/webhooks/worker_test.go"
+ ]
+}

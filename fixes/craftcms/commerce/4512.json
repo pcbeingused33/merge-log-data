@@ -1,0 +1,40 @@
+{
+ "repo": "craftcms/commerce",
+ "number": 4512,
+ "url": "https://github.com/craftcms/commerce/pull/4512",
+ "title": "fix: use the order's store when looking up its shipping methods",
+ "merged_at": "2026-12-08T15:14:48Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -5,6 +5,7 @@\n - Improved the performance of inventory level queries on MySQL. ([#4494](https://github.com/craftcms/commerce/issues/4494))\n - Fixed a bug where line item prices, promotional amounts, and subtotals were rounded using the current store’s currency instead of the order’s currency.\n - Fixed a bug where per item discounts were rounded using the current store’s currency instead of the order’s currency.\n+- Fixed a bug where shipping methods from an order’s store could be missing when working with the order from another store’s site, such as when editing a completed order in the control panel.\n - Fixed a bug where partial payment amounts on orders from other stores used the current store’s payment currencies. ([#4504](https://github.com/craftcms/commerce/pull/4504))\n \n ## 5.7.9 - 2026-11-18"
+  },
+  {
+   "filename": "src/controllers/OrdersController.php",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -1847,7 +1847,7 @@ private function _updateOrder(Order $order, $orderRequestData, bool $tryAutoSet\n             $order->shippingMethodName = $orderRequestData['order']['shippingMethodName'];\n         } else {\n             // Fallback to attempting to retrieve the shipping method\n-            $shippingMethod = Plugin::getInstance()->getShippingMethods()->getShippingMethodByHandle($order->shippingMethodHandle);\n+            $shippingMethod = Plugin::getInstance()->getShippingMethods()->getShippingMethodByHandle($order->shippingMethodHandle, $order->storeId);\n             if ($shippingMethod) {\n                 $order->shippingMethodName = $shippingMethod->name ?? null;\n             }"
+  },
+  {
+   "filename": "src/elements/Order.php",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -2214,7 +2214,7 @@ public function getAvailableShippingMethodOptions(): array\n \n         // Get all regular methods and add them to the list, for use only when the order is complete.\n         if ($this->isCompleted) {\n-            $allShippingMethods = Plugin::getInstance()->getShippingMethods()->getAllShippingMethods()\n+            $allShippingMethods = Plugin::getInstance()->getShippingMethods()->getAllShippingMethods($this->storeId)\n                 ->keyBy(fn(ShippingMethodInterface $sm) => $sm->getHandle())\n                 ->filter(fn(ShippingMethodInterface $sm) => $sm->getIsEnabled())\n                 ->all();\n@@ -3653,7 +3653,7 @@ public function setEstimatedBillingAddress(AddressElement|array|null $address):\n      */\n     public function getShippingMethod(): ?ShippingMethod\n     {\n-        return Plugin::getInstance()->getShippingMethods()->getShippingMethodByHandle((string)$this->shippingMethodHandle);\n+        return Plugin::getInstance()->getShippingMethods()->getShippingMethodByHandle((string)$this->shippingMethodHandle, $this->storeId);\n     }\n \n     /**"
+  },
+  {
+   "filename": "tests/unit/elements/order/OrderShippingMethodTest.php",
+   "status": "added",
+   "additions": 65,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,65 @@\n+<?php\n+/**\n+ * @link https://craftcms.com/\n+ * @copyright Copyright (c) Pixel & Tonic, Inc.\n+ * @license https://craftcms.github.io/license/\n+ */\n+\n+namespace craftcommercetests\\unit\\elements\\order;\n+\n+use Codeception\\Test\\Unit;\n+use craft\\commerce\\elements\\Order;\n+use craft\\commerce\\models\\ShippingMethod;\n+use craft\\commerce\\models\\Store;\n+use craft\\commerce\\Plugin;\n+use craft\\commerce\\services\\Stores;\n+use UnitTester;\n+\n+/**\n+ * OrderShippingMethodTest\n+ *\n+ * @author Pixel & Tonic, Inc. <support@pixelandtonic.com>\n+ * @since 5.7.10\n+ */\n+class OrderShippingMethodTest extends Unit\n+{\n+    /**\n+     * @var UnitTester\n+     */\n+    protected UnitTester $tester;\n+\n+    public function testShippingMethodsUseOrderStore(): void\n+    {\n+        $plugin = Plugin::getInstance();\n+        $stores = $plugin->getStores();\n+\n+        $order = new Order();\n+        $order->storeId = $stores->getPrimaryStore()->id;\n+        $order->isCompleted = true;\n+        $order->shippingMethodHandle = 'courier';\n+\n+        // Has no rules, so it doesn't match the order and is only listed because the order is completed.\n+        $shippingMethod = new ShippingMethod([\n+            'storeId' => $order->storeId,\n+            'name' => 'Courier',\n+            'handle' => 'courier',\n+            'enabled' => true,\n+        ]);\n+        self::assertTrue($plugin->getShippingMethods()->saveShippingMethod($shippingMethod));\n+\n+        // The current site belongs to another store.\n+        $currentStore = new Store();\n+        $currentStore->id = 999;\n+\n+        try {\n+            $plugin->set('stores', $this->make(Stores::class, [\n+                'getCurrentStore' => $currentStore,\n+            ]));\n+\n+            self::assertArrayHasKey('courier', $order->getAvailableShippingMethodOptions());\n+            self::assertSame($shippingMethod->id, $order->getShippingMethod()?->id);\n+        } finally {\n+            $plugin->set('stores', $stores);\n+        }\n+    }\n+}"
+  }
+ ],
+ "test_files": [
+  "tests/unit/elements/order/OrderShippingMethodTest.php"
+ ]
+}

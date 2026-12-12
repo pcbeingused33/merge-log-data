@@ -1,0 +1,33 @@
+{
+ "repo": "StarTrail-org/LEANN",
+ "number": 534,
+ "url": "https://github.com/StarTrail-org/LEANN/pull/534",
+ "title": "fix(ollama): discover context limit on non-default host/port",
+ "merged_at": "2026-12-09T09:08:49Z",
+ "files": [
+  {
+   "filename": "packages/leann-core/src/leann/cli.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -2699,6 +2699,7 @@ async def build_index(self, args):\n         token_limit = get_model_token_limit(\n             args.embedding_model,\n             base_url=embedding_options.get(\"host\") or embedding_options.get(\"base_url\"),\n+            provider=args.embedding_mode,\n         )\n         capped_doc = cap_chunk_size(doc_chunk_size, token_limit)\n         capped_code = cap_chunk_size(code_chunk_size, token_limit)"
+  },
+  {
+   "filename": "packages/leann-core/src/leann/embedding_compute.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 3,
+   "patch": "@@ -62,6 +62,7 @@ def get_model_token_limit(\n     model_name: str,\n     base_url: Optional[str] = None,\n     default: int = 2048,\n+    provider: Optional[str] = None,\n ) -> int:\n     \"\"\"\n     Get token limit for a given embedding model.\n@@ -72,6 +73,7 @@ def get_model_token_limit(\n         model_name: Name of the embedding model\n         base_url: Base URL of the embedding server (for dynamic discovery)\n         default: Default token limit if model not found\n+        provider: Optional embedding provider/mode (e.g. \"ollama\") to bypass URL heuristics\n \n     Returns:\n         Token limit for the model in tokens\n@@ -85,8 +87,9 @@ def get_model_token_limit(\n \n     # Try Ollama dynamic discovery if base_url provided\n     if base_url:\n-        # Detect Ollama servers by port or \"ollama\" in URL\n-        if \"11434\" in base_url or \"ollama\" in base_url.lower():\n+        # Detect Ollama servers by explicit provider, default port, or \"ollama\" in URL\n+        is_ollama = (provider or \"\").lower() == \"ollama\"\n+        if is_ollama or \"11434\" in base_url or \"ollama\" in base_url.lower():\n             limit = _query_ollama_context_limit(model_name, base_url)\n             if limit:\n                 _token_limit_cache[cache_key] = limit\n@@ -1315,7 +1318,7 @@ def compute_embeddings_ollama(\n         texts = [f\"{prompt_template}{text}\" for text in texts]\n \n     # Get model token limit and apply truncation before batching\n-    token_limit = get_model_token_limit(model_name, base_url=resolved_host)\n+    token_limit = get_model_token_limit(model_name, base_url=resolved_host, provider=\"ollama\")\n     logger.info(f\"Model '{model_name}' token limit: {token_limit}\")\n \n     # Apply truncation to all texts before batch processing"
+  },
+  {
+   "filename": "tests/test_ollama_context_limit.py",
+   "status": "modified",
+   "additions": 68,
+   "deletions": 0,
+   "patch": "@@ -6,6 +6,7 @@\n from leann.embedding_compute import (\n     _query_ollama_context_limit,\n     _token_limit_cache,\n+    compute_embeddings_ollama,\n     compute_embeddings_openai,\n     get_model_token_limit,\n )\n@@ -93,3 +94,70 @@ def test_compute_embeddings_openai_passes_resolved_base_url_for_token_limit(monk\n         \"qwen3-embedding:0.6b\",\n         base_url=\"http://127.0.0.1:11434/v1\",\n     )\n+\n+\n+def test_get_model_token_limit_ollama_provider_queries_non_default_host():\n+    \"\"\"Explicit provider='ollama' must query /api/show even without '11434' or 'ollama' in URL.\"\"\"\n+    with patch(\n+        \"leann.embedding_compute._query_ollama_context_limit\",\n+        return_value=32768,\n+    ) as mock_query:\n+        limit = get_model_token_limit(\n+            \"qwen3-embedding:0.6b\",\n+            base_url=\"http://127.0.0.1:21434\",\n+            provider=\"ollama\",\n+        )\n+\n+    assert limit == 32768\n+    mock_query.assert_called_once_with(\"qwen3-embedding:0.6b\", \"http://127.0.0.1:21434\")\n+\n+\n+def test_compute_embeddings_ollama_discovers_context_limit_on_non_default_port():\n+    \"\"\"compute_embeddings_ollama must discover context length on non-11434 ports without truncating to 2048.\"\"\"\n+    long_text = \"word \" * 3000  # >2048 tokens, <32768 tokens\n+    captured_inputs: list[str] = []\n+\n+    def fake_get(url, timeout=None):\n+        resp = MagicMock()\n+        resp.status_code = 200\n+        resp.raise_for_status.return_value = None\n+        if url.endswith(\"/api/version\"):\n+            resp.json.return_value = {\"version\": \"0.5.0\"}\n+        elif url.endswith(\"/api/tags\"):\n+            resp.json.return_value = {\"models\": [{\"name\": \"qwen3-embedding:0.6b\"}]}\n+        else:\n+            raise AssertionError(f\"Unexpected GET URL: {url}\")\n+        return resp\n+\n+    def fake_post(url, json=None, timeout=None):\n+        resp = MagicMock()\n+        resp.status_code = 200\n+        resp.raise_for_status.return_value = None\n+        if url == \"http://127.0.0.1:21434/api/show\":\n+            resp.json.return_value = {\"model_info\": {\"qwen3.context_length\": 32768}}\n+        elif url == \"http://127.0.0.1:21434/api/embed\":\n+            assert json is not None\n+            inp = json[\"input\"]\n+            if isinstance(inp, list):\n+                captured_inputs.extend(inp)\n+                resp.json.return_value = {\"embeddings\": [[0.1, 0.2, 0.3] for _ in inp]}\n+            else:\n+                resp.json.return_value = {\"embeddings\": [[0.1, 0.2, 0.3]]}\n+        else:\n+            raise AssertionError(f\"Unexpected URL: {url}\")\n+        return resp\n+\n+    with (\n+        patch(\"requests.get\", side_effect=fake_get),\n+        patch(\"requests.post\", side_effect=fake_post) as mock_post,\n+    ):\n+        result = compute_embeddings_ollama(\n+            texts=[long_text],\n+            model_name=\"qwen3-embedding:0.6b\",\n+            host=\"http://127.0.0.1:21434\",\n+        )\n+\n+    assert result.shape == (1, 3)\n+    called_urls = [call.args[0] for call in mock_post.call_args_list]\n+    assert \"http://127.0.0.1:21434/api/show\" in called_urls\n+    assert captured_inputs == [long_text]"
+  }
+ ],
+ "test_files": [
+  "tests/test_ollama_context_limit.py"
+ ]
+}

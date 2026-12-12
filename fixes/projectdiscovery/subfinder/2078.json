@@ -1,0 +1,41 @@
+{
+ "repo": "projectdiscovery/subfinder",
+ "number": 2078,
+ "url": "https://github.com/projectdiscovery/subfinder/pull/2078",
+ "title": "fix(sources): read past long lines in github and gitlab files",
+ "merged_at": "2026-12-08T15:05:52Z",
+ "files": [
+  {
+   "filename": "pkg/subscraping/sources/github/github.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -230,6 +230,8 @@ func (s *Source) processItems(ctx context.Context, items []item, name string, se\n \n \t\t\tif resp.StatusCode == http.StatusOK {\n \t\t\t\tscanner := bufio.NewScanner(resp.Body)\n+\t\t\t\t// Minified files can hold lines over the 64KB default.\n+\t\t\t\tscanner.Buffer(nil, 10*1024*1024)\n \t\t\t\tfor scanner.Scan() {\n \t\t\t\t\tselect {\n \t\t\t\t\tcase <-ctx.Done():"
+  },
+  {
+   "filename": "pkg/subscraping/sources/github/github_test.go",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -76,3 +76,32 @@ func TestGithubStopsPagingAtMaxResults(t *testing.T) {\n \t}\n \trequire.Equal(t, int32(1), searchRequests.Load(), \"pages requested after the limit was met\")\n }\n+\n+// A line longer than bufio.Scanner's 64KB default, as in a minified bundle,\n+// must not stop the rest of the file from being read.\n+func TestGithubReadsPastLongLines(t *testing.T) {\n+\traw := strings.Repeat(\"a\", 100*1024) + \" long.example.com\\nafter.example.com\\n\"\n+\ttransport := roundTripFunc(func(req *http.Request) (*http.Response, error) {\n+\t\tbody := `{\"total_count\":1,\"items\":[{\"name\":\"a\",\"html_url\":\"https://github.com/o/r/blob/main/a.js\",\"text_matches\":[]}]}`\n+\t\tif req.URL.Host == \"raw.githubusercontent.com\" {\n+\t\t\tbody = raw\n+\t\t}\n+\t\treturn &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}, Request: req}, nil\n+\t})\n+\textractor, err := subscraping.NewSubdomainExtractor(\"example.com\")\n+\trequire.NoError(t, err)\n+\tsession := &subscraping.Session{Client: &http.Client{Transport: transport}, RequestLimiter: immediateLimiter{}, Extractor: extractor}\n+\n+\tsource := &Source{}\n+\tsource.AddApiKeys([]string{\"token\"})\n+\tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)\n+\tdefer cancel()\n+\tctx = context.WithValue(ctx, subscraping.CtxSourceArg, source.Name())\n+\n+\tvar got []string\n+\tfor result := range source.Run(ctx, \"example.com\", session) {\n+\t\trequire.Equal(t, subscraping.Subdomain, result.Type, \"%v\", result.Error)\n+\t\tgot = append(got, result.Value)\n+\t}\n+\trequire.ElementsMatch(t, []string{\"long.example.com\", \"after.example.com\"}, got)\n+}"
+  },
+  {
+   "filename": "pkg/subscraping/sources/gitlab/gitlab.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -141,6 +141,8 @@ func (s *Source) enumerate(ctx context.Context, searchURL string, domainRegexp *\n \n \t\t\tif resp.StatusCode == http.StatusOK {\n \t\t\t\tscanner := bufio.NewScanner(resp.Body)\n+\t\t\t\t// Minified files can hold lines over the 64KB default.\n+\t\t\t\tscanner.Buffer(nil, 10*1024*1024)\n \t\t\t\tfor scanner.Scan() {\n \t\t\t\t\tline := scanner.Text()\n \t\t\t\t\tif line == \"\" {"
+  },
+  {
+   "filename": "pkg/subscraping/sources/gitlab/gitlab_test.go",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -89,3 +89,32 @@ func TestGitlabCancelledRunWaitsForFileFetches(t *testing.T) {\n \t}\n \ttime.Sleep(100 * time.Millisecond)\n }\n+\n+// A line longer than bufio.Scanner's 64KB default, as in a minified bundle,\n+// must not stop the rest of the file from being read.\n+func TestGitlabReadsPastLongLines(t *testing.T) {\n+\traw := strings.Repeat(\"a\", 100*1024) + \" long.example.com\\nafter.example.com\\n\"\n+\ttransport := roundTripFunc(func(req *http.Request) (*http.Response, error) {\n+\t\tbody := raw\n+\t\tif req.URL.Path == \"/api/v4/search\" {\n+\t\t\tbody = `[{\"data\":\"x\",\"project_id\":1,\"path\":\"a.js\",\"ref\":\"main\"}]`\n+\t\t}\n+\t\treturn &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}, Request: req}, nil\n+\t})\n+\textractor, err := subscraping.NewSubdomainExtractor(\"example.com\")\n+\trequire.NoError(t, err)\n+\tsession := &subscraping.Session{Client: &http.Client{Transport: transport}, RequestLimiter: immediateLimiter{}, Extractor: extractor}\n+\n+\tsource := &Source{}\n+\tsource.AddApiKeys([]string{\"token\"})\n+\tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)\n+\tdefer cancel()\n+\tctx = context.WithValue(ctx, subscraping.CtxSourceArg, source.Name())\n+\n+\tvar got []string\n+\tfor result := range source.Run(ctx, \"example.com\", session) {\n+\t\trequire.Equal(t, subscraping.Subdomain, result.Type, \"%v\", result.Error)\n+\t\tgot = append(got, result.Value)\n+\t}\n+\trequire.ElementsMatch(t, []string{\"long.example.com\", \"after.example.com\"}, got)\n+}"
+  }
+ ],
+ "test_files": [
+  "pkg/subscraping/sources/github/github_test.go",
+  "pkg/subscraping/sources/gitlab/gitlab_test.go"
+ ]
+}

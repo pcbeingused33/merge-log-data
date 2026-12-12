@@ -1,0 +1,26 @@
+{
+ "repo": "gopasspw/gopass",
+ "number": 3771,
+ "url": "https://github.com/gopasspw/gopass/pull/3771",
+ "title": "fix(otp): do not keep generating HOTP codes in an interactive terminal",
+ "merged_at": "2026-12-10T19:20:28Z",
+ "files": [
+  {
+   "filename": "internal/action/otp.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -125,6 +125,11 @@ func (s *otpHandler) otp(ctx context.Context, name, qrf string, clip, pw, recurs\n \tdefer cancel()\n \n \tskip := ctxutil.IsHidden(ctx) || pw || qrf != \"\" || !ctxutil.IsTerminal(ctx) || !ctxutil.IsInteractive(ctx) || clip\n+\t// HOTP codes are counter based and do not expire. Waiting for the next one\n+\t// would only advance (and persist) the counter without the user asking.\n+\tif two, err := otp.Calculate(name, sec); err == nil && two.Type() == \"hotp\" {\n+\t\tskip = true\n+\t}\n \tif !skip {\n \t\t// let us monitor key presses for cancellation:.\n \t\trunFn, cleanupFn := waitForKeyPress(ctx, cancel)"
+  },
+  {
+   "filename": "internal/action/otp_test.go",
+   "status": "modified",
+   "additions": 39,
+   "deletions": 0,
+   "patch": "@@ -2,9 +2,11 @@ package action\n \n import (\n \t\"bytes\"\n+\t\"context\"\n \t\"os\"\n \t\"path/filepath\"\n \t\"testing\"\n+\t\"time\"\n \n \t\"github.com/gokyle/twofactor\"\n \t\"github.com/gopasspw/gopass/internal/config\"\n@@ -74,3 +76,40 @@ func TestOTP(t *testing.T) {\n \t\tassert.FileExists(t, fn)\n \t})\n }\n+\n+func TestOTPHOTPInteractiveGeneratesSingleCode(t *testing.T) {\n+\tu := gptest.NewUnitTester(t)\n+\n+\tctx := config.NewContextInMemory()\n+\tctx = ctxutil.WithAlwaysYes(ctx, true)\n+\n+\tact, err := newMock(ctx, u.StoreDir(\"\"))\n+\trequire.NoError(t, err)\n+\tctx = act.cfg.WithConfig(ctx)\n+\n+\tbuf := &bytes.Buffer{}\n+\tout.Stdout = buf\n+\tdefer func() {\n+\t\tout.Stdout = os.Stdout\n+\t}()\n+\n+\t// A short period keeps the test fast if the command waits for the code to \"expire\".\n+\tsec := secrets.NewAKV()\n+\trequire.NoError(t, sec.Set(\"otpauth\", \"otpauth://hotp/foo?secret=JBSWY3DPEHPK3PXP&period=1\"))\n+\trequire.NoError(t, sec.Set(\"counter\", \"1\"))\n+\trequire.NoError(t, act.Store.Set(ctx, \"hotp\", sec))\n+\n+\tctx = ctxutil.WithTerminal(ctx, true)\n+\tctx = ctxutil.WithInteractive(ctx, true)\n+\tctx, cancel := context.WithTimeout(ctx, 3*time.Second)\n+\tdefer cancel()\n+\n+\trequire.NoError(t, act.otp(ctx, \"hotp\", \"\", false, false, false, false, false))\n+\trequire.NoError(t, ctx.Err(), \"command kept running after printing the HOTP code\")\n+\n+\tgot, err := act.Store.Get(ctx, \"hotp\")\n+\trequire.NoError(t, err)\n+\tcounter, found := got.Get(\"counter\")\n+\trequire.True(t, found)\n+\tassert.Equal(t, \"2\", counter)\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/action/otp_test.go"
+ ]
+}

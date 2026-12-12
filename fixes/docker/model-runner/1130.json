@@ -1,0 +1,40 @@
+{
+ "repo": "docker/model-runner",
+ "number": 1130,
+ "url": "https://github.com/docker/model-runner/pull/1130",
+ "title": "fix(cli): return errors sent in the chat response stream",
+ "merged_at": "2026-12-08T21:43:38Z",
+ "files": [
+  {
+   "filename": "cmd/cli/commands/nim.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -462,6 +462,9 @@ func chatWithNIM(cmd *cobra.Command, model, prompt string) error {\n \t\t\tif err := json.Unmarshal([]byte(data), &chunk); err != nil {\n \t\t\t\tcontinue\n \t\t\t}\n+\t\t\tif err := chunk.Err(); err != nil {\n+\t\t\t\treturn err\n+\t\t\t}\n \t\t\tif len(chunk.Choices) > 0 {\n \t\t\t\tcmd.Print(chunk.Choices[0].Delta.Content)\n \t\t\t}"
+  },
+  {
+   "filename": "cmd/cli/desktop/api.go",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -1,5 +1,7 @@\n package desktop\n \n+import \"fmt\"\n+\n // Tool represents an OpenAI function tool definition.\n type Tool struct {\n \tType     string       `json:\"type\"`\n@@ -79,4 +81,15 @@ type OpenAIChatResponse struct {\n \t\tPromptTokens     int `json:\"prompt_tokens\"`\n \t\tTotalTokens      int `json:\"total_tokens\"`\n \t} `json:\"usage,omitempty\"`\n+\tError *struct {\n+\t\tMessage string `json:\"message\"`\n+\t} `json:\"error,omitempty\"`\n+}\n+\n+// Err returns the error the backend reported in the response body, if any.\n+func (r *OpenAIChatResponse) Err() error {\n+\tif r.Error == nil {\n+\t\treturn nil\n+\t}\n+\treturn fmt.Errorf(\"error in response: %s\", r.Error.Message)\n }"
+  },
+  {
+   "filename": "cmd/cli/desktop/desktop.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -668,6 +668,9 @@ func (c *Client) ChatWithMessagesContext(ctx context.Context, model string, conv\n \t\t\tif err := json.Unmarshal(body, &nonStreamResp); err != nil {\n \t\t\t\treturn assistantResponse.String(), fmt.Errorf(\"error parsing response: %w\", err)\n \t\t\t}\n+\t\t\tif err := nonStreamResp.Err(); err != nil {\n+\t\t\t\treturn assistantResponse.String(), err\n+\t\t\t}\n \n \t\t\t// Extract content from non-streaming response\n \t\t\tif len(nonStreamResp.Choices) > 0 {\n@@ -721,6 +724,13 @@ func (c *Client) ChatWithMessagesContext(ctx context.Context, model string, conv\n \t\t\t\t\treturn assistantResponse.String(), fmt.Errorf(\"error parsing stream response: %w\", err)\n \t\t\t\t}\n \n+\t\t\t\t// The backend reports failures that happen after the 200\n+\t\t\t\t// status was sent as an error event in the stream.\n+\t\t\t\tif err := streamResp.Err(); err != nil {\n+\t\t\t\t\tresp.Body.Close()\n+\t\t\t\t\treturn assistantResponse.String(), err\n+\t\t\t\t}\n+\n \t\t\t\tif streamResp.Usage != nil {\n \t\t\t\t\tfinalUsage = streamResp.Usage\n \t\t\t\t}"
+  },
+  {
+   "filename": "cmd/cli/desktop/desktop_test.go",
+   "status": "modified",
+   "additions": 51,
+   "deletions": 0,
+   "patch": "@@ -360,6 +360,57 @@ func TestChatWithMessagesContext_Non500ErrorNotRetried(t *testing.T) {\n \tassert.Contains(t, err.Error(), \"out of memory\")\n }\n \n+// TestChatWithMessagesContext_StreamError verifies that an error event sent by the\n+// backend in the middle of a stream is returned instead of being ignored.\n+func TestChatWithMessagesContext_StreamError(t *testing.T) {\n+\tctrl := gomock.NewController(t)\n+\tdefer ctrl.Finish()\n+\n+\tmockClient := mockdesktop.NewMockDockerHttpClient(ctrl)\n+\tclient := New(NewContextForMock(mockClient))\n+\n+\tbody := `data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}` + \"\\n\\n\" +\n+\t\t`data: {\"error\":{\"code\":400,\"message\":\"context size exceeded\",\"type\":\"invalid_request_error\"}}` + \"\\n\\n\"\n+\tmockClient.EXPECT().Do(gomock.Any()).Return(&http.Response{\n+\t\tStatusCode: http.StatusOK,\n+\t\tHeader:     http.Header{\"Content-Type\": []string{\"text/event-stream\"}},\n+\t\tBody:       io.NopCloser(bytes.NewBufferString(body)),\n+\t}, nil)\n+\n+\tresp, err := client.ChatWithMessagesContext(\n+\t\tt.Context(), \"gemma3\", nil, \"hi\", nil,\n+\t\tfunc(string) {},\n+\t\tfalse,\n+\t)\n+\trequire.Error(t, err)\n+\tassert.Contains(t, err.Error(), \"context size exceeded\")\n+\tassert.Equal(t, \"Hello\", resp)\n+}\n+\n+// TestChatWithMessagesContext_NonStreamError verifies that a JSON error body\n+// returned with a 200 status is reported instead of being treated as success.\n+func TestChatWithMessagesContext_NonStreamError(t *testing.T) {\n+\tctrl := gomock.NewController(t)\n+\tdefer ctrl.Finish()\n+\n+\tmockClient := mockdesktop.NewMockDockerHttpClient(ctrl)\n+\tclient := New(NewContextForMock(mockClient))\n+\n+\tmockClient.EXPECT().Do(gomock.Any()).Return(&http.Response{\n+\t\tStatusCode: http.StatusOK,\n+\t\tHeader:     http.Header{\"Content-Type\": []string{\"application/json\"}},\n+\t\tBody:       io.NopCloser(bytes.NewBufferString(`{\"error\":{\"code\":400,\"message\":\"context size exceeded\"}}`)),\n+\t}, nil)\n+\n+\t_, err := client.ChatWithMessagesContext(\n+\t\tt.Context(), \"gemma3\", nil, \"hi\", nil,\n+\t\tfunc(string) {},\n+\t\tfalse,\n+\t)\n+\trequire.Error(t, err)\n+\tassert.Contains(t, err.Error(), \"context size exceeded\")\n+}\n+\n func TestIsRetryableError(t *testing.T) {\n \ttests := []struct {\n \t\tname     string"
+  }
+ ],
+ "test_files": [
+  "cmd/cli/desktop/desktop_test.go"
+ ]
+}

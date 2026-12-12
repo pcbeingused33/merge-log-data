@@ -1,0 +1,47 @@
+{
+ "repo": "PrefectHQ/fastmcp-ts",
+ "number": 201,
+ "url": "https://github.com/PrefectHQ/fastmcp-ts/pull/201",
+ "title": "fix(client): replace retired gemini-2.0-flash default in GoogleSamplingAdapter",
+ "merged_at": "2026-12-09T17:22:04Z",
+ "files": [
+  {
+   "filename": ".changeset/gemini-sampling-default-model.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"@prefecthq/fastmcp-ts\": patch\n+---\n+\n+`GoogleSamplingAdapter` now defaults to `gemini-3.8-flash`, since `gemini-2.0-flash` was shut down on June 1, 2026. Replayed tool calls also carry a placeholder `thoughtSignature`, which Gemini 3 models require."
+  },
+  {
+   "filename": "AGENTS.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -482,7 +482,8 @@ The SDK client capabilities are included only when the corresponding handler or\n - `toolChoice: 'required'` → `{ functionCallingConfig: { mode: 'ANY' } }`; `'none'` → omits `tools` entirely\n - `functionCalls` in response → `stopReason: 'toolUse'` with `ToolUseContent[]`\n - `finishReason: 'MAX_TOKENS'` → `stopReason: 'maxTokens'`\n-- Default model: `gemini-2.0-flash`\n+- Replayed `tool_use` blocks send the `skip_thought_signature_validator` placeholder as `thoughtSignature` — Gemini 3 rejects `functionCall` parts without one\n+- Default model: `gemini-3.8-flash`\n \n Provider SDKs are optional peer dependencies (`@anthropic-ai/sdk >=0.39`, `openai >=4`, `@google/genai >=0.7`). Adapters import their SDK types with `import type` so no runtime error occurs if a peer is absent.\n "
+  },
+  {
+   "filename": "docs/api/client/classes/GoogleSamplingAdapter.mdx",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -2,7 +2,7 @@\n title: \"GoogleSamplingAdapter\"\n ---\n \n-Defined in: [client/sampling/google.ts:128](https://github.com/PrefectHQ/fastmcp-ts/blob/main/src/client/sampling/google.ts#L128)\n+Defined in: [client/sampling/google.ts:137](https://github.com/PrefectHQ/fastmcp-ts/blob/main/src/client/sampling/google.ts#L137)\n \n Implemented by all sampling adapters.\n \n@@ -18,7 +18,7 @@ Implemented by all sampling adapters.\n new GoogleSamplingAdapter(client, options?): GoogleSamplingAdapter;\n ```\n \n-Defined in: [client/sampling/google.ts:132](https://github.com/PrefectHQ/fastmcp-ts/blob/main/src/client/sampling/google.ts#L132)\n+Defined in: [client/sampling/google.ts:141](https://github.com/PrefectHQ/fastmcp-ts/blob/main/src/client/sampling/google.ts#L141)\n \n #### Parameters\n \n@@ -44,7 +44,7 @@ Defined in: [client/sampling/google.ts:132](https://github.com/PrefectHQ/fastmcp\n asHandler(): SamplingHandler;\n ```\n \n-Defined in: [client/sampling/google.ts:140](https://github.com/PrefectHQ/fastmcp-ts/blob/main/src/client/sampling/google.ts#L140)\n+Defined in: [client/sampling/google.ts:149](https://github.com/PrefectHQ/fastmcp-ts/blob/main/src/client/sampling/google.ts#L149)\n \n #### Returns\n "
+  },
+  {
+   "filename": "src/client/sampling/google.ts",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 2,
+   "patch": "@@ -34,6 +34,12 @@ function pruneTitle(schema: Record<string, unknown>): Record<string, unknown> {\n // Message translation\n // ---------------------------------------------------------------------------\n \n+// Gemini 3 models reject a replayed functionCall part that has no thought\n+// signature. MCP tool_use blocks don't carry one, so send the documented\n+// placeholder that skips validation (base64, as `thoughtSignature` is bytes).\n+// https://ai.google.dev/gemini-api/docs/thought-signatures\n+const SKIP_THOUGHT_SIGNATURE = btoa('skip_thought_signature_validator')\n+\n function toGeminiRole(role: 'user' | 'assistant'): 'user' | 'model' {\n   return role === 'assistant' ? 'model' : 'user'\n }\n@@ -62,7 +68,10 @@ function toGeminiContents(\n       } else if (block.type === 'image') {\n         return [{ inlineData: { data: block.data, mimeType: block.mimeType } }]\n       } else if (block.type === 'tool_use') {\n-        return [{ functionCall: { name: block.name, args: block.input } }]\n+        return [{\n+          functionCall: { name: block.name, args: block.input },\n+          thoughtSignature: SKIP_THOUGHT_SIGNATURE,\n+        }]\n       } else if (block.type === 'tool_result') {\n         const name = toolNameById.get(block.toolUseId) ?? block.toolUseId\n         const text = block.content\n@@ -142,7 +151,7 @@ export class GoogleSamplingAdapter implements SamplingAdapter {\n       const model = resolveModel(\n         params.modelPreferences,\n         this._options.modelSelector,\n-        this._options.defaultModel ?? 'gemini-2.0-flash',\n+        this._options.defaultModel ?? 'gemini-3.8-flash',\n       )\n \n       const toolNameById = buildToolNameMap(params.messages)"
+  },
+  {
+   "filename": "tests/client/sampling/google.test.ts",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 2,
+   "patch": "@@ -68,12 +68,12 @@ describe('GoogleSamplingAdapter', () => {\n       expect((mock._generateContentStream.mock.calls[0][0] as { model: string }).model).toBe('gemini-1.5-pro')\n     })\n \n-    it('defaults to gemini-2.0-flash when no hint is provided', async () => {\n+    it('defaults to gemini-3.8-flash when no hint is provided', async () => {\n       const mock = makeMockClient([makeChunk()])\n       const adapter = new GoogleSamplingAdapter(mock as unknown as GoogleGenAI)\n \n       await adapter.asHandler()(makeParams())\n-      expect((mock._generateContentStream.mock.calls[0][0] as { model: string }).model).toBe('gemini-2.0-flash')\n+      expect((mock._generateContentStream.mock.calls[0][0] as { model: string }).model).toBe('gemini-3.8-flash')\n     })\n \n     it('maps stopSequences → config.stopSequences', async () => {\n@@ -167,6 +167,24 @@ describe('GoogleSamplingAdapter', () => {\n       expect(call.contents[0].parts[0].functionCall).toMatchObject({ name: 'search', args: { q: 'hi' } })\n     })\n \n+    it('sends a thought signature with replayed functionCall parts', async () => {\n+      const mock = makeMockClient([makeChunk()])\n+      const adapter = new GoogleSamplingAdapter(mock as unknown as GoogleGenAI)\n+\n+      await adapter.asHandler()(makeParams({\n+        messages: [{\n+          role: 'assistant',\n+          content: { type: 'tool_use', id: 'tu1', name: 'search', input: { q: 'hi' } },\n+        }],\n+      }))\n+\n+      const call = mock._generateContentStream.mock.calls[0][0] as {\n+        contents: Array<{ parts: Array<{ thoughtSignature?: string }> }>\n+      }\n+      // `thoughtSignature` is a base64 bytes field on the wire\n+      expect(atob(call.contents[0].parts[0].thoughtSignature ?? '')).toBe('skip_thought_signature_validator')\n+    })\n+\n     it('converts tool_result → functionResponse, resolving name from prior tool_use', async () => {\n       const mock = makeMockClient([makeChunk()])\n       const adapter = new GoogleSamplingAdapter(mock as unknown as GoogleGenAI)"
+  }
+ ],
+ "test_files": [
+  "tests/client/sampling/google.test.ts"
+ ]
+}

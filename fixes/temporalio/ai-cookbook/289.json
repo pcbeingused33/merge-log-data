@@ -1,0 +1,33 @@
+{
+ "repo": "temporalio/ai-cookbook",
+ "number": 289,
+ "url": "https://github.com/temporalio/ai-cookbook/pull/289",
+ "title": "fix: close OpenAI client in HTTP retry activity",
+ "merged_at": "2026-12-11T18:08:35Z",
+ "files": [
+  {
+   "filename": "foundations/http_retry_enhancement_python/README.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -200,6 +200,7 @@ class OpenAIResponsesRequest:\n     instructions: str\n     input: str\n \n+\n @activity.defn\n async def create(request: OpenAIResponsesRequest) -> Response:\n     # Temporal best practice: Disable retry logic in OpenAI API client library.\n@@ -215,6 +216,8 @@ async def create(request: OpenAIResponsesRequest) -> Response:\n         return resp\n     except APIStatusError as e:\n         raise http_response_to_application_error(e.response) from e\n+    finally:\n+        await client.close()\n ```\n <!--SNIPEND-->\n "
+  },
+  {
+   "filename": "foundations/http_retry_enhancement_python/activities/openai_responses.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -14,6 +14,7 @@ class OpenAIResponsesRequest:\n     instructions: str\n     input: str\n \n+\n @activity.defn\n async def create(request: OpenAIResponsesRequest) -> Response:\n     # Temporal best practice: Disable retry logic in OpenAI API client library.\n@@ -28,4 +29,6 @@ async def create(request: OpenAIResponsesRequest) -> Response:\n         )\n         return resp\n     except APIStatusError as e:\n-        raise http_response_to_application_error(e.response) from e\n\\ No newline at end of file\n+        raise http_response_to_application_error(e.response) from e\n+    finally:\n+        await client.close()"
+  },
+  {
+   "filename": "foundations/http_retry_enhancement_python/tests/test_openai_responses.py",
+   "status": "added",
+   "additions": 37,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,37 @@\n+import asyncio\n+from datetime import timedelta\n+from unittest.mock import AsyncMock, Mock, patch\n+\n+import pytest\n+from openai import APIStatusError\n+from temporalio.exceptions import ApplicationError\n+\n+from activities.openai_responses import OpenAIResponsesRequest, create\n+\n+\n+@pytest.mark.parametrize(\"rate_limited\", [False, True], ids=[\"success\", \"rate-limit\"])\n+def test_create_closes_client(rate_limited):\n+    request = OpenAIResponsesRequest(\n+        model=\"test-model\", instructions=\"Help\", input=\"Hi\"\n+    )\n+    result = Mock()\n+    with patch(\"activities.openai_responses.AsyncOpenAI\") as openai_client:\n+        client = openai_client.return_value\n+        client.close = AsyncMock()\n+        client.responses.create = AsyncMock(return_value=result)\n+\n+        if rate_limited:\n+            response = Mock(status_code=429, headers={\"retry-after\": \"20\"})\n+            error = APIStatusError(\"Rate limited\", response=response, body=None)\n+            client.responses.create.side_effect = error\n+\n+            with pytest.raises(ApplicationError) as exc_info:\n+                asyncio.run(create(request))\n+            assert exc_info.value.__cause__ is error\n+            assert exc_info.value.non_retryable is False\n+            assert exc_info.value.next_retry_delay == timedelta(seconds=20)\n+        else:\n+            assert asyncio.run(create(request)) is result\n+\n+        openai_client.assert_called_once_with(max_retries=0)\n+        client.close.assert_awaited_once()"
+  }
+ ],
+ "test_files": [
+  "foundations/http_retry_enhancement_python/tests/test_openai_responses.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "NVIDIA/NVSentinel",
+ "number": 2673,
+ "url": "https://github.com/NVIDIA/NVSentinel/pull/2673",
+ "title": "fix(event-exporter): keep retrying OIDC token fetch after backoff reaches cap",
+ "merged_at": "2026-12-08T13:47:31Z",
+ "files": [
+  {
+   "filename": "event-exporter/pkg/auth/oidc.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 9,
+   "patch": "@@ -39,6 +39,7 @@ type TokenProvider struct {\n \tclientSecret string\n \tscope        string\n \tclient       *http.Client\n+\tbackoff      wait.Backoff\n \n \tmu             sync.Mutex\n \tcachedToken    string\n@@ -66,6 +67,13 @@ func NewTokenProvider(tokenURL, clientID, clientSecret, scope string, insecureSk\n \t\t\t\t},\n \t\t\t},\n \t\t},\n+\t\tbackoff: wait.Backoff{\n+\t\t\tSteps:    8,\n+\t\t\tDuration: 1 * time.Second,\n+\t\t\tFactor:   2.0,\n+\t\t\tJitter:   0.1,\n+\t\t\tCap:      10 * time.Second,\n+\t\t},\n \t}\n }\n \n@@ -85,15 +93,9 @@ func (p *TokenProvider) fetchNewToken(ctx context.Context) (string, error) {\n \n \tattempt := 0\n \n-\tbackoffConfig := wait.Backoff{\n-\t\tSteps:    8,\n-\t\tDuration: 1 * time.Second,\n-\t\tFactor:   2.0,\n-\t\tJitter:   0.1,\n-\t\tCap:      10 * time.Second,\n-\t}\n-\n-\terr := wait.ExponentialBackoffWithContext(ctx, backoffConfig, func(ctx context.Context) (bool, error) {\n+\t// DelayFunc keeps returning the jittered Cap once it is reached, while ExponentialBackoff\n+\t// would stop retrying there. The condition below enforces Steps.\n+\terr := p.backoff.DelayFunc().Until(ctx, true, true, func(ctx context.Context) (bool, error) {\n \t\treq, reqErr := p.createTokenRequest(ctx)\n \t\tif reqErr != nil {\n \t\t\treturn false, reqErr\n@@ -108,6 +110,10 @@ func (p *TokenProvider) fetchNewToken(ctx context.Context) (string, error) {\n \t\t\t\t\t\"statusCode\", statusCode,\n \t\t\t\t\t\"error\", execErr)\n \n+\t\t\t\tif attempt >= p.backoff.Steps {\n+\t\t\t\t\treturn false, wait.ErrorInterrupted(nil)\n+\t\t\t\t}\n+\n \t\t\t\treturn false, nil\n \t\t\t}\n "
+  },
+  {
+   "filename": "event-exporter/pkg/auth/oidc_test.go",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 0,
+   "patch": "@@ -329,3 +329,26 @@ func TestExecuteTokenRequest_ReusesConnection(t *testing.T) {\n \t\tt.Errorf(\"5 token requests opened %d connections, want 1\", got)\n \t}\n }\n+\n+func TestFetchNewToken_CapDoesNotLimitAttempts(t *testing.T) {\n+\tvar attempts atomic.Int32\n+\n+\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tattempts.Add(1)\n+\t\tw.WriteHeader(http.StatusServiceUnavailable)\n+\t\t_, _ = w.Write([]byte(\"service unavailable\"))\n+\t}))\n+\tdefer server.Close()\n+\n+\tprovider := NewTokenProvider(server.URL, \"test-client\", \"test-secret\", \"test-scope\", false)\n+\tprovider.backoff.Duration = 1 * time.Millisecond\n+\tprovider.backoff.Cap = 10 * time.Millisecond\n+\n+\tif _, err := provider.GetToken(context.Background()); err == nil {\n+\t\tt.Fatal(\"expected an error from a token server that always returns 503\")\n+\t}\n+\n+\tif got, want := int(attempts.Load()), provider.backoff.Steps; got != want {\n+\t\tt.Fatalf(\"token fetch attempts = %d, want %d\", got, want)\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "event-exporter/pkg/auth/oidc_test.go"
+ ]
+}

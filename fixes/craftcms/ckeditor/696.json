@@ -1,0 +1,33 @@
+{
+ "repo": "craftcms/ckeditor",
+ "number": 696,
+ "url": "https://github.com/craftcms/ckeditor/pull/696",
+ "title": "fix: avoid corrupting ref tags without fallback in ReplaceReferences",
+ "merged_at": "2026-12-08T17:44:09Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -1,5 +1,9 @@\n # Release Notes for CKEditor for Craft CMS\n \n+## Unreleased\n+\n+- Fixed a bug where replacing references to a deleted element could corrupt reference tags in CKEditor fields. ([#696](https://github.com/craftcms/ckeditor/pull/696))\n+\n ## 5.11.1 - 2026-12-07\n \n - Fixed an error that occurred when caching CKEditor field values. ([#694](https://github.com/craftcms/ckeditor/issues/694), [#695](https://github.com/craftcms/ckeditor/pull/695))"
+  },
+  {
+   "filename": "src/jobs/ReplaceReferences.php",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -115,7 +115,7 @@ protected function processItem(mixed $item): void\n                 $ref = $matches['ref'];\n                 $siteId = $matches['site'] ?? null;\n                 $attribute = $matches['attr'] ?? null;\n-                $fallback = $matches['fallback'] ?? $fullMatch;\n+                $fallback = $matches['fallback'] ?? null;\n \n                 if (!is_numeric($ref) || !in_array((int)$ref, $this->oldTargetIds)) {\n                     return $fullMatch;"
+  },
+  {
+   "filename": "tests/unit/ReplaceReferencesTest.php",
+   "status": "added",
+   "additions": 132,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,132 @@\n+<?php\n+\n+namespace craftcms\\ckeditortests\\unit;\n+\n+use Codeception\\Attribute\\DataProvider;\n+use Craft;\n+use craft\\base\\Element;\n+use craft\\ckeditor\\Field;\n+use craft\\ckeditor\\jobs\\ReplaceReferences;\n+use craft\\fieldlayoutelements\\CustomField;\n+use craft\\models\\FieldLayout;\n+use craft\\services\\Elements;\n+use PHPUnit\\Framework\\TestCase;\n+use ReflectionMethod;\n+\n+class ReplaceReferencesTest extends TestCase\n+{\n+    private mixed $previousApp = null;\n+\n+    protected function setUp(): void\n+    {\n+        parent::setUp();\n+        $this->previousApp = Craft::$app;\n+    }\n+\n+    protected function tearDown(): void\n+    {\n+        Craft::$app = $this->previousApp;\n+        parent::tearDown();\n+    }\n+\n+    #[DataProvider('refTagProvider')]\n+    public function testReplacesReferenceTagsWithoutCorruptingFallback(string $input, string $expected, bool $shouldSave): void\n+    {\n+        $fieldHandle = 'body';\n+        $fieldInstanceUid = 'field-uid-1';\n+\n+        $field = $this->createMock(Field::class);\n+        $field->handle = $fieldHandle;\n+\n+        $layoutElement = $this->createMock(CustomField::class);\n+        $layoutElement->method('getField')->willReturn($field);\n+\n+        $fieldLayout = $this->createMock(FieldLayout::class);\n+        $fieldLayout->method('getElementByUid')\n+            ->with($fieldInstanceUid)\n+            ->willReturn($layoutElement);\n+\n+        $behavior = (object)[\n+            $fieldHandle => $input,\n+        ];\n+\n+        $savedValue = null;\n+        $item = $this->createMock(Element::class);\n+        $item->id = 100;\n+        $item->method('getFieldLayout')->willReturn($fieldLayout);\n+        $item->method('getBehavior')->with('customFields')->willReturn($behavior);\n+        $item->expects($shouldSave ? self::once() : self::never())\n+            ->method('setFieldValue')\n+            ->with($fieldHandle, self::callback(function(string $value) use (&$savedValue) {\n+                $savedValue = $value;\n+                return true;\n+            }));\n+\n+        $elementsService = $this->createMock(Elements::class);\n+        $elementsService->expects($shouldSave ? self::once() : self::never())\n+            ->method('saveElement')\n+            ->with($item, false, false)\n+            ->willReturn(true);\n+\n+        $app = new class($elementsService) {\n+            public function __construct(private readonly Elements $elements)\n+            {\n+            }\n+\n+            public function getElements(): Elements\n+            {\n+                return $this->elements;\n+            }\n+\n+            public function getQueue(): object\n+            {\n+                return (object)['ttr' => 300];\n+            }\n+        };\n+        Craft::$app = $app;\n+\n+        $job = new ReplaceReferences([\n+            'refs' => [\n+                [\n+                    'sourceId' => 100,\n+                    'fieldInstanceUid' => $fieldInstanceUid,\n+                ],\n+            ],\n+            'oldTargetIds' => [5],\n+            'newTargetId' => 9,\n+        ]);\n+\n+        $method = new ReflectionMethod(ReplaceReferences::class, 'processItem');\n+        $method->invoke($job, $item);\n+\n+        if ($shouldSave) {\n+            self::assertSame($expected, $savedValue);\n+        }\n+    }\n+\n+    public static function refTagProvider(): array\n+    {\n+        return [\n+            'without fallback' => [\n+                '<a href=\"{entry:5:url}\">Link</a>',\n+                '<a href=\"{entry:9:url}\">Link</a>',\n+                true,\n+            ],\n+            'with explicit fallback' => [\n+                '<a href=\"{entry:5:url||/fallback}\">Link</a>',\n+                '<a href=\"{entry:9:url||/fallback}\">Link</a>',\n+                true,\n+            ],\n+            'with site and attribute, without fallback' => [\n+                '<a href=\"{entry:5@2:url}\">Link</a>',\n+                '<a href=\"{entry:9@2:url}\">Link</a>',\n+                true,\n+            ],\n+            'unrelated target id is left unchanged' => [\n+                '<a href=\"{entry:7:url}\">Link</a>',\n+                '<a href=\"{entry:7:url}\">Link</a>',\n+                false,\n+            ],\n+        ];\n+    }\n+}"
+  }
+ ],
+ "test_files": [
+  "tests/unit/ReplaceReferencesTest.php"
+ ]
+}

@@ -1,0 +1,76 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 854,
+ "url": "https://github.com/labring/aiproxy/pull/854",
+ "title": "fix(relay): keep large integers in tool call arguments across protocols",
+ "merged_at": "2026-12-08T16:42:57Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/anthropic/gemini.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -511,7 +511,7 @@ func (s *GeminiStreamState) ConvertClaudeStreamToGemini(\n \n \t\t\targs := make(map[string]any)\n \t\t\tif argsStr != \"\" {\n-\t\t\t\t_ = sonic.UnmarshalString(argsStr, &args)\n+\t\t\t\t_ = utils.UnmarshalToolArguments(argsStr, &args)\n \t\t\t}\n \n \t\t\tcandidate.Content.Parts = append(candidate.Content.Parts, &relaymodel.GeminiPart{"
+  },
+  {
+   "filename": "core/relay/adaptor/anthropic/openai.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -305,7 +305,7 @@ func openAIConvertRequest(\n \t\tfor _, toolCall := range message.ToolCalls {\n \t\t\thasToolCalls = true\n \t\t\tinputParam := make(map[string]any)\n-\t\t\t_ = sonic.UnmarshalString(toolCall.Function.Arguments, &inputParam)\n+\t\t\t_ = utils.UnmarshalToolArguments(toolCall.Function.Arguments, &inputParam)\n \t\t\tclaudeMessage.Content = append(claudeMessage.Content, relaymodel.ClaudeContent{\n \t\t\t\tType:  relaymodel.ClaudeContentTypeToolUse,\n \t\t\t\tID:    toolCall.ID,"
+  },
+  {
+   "filename": "core/relay/adaptor/anthropic/tool_args_precision_test.go",
+   "status": "added",
+   "additions": 38,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,38 @@\n+package anthropic_test\n+\n+import (\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/bytedance/sonic\"\n+\t\"github.com/labring/aiproxy/core/relay/adaptor/anthropic\"\n+\t\"github.com/labring/aiproxy/core/relay/meta\"\n+\t\"github.com/labring/aiproxy/core/relay/mode\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestOpenAIConvertRequestKeepsLargeIntegersInToolArguments(t *testing.T) {\n+\treq := httptest.NewRequestWithContext(\n+\t\tt.Context(),\n+\t\thttp.MethodPost,\n+\t\t\"/v1/chat/completions\",\n+\t\tstrings.NewReader(`{\"model\":\"claude-sonnet-4-20250514\",\"messages\":[`+\n+\t\t\t`{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_1\",`+\n+\t\t\t`\"type\":\"function\",\"function\":{\"name\":\"get\",\"arguments\":\"{\\\"id\\\":1234567890123456789}\"}}]},`+\n+\t\t\t`{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"ok\"}]}`),\n+\t)\n+\n+\tclaudeReq, err := anthropic.OpenAIConvertRequest(&meta.Meta{\n+\t\tActualModel: \"claude-sonnet-4-20250514\",\n+\t\tOriginModel: \"claude-sonnet-4-20250514\",\n+\t\tMode:        mode.ChatCompletions,\n+\t}, req)\n+\trequire.NoError(t, err)\n+\n+\tdata, err := sonic.Marshal(claudeReq)\n+\trequire.NoError(t, err)\n+\tassert.Contains(t, string(data), `\"input\":{\"id\":1234567890123456789}`)\n+}"
+  },
+  {
+   "filename": "core/relay/adaptor/gemini/openai.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -736,7 +736,7 @@ func parseToolCallArguments(arguments string) map[string]any {\n \t}\n \n \tvar args map[string]any\n-\tif err := sonic.UnmarshalString(arguments, &args); err != nil {\n+\tif err := utils.UnmarshalToolArguments(arguments, &args); err != nil {\n \t\treturn make(map[string]any)\n \t}\n "
+  },
+  {
+   "filename": "core/relay/adaptor/ollama/main.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -105,7 +105,7 @@ func ConvertRequest(meta *meta.Meta, req *http.Request) (adaptor.ConvertResult,\n \t\t\t\t\tParameters:  tool.Function.Parameters,\n \t\t\t\t},\n \t\t\t}\n-\t\t\t_ = sonic.UnmarshalString(tool.Function.Arguments, &t.Function.Arguments)\n+\t\t\t_ = utils.UnmarshalToolArguments(tool.Function.Arguments, &t.Function.Arguments)\n \t\t\tm.ToolCalls = append(m.ToolCalls, t)\n \t\t}\n "
+  },
+  {
+   "filename": "core/relay/adaptor/openai/claude.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -794,7 +794,7 @@ func ClaudeHandler(\n \t\tfor _, toolCall := range choice.Message.ToolCalls {\n \t\t\tvar input map[string]any\n \t\t\tif toolCall.Function.Arguments != \"\" {\n-\t\t\t\t_ = sonic.UnmarshalString(toolCall.Function.Arguments, &input)\n+\t\t\t\t_ = utils.UnmarshalToolArguments(toolCall.Function.Arguments, &input)\n \t\t\t}\n \n \t\t\tclaudeResponse.Content = append(claudeResponse.Content, relaymodel.ClaudeContent{\n@@ -1108,7 +1108,7 @@ func responsesFunctionCallToClaudeToolUse(item relaymodel.OutputItem) relaymodel\n \n \tinput := map[string]any{}\n \tif args := item.Arguments.String(); args != \"\" {\n-\t\t_ = sonic.UnmarshalString(args, &input)\n+\t\t_ = utils.UnmarshalToolArguments(args, &input)\n \t\tif input == nil {\n \t\t\tinput = map[string]any{}\n \t\t}"
+  },
+  {
+   "filename": "core/relay/adaptor/openai/gemini.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 4,
+   "patch": "@@ -234,7 +234,7 @@ func ConvertOpenAIToGeminiResponse(\n \t\tfor _, toolCall := range choice.Message.ToolCalls {\n \t\t\tvar args map[string]any\n \n-\t\t\t_ = sonic.UnmarshalString(toolCall.Function.Arguments, &args)\n+\t\t\t_ = utils.UnmarshalToolArguments(toolCall.Function.Arguments, &args)\n \n \t\t\tcandidate.Content.Parts = append(candidate.Content.Parts, &relaymodel.GeminiPart{\n \t\t\t\tFunctionCall: &relaymodel.GeminiFunctionCall{\n@@ -477,7 +477,7 @@ func (s *GeminiStreamState) ConvertOpenAIStreamToGemini(\n \t\t\tfor _, item := range items {\n \t\t\t\tvar args map[string]any\n \n-\t\t\t\t_ = sonic.UnmarshalString(item.State.Arguments, &args)\n+\t\t\t\t_ = utils.UnmarshalToolArguments(item.State.Arguments, &args)\n \n \t\t\t\tcandidate.Content.Parts = append(\n \t\t\t\t\tcandidate.Content.Parts,\n@@ -1258,7 +1258,7 @@ func ConvertResponsesToGeminiResponse(\n \t\t\tif outputItem.Name != \"\" {\n \t\t\t\tvar args map[string]any\n \t\t\t\tif outputItem.Arguments != \"\" {\n-\t\t\t\t\terr := sonic.UnmarshalString(outputItem.Arguments.String(), &args)\n+\t\t\t\t\terr := utils.UnmarshalToolArguments(outputItem.Arguments.String(), &args)\n \t\t\t\t\tif err == nil {\n \t\t\t\t\t\tcandidate.Content.Parts = append(\n \t\t\t\t\t\t\tcandidate.Content.Parts,\n@@ -1524,7 +1524,7 @@ func (s *geminiStreamState) handleFunctionCallArgumentsDone(\n \n \t// Parse arguments\n \tvar args map[string]any\n-\tif err := sonic.UnmarshalString(event.Arguments.String(), &args); err != nil {\n+\tif err := utils.UnmarshalToolArguments(event.Arguments.String(), &args); err != nil {\n \t\treturn false\n \t}\n "
+  },
+  {
+   "filename": "core/relay/adaptor/openai/tool_args_precision_test.go",
+   "status": "added",
+   "additions": 61,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,61 @@\n+package openai_test\n+\n+import (\n+\t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/gin-gonic/gin\"\n+\t\"github.com/labring/aiproxy/core/relay/adaptor\"\n+\t\"github.com/labring/aiproxy/core/relay/adaptor/openai\"\n+\t\"github.com/labring/aiproxy/core/relay/meta\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestToolCallArgumentsKeepLargeIntegers(t *testing.T) {\n+\tgin.SetMode(gin.TestMode)\n+\n+\tchat := `{\"id\":\"c1\",\"object\":\"chat.completion\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,` +\n+\t\t`\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",` +\n+\t\t`\"function\":{\"name\":\"get\",\"arguments\":\"{\\\"id\\\":1234567890123456789}\"}}]},` +\n+\t\t`\"finish_reason\":\"tool_calls\"}]}`\n+\tresponses := `{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"gpt-5\",` +\n+\t\t`\"output\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\",` +\n+\t\t`\"name\":\"get\",\"arguments\":\"{\\\"id\\\":1234567890123456789}\"}]}`\n+\n+\ttype handlerFunc func(\n+\t\t*meta.Meta,\n+\t\t*gin.Context,\n+\t\t*http.Response,\n+\t) (adaptor.DoResponseResult, adaptor.Error)\n+\n+\tcases := []struct {\n+\t\tname    string\n+\t\tbody    string\n+\t\thandler handlerFunc\n+\t}{\n+\t\t{\"chat to claude\", chat, openai.ClaudeHandler},\n+\t\t{\"chat to gemini\", chat, openai.GeminiHandler},\n+\t\t{\"responses to claude\", responses, openai.ConvertResponsesToClaudeResponse},\n+\t\t{\"responses to gemini\", responses, openai.ConvertResponsesToGeminiResponse},\n+\t}\n+\n+\tfor _, tc := range cases {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tw := httptest.NewRecorder()\n+\t\t\tc, _ := gin.CreateTestContext(w)\n+\t\t\tc.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, \"/\", nil)\n+\n+\t\t\t_, err := tc.handler(&meta.Meta{}, c, &http.Response{\n+\t\t\t\tStatusCode: http.StatusOK,\n+\t\t\t\tHeader:     make(http.Header),\n+\t\t\t\tBody:       io.NopCloser(strings.NewReader(tc.body)),\n+\t\t\t})\n+\t\t\trequire.Nil(t, err)\n+\t\t\tassert.Contains(t, w.Body.String(), `{\"id\":1234567890123456789}`)\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "core/relay/utils/tool_args.go",
+   "status": "added",
+   "additions": 12,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,12 @@\n+package utils\n+\n+import \"github.com/bytedance/sonic\"\n+\n+var toolArgumentsJSON = sonic.Config{UseNumber: true}.Froze()\n+\n+// UnmarshalToolArguments decodes the JSON string of a tool call's arguments.\n+// Numbers are kept as json.Number so that re-encoding them for another protocol\n+// does not round large integers through float64.\n+func UnmarshalToolArguments(arguments string, v any) error {\n+\treturn toolArgumentsJSON.UnmarshalFromString(arguments, v)\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/anthropic/tool_args_precision_test.go",
+  "core/relay/adaptor/openai/tool_args_precision_test.go"
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "electric-sql/pglite",
+ "number": 1277,
+ "url": "https://github.com/electric-sql/pglite/pull/1277",
+ "title": "fix(pglite-socket): refuse GSSENCRequest instead of leaving the client waiting",
+ "merged_at": "2026-12-08T17:23:28Z",
+ "files": [
+  {
+   "filename": ".changeset/socket-gssenc-request.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+'@electric-sql/pglite-socket': patch\n+---\n+\n+Answer a `GSSENCRequest` with `N`, so a client that asks for GSSAPI encryption no longer hangs during startup"
+  },
+  {
+   "filename": "packages/pglite-socket/src/index.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -5,6 +5,8 @@ import { type Server, type Socket, createServer } from 'net'\n export const CONNECTION_QUEUE_TIMEOUT = 60000 // 60 seconds\n export const SSL_REQUEST_CODE = 80877103\n export const SSL_REQUEST_LENGTH = 8\n+// Same shape as SSLRequest, and refused the same way\n+export const GSSENC_REQUEST_CODE = 80877104\n export const CANCEL_REQUEST_CODE = 80877102\n export const CANCEL_REQUEST_LENGTH = 16\n \n@@ -345,7 +347,10 @@ export class PGLiteSocketHandler extends EventTarget {\n     const len = this.messageBuffer.readInt32BE(0)\n     const code = this.messageBuffer.readInt32BE(4)\n \n-    if (len === SSL_REQUEST_LENGTH && code === SSL_REQUEST_CODE) {\n+    if (\n+      len === SSL_REQUEST_LENGTH &&\n+      (code === SSL_REQUEST_CODE || code === GSSENC_REQUEST_CODE)\n+    ) {\n       if (this.socket?.writable) {\n         this.socket.write(Buffer.from('N'))\n       }"
+  },
+  {
+   "filename": "packages/pglite-socket/tests/ssl-request.test.ts",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -1,5 +1,6 @@\n import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'\n import {\n+  GSSENC_REQUEST_CODE,\n   PGLiteSocketHandler,\n   SSL_REQUEST_CODE,\n   SSL_REQUEST_LENGTH,\n@@ -76,4 +77,32 @@ describe('PGLiteSocketHandler PostgreSQL SSLRequest (protocol-message-formats)',\n     expect(socketStub.write).toHaveBeenCalledWith(Buffer.from('N'))\n     expect(queryQueueStub.enqueue).not.toHaveBeenCalled()\n   })\n+\n+  it(\"answers GSSENCRequest with 'N' and then accepts the StartupMessage\", async () => {\n+    await handler.attach(socketStub)\n+\n+    const gssRequest = Buffer.alloc(8)\n+    gssRequest.writeInt32BE(8, 0)\n+    gssRequest.writeInt32BE(GSSENC_REQUEST_CODE, 4)\n+    socketStub.emit('data', gssRequest)\n+\n+    await flushEventLoop()\n+\n+    expect(socketStub.write).toHaveBeenCalledWith(Buffer.from('N'))\n+    expect(queryQueueStub.enqueue).not.toHaveBeenCalled()\n+\n+    const params = Buffer.from('user\\0postgres\\0\\0')\n+    const startup = Buffer.alloc(8 + params.length)\n+    startup.writeInt32BE(startup.length, 0)\n+    startup.writeInt32BE(196608, 4)\n+    params.copy(startup, 8)\n+    socketStub.emit('data', startup)\n+\n+    await flushEventLoop()\n+\n+    expect(queryQueueStub.enqueue).toHaveBeenCalledTimes(1)\n+    expect(Buffer.from(queryQueueStub.enqueue.mock.calls[0][1])).toEqual(\n+      startup,\n+    )\n+  })\n })"
+  }
+ ],
+ "test_files": [
+  "packages/pglite-socket/tests/ssl-request.test.ts"
+ ]
+}

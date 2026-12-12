@@ -1,0 +1,24 @@
+{
+ "repo": "securego/gosec",
+ "number": 1867,
+ "url": "https://github.com/securego/gosec/pull/1867",
+ "title": "fix(G305): detect archive entry names declared with var",
+ "merged_at": "2026-12-10T10:44:04Z",
+ "files": [
+  {
+   "filename": "rules/archive.go",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 11,
+   "patch": "@@ -16,8 +16,8 @@ type archive struct {\n }\n \n // getArchiveBaseType returns the underlying type (*archive/zip.File or *archive/tar.Header)\n-// if the expression is a direct .Name selector on such a type or a short-declared variable\n-// assigned from such a selector (e.g., name := file.Name).\n+// if the expression is a direct .Name selector on such a type or a variable declared\n+// from such a selector (e.g., name := file.Name or var name = file.Name).\n func getArchiveBaseType(expr ast.Expr, ctx *gosec.Context, file *ast.File) types.Type {\n \tswitch e := expr.(type) {\n \tcase *ast.SelectorExpr:\n@@ -27,17 +27,31 @@ func getArchiveBaseType(expr ast.Expr, ctx *gosec.Context, file *ast.File) types\n \t\tif v, ok := obj.(*types.Var); ok && file != nil {\n \t\t\tvar baseType types.Type\n \t\t\tast.Inspect(file, func(n ast.Node) bool {\n-\t\t\t\tif assign, ok := n.(*ast.AssignStmt); ok && assign.Tok == token.DEFINE {\n-\t\t\t\t\tfor i, lhs := range assign.Lhs {\n-\t\t\t\t\t\tif id, ok := lhs.(*ast.Ident); ok &&\n-\t\t\t\t\t\t\tid.Pos() == v.Pos() && ctx.Info.ObjectOf(id) == v {\n-\t\t\t\t\t\t\tif i < len(assign.Rhs) {\n-\t\t\t\t\t\t\t\tif sel, ok := assign.Rhs[i].(*ast.SelectorExpr); ok {\n-\t\t\t\t\t\t\t\t\tbaseType = ctx.Info.TypeOf(sel.X)\n-\t\t\t\t\t\t\t\t}\n+\t\t\t\tvar names []*ast.Ident\n+\t\t\t\tvar values []ast.Expr\n+\t\t\t\tswitch d := n.(type) {\n+\t\t\t\tcase *ast.AssignStmt:\n+\t\t\t\t\tif d.Tok != token.DEFINE {\n+\t\t\t\t\t\treturn true\n+\t\t\t\t\t}\n+\t\t\t\t\tfor _, lhs := range d.Lhs {\n+\t\t\t\t\t\tid, _ := lhs.(*ast.Ident)\n+\t\t\t\t\t\tnames = append(names, id)\n+\t\t\t\t\t}\n+\t\t\t\t\tvalues = d.Rhs\n+\t\t\t\tcase *ast.ValueSpec:\n+\t\t\t\t\tnames, values = d.Names, d.Values\n+\t\t\t\tdefault:\n+\t\t\t\t\treturn true\n+\t\t\t\t}\n+\t\t\t\tfor i, id := range names {\n+\t\t\t\t\tif id != nil && id.Pos() == v.Pos() && ctx.Info.ObjectOf(id) == v {\n+\t\t\t\t\t\tif i < len(values) {\n+\t\t\t\t\t\t\tif sel, ok := values[i].(*ast.SelectorExpr); ok {\n+\t\t\t\t\t\t\t\tbaseType = ctx.Info.TypeOf(sel.X)\n \t\t\t\t\t\t\t}\n-\t\t\t\t\t\t\treturn false // Stop once defining assignment found\n \t\t\t\t\t\t}\n+\t\t\t\t\t\treturn false // Stop once defining declaration found\n \t\t\t\t\t}\n \t\t\t\t}\n \t\t\t\treturn true"
+  },
+  {
+   "filename": "testutils/g305_samples.go",
+   "status": "modified",
+   "additions": 70,
+   "deletions": 0,
+   "patch": "@@ -173,4 +173,74 @@ func extractFile(f *tar.Header, tr *tar.Reader, destPath string) error {\n     return os.Chmod(filePath, f.FileInfo().Mode())\n }\n `}, 1, gosec.NewConfig()},\n+\t{[]string{`\n+package unzip\n+\n+import (\n+\t\"archive/zip\"\n+\t\"path/filepath\"\n+)\n+\n+func extractPaths(reader *zip.Reader, target string) []string {\n+\tvar paths []string\n+\tfor _, file := range reader.File {\n+\t\tvar name = file.Name\n+\t\tpaths = append(paths, filepath.Join(target, name))\n+\t}\n+\treturn paths\n+}\n+`}, 1, gosec.NewConfig()},\n+\t{[]string{`\n+package unzip\n+\n+import (\n+\t\"archive/zip\"\n+\t\"path/filepath\"\n+)\n+\n+func extractPaths(reader *zip.Reader, target string) []string {\n+\tvar paths []string\n+\tfor _, file := range reader.File {\n+\t\tvar name string = file.Name\n+\t\tpaths = append(paths, filepath.Join(target, name))\n+\t}\n+\treturn paths\n+}\n+`}, 1, gosec.NewConfig()},\n+\t{[]string{`\n+package unzip\n+\n+import (\n+\t\"archive/zip\"\n+\t\"path/filepath\"\n+)\n+\n+func extractPaths(reader *zip.Reader, target string) []string {\n+\tvar paths []string\n+\tfor _, file := range reader.File {\n+\t\tvar prefix, name = \"out\", file.Name\n+\t\t_ = prefix\n+\t\tpaths = append(paths, filepath.Join(target, name))\n+\t}\n+\treturn paths\n+}\n+`}, 1, gosec.NewConfig()},\n+\t{[]string{`\n+package unzip\n+\n+import (\n+\t\"archive/zip\"\n+\t\"path/filepath\"\n+)\n+\n+func extractPaths(reader *zip.Reader, target string) []string {\n+\tvar paths []string\n+\tfor _, file := range reader.File {\n+\t\tvar name, comment = \"fixed\", file.Comment\n+\t\t_ = comment\n+\t\tpaths = append(paths, filepath.Join(target, name))\n+\t}\n+\treturn paths\n+}\n+`}, 0, gosec.NewConfig()},\n }"
+  }
+ ],
+ "test_files": []
+}

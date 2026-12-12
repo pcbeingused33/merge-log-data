@@ -1,0 +1,26 @@
+{
+ "repo": "stacklok/toolhive",
+ "number": 7548,
+ "url": "https://github.com/stacklok/toolhive/pull/7548",
+ "title": "Retry OpenShift detection the intended number of times",
+ "merged_at": "2026-12-08T17:05:26Z",
+ "files": [
+  {
+   "filename": "pkg/container/kubernetes/common.go",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 21,
+   "patch": "@@ -4,14 +4,15 @@\n package kubernetes\n \n import (\n+\t\"context\"\n \t\"log/slog\"\n \t\"os\"\n \t\"strings\"\n \t\"sync\"\n \t\"time\"\n \n+\t\"github.com/cenkalti/backoff/v7\"\n \t\"k8s.io/apimachinery/pkg/runtime/schema\"\n-\t\"k8s.io/apimachinery/pkg/util/wait\"\n \t\"k8s.io/client-go/discovery\"\n \t\"k8s.io/client-go/rest\"\n )\n@@ -52,7 +53,7 @@ type DefaultPlatformDetector struct {\n \n // extra kinds\n const (\n-\t// defaultRetries is the number of times a resource discovery is retried\n+\t// defaultRetries is the maximum number of resource discovery attempts\n \tdefaultRetries = 10\n \n \t// defaultRetryInterval is the maximum interval between retries for resource discovery (used as cap in exponential backoff)\n@@ -82,30 +83,22 @@ func (d *DefaultPlatformDetector) DetectPlatform(config *rest.Config) (Platform,\n \t\t\treturn\n \t\t}\n \n-\t\tvar isOpenShiftResourcePresent bool\n-\t\terr = wait.ExponentialBackoff(wait.Backoff{\n-\t\t\tDuration: time.Second,          // Initial delay\n-\t\t\tFactor:   2.0,                  // Backoff factor\n-\t\t\tJitter:   0.1,                  // Add some randomness\n-\t\t\tSteps:    defaultRetries,       // Maximum number of retries\n-\t\t\tCap:      defaultRetryInterval, // Maximum delay between retries\n-\t\t}, func() (bool, error) {\n-\t\t\tisOpenShiftResourcePresent, err = discovery.IsResourceEnabled(discoveryClient,\n+\t\t// wait.Backoff is not used here: it stops retrying as soon as the delay\n+\t\t// reaches its Cap, which ends discovery long before defaultRetries.\n+\t\texpBackoff := backoff.NewExponentialBackOff()\n+\t\texpBackoff.InitialInterval = time.Second\n+\t\texpBackoff.Multiplier = 2.0\n+\t\texpBackoff.RandomizationFactor = 0.1\n+\t\texpBackoff.MaxInterval = defaultRetryInterval\n+\n+\t\tisOpenShiftResourcePresent, err := backoff.Retry(context.Background(), func() (bool, error) {\n+\t\t\treturn discovery.IsResourceEnabled(discoveryClient,\n \t\t\t\tschema.GroupVersionResource{\n \t\t\t\t\tGroup:    \"route.openshift.io\",\n \t\t\t\t\tVersion:  \"v1\",\n \t\t\t\t\tResource: \"routes\",\n \t\t\t\t})\n-\n-\t\t\tif err != nil {\n-\t\t\t\t// Return false to continue retrying, don't return the error yet\n-\t\t\t\treturn false, nil\n-\t\t\t}\n-\n-\t\t\t// Success - stop retrying\n-\t\t\treturn true, nil\n-\t\t})\n-\n+\t\t}, backoff.WithBackOff(expBackoff), backoff.WithMaxTries(defaultRetries))\n \t\tif err != nil {\n \t\t\td.err = err\n \t\t\treturn"
+  },
+  {
+   "filename": "pkg/container/kubernetes/common_test.go",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 0,
+   "patch": "@@ -4,9 +4,14 @@\n package kubernetes\n \n import (\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"os\"\n+\t\"sync/atomic\"\n \t\"testing\"\n \n \t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n \t\"k8s.io/client-go/rest\"\n )\n \n@@ -83,3 +88,29 @@ func TestDefaultPlatformDetector_DetectPlatform(t *testing.T) {\n \t\tassert.Equal(t, PlatformOpenShift, platform1)\n \t}\n }\n+\n+func TestDefaultPlatformDetector_RetriesTransientDiscoveryErrors(t *testing.T) {\n+\tt.Parallel()\n+\tif _, ok := os.LookupEnv(\"OPERATOR_OPENSHIFT\"); ok {\n+\t\tt.Skip(\"OPERATOR_OPENSHIFT bypasses discovery\")\n+\t}\n+\n+\tconst failures = 2\n+\tvar calls atomic.Int32\n+\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {\n+\t\tif calls.Add(1) <= failures {\n+\t\t\tw.WriteHeader(http.StatusInternalServerError)\n+\t\t\treturn\n+\t\t}\n+\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\t_, _ = w.Write([]byte(`{\"kind\":\"APIResourceList\",\"groupVersion\":\"route.openshift.io/v1\",` +\n+\t\t\t`\"resources\":[{\"name\":\"routes\",\"namespaced\":true,\"kind\":\"Route\",\"verbs\":[\"get\"]}]}`))\n+\t}))\n+\tt.Cleanup(server.Close)\n+\n+\tplatform, err := NewDefaultPlatformDetector().DetectPlatform(&rest.Config{Host: server.URL})\n+\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, PlatformOpenShift, platform)\n+\tassert.Equal(t, int32(failures+1), calls.Load())\n+}"
+  }
+ ],
+ "test_files": [
+  "pkg/container/kubernetes/common_test.go"
+ ]
+}

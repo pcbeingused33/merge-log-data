@@ -1,0 +1,44 @@
+{
+ "repo": "EverMind-AI/Raven",
+ "number": 1579,
+ "url": "https://github.com/EverMind-AI/Raven/pull/1579",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-08T12:31:45Z",
+   "body": "One non-blocking test gap at tests/test_openai_responses_provider.py:301-303: the Codex assertion checks only the fixture whose input has no strict field. It does not protect the existing behavior of omitting strict when the caller explicitly sets true or false. A local mutation that forwarded only explicit booleans to Codex left all 213 provider tests green, but changed the serialized Codex fixture from three omitted fields to [omitted, true, false]. Please assert omission for all three fixtures, preferably on the serialized Codex request.\n\nOn this head, mocked HTTP requests confirmed that Responses chat and chat_stream serialize [false, true, false] for omitted, explicit true, and explicit false inputs, respectively, without altering the parameter schemas. Codex omits strict for all three. The provider suites passed (213 tests). Two additional mutations, removing the Responses default and ignoring explicit strictness, both failed the expected regression tests and wire checks. Each mutation was restored and git status was clean after each restore.\n\ninclude code, tests or CI"
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-08T16:08:53Z",
+   "body": "Independent blind review of `98fa65f0fed072e7ee217db3c77d3a05d1491670`: no blocking or non-blocking findings.\n\n- Native Responses requests add `strict: false` when the tool does not declare a boolean and preserve explicit `true` and `false`. Codex OAuth requests still omit `strict`, even when declared. The local wire fixture also checked that the tool schemas and caller input were unchanged.\n- 214 tests passed across the Responses, Codex, and provider protocol suites. Five additional local fixture cases passed: OpenAI Responses via `chat` and `chat_stream`, a compatible Responses endpoint, Codex OAuth, and an explicit Chat Completions routing override. HTTP and OAuth credentials were mocked; no live endpoint acceptance or full-suite result is claimed.\n- The committed regression tests caught three separate mutations: omitting the Responses default, overriding explicit `true`, and leaking `strict` into Codex. Each mutation was reverted with `git checkout HEAD -- <file>` and followed by a clean `git status`. The suites and fixtures passed again after restoration.\n\nBlocking: none."
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-09T03:41:48Z",
+   "body": "Approved at head 98fa65f0fed072e7ee217db3c77d3a05d1491670: CI green, no unresolved threads, no blocking findings."
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "member",
+   "created_at": "2026-12-08T08:18:53Z",
+   "body": "## Windows compatibility review — PR #1579 @ `c926f80bb375b22ffc5c97aa93d409b724c02660`\n\nScope: full base-to-head diff (4 files, +74/−10): `_convert_tools(..., default_strict=...)` in the Codex provider, its use with `default_strict=False` in the Responses provider, and the tests pinning the default and explicit-`strict` handling.\n\n**No Windows compatibility issue found.**\n\nWhat was checked:\n\n- The change only affects request JSON construction (`tools[].strict`) and argument plumbing; no filesystem, path, subprocess, console, or encoding surface is touched, so drive letters, separators, path length, locking, and code pages are not in play.\n- The Codex default path passes `default_strict=None`, preserving the previous shape (`strict` absent), which the new test asserts; the Responses path now always emits a boolean, with an explicit per-tool value winning.\n- Both provider test modules pass on native Windows, including the new strict-preservation cases and the updated adapter-field expectation.\n\nVerification (native Windows, isolated sparse checkout pinned to the head):\n\n```\ngit -C D:/tmp/rwsrc checkout c926f80bb375b22ffc5c97aa93d409b724c02660\nPYTHONPATH=D:/tmp/rwsrc PYTHONUTF8=1 D:/projects/Raven/.venv/Scripts/python.exe \\\n  -m pytest tests/test_openai_responses_provider.py tests/test_provider_protocol.py -q -p no:cacheprovider\n=> 161 passed in 7.94s\n```\n\nCoverage gaps: no live OpenAI Responses endpoint was called (unit-level request-body assertions only); irrelevant to platform behavior.\n\n<!-- raven-windows-review:pr=1579;head=c926f80bb375b22ffc5c97aa93d409b724c02660;reviewer=LivXue -->\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-08T12:48:34Z",
+   "body": "Added in 98fa65f0f: the Codex request body is now checked for all three inputs (strict omitted, true and false), and each tool must go out without `strict`. It replaces the single-fixture assertion in the Responses test. Forwarding only explicit booleans to Codex now fails this test.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-08T13:10:54Z",
+   "body": "## Windows compatibility review — PR #1579 at 98fa65f0\n\nReviewed head: `98fa65f0fed072e7ee217db3c77d3a05d1491670`. Scope: the full base-to-head diff (`raven/providers/openai_codex_provider.py`, `raven/providers/openai_responses_provider.py`, and the three touched test files), plus the `_convert_tools` callers.\n\n### Findings\n\nNo Windows compatibility issue found.\n\n- The change only shapes request JSON: `_convert_tools` gains an optional `default_strict` and copies an explicitly declared boolean `strict`; `_build_request` passes `default_strict=False` for the Responses route. There is no filesystem, path, subprocess, shell, encoding, process-cleanup, or platform-conditional surface, and no platform-specific dependency is added.\n- Non-boolean `strict` values (e.g. `None` from hand-written schemas) fall back to the default rather than being forwarded, so payloads stay valid JSON for both routes.\n- The Codex route still omits `strict` entirely because it calls `_convert_tools(tools)` with the default `None`; the new test pins that behavior, so the two routes do not silently converge.\n\n### Verification (native Windows 11, CPython 3.12.13)\n\n```\ngit worktree add --detach D:/tmp/wt-1579 98fa65f0fed072e7ee217db3c77d3a05d1491670\ncd D:/tmp/wt-1579 && uv sync --frozen --offline --extra dev\nuv run --no-sync pytest tests/test_openai_responses_provider.py \\\n    tests/test_openai_codex_provider.py tests/test_provider_protocol.py -q\n  -> 214 passed in 25.50s\n```\n\nThis includes the new `test_responses_tools_default_strict_false_and_preserve_explicit_strict`, `test_the_codex_request_omits_strict_whatever_the_tool_declares`, and the updated protocol test that now expects `\"strict\": False`.\n\n### Coverage gaps\n\n- Only local Windows execution; the repository's Windows CI result for this head was not consulted.\n- No live call to the OpenAI Responses endpoint was made (no credentials used); request-shape verification is unit-level only.\n\n<!-- raven-windows-review:pr=1579;head=98fa65f0fed072e7ee217db3c77d3a05d1491670;reviewer=LivXue -->\n"
+  }
+ ]
+}

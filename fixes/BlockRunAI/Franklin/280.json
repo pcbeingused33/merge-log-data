@@ -1,0 +1,26 @@
+{
+ "repo": "BlockRunAI/Franklin",
+ "number": 280,
+ "url": "https://github.com/BlockRunAI/Franklin/pull/280",
+ "title": "fix(proxy): end the client response when the stream deadline passes",
+ "merged_at": "2026-12-10T05:59:38Z",
+ "files": [
+  {
+   "filename": "src/proxy/server.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -778,6 +778,7 @@ export function createProxy(options: ProxyOptions): http.Server {\n               if (Date.now() > streamDeadline) {\n                 logger.warn('[franklin] ⚠️  Stream timeout after 5 minutes');\n                 try { reader.cancel(); } catch { /* ignore */ }\n+                res.end();\n                 break;\n               }\n               const { done, value } = await reader.read();"
+  },
+  {
+   "filename": "test/local.mjs",
+   "status": "modified",
+   "additions": 49,
+   "deletions": 0,
+   "patch": "@@ -744,6 +744,55 @@ test('proxy Auto honors tool_choice none as a hard no-tool constraint', async ()\n   }\n });\n \n+test('proxy server ends the client response when the stream deadline passes', async () => {\n+  const originalHome = process.env.HOME;\n+  const fakeHome = mkdtempSync(join(tmpdir(), 'rc-proxy-stream-deadline-home-'));\n+  const proxyUrl = new URL('../dist/proxy/server.js', import.meta.url);\n+  // Upstream that keeps sending events and never finishes the stream.\n+  const backend = createServer((req, res) => {\n+    res.writeHead(200, { 'content-type': 'text/event-stream' });\n+    const drip = setInterval(() => res.write('event: ping\\ndata: {}\\n\\n'), 10);\n+    res.on('close', () => clearInterval(drip));\n+  });\n+\n+  let proxy;\n+  try {\n+    process.env.HOME = fakeHome;\n+    const backendPort = await listenOnRandomPort(backend);\n+    const { createProxy } = await import(`${proxyUrl.href}?t=${Date.now()}`);\n+    proxy = createProxy({\n+      authToken: TEST_PROXY_TOKEN,\n+      port: 0,\n+      apiUrl: `http://127.0.0.1:${backendPort}`,\n+      chain: 'base',\n+      fallbackEnabled: false,\n+      streamTimeoutMs: 100,\n+    });\n+    const proxyPort = await listenOnRandomPort(proxy);\n+\n+    const response = await fetch(`http://127.0.0.1:${proxyPort}/api/v1/messages`, {\n+      method: 'POST',\n+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TEST_PROXY_TOKEN}` },\n+      body: JSON.stringify({ model: 'test/model', messages: [], stream: true }),\n+      signal: AbortSignal.timeout(3_000),\n+    });\n+\n+    assert.equal(response.status, 200);\n+    // Rejects with TimeoutError if the proxy leaves the response open.\n+    await response.text();\n+  } finally {\n+    if (proxy) {\n+      proxy.closeAllConnections();\n+      await new Promise((resolve) => proxy.close(() => resolve()));\n+    }\n+    backend.closeAllConnections();\n+    await new Promise((resolve) => backend.close(() => resolve()));\n+    if (originalHome === undefined) delete process.env.HOME;\n+    else process.env.HOME = originalHome;\n+    rmSync(fakeHome, { recursive: true, force: true });\n+  }\n+});\n+\n test('proxy server falls back when the paid BlockRun request times out', async () => {\n   const originalHome = process.env.HOME;\n   const fakeHome = mkdtempSync(join(tmpdir(), 'rc-proxy-timeout-home-'));"
+  }
+ ],
+ "test_files": [
+  "test/local.mjs"
+ ]
+}

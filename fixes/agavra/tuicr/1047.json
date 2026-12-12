@@ -1,0 +1,31 @@
+{
+ "repo": "agavra/tuicr",
+ "number": 1047,
+ "url": "https://github.com/agavra/tuicr/pull/1047",
+ "title": "fix(skills): launch the Rex wrapper without REX_SESSION",
+ "merged_at": "2026-12-09T08:10:25Z",
+ "files": [
+  {
+   "filename": "e2e/scenarios/cli/rex_wrapper_without_rex_session.py",
+   "status": "added",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,40 @@\n+#!/usr/bin/env python3\n+# #1045: Rex sets REX_BLOCK in its panes but no longer REX_SESSION. The skill's Rex wrapper must still split the\n+# caller's block, passing the block ID as the session (`-s`). Runs against a fake rex and tuicr; needs jq.\n+from __future__ import annotations\n+\n+import shutil\n+import subprocess\n+\n+from e2e import E2E_DIR, Scenario, repos, scenario\n+\n+\n+@scenario\n+def main(s: Scenario) -> None:\n+    jq = shutil.which(\"jq\")\n+    if jq is None:\n+        s.skip(\"jq not found (the rex wrapper needs it)\")\n+    repo = repos.git_repo(s.dir / \"repo\")\n+    bindir = s.dir / \"bin\"\n+    bindir.mkdir()\n+    calls = s.dir / \"rex.args\"\n+    repos.write(bindir / \"rex\", f'#!/bin/sh\\nprintf \\'%s\\\\n\\' \"$@\" >{calls}\\necho \\'{{\"block\":\"block:new\"}}\\'\\n')\n+    repos.write(bindir / \"tuicr\", \"#!/bin/sh\\n\")\n+    for fake in (\"rex\", \"tuicr\"):\n+        (bindir / fake).chmod(0o755)\n+\n+    # REX_SESSION deliberately unset\n+    p = subprocess.run(\n+        [\"bash\", str(E2E_DIR.parent / \"skills/tuicr/tuicr-wrapper-rex.sh\"), str(repo)],\n+        env={\"PATH\": f\"{bindir}:/usr/bin:/bin\", \"HOME\": str(s.dir), \"JQ_BIN\": str(jq), \"REX_BLOCK\": \"block:caller\"},\n+        stdin=subprocess.DEVNULL,\n+        stdout=subprocess.PIPE,\n+        stderr=subprocess.STDOUT,\n+        text=True,\n+        timeout=30,\n+    )\n+    assert p.returncode == 0, f\"wrapper rejected a Rex pane with only REX_BLOCK set: {p.stdout}\"\n+    args = calls.read_text().splitlines()\n+    for flag in (\"-s\", \"-b\"):\n+        assert args[args.index(flag) + 1] == \"block:caller\", f\"rex split {flag} is not the caller's block: {args}\"\n+    assert \"block:new\" in p.stdout, f\"new block ref not reported: {p.stdout}\""
+  },
+  {
+   "filename": "skills/tuicr/SKILL.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -95,7 +95,7 @@ When the user needs an interactive tuicr pane and no active session exists:\n | Environment | Action |\n |-------------|--------|\n | `$CMUX_WORKSPACE_ID` is set | Run `tuicr-wrapper-cmux.sh /path/to/repo -- <scope>` |\n-| `$REX_SESSION` and `$REX_BLOCK` are set | Run `tuicr-wrapper-rex.sh /path/to/repo -- <scope>` |\n+| `$REX_BLOCK` is set | Run `tuicr-wrapper-rex.sh /path/to/repo -- <scope>` |\n | `$TMUX` is set | Run `tuicr-wrapper.sh /path/to/repo -- <scope>` |\n | `$ZELLIJ` is set | Run `tuicr-wrapper-zellij.sh /path/to/repo -- <scope>` |\n | `$HERDR_ENV` is `1` | Run `tuicr-wrapper-herdr.sh /path/to/repo -- <scope>` |"
+  },
+  {
+   "filename": "skills/tuicr/tuicr-wrapper-rex.sh",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -52,7 +52,7 @@ EOF\n # Only answers \"are we inside a rex block?\". Missing tools are reported by\n # check_commands, so they never surface as \"not running inside rex\".\n check_rex() {\n-  [[ -n \"${REX_SESSION:-}\" && -n \"${REX_BLOCK:-}\" ]]\n+  [[ -n \"${REX_BLOCK:-}\" ]]\n }\n \n check_commands() {\n@@ -104,14 +104,15 @@ launch_tuicr_block() {\n   log_info \"Launching tuicr in a $rex_split-split rex block\"\n   log_info \"Directory: $target_dir\"\n \n+  # A block ID also names the session that holds it, so it serves as -s too.\n   # Splitting the caller's own block (-b) keeps the review next to the agent\n   # even when another block has focus. rex runs the command directly, with no\n   # shell to quote for, and closes the block when tuicr exits. It returns at\n   # once; --json because rex's plain output is not a stable format.\n   local split_json\n   split_json=$(\"$REX_BIN\" split \\\n     --json \\\n-    -s \"$REX_SESSION\" \\\n+    -s \"$REX_BLOCK\" \\\n     -b \"$REX_BLOCK\" \\\n     -c \"$target_dir\" \\\n     --split \"$rex_split\" \\\n@@ -168,7 +169,7 @@ main() {\n     log_error \"Not running inside rex!\"\n     echo \"\"\n     echo \"To use tuicr with your coding agent, run that agent inside a rex block.\"\n-    echo \"rex sets REX_SESSION and REX_BLOCK there.\"\n+    echo \"rex sets REX_BLOCK there.\"\n     exit 1\n   fi\n "
+  }
+ ],
+ "test_files": []
+}

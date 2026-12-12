@@ -1,0 +1,41 @@
+{
+ "repo": "gptme/gptme-contrib",
+ "number": 2959,
+ "url": "https://github.com/gptme/gptme-contrib/pull/2959",
+ "title": "fix(backoff): unwrap functools.partial for async callable objects",
+ "merged_at": "2026-12-08T12:35:22Z",
+ "files": [
+  {
+   "filename": "packages/gptme-backoff/src/gptme_backoff/error_classification.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -49,8 +49,10 @@ def call_api():\n \n def _is_coroutine_callable(fn: Any) -> bool:\n     \"\"\"Return True if *fn* is async — either an async def or a callable object with async __call__.\"\"\"\n+    while isinstance(fn, functools.partial):\n+        fn = fn.func\n     return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(\n-        getattr(fn, \"__call__\", None)\n+        getattr(type(fn), \"__call__\", None)\n     )\n \n "
+  },
+  {
+   "filename": "packages/gptme-backoff/src/gptme_backoff/retry.py",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 1,
+   "patch": "@@ -13,6 +13,7 @@\n     \"retry_sync\",\n ]\n \n+import functools\n import inspect\n from typing import Any, Callable, TypeVar\n \n@@ -26,8 +27,10 @@\n \n def _is_coroutine_callable(fn: Any) -> bool:\n     \"\"\"Return True if *fn* is async — either an async def or a callable object with async __call__.\"\"\"\n+    while isinstance(fn, functools.partial):\n+        fn = fn.func\n     return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(\n-        getattr(fn, \"__call__\", None)\n+        getattr(type(fn), \"__call__\", None)\n     )\n \n \n@@ -162,6 +165,13 @@ async def fetch(url: str) -> str:\n     )\n \n     def wrapper(fn: F) -> F:\n+        if isinstance(fn, functools.partial) and _is_coroutine_callable(fn):\n+\n+            @functools.wraps(fn)\n+            async def _call(*args: Any, **kwargs: Any) -> Any:\n+                return await fn(*args, **kwargs)\n+\n+            return dec.wraps(_call)  # type: ignore[return-value]\n         return dec.wraps(fn)\n \n     return wrapper"
+  },
+  {
+   "filename": "packages/gptme-backoff/tests/test_error_classification.py",
+   "status": "modified",
+   "additions": 35,
+   "deletions": 0,
+   "patch": "@@ -2,6 +2,7 @@\n \n from __future__ import annotations\n \n+import functools\n from collections.abc import Callable\n \n import pytest\n@@ -355,3 +356,37 @@ async def __call__(self) -> str:\n     result = await svc()\n     assert result == \"ok\"\n     assert calls[\"n\"] == 3\n+\n+\n+@pytest.mark.asyncio\n+async def test_retry_classified_partial_async_callable_objects() -> None:\n+    \"\"\"retry_classified must unwrap functools.partial around async callable objects.\"\"\"\n+    calls = {\"n\": 0}\n+\n+    class AsyncService:\n+        async def __call__(self, value: int, suffix: str = \"\") -> str:\n+            calls[\"n\"] += 1\n+            if calls[\"n\"] < 3:\n+                raise ConnectionError(\"transient\")\n+            return f\"{value}{suffix}\"\n+\n+    bound = functools.partial(functools.partial(AsyncService(), 42), suffix=\"!\")\n+    svc = retry_classified(sleep=lambda _: None)(bound)\n+    result = await svc()\n+    assert result == \"42!\"\n+    assert calls[\"n\"] == 3\n+\n+\n+def test_retry_classified_keeps_class_factory_partials_sync() -> None:\n+    \"\"\"Calling a class only constructs it, even if its instances are async callables.\"\"\"\n+\n+    class Client:\n+        def __init__(self, url: str) -> None:\n+            self.url = url\n+\n+        async def __call__(self) -> str:\n+            return self.url\n+\n+    client = retry_classified()(functools.partial(Client, \"u\"))()\n+    assert isinstance(client, Client)\n+    assert client.url == \"u\""
+  },
+  {
+   "filename": "packages/gptme-backoff/tests/test_retry.py",
+   "status": "modified",
+   "additions": 60,
+   "deletions": 0,
+   "patch": "@@ -1,5 +1,7 @@\n \"\"\"Tests for gptme-backoff retry decorators.\"\"\"\n \n+import functools\n+\n import pytest\n import tenacity\n from gptme_backoff import retry_api_call, retry_async, retry_file_op, retry_sync\n@@ -316,6 +318,64 @@ async def __call__(self) -> str:\n     assert call_count[0] == 2\n \n \n+@pytest.mark.asyncio\n+async def test_retry_api_call_retries_partial_async_callable_objects():\n+    \"\"\"retry_api_call must unwrap functools.partial around async callable objects.\"\"\"\n+    call_count = [0]\n+\n+    class AsyncFetcher:\n+        async def __call__(self, value: int, suffix: str = \"\") -> str:\n+            call_count[0] += 1\n+            if call_count[0] < 3:\n+                raise OSError(\"transient\")\n+            return f\"{value}{suffix}\"\n+\n+    bound = functools.partial(functools.partial(AsyncFetcher(), 42), suffix=\"!\")\n+    fetcher = retry_api_call(max_attempts=5, min_wait=0, max_wait=0)(bound)\n+    result = await fetcher()\n+    assert result == \"42!\"\n+    assert call_count[0] == 3\n+\n+\n+@pytest.mark.asyncio\n+async def test_retry_file_op_retries_partial_async_callable_objects():\n+    \"\"\"retry_file_op must unwrap functools.partial around async callable objects.\"\"\"\n+    call_count = [0]\n+\n+    class AsyncReader:\n+        async def __call__(self, value: str) -> str:\n+            call_count[0] += 1\n+            if call_count[0] < 2:\n+                raise OSError(\"busy\")\n+            return value\n+\n+    reader = retry_file_op(max_attempts=3, min_wait=0, max_wait=0)(\n+        functools.partial(AsyncReader(), value=\"data\")\n+    )\n+    result = await reader()\n+    assert result == \"data\"\n+    assert call_count[0] == 2\n+\n+\n+@pytest.mark.parametrize(\"preset\", [retry_api_call, retry_file_op])\n+def test_presets_keep_class_factory_partials_sync(preset):\n+    \"\"\"Calling a class only constructs it, even if its instances are async callables.\"\"\"\n+\n+    class Client:\n+        def __init__(self, url: str) -> None:\n+            self.url = url\n+\n+        async def __call__(self) -> str:\n+            return self.url\n+\n+    factory = preset(max_attempts=2, min_wait=0, max_wait=0)(\n+        functools.partial(Client, \"u\")\n+    )\n+    client = factory()\n+    assert isinstance(client, Client)\n+    assert client.url == \"u\"\n+\n+\n # ---- Wait-curve contract (gptme/gptme-contrib#2586) ----\n #\n # Base wait before retry n (n=1 after the first failure):"
+  }
+ ],
+ "test_files": [
+  "packages/gptme-backoff/tests/test_error_classification.py",
+  "packages/gptme-backoff/tests/test_retry.py"
+ ]
+}

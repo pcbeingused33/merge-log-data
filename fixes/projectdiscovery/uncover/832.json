@@ -1,0 +1,33 @@
+{
+ "repo": "projectdiscovery/uncover",
+ "number": 832,
+ "url": "https://github.com/projectdiscovery/uncover/pull/832",
+ "title": "fix(runner): apply -timeout, -retry, -rl and -rlm to the uncover service",
+ "merged_at": "2026-12-08T01:34:30Z",
+ "files": [
+  {
+   "filename": "runner/options_wiring_test.go",
+   "status": "added",
+   "additions": 45,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,45 @@\n+package runner\n+\n+import (\n+\t\"testing\"\n+\t\"time\"\n+\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestNewRunnerAppliesNetworkOptions(t *testing.T) {\n+\ttests := []struct {\n+\t\tname    string\n+\t\toptions Options\n+\t\tlimit   uint\n+\t\tunit    time.Duration\n+\t}{\n+\t\t{name: \"defaults\", options: Options{}, limit: 30, unit: time.Minute},\n+\t\t{name: \"per second\", options: Options{RateLimit: 5}, limit: 5, unit: time.Second},\n+\t\t{name: \"per minute\", options: Options{RateLimitMinute: 7}, limit: 7, unit: time.Minute},\n+\t\t{name: \"per minute wins\", options: Options{RateLimit: 5, RateLimitMinute: 7}, limit: 7, unit: time.Minute},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\toptions := tt.options\n+\t\t\t// daydaymap has no entry in sources.DefaultRateLimits\n+\t\t\toptions.Engine = []string{\"daydaymap\"}\n+\t\t\toptions.Timeout = 12\n+\t\t\toptions.Retries = 3\n+\t\t\t// keeps os.Stdout out of the output writer, which Close would close\n+\t\t\toptions.Verbose = true\n+\n+\t\t\tr, err := NewRunner(&options)\n+\t\t\trequire.NoError(t, err)\n+\t\t\tdefer r.Close()\n+\n+\t\t\trequire.Equal(t, 12*time.Second, r.service.Session.Client.HTTPClient.Timeout)\n+\t\t\trequire.Equal(t, 3, r.service.Session.RetryMax)\n+\t\t\trequire.Equal(t, tt.unit, r.service.Options.RateLimitUnit)\n+\t\t\tlimit, err := r.service.Session.RateLimits.GetLimit(\"daydaymap\")\n+\t\t\trequire.NoError(t, err)\n+\t\t\trequire.Equal(t, tt.limit, limit)\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "runner/runner.go",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 4,
+   "patch": "@@ -6,6 +6,7 @@ import (\n \t\"fmt\"\n \t\"os\"\n \t\"strings\"\n+\t\"time\"\n \n \t\"github.com/projectdiscovery/gologger\"\n \t\"github.com/projectdiscovery/uncover\"\n@@ -35,10 +36,21 @@ func NewRunner(options *Options) (*Runner, error) {\n \t}\n \n \topts := uncover.Options{\n-\t\tAgents:  engineList,\n-\t\tQueries: options.Query,\n-\t\tLimit:   options.Limit,\n-\t\tProxy:   options.Proxy,\n+\t\tAgents:   engineList,\n+\t\tQueries:  options.Query,\n+\t\tLimit:    options.Limit,\n+\t\tMaxRetry: options.Retries,\n+\t\tTimeout:  options.Timeout,\n+\t\tProxy:    options.Proxy,\n+\t}\n+\t// left unset, uncover.New applies its own default rate limit\n+\tswitch {\n+\tcase options.RateLimitMinute > 0:\n+\t\topts.RateLimit = uint(options.RateLimitMinute)\n+\t\topts.RateLimitUnit = time.Minute\n+\tcase options.RateLimit > 0:\n+\t\topts.RateLimit = uint(options.RateLimit)\n+\t\topts.RateLimitUnit = time.Second\n \t}\n \tservice, err := uncover.New(&opts)\n \tif err != nil {"
+  },
+  {
+   "filename": "uncover.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -117,7 +117,7 @@ func New(opts *Options) (*Service, error) {\n \t}\n \n \tvar err error\n-\ts.Session, err = sources.NewSession(&s.Keys, opts.MaxRetry, opts.Timeout, 10, opts.Agents, opts.RateLimitUnit, opts.Proxy)\n+\ts.Session, err = sources.NewSession(&s.Keys, opts.MaxRetry, opts.Timeout, int(opts.RateLimit), opts.Agents, opts.RateLimitUnit, opts.Proxy)\n \tif err != nil {\n \t\treturn nil, err\n \t}"
+  }
+ ],
+ "test_files": [
+  "runner/options_wiring_test.go"
+ ]
+}

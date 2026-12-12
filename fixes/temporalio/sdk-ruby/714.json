@@ -1,0 +1,33 @@
+{
+ "repo": "temporalio/sdk-ruby",
+ "number": 714,
+ "url": "https://github.com/temporalio/sdk-ruby/pull/714",
+ "title": "fix(client): keep original workflow ID policy when updating a schedule",
+ "merged_at": "2026-12-08T16:59:42Z",
+ "files": [
+  {
+   "filename": "changelog/fixed/steady-walrus-keeps-names.md",
+   "status": "added",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1 @@\n+Fixed `ScheduleHandle#update` resetting a schedule's raw `keep_original_workflow_id` policy to false."
+  },
+  {
+   "filename": "temporalio/lib/temporalio/internal/client/implementation.rb",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -864,11 +864,16 @@ def update_schedule(input)\n                   'Expected result of update block to be a Schedule::Update'\n           end\n \n+          raw_schedule = update.schedule._to_proto(@client.data_converter, @client.namespace, described_action)\n+          # Preserve this field without exposing it until server support is established.\n+          raw_schedule.policies.keep_original_workflow_id =\n+            description.raw_description.schedule.policies.keep_original_workflow_id\n+\n           @client.workflow_service.update_schedule(\n             Api::WorkflowService::V1::UpdateScheduleRequest.new(\n               namespace: @client.namespace,\n               schedule_id: input.id,\n-              schedule: update.schedule._to_proto(@client.data_converter, @client.namespace, described_action),\n+              schedule: raw_schedule,\n               search_attributes: update.search_attributes&._to_proto,\n               identity: @client.connection.identity,\n               request_id: SecureRandom.uuid"
+  },
+  {
+   "filename": "temporalio/test/client_schedule_test.rb",
+   "status": "modified",
+   "additions": 39,
+   "deletions": 0,
+   "patch": "@@ -353,6 +353,45 @@ def test_backfill\n     delete_schedules(handle.id) if handle\n   end\n \n+  def test_update_keeps_original_workflow_id_policy\n+    handle = env.client.create_schedule(\n+      \"sched-#{SecureRandom.uuid}\",\n+      Temporalio::Client::Schedule.new(\n+        action: Temporalio::Client::Schedule::Action::StartWorkflow.new(\n+          'kitchen_sink', id: \"wf-#{SecureRandom.uuid}\", task_queue: \"tq-#{SecureRandom.uuid}\"\n+        ),\n+        spec: Temporalio::Client::Schedule::Spec.new,\n+        state: Temporalio::Client::Schedule::State.new(paused: true)\n+      )\n+    )\n+\n+    # Set the policy on the raw proto, the way another client would\n+    raw_schedule = handle.describe.raw_description.schedule\n+    raw_schedule.policies.keep_original_workflow_id = true\n+    env.client.workflow_service.update_schedule(\n+      Temporalio::Api::WorkflowService::V1::UpdateScheduleRequest.new(\n+        namespace: env.client.namespace,\n+        schedule_id: handle.id,\n+        schedule: raw_schedule,\n+        request_id: SecureRandom.uuid\n+      )\n+    )\n+    assert handle.describe.raw_description.schedule.policies.keep_original_workflow_id\n+\n+    handle.update do |input|\n+      schedule = input.description.schedule\n+      Temporalio::Client::Schedule::Update.new(\n+        schedule: schedule.with(policy: schedule.policy.with(pause_on_failure: true))\n+      )\n+    end\n+\n+    desc = handle.describe\n+    assert desc.raw_description.schedule.policies.pause_on_failure\n+    assert desc.raw_description.schedule.policies.keep_original_workflow_id\n+  ensure\n+    delete_schedules(handle.id) if handle\n+  end\n+\n   def test_policy_catchup_window_proto\n     default_policy = Temporalio::Client::Schedule::Policy.new\n     assert_nil default_policy.catchup_window"
+  }
+ ],
+ "test_files": [
+  "temporalio/test/client_schedule_test.rb"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "docker/model-runner",
+ "number": 1128,
+ "url": "https://github.com/docker/model-runner/pull/1128",
+ "title": "fix(logging): keep draining backend output after a line over 64 KiB",
+ "merged_at": "2026-12-08T21:24:41Z",
+ "files": [
+  {
+   "filename": "pkg/logging/logging.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 3,
+   "patch": "@@ -65,9 +65,16 @@ func NewWriter(logger *slog.Logger) io.WriteCloser {\n \n func (sw *slogWriter) scan() {\n \tdefer close(sw.done)\n-\tscanner := bufio.NewScanner(sw.pr)\n-\tfor scanner.Scan() {\n-\t\tsw.logger.Log(context.Background(), slog.LevelInfo, scanner.Text())\n+\t// bufio.Scanner gives up on lines over 64 KiB, which would leave the pipe\n+\t// undrained and block every later Write. ReadLine instead returns such a\n+\t// line in chunks, so memory stays bounded and each chunk gets logged.\n+\treader := bufio.NewReaderSize(sw.pr, bufio.MaxScanTokenSize)\n+\tfor {\n+\t\tline, _, err := reader.ReadLine()\n+\t\tif err != nil {\n+\t\t\treturn\n+\t\t}\n+\t\tsw.logger.Log(context.Background(), slog.LevelInfo, string(line))\n \t}\n }\n "
+  },
+  {
+   "filename": "pkg/logging/writer_test.go",
+   "status": "added",
+   "additions": 48,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,48 @@\n+package logging\n+\n+import (\n+\t\"bytes\"\n+\t\"io\"\n+\t\"log/slog\"\n+\t\"strings\"\n+\t\"testing\"\n+\t\"time\"\n+)\n+\n+func TestNewWriterLongLine(t *testing.T) {\n+\tvar out bytes.Buffer\n+\tw := NewWriter(slog.New(slog.NewTextHandler(&out, nil)))\n+\n+\tmedium := strings.Repeat(\"b\", 10*1024)\n+\n+\tdone := make(chan error, 1)\n+\tgo func() {\n+\t\t_, err := io.WriteString(w, strings.Repeat(\"a\", 70*1024)+\"\\n\"+medium+\"\\nnext line\\n\")\n+\t\tdone <- err\n+\t}()\n+\n+\tselect {\n+\tcase err := <-done:\n+\t\tif err != nil {\n+\t\t\tt.Fatalf(\"Write: %v\", err)\n+\t\t}\n+\tcase <-time.After(5 * time.Second):\n+\t\t// Closing unblocks the pending Write so the goroutines can exit.\n+\t\t_ = w.Close()\n+\t\tt.Fatal(\"Write blocked on a line longer than 64 KiB\")\n+\t}\n+\tif err := w.Close(); err != nil {\n+\t\tt.Fatalf(\"Close: %v\", err)\n+\t}\n+\n+\tlogged := out.String()\n+\tif got := strings.Count(logged, \"a\"); got < 70*1024 {\n+\t\tt.Errorf(\"long line truncated: got %d of %d bytes\", got, 70*1024)\n+\t}\n+\tif !strings.Contains(logged, \"msg=\"+medium+\"\\n\") {\n+\t\tt.Error(\"line under 64 KiB was split into several records\")\n+\t}\n+\tif !strings.Contains(logged, `msg=\"next line\"`) {\n+\t\tt.Error(\"line following the long one was not logged\")\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "pkg/logging/writer_test.go"
+ ]
+}

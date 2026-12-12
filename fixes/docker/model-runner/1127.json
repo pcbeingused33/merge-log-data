@@ -1,0 +1,26 @@
+{
+ "repo": "docker/model-runner",
+ "number": 1127,
+ "url": "https://github.com/docker/model-runner/pull/1127",
+ "title": "fix(cli): decode NIM chat stream chunks as JSON",
+ "merged_at": "2026-12-08T09:35:39Z",
+ "files": [
+  {
+   "filename": "cmd/cli/commands/nim.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 18,
+   "patch": "@@ -15,6 +15,7 @@ import (\n \t\"strings\"\n \t\"time\"\n \n+\t\"github.com/docker/model-runner/cmd/cli/desktop\"\n \tgpupkg \"github.com/docker/model-runner/cmd/cli/pkg/gpu\"\n \t\"github.com/moby/moby/api/types/container\"\n \t\"github.com/moby/moby/api/types/mount\"\n@@ -457,24 +458,12 @@ func chatWithNIM(cmd *cobra.Command, model, prompt string) error {\n \t\t\t\tcontinue\n \t\t\t}\n \n-\t\t\t// Parse the JSON and extract the content\n-\t\t\t// For simplicity, we'll use basic string parsing\n-\t\t\t// In production, we'd use proper JSON parsing\n-\t\t\tif strings.Contains(data, `\"content\"`) {\n-\t\t\t\t// Extract content field - simple approach\n-\t\t\t\tcontentStart := strings.Index(data, `\"content\":\"`)\n-\t\t\t\tif contentStart != -1 {\n-\t\t\t\t\tcontentStart += len(`\"content\":\"`)\n-\t\t\t\t\tcontentEnd := strings.Index(data[contentStart:], `\"`)\n-\t\t\t\t\tif contentEnd != -1 {\n-\t\t\t\t\t\tcontent := data[contentStart : contentStart+contentEnd]\n-\t\t\t\t\t\t// Unescape basic JSON escapes\n-\t\t\t\t\t\tcontent = strings.ReplaceAll(content, `\\n`, \"\\n\")\n-\t\t\t\t\t\tcontent = strings.ReplaceAll(content, `\\t`, \"\\t\")\n-\t\t\t\t\t\tcontent = strings.ReplaceAll(content, `\\\"`, `\"`)\n-\t\t\t\t\t\tcmd.Print(content)\n-\t\t\t\t\t}\n-\t\t\t\t}\n+\t\t\tvar chunk desktop.OpenAIChatResponse\n+\t\t\tif err := json.Unmarshal([]byte(data), &chunk); err != nil {\n+\t\t\t\tcontinue\n+\t\t\t}\n+\t\t\tif len(chunk.Choices) > 0 {\n+\t\t\t\tcmd.Print(chunk.Choices[0].Delta.Content)\n \t\t\t}\n \t\t}\n \t}"
+  },
+  {
+   "filename": "cmd/cli/commands/nim_test.go",
+   "status": "modified",
+   "additions": 47,
+   "deletions": 0,
+   "patch": "@@ -1,9 +1,56 @@\n package commands\n \n import (\n+\t\"bytes\"\n+\t\"io\"\n+\t\"net/http\"\n+\t\"strings\"\n \t\"testing\"\n+\n+\t\"github.com/spf13/cobra\"\n )\n \n+type nimRoundTripFunc func(*http.Request) (*http.Response, error)\n+\n+func (f nimRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {\n+\treturn f(req)\n+}\n+\n+func TestChatWithNIMDecodesStreamedContent(t *testing.T) {\n+\tstream := `data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n+\n+data: {\"choices\":[{\"delta\":{\"content\":\"say \\\"hi\\\"\"}}]}\n+\n+data: {\"choices\":[{\"delta\":{\"content\":\" if a \\u003c b\\n\"}}]}\n+\n+data: {\"choices\":[{\"delta\":{\"content\":\"C:\\\\new\"}}]}\n+\n+data: [DONE]\n+`\n+\t// chatWithNIM uses a fixed localhost port, so fake the transport instead.\n+\toriginal := http.DefaultTransport\n+\tt.Cleanup(func() { http.DefaultTransport = original })\n+\thttp.DefaultTransport = nimRoundTripFunc(func(*http.Request) (*http.Response, error) {\n+\t\treturn &http.Response{\n+\t\t\tStatusCode: http.StatusOK,\n+\t\t\tBody:       io.NopCloser(strings.NewReader(stream)),\n+\t\t}, nil\n+\t})\n+\n+\tvar out bytes.Buffer\n+\tcmd := &cobra.Command{}\n+\tcmd.SetOut(&out)\n+\n+\tif err := chatWithNIM(cmd, \"nvcr.io/nim/meta/llama:latest\", \"hello\"); err != nil {\n+\t\tt.Fatalf(\"chatWithNIM() error = %v\", err)\n+\t}\n+\n+\twant := \"say \\\"hi\\\" if a < b\\nC:\\\\new\"\n+\tif got := out.String(); got != want {\n+\t\tt.Errorf(\"chatWithNIM() output = %q, want %q\", got, want)\n+\t}\n+}\n+\n func TestIsNIMImage(t *testing.T) {\n \ttests := []struct {\n \t\tname     string"
+  }
+ ],
+ "test_files": [
+  "cmd/cli/commands/nim_test.go"
+ ]
+}

@@ -1,0 +1,45 @@
+{
+ "repo": "agavra/tuicr",
+ "number": 1044,
+ "url": "https://github.com/agavra/tuicr/pull/1044",
+ "title": "fix(review): report already-deleted sessions when rm or prune fails",
+ "merged_at": "2026-12-09T07:52:14Z",
+ "files": [
+  {
+   "filename": "docs/REVIEW_CLI.md",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -366,6 +366,10 @@ sub-second digits.\n The `author` field is the username stored with the comment. It is present in\n the JSON emitted by both `review add` and `review comments`.\n \n+If `rm` or `prune` fails after deleting some session files, the error on\n+stderr ends with `Already deleted before the failure:` and one session path per\n+line.\n+\n `rm` and `prune` return a JSON array containing each removed session. A prune\n dry run returns the sessions that would be removed:\n "
+  },
+  {
+   "filename": "e2e/scenarios/cli/review_cleanup_reports_partial_deletion.py",
+   "status": "added",
+   "additions": 44,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,44 @@\n+#!/usr/bin/env python3\n+# Covers #1042: a failed `review rm` / `review prune` names the sessions it had already deleted.\n+import json\n+import os\n+from pathlib import Path\n+\n+from e2e import Scenario, scenario\n+\n+\n+@scenario\n+def main(s: Scenario) -> None:\n+    tui = s.diff()\n+    repo = s.dir / \"repo\"\n+    tui.cursor_on(r\"second line\").comment(\"older review\")\n+    tui.quit()\n+    tui = s.start(\"-w\", cwd=repo, keep=True).wait_for(\"unstaged line\")\n+    tui.cursor_on(r\"unstaged line\").comment(\"newer review\")\n+    tui.quit()\n+    saved = json.loads(s.cli(\"review\", \"list\", cwd=repo))\n+    assert len(saved) == 2, saved\n+    newer, older = Path(saved[0][\"path\"]), Path(saved[1][\"path\"])\n+\n+    # A later unlink fails: the older review's backing file sits in a read-only directory.\n+    locked = s.dir / \"locked\"\n+    locked.mkdir()\n+    backing = locked / older.name\n+    older.rename(backing)\n+    older.symlink_to(backing)\n+    os.chmod(locked, 0o500)\n+    try:\n+        result = s.cli_result(\"review\", \"prune\", \"--older-than\", \"0s\", \"--all\", cwd=repo)\n+    finally:\n+        os.chmod(locked, 0o700)\n+    assert result.rc != 0 and backing.exists() and not newer.exists(), result\n+    assert str(newer) in result.out, f\"failed prune must name the deleted session: {result}\"\n+    assert str(older) not in result.out, f\"a kept session was reported as deleted: {result}\"\n+\n+    # The index write fails after the unlink: a directory occupies its temporary file.\n+    (older.parent.parent / \"index.json.tmp\").mkdir()\n+    result = s.cli_result(\"review\", \"rm\", \"--session\", str(older), cwd=repo)\n+    assert result.rc != 0 and not backing.exists(), result\n+    assert \"Already deleted\" in result.out and str(older) in result.out, (\n+        f\"failed rm must name the deleted session: {result}\"\n+    )"
+  },
+  {
+   "filename": "src/error.rs",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -1,5 +1,12 @@\n use thiserror::Error;\n \n+fn path_lines(paths: &[std::path::PathBuf]) -> String {\n+    paths\n+        .iter()\n+        .map(|path| format!(\"\\n  {}\", path.display()))\n+        .collect()\n+}\n+\n #[derive(Error, Debug)]\n pub enum TuicrError {\n     #[error(\"Git error: {0}\")]\n@@ -47,6 +54,14 @@ pub enum TuicrError {\n         receipts: crate::forge::traits::SubmitReceipts,\n     },\n \n+    /// A session cleanup that failed after some session files were already\n+    /// deleted, so the caller can see the partial progress.\n+    #[error(\"{cause}\\nAlready deleted before the failure:{}\", path_lines(.deleted))]\n+    PartialCleanup {\n+        cause: Box<TuicrError>,\n+        deleted: Vec<std::path::PathBuf>,\n+    },\n+\n     /// A collection exceeded tuicr's finite pagination bound. Unlike other\n     /// best-effort failures this is shown to the user, never swallowed.\n     #[error(\"{0}\")]"
+  },
+  {
+   "filename": "src/persistence/storage.rs",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 2,
+   "patch": "@@ -649,7 +649,8 @@ pub(crate) fn remove_review_session_in_dir(\n             &mut manifest,\n             std::slice::from_ref(&target),\n             ManifestWriteOrder::AfterUnlink,\n-        )?;\n+        )\n+        .map_err(|err| report_deleted_sessions(err, [(&cleanup_entry, &target)]))?;\n \n         Ok(RemoveSessionOutcome::Removed(cleanup_entry))\n     })\n@@ -730,12 +731,35 @@ pub(crate) fn prune_review_sessions_in_dir(\n                 &mut manifest,\n                 &targets,\n                 ManifestWriteOrder::AfterUnlink,\n-            )?;\n+            )\n+            .map_err(|err| report_deleted_sessions(err, entries.iter().zip(&targets)))?;\n         }\n         Ok(entries)\n     })\n }\n \n+/// Attach the sessions whose files a failed cleanup had already unlinked.\n+fn report_deleted_sessions<'a>(\n+    err: TuicrError,\n+    sessions: impl IntoIterator<Item = (&'a SessionCleanupEntry, &'a SessionDeletionTarget)>,\n+) -> TuicrError {\n+    let deleted: Vec<_> = sessions\n+        .into_iter()\n+        .filter(|(_, target)| {\n+            matches!(target, SessionDeletionTarget::Existing(path)\n+                if matches!(path.try_exists(), Ok(false)))\n+        })\n+        .map(|(entry, _)| entry.path.clone())\n+        .collect();\n+    if deleted.is_empty() {\n+        return err;\n+    }\n+    TuicrError::PartialCleanup {\n+        cause: Box::new(err),\n+        deleted,\n+    }\n+}\n+\n fn manifest_entry_for_deletion_target(\n     manifest: &manifest::Manifest,\n     reviews_dir: &Path,"
+  },
+  {
+   "filename": "src/persistence/storage/cleanup_tests.rs",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 0,
+   "patch": "@@ -1744,3 +1744,25 @@ fn should_remove_review_with_an_unrelated_symlink_loop_in_the_index() {\n     assert_eq!(fs::read_link(&fixture.links[0]).unwrap(), fixture.links[1]);\n     assert_eq!(fs::read_link(&fixture.links[1]).unwrap(), fixture.links[0]);\n }\n+\n+#[test]\n+fn failed_index_write_reports_the_deleted_session() {\n+    let temp = tempfile::tempdir().unwrap();\n+    let reviews_dir = temp.path().join(\"reviews\");\n+    let session = ReviewSession::new(\n+        temp.path().join(\"repo\"),\n+        \"deadbeef\".to_string(),\n+        Some(\"main\".to_string()),\n+        SessionDiffSource::WorkingTree,\n+    );\n+    let path = save_session_in_dir(&session, &reviews_dir).unwrap();\n+\n+    // A directory in place of the temporary index file makes the save fail.\n+    fs::create_dir(reviews_dir.join(\"index.json.tmp\")).unwrap();\n+    let err = remove_review_session_in_dir(&path, &reviews_dir, false).unwrap_err();\n+    assert!(\n+        matches!(&err, TuicrError::PartialCleanup { deleted, .. } if *deleted == [path.clone()]),\n+        \"{err:?}\"\n+    );\n+    assert!(!path.exists());\n+}"
+  }
+ ],
+ "test_files": []
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "projectdiscovery/tlsx",
+ "number": 1089,
+ "url": "https://github.com/projectdiscovery/tlsx/pull/1089",
+ "title": "fix(runner): honor -rev-ptr-sni when scanning IP inputs",
+ "merged_at": "2026-12-08T05:12:39Z",
+ "files": [
+  {
+   "filename": "internal/runner/rev_ptr_sni_test.go",
+   "status": "added",
+   "additions": 75,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,75 @@\n+package runner\n+\n+import (\n+\t\"crypto/tls\"\n+\t\"net\"\n+\t\"net/http/httptest\"\n+\t\"sync\"\n+\t\"testing\"\n+\n+\t\"github.com/miekg/dns\"\n+\t\"github.com/projectdiscovery/tlsx/pkg/tlsx/clients\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func Test_ReversePtrSNI(t *testing.T) {\n+\t// local DNS server answering every PTR question with the same name\n+\tpacketConn, err := net.ListenPacket(\"udp\", \"127.0.0.1:0\")\n+\trequire.NoError(t, err)\n+\tdnsServer := &dns.Server{PacketConn: packetConn, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {\n+\t\tresp := new(dns.Msg)\n+\t\tresp.SetReply(req)\n+\t\tif req.Question[0].Qtype == dns.TypePTR {\n+\t\t\tresp.Answer = append(resp.Answer, &dns.PTR{\n+\t\t\t\tHdr: dns.RR_Header{Name: req.Question[0].Name, Rrtype: dns.TypePTR, Class: dns.ClassINET},\n+\t\t\t\tPtr: \"ptr.example.test.\",\n+\t\t\t})\n+\t\t}\n+\t\t_ = w.WriteMsg(resp)\n+\t})}\n+\tgo func() { _ = dnsServer.ActivateAndServe() }()\n+\tdefer func() { _ = dnsServer.Shutdown() }()\n+\n+\tvar mu sync.Mutex\n+\tvar received string\n+\tserver := httptest.NewUnstartedServer(nil)\n+\tserver.TLS = &tls.Config{GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {\n+\t\tmu.Lock()\n+\t\tdefer mu.Unlock()\n+\t\treceived = hello.ServerName\n+\t\treturn nil, nil\n+\t}}\n+\tserver.StartTLS()\n+\tdefer server.Close()\n+\n+\ttests := []struct {\n+\t\tname       string\n+\t\tserverName []string\n+\t\texpected   string\n+\t}{\n+\t\t{name: \"ptr name is used for ip input\", expected: \"ptr.example.test\"},\n+\t\t{name: \"explicit sni takes precedence\", serverName: []string{\"sni.example.test\"}, expected: \"sni.example.test\"},\n+\t}\n+\tfor _, test := range tests {\n+\t\tt.Run(test.name, func(t *testing.T) {\n+\t\t\trunner, err := New(&clients.Options{\n+\t\t\t\tInputs:             []string{server.Listener.Addr().String()},\n+\t\t\t\tServerName:         test.serverName,\n+\t\t\t\tReversePtrSNI:      true,\n+\t\t\t\tResolvers:          []string{packetConn.LocalAddr().String()},\n+\t\t\t\tScanMode:           \"ctls\",\n+\t\t\t\tRetries:            1,\n+\t\t\t\tTimeout:            5,\n+\t\t\t\tSilent:             true,\n+\t\t\t\tDisableUpdateCheck: true,\n+\t\t\t})\n+\t\t\trequire.NoError(t, err)\n+\t\t\trequire.NoError(t, runner.Execute())\n+\t\t\trequire.NoError(t, runner.Close())\n+\n+\t\t\tmu.Lock()\n+\t\t\tdefer mu.Unlock()\n+\t\t\trequire.Equal(t, test.expected, received)\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/runner/runner.go",
+   "status": "modified",
+   "additions": 30,
+   "deletions": 0,
+   "patch": "@@ -45,6 +45,7 @@ type Runner struct {\n \tfastDialer   *fastdialer.Dialer\n \toptions      *clients.Options\n \tdnsclient    *dnsx.DNSX\n+\tptrclient    *dnsx.DNSX // set only with -rev-ptr-sni\n \tpdcpWriter   *pdcp.UploadWriter\n }\n \n@@ -136,6 +137,16 @@ func New(options *clients.Options) (*Runner, error) {\n \t}\n \trunner.dnsclient = dnsclient\n \n+\tif options.ReversePtrSNI {\n+\t\tptrOptions := dnsOptions\n+\t\tptrOptions.QuestionTypes = []uint16{dns.TypePTR}\n+\t\tptrclient, err := dnsx.New(ptrOptions)\n+\t\tif err != nil {\n+\t\t\treturn nil, err\n+\t\t}\n+\t\trunner.ptrclient = ptrclient\n+\t}\n+\n \toutputWriter, err := output.New(options)\n \tif err != nil {\n \t\treturn nil, errkit.Wrap(err, \"could not create output writer\")\n@@ -412,6 +423,10 @@ func (r *Runner) processInputElementWorker(ctx context.Context, inputs chan task\n \t\t\t\tgologger.Info().Msgf(\"Processing input %s:%s\", task.host, task.port)\n \t\t\t}\n \n+\t\t\tif task.sni == \"\" {\n+\t\t\t\ttask.sni = r.reversePtrSNI(task.host)\n+\t\t\t}\n+\n \t\t\tresponse, err := tlsxService.ConnectWithOptions(task.host, task.ip, task.port, clients.ConnectOptions{SNI: task.sni})\n \t\t\tif err != nil {\n \t\t\t\tgologger.Warning().Msgf(\"Could not connect input %s: %s\", task.Address(), err)\n@@ -435,6 +450,21 @@ func (r *Runner) processInputElementWorker(ctx context.Context, inputs chan task\n \t}\n }\n \n+// reversePtrSNI returns the PTR name of an IP host to be used as SNI when\n+// -rev-ptr-sni is set. It returns an empty string if there is nothing to use.\n+func (r *Runner) reversePtrSNI(host string) string {\n+\t// -random-sni takes precedence over the PTR name\n+\tif r.ptrclient == nil || r.options.RandomForEmptyServerName || !iputil.IsIP(host) {\n+\t\treturn \"\"\n+\t}\n+\tdnsData, err := r.ptrclient.QueryOne(host)\n+\tif err != nil || dnsData == nil || len(dnsData.PTR) == 0 {\n+\t\tgologger.Debug().Msgf(\"Could not get PTR record for %s: %v\", host, err)\n+\t\treturn \"\"\n+\t}\n+\treturn strings.TrimSuffix(dnsData.PTR[0], \".\")\n+}\n+\n // normalizeAndQueueInputs normalizes the inputs and queues them for execution\n func (r *Runner) normalizeAndQueueInputs(inputs chan taskInput) error {\n \t// Process Normal Inputs"
+  }
+ ],
+ "test_files": [
+  "internal/runner/rev_ptr_sni_test.go"
+ ]
+}

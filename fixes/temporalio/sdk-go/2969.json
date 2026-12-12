@@ -1,0 +1,63 @@
+{
+ "repo": "temporalio/sdk-go",
+ "number": 2969,
+ "url": "https://github.com/temporalio/sdk-go/pull/2969",
+ "title": "fix(client): loop in list iterators on empty pages with next page token",
+ "merged_at": "2026-12-09T01:14:43Z",
+ "files": [
+  {
+   "filename": "changelog/fixed/persistent-page-penguin.md",
+   "status": "added",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1 @@\n+`ScheduleClient.List`, `WorkerDeploymentClient.List`, and `DeploymentClient.List` now follow the continuation token on an empty page instead of silently omitting entries on later pages."
+  },
+  {
+   "filename": "internal/internal_deployment_client.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -35,7 +35,7 @@ type (\n )\n \n func (iter *deploymentListIteratorImpl) HasNext() bool {\n-\tif iter.err == nil &&\n+\tfor iter.err == nil &&\n \t\t(iter.response == nil ||\n \t\t\t(iter.nextDeploymentIndex >= len(iter.response.Deployments) && len(iter.response.NextPageToken) > 0)) {\n \t\titer.response, iter.err = iter.paginate(iter.response.GetNextPageToken())"
+  },
+  {
+   "filename": "internal/internal_deployment_client_test.go",
+   "status": "modified",
+   "additions": 53,
+   "deletions": 0,
+   "patch": "@@ -158,3 +158,56 @@ func (d *deploymentClientTestSuite) TestIteratorError() {\n \td.Nil(event)\n \td.NotNil(err)\n }\n+\n+func (d *deploymentClientTestSuite) TestIteratorEmptyPages() {\n+\trequest1 := getListDeploymentsRequest()\n+\tresponse1 := &workflowservice.ListDeploymentsResponse{\n+\t\tDeployments:   nil,\n+\t\tNextPageToken: []byte{1},\n+\t}\n+\trequest2 := getListDeploymentsRequest()\n+\trequest2.NextPageToken = response1.NextPageToken\n+\tresponse2 := &workflowservice.ListDeploymentsResponse{\n+\t\tDeployments: []*deploymentpb.DeploymentListInfo{\n+\t\t\t{\n+\t\t\t\tDeployment: &deploymentpb.Deployment{SeriesName: \"s1\", BuildId: \"b1\"},\n+\t\t\t\tIsCurrent:  false,\n+\t\t\t},\n+\t\t},\n+\t\tNextPageToken: []byte{2},\n+\t}\n+\trequest3 := getListDeploymentsRequest()\n+\trequest3.NextPageToken = response2.NextPageToken\n+\tresponse3 := &workflowservice.ListDeploymentsResponse{\n+\t\tDeployments:   nil,\n+\t\tNextPageToken: []byte{3},\n+\t}\n+\trequest4 := getListDeploymentsRequest()\n+\trequest4.NextPageToken = response3.NextPageToken\n+\tresponse4 := &workflowservice.ListDeploymentsResponse{\n+\t\tDeployments: []*deploymentpb.DeploymentListInfo{\n+\t\t\t{\n+\t\t\t\tDeployment: &deploymentpb.Deployment{SeriesName: \"s2\", BuildId: \"b2\"},\n+\t\t\t\tIsCurrent:  false,\n+\t\t\t},\n+\t\t},\n+\t\tNextPageToken: nil,\n+\t}\n+\n+\td.service.EXPECT().ListDeployments(gomock.Any(), request1, gomock.Any()).Return(response1, nil).Times(1)\n+\td.service.EXPECT().ListDeployments(gomock.Any(), request2, gomock.Any()).Return(response2, nil).Times(1)\n+\td.service.EXPECT().ListDeployments(gomock.Any(), request3, gomock.Any()).Return(response3, nil).Times(1)\n+\td.service.EXPECT().ListDeployments(gomock.Any(), request4, gomock.Any()).Return(response4, nil).Times(1)\n+\n+\tvar entries []*DeploymentListEntry\n+\titer, err := d.client.DeploymentClient().List(context.Background(), DeploymentListOptions{})\n+\td.NoError(err)\n+\tfor iter.HasNext() {\n+\t\tentry, err := iter.Next()\n+\t\td.NoError(err)\n+\t\tentries = append(entries, entry)\n+\t}\n+\td.Equal(2, len(entries))\n+\td.Equal(\"s1\", entries[0].Deployment.SeriesName)\n+\td.Equal(\"s2\", entries[1].Deployment.SeriesName)\n+}"
+  },
+  {
+   "filename": "internal/internal_schedule_client.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 6,
+   "patch": "@@ -205,12 +205,11 @@ func (sc *scheduleClient) List(ctx context.Context, options ScheduleListOptions)\n }\n \n func (iter *scheduleListIteratorImpl) HasNext() bool {\n-\tif iter.err == nil {\n-\t\tif iter.response == nil ||\n-\t\t\t(iter.nextScheduleIndex >= len(iter.response.Schedules) && len(iter.response.NextPageToken) > 0) {\n-\t\t\titer.response, iter.err = iter.paginate(iter.response.GetNextPageToken())\n-\t\t\titer.nextScheduleIndex = 0\n-\t\t}\n+\tfor iter.err == nil &&\n+\t\t(iter.response == nil ||\n+\t\t\t(iter.nextScheduleIndex >= len(iter.response.Schedules) && len(iter.response.NextPageToken) > 0)) {\n+\t\titer.response, iter.err = iter.paginate(iter.response.GetNextPageToken())\n+\t\titer.nextScheduleIndex = 0\n \t}\n \treturn iter.nextScheduleIndex < len(iter.response.GetSchedules()) || iter.err != nil\n }"
+  },
+  {
+   "filename": "internal/internal_schedule_client_test.go",
+   "status": "modified",
+   "additions": 47,
+   "deletions": 0,
+   "patch": "@@ -262,6 +262,53 @@ func (s *scheduleClientTestSuite) TestIteratorError() {\n \ts.NotNil(err)\n }\n \n+func (s *scheduleClientTestSuite) TestIteratorEmptyPages() {\n+\trequest1 := getListSchedulesRequest()\n+\tresponse1 := &workflowservice.ListSchedulesResponse{\n+\t\tSchedules:     nil,\n+\t\tNextPageToken: []byte{1},\n+\t}\n+\trequest2 := getListSchedulesRequest()\n+\trequest2.NextPageToken = response1.NextPageToken\n+\tresponse2 := &workflowservice.ListSchedulesResponse{\n+\t\tSchedules: []*schedulepb.ScheduleListEntry{\n+\t\t\t{ScheduleId: \"sched-1\"},\n+\t\t},\n+\t\tNextPageToken: []byte{2},\n+\t}\n+\trequest3 := getListSchedulesRequest()\n+\trequest3.NextPageToken = response2.NextPageToken\n+\tresponse3 := &workflowservice.ListSchedulesResponse{\n+\t\tSchedules:     nil,\n+\t\tNextPageToken: []byte{3},\n+\t}\n+\trequest4 := getListSchedulesRequest()\n+\trequest4.NextPageToken = response3.NextPageToken\n+\tresponse4 := &workflowservice.ListSchedulesResponse{\n+\t\tSchedules: []*schedulepb.ScheduleListEntry{\n+\t\t\t{ScheduleId: \"sched-2\"},\n+\t\t},\n+\t\tNextPageToken: nil,\n+\t}\n+\n+\ts.service.EXPECT().ListSchedules(gomock.Any(), request1, gomock.Any()).Return(response1, nil).Times(1)\n+\ts.service.EXPECT().ListSchedules(gomock.Any(), request2, gomock.Any()).Return(response2, nil).Times(1)\n+\ts.service.EXPECT().ListSchedules(gomock.Any(), request3, gomock.Any()).Return(response3, nil).Times(1)\n+\ts.service.EXPECT().ListSchedules(gomock.Any(), request4, gomock.Any()).Return(response4, nil).Times(1)\n+\n+\tvar entries []*ScheduleListEntry\n+\titer, err := s.client.ScheduleClient().List(context.Background(), ScheduleListOptions{})\n+\ts.NoError(err)\n+\tfor iter.HasNext() {\n+\t\tentry, err := iter.Next()\n+\t\ts.NoError(err)\n+\t\tentries = append(entries, entry)\n+\t}\n+\ts.Equal(2, len(entries))\n+\ts.Equal(\"sched-1\", entries[0].ID)\n+\ts.Equal(\"sched-2\", entries[1].ID)\n+}\n+\n func (s *scheduleClientTestSuite) TestCreateScheduleWorkflowMemoDataConverter() {\n \ttestFn := func() {\n \t\tdc := iconverter.NewTestDataConverter()"
+  },
+  {
+   "filename": "internal/internal_worker_deployment_client.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -61,7 +61,7 @@ type (\n )\n \n func (iter *workerDeploymentListIteratorImpl) HasNext() bool {\n-\tif iter.err == nil &&\n+\tfor iter.err == nil &&\n \t\t(iter.response == nil ||\n \t\t\t(iter.nextWorkerDeploymentIndex >= len(iter.response.WorkerDeployments) && len(iter.response.NextPageToken) > 0)) {\n \t\titer.response, iter.err = iter.paginate(iter.response.GetNextPageToken())"
+  },
+  {
+   "filename": "internal/internal_worker_deployment_client_test.go",
+   "status": "modified",
+   "additions": 47,
+   "deletions": 0,
+   "patch": "@@ -127,6 +127,53 @@ func (d *workerDeploymentClientTestSuite) TestWorkerDeploymentIteratorError() {\n \td.NotNil(err)\n }\n \n+func (d *workerDeploymentClientTestSuite) TestWorkerDeploymentIteratorEmptyPages() {\n+\trequest1 := getListWorkerDeploymentsRequest()\n+\tresponse1 := &workflowservice.ListWorkerDeploymentsResponse{\n+\t\tWorkerDeployments: nil,\n+\t\tNextPageToken:     []byte{1},\n+\t}\n+\trequest2 := getListWorkerDeploymentsRequest()\n+\trequest2.NextPageToken = response1.NextPageToken\n+\tresponse2 := &workflowservice.ListWorkerDeploymentsResponse{\n+\t\tWorkerDeployments: []*workflowservice.ListWorkerDeploymentsResponse_WorkerDeploymentSummary{\n+\t\t\t{Name: \"foo1\"},\n+\t\t},\n+\t\tNextPageToken: []byte{2},\n+\t}\n+\trequest3 := getListWorkerDeploymentsRequest()\n+\trequest3.NextPageToken = response2.NextPageToken\n+\tresponse3 := &workflowservice.ListWorkerDeploymentsResponse{\n+\t\tWorkerDeployments: nil,\n+\t\tNextPageToken:     []byte{3},\n+\t}\n+\trequest4 := getListWorkerDeploymentsRequest()\n+\trequest4.NextPageToken = response3.NextPageToken\n+\tresponse4 := &workflowservice.ListWorkerDeploymentsResponse{\n+\t\tWorkerDeployments: []*workflowservice.ListWorkerDeploymentsResponse_WorkerDeploymentSummary{\n+\t\t\t{Name: \"foo2\"},\n+\t\t},\n+\t\tNextPageToken: nil,\n+\t}\n+\n+\td.service.EXPECT().ListWorkerDeployments(gomock.Any(), request1, gomock.Any()).Return(response1, nil).Times(1)\n+\td.service.EXPECT().ListWorkerDeployments(gomock.Any(), request2, gomock.Any()).Return(response2, nil).Times(1)\n+\td.service.EXPECT().ListWorkerDeployments(gomock.Any(), request3, gomock.Any()).Return(response3, nil).Times(1)\n+\td.service.EXPECT().ListWorkerDeployments(gomock.Any(), request4, gomock.Any()).Return(response4, nil).Times(1)\n+\n+\tvar entries []*WorkerDeploymentListEntry\n+\titer, err := d.client.WorkerDeploymentClient().List(context.Background(), WorkerDeploymentListOptions{})\n+\td.NoError(err)\n+\tfor iter.HasNext() {\n+\t\tentry, err := iter.Next()\n+\t\td.NoError(err)\n+\t\tentries = append(entries, entry)\n+\t}\n+\td.Equal(2, len(entries))\n+\td.Equal(\"foo1\", entries[0].Name)\n+\td.Equal(\"foo2\", entries[1].Name)\n+}\n+\n // nil timestamps pass IsZero()\n func (d *workerDeploymentClientTestSuite) TestWorkerDeploymenNilTimestamp() {\n \trequest := &workflowservice.DescribeWorkerDeploymentRequest{"
+  }
+ ],
+ "test_files": [
+  "internal/internal_deployment_client_test.go",
+  "internal/internal_schedule_client_test.go",
+  "internal/internal_worker_deployment_client_test.go"
+ ]
+}

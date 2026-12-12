@@ -1,0 +1,26 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 440,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/440",
+ "title": "fix(decision): accept an OLLAMA_HOST without a scheme",
+ "merged_at": "2026-12-10T05:28:37Z",
+ "files": [
+  {
+   "filename": "npcpy/gen/decision.py",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 3,
+   "patch": "@@ -485,6 +485,20 @@ def get_litellm_decision(\n     return _parse_systemone_response(raw)\n \n \n+def _ollama_base_url(url: str) -> str:\n+    \"\"\"Make an Ollama address usable by ``requests``.\n+\n+    ``OLLAMA_HOST`` is commonly written without a scheme (``127.0.0.1:11434``).\n+    Those values are normalized like the System One client does; URLs that\n+    already carry a scheme are kept as given.\n+    \"\"\"\n+    if \"://\" in url:\n+        return url.rstrip(\"/\")\n+    from npcpy.gen.systemone import _normalize_base_url\n+\n+    return _normalize_base_url(url)\n+\n+\n def get_ollama_decision(\n     prompt: Union[str, Dict[str, Any], List[Any]],\n     model: str,\n@@ -512,12 +526,12 @@ def get_ollama_decision(\n         or os.environ.get(\"NPCPY_SYSTEM1_OLLAMA_MODEL\")\n         or _SYSTEMONE_DEFAULT_MODEL\n     )\n-    base_url = (\n+    base_url = _ollama_base_url(\n         api_url\n         or os.environ.get(\"NPCPY_OLLAMA_BASE_URL\")\n         or os.environ.get(\"OLLAMA_HOST\")\n         or \"http://localhost:11434\"\n-    ).rstrip(\"/\")\n+    )\n     instructions = instructions or \"Choose the best answer.\"\n \n     payload = _build_systemone_payload(\n@@ -1010,7 +1024,9 @@ def add(model: str, provider: str, source: str, label: Optional[str] = None):\n         logger.debug(\"LiteLLM decision catalog unavailable: %s\", e)\n \n     if include_ollama:\n-        base = (ollama_api_url or os.environ.get(\"OLLAMA_HOST\") or \"http://localhost:11434\").rstrip(\"/\")\n+        base = _ollama_base_url(\n+            ollama_api_url or os.environ.get(\"OLLAMA_HOST\") or \"http://localhost:11434\"\n+        )\n         installed: List[str] = []\n         if HAS_OLLAMA and hasattr(ollama, \"list\"):\n             try:"
+  },
+  {
+   "filename": "tests/test_gen_decision_ollama_host.py",
+   "status": "added",
+   "additions": 47,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,47 @@\n+\"\"\"A scheme-less OLLAMA_HOST must still produce a usable HTTP URL.\"\"\"\n+\n+from unittest.mock import MagicMock\n+\n+import pytest\n+\n+from npcpy.gen import decision\n+\n+\n+@pytest.fixture\n+def http(monkeypatch):\n+    monkeypatch.delenv(\"NPCPY_OLLAMA_BASE_URL\", raising=False)\n+    monkeypatch.delenv(\"OLLAMA_HOST\", raising=False)\n+    monkeypatch.setattr(decision, \"HAS_OLLAMA\", False)\n+    fake = MagicMock()\n+    fake.get.return_value.json.return_value = {\"data\": [{\"id\": \"nimble\"}]}\n+    fake.post.return_value.json.return_value = {\"capabilities\": [\"decision\"]}\n+    monkeypatch.setattr(decision, \"requests\", fake)\n+    return fake\n+\n+\n+@pytest.mark.parametrize(\n+    \"host, base\",\n+    [\n+        (\"127.0.0.1:11434\", \"http://127.0.0.1:11434\"),\n+        (\"gpu-box\", \"http://gpu-box:11434\"),\n+        (\"http://proxy.local\", \"http://proxy.local\"),\n+        (\"https://ollama.example.com/\", \"https://ollama.example.com\"),\n+    ],\n+)\n+def test_list_decision_models_uses_ollama_host(http, monkeypatch, host, base):\n+    monkeypatch.setenv(\"OLLAMA_HOST\", host)\n+\n+    decision.list_decision_models()\n+\n+    assert http.get.call_args.args[0] == f\"{base}/v1/models\"\n+    assert http.post.call_args.args[0] == f\"{base}/api/show\"\n+\n+\n+@pytest.mark.parametrize(\"env\", [\"OLLAMA_HOST\", \"NPCPY_OLLAMA_BASE_URL\"])\n+def test_get_ollama_decision_adds_missing_scheme(http, monkeypatch, env):\n+    monkeypatch.setenv(env, \"127.0.0.1:11434\")\n+    http.post.return_value.json.return_value = {\"answers\": {\"default\": {\"type\": \"choice\", \"choice\": \"a\"}}}\n+\n+    decision.get_ollama_decision(\"pick one\", \"nimble\", criteria={\"a\": \"first\", \"b\": \"second\"})\n+\n+    assert http.post.call_args.args[0] == \"http://127.0.0.1:11434/v1/systemone\""
+  }
+ ],
+ "test_files": [
+  "tests/test_gen_decision_ollama_host.py"
+ ]
+}

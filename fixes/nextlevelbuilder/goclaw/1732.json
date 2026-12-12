@@ -1,0 +1,26 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1732,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1732",
+ "title": "fix(memory): enable embeddings with a local Ollama provider",
+ "merged_at": "2026-12-08T04:08:53Z",
+ "files": [
+  {
+   "filename": "cmd/gateway_agents.go",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 2,
+   "patch": "@@ -3,6 +3,7 @@ package cmd\n import (\n \t\"context\"\n \t\"log/slog\"\n+\t\"strings\"\n \n \t\"github.com/nextlevelbuilder/goclaw/internal/audio/elevenlabs\"\n \tgeminiaudio \"github.com/nextlevelbuilder/goclaw/internal/audio/gemini\"\n@@ -124,6 +125,17 @@ func buildEmbeddingProvider(\n \n \t// Resolve API base: embedding settings → provider api_base → registry\n \tapiBase := dbp.APIBase\n+\tlocalOllama := dbp.ProviderType == store.ProviderOllama\n+\tif localOllama {\n+\t\t// Embeddings use Ollama's OpenAI-compatible API, which lives under /v1.\n+\t\tapiBase = strings.TrimRight(apiBase, \"/\")\n+\t\tif apiBase == \"\" {\n+\t\t\tapiBase = \"http://localhost:11434\"\n+\t\t}\n+\t\tif !strings.HasSuffix(apiBase, \"/v1\") {\n+\t\t\tapiBase += \"/v1\"\n+\t\t}\n+\t}\n \tif es != nil && es.APIBase != \"\" {\n \t\tapiBase = es.APIBase\n \t}\n@@ -154,8 +166,8 @@ func buildEmbeddingProvider(\n \t\t}\n \t}\n \n-\t// Fallback: build directly from DB record\n-\tif dbp.APIKey != \"\" {\n+\t// Fallback: build directly from DB record. Local Ollama requires no API key.\n+\tif dbp.APIKey != \"\" || localOllama {\n \t\tep := memory.NewOpenAIEmbeddingProvider(dbp.Name, dbp.APIKey, apiBase, model)\n \t\tep.WithDimensions(dims)\n \t\treturn ep"
+  },
+  {
+   "filename": "cmd/gateway_agents_ollama_embedding_test.go",
+   "status": "added",
+   "additions": 50,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,50 @@\n+package cmd\n+\n+import (\n+\t\"context\"\n+\t\"encoding/json\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"testing\"\n+\n+\t\"github.com/nextlevelbuilder/goclaw/internal/config\"\n+\t\"github.com/nextlevelbuilder/goclaw/internal/providers\"\n+\t\"github.com/nextlevelbuilder/goclaw/internal/store\"\n+)\n+\n+// A local Ollama provider has no API key and registers as *providers.OllamaProvider.\n+func TestBuildEmbeddingProviderLocalOllamaWithoutAPIKey(t *testing.T) {\n+\tt.Cleanup(config.SetInDockerForTest(false))\n+\n+\tvar path string\n+\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tpath = r.URL.Path\n+\t\t_ = json.NewEncoder(w).Encode(map[string]any{\n+\t\t\t\"data\": []map[string]any{{\n+\t\t\t\t\"embedding\": make([]float32, store.RequiredMemoryEmbeddingDimensions),\n+\t\t\t\t\"index\":     0,\n+\t\t\t}},\n+\t\t})\n+\t}))\n+\tdefer server.Close()\n+\n+\tdbp := &store.LLMProviderData{\n+\t\tName:         \"local-ollama\",\n+\t\tProviderType: store.ProviderOllama,\n+\t\tAPIBase:      server.URL + \"/v1\",\n+\t\tEnabled:      true,\n+\t}\n+\treg := providers.NewRegistry(nil)\n+\treg.Register(providers.NewOllamaProvider(dbp.Name, dbp.APIBase, \"llama3.3\", nil, nil))\n+\n+\tep := buildEmbeddingProvider(dbp, &store.EmbeddingSettings{Enabled: true, Model: \"qwen3-embedding\"}, nil, reg)\n+\tif ep == nil {\n+\t\tt.Fatal(\"buildEmbeddingProvider() = nil, want provider\")\n+\t}\n+\tif _, err := ep.Embed(context.Background(), []string{\"hello\"}); err != nil {\n+\t\tt.Fatalf(\"Embed() error = %v\", err)\n+\t}\n+\tif path != \"/v1/embeddings\" {\n+\t\tt.Fatalf(\"request path = %q, want /v1/embeddings\", path)\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "cmd/gateway_agents_ollama_embedding_test.go"
+ ]
+}

@@ -1,0 +1,61 @@
+{
+ "repo": "agavra/tuicr",
+ "number": 1043,
+ "url": "https://github.com/agavra/tuicr/pull/1043",
+ "title": "fix(persistence): keep active session markers fresh while the TUI is open",
+ "merged_at": "2026-12-09T07:52:20Z",
+ "files": [
+  {
+   "filename": "docs/INTERNALS.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -67,7 +67,7 @@ Subsystem invariants, loaded on demand from `AGENTS.md`. Cross-cutting rules and\n \n Local and PR session slug identity (`resolve_owner_repo`): `docs/FORGES.md` F12.\n \n-- Sessions live in the platform data dir's `reviews/` (`ProjectDirs`; `~/.local/share/tuicr/reviews/` on Linux); `active_sessions.json` beside `index.json` records open TUIs (pid, slug, path, last-seen); the registry replaces only the current pid's entry. PR session files and manifest buckets: FORGES.md G13.\n+- Sessions live in the platform data dir's `reviews/` (`ProjectDirs`; `~/.local/share/tuicr/reviews/` on Linux); `active_sessions.json` beside `index.json` records open TUIs (pid, slug, path, last-seen); the registry replaces only the current pid's entry. Entries expire after 12h without a refresh; an open TUI re-registers every 30s (`App::poll_active_session_heartbeat`). PR session files and manifest buckets: FORGES.md G13.\n - `ReviewStore` is the library facade; `add_comment_to_session()` is shared with `App::save_comment()` (which builds an `AddCommentRequest`).\n - `update_session_in_dir` (`tuicr review add|delete|clear`) writes a local session back to the exact file it loaded (never a re-derived slug path) and indexes it by path only when it lives under `reviews/`.\n - A corrupt `index.json` is moved to `index.json.corrupt` and rebuilt from `sessions/`, as is a missing `index.json` beside existing sessions (`manifest_for_update`/`read_manifest`)."
+  },
+  {
+   "filename": "e2e/scenarios/cli/review_list_keeps_long_open_tui_active.py",
+   "status": "added",
+   "additions": 31,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,31 @@\n+#!/usr/bin/env python3\n+# Covers #1041: an idle TUI refreshes its marker, so a review open past the 12h expiry stays active.\n+import json\n+from datetime import UTC, datetime, timedelta\n+from pathlib import Path\n+from typing import Any\n+\n+from e2e import Scenario, scenario, wait_cmd\n+\n+\n+@scenario\n+def main(s: Scenario) -> None:\n+    s.diff()\n+    repo = s.dir / \"repo\"\n+\n+    def sessions() -> list[dict[str, Any]]:\n+        return json.loads(s.cli(\"review\", \"list\", cwd=repo))\n+\n+    rows = sessions()\n+    assert len(rows) == 1 and rows[0][\"active\"], rows\n+\n+    # Age the marker as if the TUI had been left open for 13 hours.\n+    registry = next(Path(rows[0][\"path\"]).parents[1].glob(\"active_sessions.json\"))\n+    active = json.loads(registry.read_text())\n+    old = (datetime.now(UTC) - timedelta(hours=13)).isoformat()\n+    for entry in active[\"sessions\"]:\n+        entry[\"last_seen_at\"] = old\n+    registry.write_text(json.dumps(active))\n+    assert not sessions()[0][\"active\"], \"aged marker should read as stale until the TUI refreshes it\"\n+\n+    wait_cmd(45, lambda: sessions()[0][\"active\"])"
+  },
+  {
+   "filename": "src/app/init.rs",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -549,6 +549,7 @@ impl App {\n             review_watch_interval: Some(Duration::from_millis(DEFAULT_REVIEW_WATCH_INTERVAL_MS)),\n             next_review_watch_at: Instant::now()\n                 + Duration::from_millis(DEFAULT_REVIEW_WATCH_INTERVAL_MS),\n+            next_active_heartbeat_at: SystemTime::now() + ACTIVE_SESSION_HEARTBEAT,\n             diff_watch_interval: None,\n             next_diff_watch_at: Instant::now(),\n             last_diff_watch_error: None,"
+  },
+  {
+   "filename": "src/app/mod.rs",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -34,6 +34,7 @@ use crate::word_diff::ChangedRanges;\n const VISIBLE_COMMIT_COUNT: usize = 10;\n const COMMIT_PAGE_SIZE: usize = 10;\n pub const DEFAULT_REVIEW_WATCH_INTERVAL_MS: u64 = 1000;\n+const ACTIVE_SESSION_HEARTBEAT: Duration = Duration::from_secs(30);\n pub const STAGED_SELECTION_ID: &str = \"__tuicr_staged__\";\n pub const UNSTAGED_SELECTION_ID: &str = \"__tuicr_unstaged__\";\n pub const GAP_EXPAND_BATCH: usize = 20;\n@@ -1268,6 +1269,7 @@ pub struct App {\n     pub(crate) session_file_state: Option<SessionFileState>,\n     pub review_watch_interval: Option<Duration>,\n     pub next_review_watch_at: Instant,\n+    next_active_heartbeat_at: SystemTime,\n     /// `None` by default: the diff watch is opt-in. A `0` interval in config\n     /// also means disabled.\n     pub diff_watch_interval: Option<Duration>,"
+  },
+  {
+   "filename": "src/app/session.rs",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 0,
+   "patch": "@@ -350,6 +350,29 @@ impl App {\n         }\n     }\n \n+    /// Re-register the open session so its `active_sessions.json` entry does\n+    /// not expire while the TUI is running. Scheduled on wall-clock time, so a\n+    /// refresh is due as soon as a suspended machine wakes. Returns `true` if a\n+    /// warning was raised.\n+    pub fn poll_active_session_heartbeat(&mut self) -> bool {\n+        let now = SystemTime::now();\n+        if now < self.next_active_heartbeat_at {\n+            return false;\n+        }\n+        self.next_active_heartbeat_at = now + ACTIVE_SESSION_HEARTBEAT;\n+\n+        let Some(path) = self.session_path.clone().filter(|path| path.exists()) else {\n+            return false;\n+        };\n+        match crate::persistence::storage::mark_session_active(&self.session, &path) {\n+            Ok(()) => false,\n+            Err(e) => {\n+                self.set_warning(format!(\"Failed to mark active review session: {e}\"));\n+                true\n+            }\n+        }\n+    }\n+\n     /// Returns `true` if visible state changed (external comments merged or a\n     /// warning was raised) so the main loop can schedule a redraw without an\n     /// input event."
+  },
+  {
+   "filename": "src/app/tests/sessions_tab_delete_tests.rs",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -223,3 +223,30 @@ fn should_still_refuse_a_review_another_process_has_open() {\n         \"the open review was dropped\"\n     );\n }\n+\n+#[test]\n+fn should_re_register_the_open_review_when_the_heartbeat_is_due() {\n+    let _reviews = TestReviewsDir::new();\n+    let repo = tempfile::tempdir().unwrap();\n+    let mut app = build_app(repo.path().to_path_buf());\n+    let path = save_review_with_comment(&mut app);\n+    let reviews_dir = storage::get_reviews_dir().unwrap();\n+    // Another tuicr pruned this process's entry after it expired.\n+    storage::clear_active_session_for_pid_in_dir(&reviews_dir).unwrap();\n+\n+    app.poll_active_session_heartbeat();\n+    assert!(\n+        storage::active_session_paths_in_dir(&reviews_dir)\n+            .unwrap()\n+            .is_empty(),\n+        \"the heartbeat ran before it was due\"\n+    );\n+\n+    app.next_active_heartbeat_at = std::time::SystemTime::now();\n+    app.poll_active_session_heartbeat();\n+    let active = storage::active_session_paths_in_dir(&reviews_dir).unwrap();\n+    assert!(\n+        active.contains(&std::fs::canonicalize(&path).unwrap()),\n+        \"{active:?}\"\n+    );\n+}"
+  },
+  {
+   "filename": "src/main.rs",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -531,6 +531,7 @@ fn main() -> anyhow::Result<()> {\n         app.poll_pr_draft_state_events();\n         needs_redraw |= app.poll_editor_launches();\n         needs_redraw |= app.poll_persisted_session_changes();\n+        needs_redraw |= app.poll_active_session_heartbeat();\n         needs_redraw |= app.poll_diff_watch_changes();\n         needs_redraw |= pr_pending;\n "
+  }
+ ],
+ "test_files": [
+  "src/app/tests/sessions_tab_delete_tests.rs"
+ ]
+}

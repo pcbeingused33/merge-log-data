@@ -1,0 +1,33 @@
+{
+ "repo": "rhesis-ai/rhesis",
+ "number": 3459,
+ "url": "https://github.com/rhesis-ai/rhesis/pull/3459",
+ "title": "fix(sdk): follow nextCursor in MCPClient.list_tools",
+ "merged_at": "2026-12-08T13:54:40Z",
+ "files": [
+  {
+   "filename": "sdk/CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -96,6 +96,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n \n ### Fixed\n \n+- `MCPClient.list_tools` follows `nextCursor`, so agents see every tool of a server that paginates `tools/list`, not only the first page.\n - **Generated metrics name the steps they read**: `MetricSynthesizer.generate()` asks the model which steps the description is about. With a report that marks one of them `not_possible`, the proposed target is that step, not the turn or the conversation, so the platform answers with what to map. The Architect's `save_plan` takes a metric's `requirement` as its mapping, which it used to drop and then refuse the plan on every retry.\n - `PlatformRefusedCall`, `PlatformThrottledCall` and the MCP errors now survive pickling, so they reach a Celery job result as themselves. Other exceptions that take more than a message can use `rhesis.errors.RebuiltFromInitArgs` for the same.\n - An `@endpoint` function called directly by the application, not through Rhesis, records the turn's input and output (`rhesis.conversation.input` and `rhesis.conversation.output`) on its root span, read through its `request_mapping` and `response_mapping`. Production traces from such calls had neither, so trace metrics never judged them."
+  },
+  {
+   "filename": "sdk/src/rhesis/sdk/agents/mcp/client.py",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 1,
+   "patch": "@@ -11,6 +11,7 @@\n from mcp.client.sse import sse_client  # type: ignore[import-untyped]\n from mcp.client.stdio import stdio_client  # type: ignore[import-untyped]\n from mcp.client.streamable_http import streamablehttp_client  # type: ignore[import-untyped]\n+from mcp.types import PaginatedRequestParams  # type: ignore[import-untyped]\n \n from rhesis.sdk.agents.constants import ToolMeta\n \n@@ -180,7 +181,15 @@ async def list_tools(self) -> List[Dict[str, Any]]:\n         if not self.session:\n             raise RuntimeError(\"Not connected to MCP server. Call connect() first.\")\n         result = await self.session.list_tools()\n-        return [self._tool_dict(tool) for tool in result.tools]\n+        tools = list(result.tools)\n+        seen_cursors = set()\n+        while result.nextCursor and result.nextCursor not in seen_cursors:\n+            seen_cursors.add(result.nextCursor)\n+            result = await self.session.list_tools(\n+                params=PaginatedRequestParams(cursor=result.nextCursor)\n+            )\n+            tools.extend(result.tools)\n+        return [self._tool_dict(tool) for tool in tools]\n \n     @staticmethod\n     def _tool_dict(tool) -> Dict[str, Any]:"
+  },
+  {
+   "filename": "tests/sdk/agents/mcp/test_client.py",
+   "status": "modified",
+   "additions": 42,
+   "deletions": 0,
+   "patch": "@@ -4,6 +4,7 @@\n from unittest.mock import AsyncMock, MagicMock, Mock, patch\n \n import pytest\n+from mcp.types import ListToolsResult, Tool\n \n from rhesis.sdk.agents.mcp.client import MCPClient, MCPClientFactory\n \n@@ -188,6 +189,7 @@ async def test_list_tools(self):\n         mock_tool.inputSchema = {\"type\": \"object\"}\n         mock_result = Mock()\n         mock_result.tools = [mock_tool]\n+        mock_result.nextCursor = None\n         mock_session.list_tools = AsyncMock(return_value=mock_result)\n \n         client.session = mock_session\n@@ -198,6 +200,46 @@ async def test_list_tools(self):\n         assert tools[0][\"name\"] == \"search_pages\"\n         assert tools[0][\"description\"] == \"Search pages\"\n \n+    @pytest.mark.asyncio\n+    async def test_list_tools_follows_next_cursor(self):\n+        \"\"\"Test that every page of tools/list is collected\"\"\"\n+        client = MCPClient(\n+            server_name=\"test_server\",\n+            transport_type=\"stdio\",\n+            transport_params={\"command\": \"npx\", \"args\": [], \"env\": {}},\n+        )\n+        pages = {\n+            None: ListToolsResult(\n+                tools=[Tool(name=\"search_pages\", inputSchema={})], nextCursor=\"page-2\"\n+            ),\n+            \"page-2\": ListToolsResult(tools=[Tool(name=\"create_page\", inputSchema={})]),\n+        }\n+\n+        async def list_tools(params=None):\n+            return pages[params.cursor if params else None]\n+\n+        client.session = AsyncMock()\n+        client.session.list_tools = AsyncMock(side_effect=list_tools)\n+\n+        tools = await client.list_tools()\n+\n+        assert [tool[\"name\"] for tool in tools] == [\"search_pages\", \"create_page\"]\n+\n+    @pytest.mark.asyncio\n+    async def test_list_tools_stops_on_repeated_cursor(self):\n+        \"\"\"Test that a server repeating a cursor does not loop forever\"\"\"\n+        client = MCPClient(\n+            server_name=\"test_server\",\n+            transport_type=\"stdio\",\n+            transport_params={\"command\": \"npx\", \"args\": [], \"env\": {}},\n+        )\n+        page = ListToolsResult(tools=[], nextCursor=\"same\")\n+        client.session = AsyncMock()\n+        client.session.list_tools = AsyncMock(side_effect=[page, page])\n+\n+        assert await client.list_tools() == []\n+        assert client.session.list_tools.await_count == 2\n+\n     @pytest.mark.asyncio\n     async def test_list_tools_not_connected(self):\n         \"\"\"Test listing tools when not connected raises RuntimeError\"\"\""
+  }
+ ],
+ "test_files": [
+  "tests/sdk/agents/mcp/test_client.py"
+ ]
+}

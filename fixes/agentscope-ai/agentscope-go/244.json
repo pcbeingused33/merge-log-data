@@ -1,0 +1,69 @@
+{
+ "repo": "agentscope-ai/agentscope-go",
+ "number": 244,
+ "url": "https://github.com/agentscope-ai/agentscope-go/pull/244",
+ "title": "fix(tts): update Gemini default model to gemini-3.8-flash-tts and omit unsupported speaking_rate",
+ "merged_at": "2026-12-09T06:48:34Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -38,6 +38,7 @@ releases can be verified with `git log <prev-tag>..<tag> --oneline`.\n \n ### Fixed\n \n+- Gemini TTS now defaults to `gemini-3.8-flash-tts` (replacing deprecated `gemini-2.5-flash-preview-tts`, scheduled for shutdown on 2026-12-18) and omits the unsupported `speaking_rate` field from `voice_config` in `generateContent` requests.\n - Bash output truncated by a custom backend's configured tool output limit\n   now starts with a notice giving the original combined stdout/stderr byte count.\n - Improve Gemini tool schema compatibility for unsupported validation keywords,"
+  },
+  {
+   "filename": "docs/architecture.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -178,10 +178,10 @@ pkg/agentscope/\n │   ├── dashscope_realtime.go # CosyVoice realtime TTS\n │   ├── openai.go          # OpenAI Audio Speech API\n │   ├── gemini.go          # Gemini TTS (generateContent with audio modality)\n-│   └── models/            # 9 TTS model cards\n+│   └── models/            # 10 TTS model cards\n │       ├── dashscope/     # CosyVoice v1/v2/v3, Qwen3-TTS\n │       ├── openai/        # tts-1, tts-1-hd\n-│       └── gemini/        # gemini-2.5-flash-preview-tts\n+│       └── gemini/        # gemini-3.8-flash-tts, gemini-2.5-flash-preview-tts\n │\n ├── storage/               # State persistence (InMemory, File, SQL, Redis + RedisFullStorage)\n ├── service/               # HTTP Agent Service + SSE + AG-UI protocol"
+  },
+  {
+   "filename": "docs/model-providers.md",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 5,
+   "patch": "@@ -610,15 +610,17 @@ Uses the Gemini generateContent API with audio response modality:\n \n ```go\n ttsModel, _ := tts.NewGeminiTTSModel(tts.GeminiTTSConfig{\n-    APIKey:       os.Getenv(\"GEMINI_API_KEY\"),\n-    Model:        \"gemini-2.5-flash-preview-tts\",\n-    Voice:        \"Kore\",\n-    SpeakingRate: 1.0,\n+    APIKey: os.Getenv(\"GEMINI_API_KEY\"),\n+    Model:  \"gemini-3.8-flash-tts\",\n+    Voice:  \"Kore\",\n })\n audio, _ := ttsModel.Synthesize(ctx, \"Hello from Gemini TTS\")\n ```\n \n-Models: `gemini-2.5-flash-preview-tts`\n+Models: `gemini-3.8-flash-tts`\n+\n+`GeminiTTSConfig.SpeakingRate` is ignored: the Gemini `voice_config` does not\n+accept a `speaking_rate` field, so setting it has no effect.\n \n ## Common Call Options\n "
+  },
+  {
+   "filename": "pkg/agentscope/tts/gemini.go",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 17,
+   "patch": "@@ -16,11 +16,10 @@ import (\n // GeminiTTSModel calls the Google Gemini generateContent API with audio\n // response modality for text-to-speech synthesis.\n type GeminiTTSModel struct {\n-\tapiKey       string\n-\tmodel        string\n-\tvoice        string\n-\tspeakingRate float64\n-\thttpClient   *http.Client\n+\tapiKey     string\n+\tmodel      string\n+\tvoice      string\n+\thttpClient *http.Client\n }\n \n // GeminiTTSConfig configures GeminiTTSModel.\n@@ -29,6 +28,9 @@ type GeminiTTSConfig struct {\n \tSecretAPIKey model.SecretStr // Preferred over APIKey. Use model.NewSecretStr(key).\n \tModel        string\n \tVoice        string\n+\t// SpeakingRate is retained for backward compatibility; the Gemini\n+\t// generateContent voice_config API does not accept a speaking_rate field,\n+\t// so it is not sent in the request payload.\n \tSpeakingRate float64\n \tHTTPClient   *http.Client\n }\n@@ -41,26 +43,21 @@ func NewGeminiTTSModel(cfg GeminiTTSConfig) (*GeminiTTSModel, error) { //nolint:\n \t}\n \tmodel := cfg.Model\n \tif model == \"\" {\n-\t\tmodel = \"gemini-2.5-flash-preview-tts\"\n+\t\tmodel = \"gemini-3.8-flash-tts\"\n \t}\n \tvoice := cfg.Voice\n \tif voice == \"\" {\n \t\tvoice = \"Kore\"\n \t}\n-\trate := cfg.SpeakingRate\n-\tif rate == 0 {\n-\t\trate = 1.0\n-\t}\n \thc := cfg.HTTPClient\n \tif hc == nil {\n \t\thc = &http.Client{Timeout: 120 * time.Second}\n \t}\n \treturn &GeminiTTSModel{\n-\t\tapiKey:       apiKey,\n-\t\tmodel:        model,\n-\t\tvoice:        voice,\n-\t\tspeakingRate: rate,\n-\t\thttpClient:   hc,\n+\t\tapiKey:     apiKey,\n+\t\tmodel:      model,\n+\t\tvoice:      voice,\n+\t\thttpClient: hc,\n \t}, nil\n }\n \n@@ -94,7 +91,6 @@ type geminiSpeechCfg struct {\n \n type geminiVoiceConfig struct {\n \tPrebuiltVoiceConfig geminiPrebuiltVoice `json:\"prebuilt_voice_config\"`\n-\tSpeakingRate        float64             `json:\"speaking_rate,omitempty\"`\n }\n \n type geminiPrebuiltVoice struct {\n@@ -143,7 +139,6 @@ func (m *GeminiTTSModel) Synthesize(ctx context.Context, text string) (*Response\n \t\t\t\t\tPrebuiltVoiceConfig: geminiPrebuiltVoice{\n \t\t\t\t\t\tVoiceName: m.voice,\n \t\t\t\t\t},\n-\t\t\t\t\tSpeakingRate: m.speakingRate,\n \t\t\t\t},\n \t\t\t},\n \t\t},"
+  },
+  {
+   "filename": "pkg/agentscope/tts/gemini_test.go",
+   "status": "modified",
+   "additions": 30,
+   "deletions": 14,
+   "patch": "@@ -26,15 +26,12 @@ func TestNewGeminiTTSModel_Defaults(t *testing.T) {\n \tif err != nil {\n \t\tt.Fatalf(\"unexpected error: %v\", err)\n \t}\n-\tif m.ModelName() != \"gemini-2.5-flash-preview-tts\" {\n-\t\tt.Errorf(\"expected default model 'gemini-2.5-flash-preview-tts', got %q\", m.ModelName())\n+\tif m.ModelName() != \"gemini-3.8-flash-tts\" {\n+\t\tt.Errorf(\"expected default model 'gemini-3.8-flash-tts', got %q\", m.ModelName())\n \t}\n \tif m.voice != \"Kore\" {\n \t\tt.Errorf(\"expected default voice 'Kore', got %q\", m.voice)\n \t}\n-\tif m.speakingRate != 1.0 {\n-\t\tt.Errorf(\"expected default speakingRate 1.0, got %f\", m.speakingRate)\n-\t}\n }\n \n func TestNewGeminiTTSModel_CustomValues(t *testing.T) {\n@@ -53,9 +50,6 @@ func TestNewGeminiTTSModel_CustomValues(t *testing.T) {\n \tif m.voice != \"Zephyr\" {\n \t\tt.Errorf(\"expected voice 'Zephyr', got %q\", m.voice)\n \t}\n-\tif m.speakingRate != 1.5 {\n-\t\tt.Errorf(\"expected speakingRate 1.5, got %f\", m.speakingRate)\n-\t}\n }\n \n func TestGeminiTTSModel_Synthesize_MockServer(t *testing.T) {\n@@ -72,15 +66,37 @@ func TestGeminiTTSModel_Synthesize_MockServer(t *testing.T) {\n \t\t}\n \n \t\t// Decode and verify request body\n-\t\tvar reqBody geminiRequest\n-\t\tif err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {\n+\t\tvar rawReq map[string]any\n+\t\tif err := json.NewDecoder(r.Body).Decode(&rawReq); err != nil {\n \t\t\tt.Errorf(\"failed to decode request: %v\", err)\n \t\t}\n-\t\tif len(reqBody.Contents) == 0 || len(reqBody.Contents[0].Parts) == 0 {\n-\t\t\tt.Error(\"request missing content parts\")\n+\t\tif !contains(r.URL.Path, \"/v1beta/models/gemini-3.8-flash-tts:generateContent\") {\n+\t\t\tt.Errorf(\"expected default model path for gemini-3.8-flash-tts, got %q\", r.URL.Path)\n \t\t}\n-\t\tif reqBody.Contents[0].Parts[0].Text != \"Hello world\" {\n-\t\t\tt.Errorf(\"expected text 'Hello world', got %q\", reqBody.Contents[0].Parts[0].Text)\n+\t\tgenCfg, _ := rawReq[\"generationConfig\"].(map[string]any)\n+\t\tspeechCfg, _ := genCfg[\"speech_config\"].(map[string]any)\n+\t\tvoiceCfg, _ := speechCfg[\"voice_config\"].(map[string]any)\n+\t\tif _, hasSpeakingRate := voiceCfg[\"speaking_rate\"]; hasSpeakingRate {\n+\t\t\tt.Errorf(\"voice_config must not include unsupported field speaking_rate: %v\", voiceCfg)\n+\t\t}\n+\t\tprebuilt, _ := voiceCfg[\"prebuilt_voice_config\"].(map[string]any)\n+\t\tif prebuilt[\"voice_name\"] != \"Kore\" {\n+\t\t\tt.Errorf(\"expected voice_name 'Kore', got %v\", prebuilt[\"voice_name\"])\n+\t\t}\n+\t\tcontents, _ := rawReq[\"contents\"].([]any)\n+\t\tif len(contents) == 0 {\n+\t\t\tt.Error(\"request missing content parts\")\n+\t\t} else {\n+\t\t\tfirstContent, _ := contents[0].(map[string]any)\n+\t\t\tparts, _ := firstContent[\"parts\"].([]any)\n+\t\t\tif len(parts) == 0 {\n+\t\t\t\tt.Error(\"request missing content parts\")\n+\t\t\t} else {\n+\t\t\t\tfirstPart, _ := parts[0].(map[string]any)\n+\t\t\t\tif firstPart[\"text\"] != \"Hello world\" {\n+\t\t\t\t\tt.Errorf(\"expected text 'Hello world', got %q\", firstPart[\"text\"])\n+\t\t\t\t}\n+\t\t\t}\n \t\t}\n \n \t\tresp := geminiResponse{"
+  },
+  {
+   "filename": "pkg/agentscope/tts/model_card_test.go",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -75,3 +75,16 @@ func TestGetTTSModelCard_CosyVoice(t *testing.T) {\n \t\tt.Error(\"expected languages to be populated\")\n \t}\n }\n+\n+func TestGetTTSModelCard_Gemini38FlashTTS(t *testing.T) {\n+\tcard, err := GetTTSModelCard(\"gemini-3.8-flash-tts\")\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tif card.Provider != \"gemini\" {\n+\t\tt.Errorf(\"provider = %q, want gemini\", card.Provider)\n+\t}\n+\tif card.Status != \"active\" {\n+\t\tt.Errorf(\"status = %q, want active\", card.Status)\n+\t}\n+}"
+  },
+  {
+   "filename": "pkg/agentscope/tts/models/gemini/gemini-2.5-flash-preview-tts.yaml",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -1,6 +1,6 @@\n name: gemini-2.5-flash-preview-tts\n label: Gemini 2.5 Flash TTS\n-status: preview\n+status: deprecated\n voices:\n   - Kore\n   - Charon"
+  },
+  {
+   "filename": "pkg/agentscope/tts/models/gemini/gemini-3.8-flash-tts.yaml",
+   "status": "added",
+   "additions": 9,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,9 @@\n+name: gemini-3.8-flash-tts\n+label: Gemini 3.8 Flash TTS\n+status: active\n+voices:\n+  - Kore\n+  - Charon\n+  - Fenrir\n+  - Aoede\n+  - Puck"
+  }
+ ],
+ "test_files": [
+  "pkg/agentscope/tts/gemini_test.go",
+  "pkg/agentscope/tts/model_card_test.go"
+ ]
+}

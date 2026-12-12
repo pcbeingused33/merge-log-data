@@ -1,0 +1,26 @@
+{
+ "repo": "mozilla-ai/otari-sdk-ts",
+ "number": 60,
+ "url": "https://github.com/mozilla-ai/otari-sdk-ts/pull/60",
+ "title": "fix: report a chat stream that ends before [DONE] as truncated",
+ "merged_at": "2026-12-11T19:11:54Z",
+ "files": [
+  {
+   "filename": "src/streaming.ts",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 0,
+   "patch": "@@ -60,6 +60,7 @@ export class Stream<Item> implements AsyncIterable<Item> {\n       }\n       consumed = true;\n       let done = false;\n+      let finished = false;\n       try {\n         for await (const sse of iterSSEMessages(response, controller)) {\n           if (done) continue;\n@@ -86,8 +87,17 @@ export class Stream<Item> implements AsyncIterable<Item> {\n             );\n           }\n \n+          if (kind === \"chat\" && hasFinishReason(data)) finished = true;\n+\n           yield parseChunk(kind, data) as Item;\n         }\n+        if (!done && kind === \"chat\" && !finished) {\n+          // The gateway always ends a chat stream with [DONE], even after an\n+          // error. A clean close before it means the completion was cut off,\n+          // unless a choice already reported a finish_reason (some\n+          // OpenAI-compatible servers omit [DONE]).\n+          throw new Error(\"Stream ended before the [DONE] sentinel; the completion was truncated\");\n+        }\n         done = true;\n       } catch (e) {\n         if (isAbortError(e)) return;\n@@ -119,6 +129,16 @@ function parseChunk(kind: StreamKind, data: unknown): unknown {\n   return data;\n }\n \n+function hasFinishReason(data: unknown): boolean {\n+  const choices = (data as { choices?: unknown } | null)?.choices;\n+  return (\n+    Array.isArray(choices) &&\n+    choices.some(\n+      (c) => c && typeof c === \"object\" && (c as { finish_reason?: unknown }).finish_reason,\n+    )\n+  );\n+}\n+\n function isAbortError(e: unknown): boolean {\n   return e instanceof Error && (e.name === \"AbortError\" || e.name === \"TimeoutError\");\n }"
+  },
+  {
+   "filename": "tests/unit/client.test.ts",
+   "status": "modified",
+   "additions": 67,
+   "deletions": 0,
+   "patch": "@@ -865,6 +865,73 @@ describe(\"OtariClient chat streaming\", () => {\n       client.completion({ model: \"m\", messages: [{ role: \"user\", content: \"Hi\" }], stream: true }),\n     ).rejects.toBeInstanceOf(RateLimitError);\n   });\n+\n+  it(\"throws when the stream ends before [DONE] without a finish_reason\", async () => {\n+    const mock = sseFetch(200, `data: ${chunk1}\\n\\n`);\n+    const client = new OtariClient({\n+      apiBase: \"http://localhost:8000\",\n+      apiKey: \"vk\",\n+      fetch: mock.fetch,\n+    });\n+    const stream = await client.completion({\n+      model: \"m\",\n+      messages: [{ role: \"user\", content: \"Hi\" }],\n+      stream: true,\n+    });\n+\n+    const contents: (string | null | undefined)[] = [];\n+    await expect(async () => {\n+      for await (const c of stream) {\n+        contents.push(c.choices?.[0]?.delta?.content);\n+      }\n+    }).rejects.toThrow(/truncated/);\n+    expect(contents).toEqual([\"He\"]);\n+  });\n+\n+  it(\"ends cleanly without [DONE] once a choice reported a finish_reason\", async () => {\n+    const last =\n+      '{\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",' +\n+      '\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}';\n+    const mock = sseFetch(200, `data: ${chunk1}\\n\\ndata: ${last}\\n\\n`);\n+    const client = new OtariClient({\n+      apiBase: \"http://localhost:8000\",\n+      apiKey: \"vk\",\n+      fetch: mock.fetch,\n+    });\n+    const stream = await client.completion({\n+      model: \"m\",\n+      messages: [{ role: \"user\", content: \"Hi\" }],\n+      stream: true,\n+    });\n+\n+    let count = 0;\n+    for await (const _ of stream) {\n+      count++;\n+    }\n+    expect(count).toBe(2);\n+  });\n+\n+  it(\"does not require [DONE] on a responses stream\", async () => {\n+    const event = '{\"type\":\"response.completed\",\"response\":{\"id\":\"r\"}}';\n+    const mock = sseFetch(200, `event: response.completed\\ndata: ${event}\\n\\n`);\n+    const client = new OtariClient({\n+      apiBase: \"http://localhost:8000\",\n+      platformToken: \"tk\",\n+      fetch: mock.fetch,\n+    });\n+    const stream = (await client.response({\n+      model: \"m\",\n+      input: \"Hi\",\n+      stream: true,\n+    })) as AsyncIterable<unknown>;\n+\n+    const events: unknown[] = [];\n+    for await (const e of stream) {\n+      events.push(e);\n+    }\n+    expect(events).toEqual([JSON.parse(event)]);\n+    expect(mock.last.headers.authorization).toBe(\"Bearer tk\");\n+  });\n });\n \n // ---------------------------------------------------------------------------"
+  }
+ ],
+ "test_files": [
+  "tests/unit/client.test.ts"
+ ]
+}

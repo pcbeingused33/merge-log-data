@@ -1,0 +1,26 @@
+{
+ "repo": "moov-io/ach",
+ "number": 2023,
+ "url": "https://github.com/moov-io/ach/pull/2023",
+ "title": "fix: keep IAT batches with different dates or exchange data apart when merging",
+ "merged_at": "2026-12-08T17:28:38Z",
+ "files": [
+  {
+   "filename": "iatBatchHeader.go",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 0,
+   "patch": "@@ -505,6 +505,12 @@ func (iatBh *IATBatchHeader) Equal(other *IATBatchHeader) bool {\n \tif iatBh.ForeignExchangeIndicator != other.ForeignExchangeIndicator {\n \t\treturn false\n \t}\n+\tif iatBh.ForeignExchangeReferenceIndicator != other.ForeignExchangeReferenceIndicator {\n+\t\treturn false\n+\t}\n+\tif iatBh.ForeignExchangeReference != other.ForeignExchangeReference {\n+\t\treturn false\n+\t}\n \tif iatBh.ISODestinationCountryCode != other.ISODestinationCountryCode {\n \t\treturn false\n \t}\n@@ -523,6 +529,9 @@ func (iatBh *IATBatchHeader) Equal(other *IATBatchHeader) bool {\n \tif iatBh.ISODestinationCurrencyCode != other.ISODestinationCurrencyCode {\n \t\treturn false\n \t}\n+\tif iatBh.EffectiveEntryDate != other.EffectiveEntryDate {\n+\t\treturn false\n+\t}\n \tif iatBh.ODFIIdentification != other.ODFIIdentification {\n \t\treturn false\n \t}"
+  },
+  {
+   "filename": "merge_test.go",
+   "status": "modified",
+   "additions": 58,
+   "deletions": 0,
+   "patch": "@@ -22,6 +22,7 @@ import (\n \t\"fmt\"\n \t\"math/big\"\n \t\"path/filepath\"\n+\t\"slices\"\n \t\"strconv\"\n \t\"testing\"\n \n@@ -974,3 +975,60 @@ func TestMergeFiles_PreserveBatchNumbersOnOverflow(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestMergeFiles__IATBatchHeaderFields(t *testing.T) {\n+\tnewFile := func(t *testing.T, traceNumber string, modify func(bh *IATBatchHeader)) *File {\n+\t\tt.Helper()\n+\n+\t\tbh := mockIATBatchHeaderFF()\n+\t\tbh.EffectiveEntryDate = \"261209\"\n+\t\tmodify(bh)\n+\n+\t\tentry := mockIATEntryDetailWithAddendas()\n+\t\tentry.TraceNumber = traceNumber\n+\n+\t\tbatch := NewIATBatch(bh)\n+\t\tbatch.AddEntry(entry)\n+\t\trequire.NoError(t, batch.Create())\n+\n+\t\tfile := NewFile()\n+\t\tfile.SetHeader(mockFileHeader())\n+\t\tfile.AddIATBatch(batch)\n+\t\trequire.NoError(t, file.Create())\n+\t\treturn file\n+\t}\n+\n+\tcases := []struct {\n+\t\tname   string\n+\t\tmodify func(bh *IATBatchHeader)\n+\t}{\n+\t\t{\"EffectiveEntryDate\", func(bh *IATBatchHeader) { bh.EffectiveEntryDate = \"261215\" }},\n+\t\t{\"ForeignExchangeReferenceIndicator\", func(bh *IATBatchHeader) { bh.ForeignExchangeReferenceIndicator = 2 }},\n+\t\t{\"ForeignExchangeReference\", func(bh *IATBatchHeader) { bh.ForeignExchangeReference = \"1.2345\" }},\n+\t}\n+\tfor _, tc := range cases {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tf1 := newFile(t, \"231380100000001\", func(*IATBatchHeader) {})\n+\t\t\tf2 := newFile(t, \"231380100000002\", tc.modify)\n+\n+\t\t\tout, err := MergeFiles([]*File{f1, f2})\n+\t\t\trequire.NoError(t, err)\n+\t\t\trequire.Len(t, out, 1)\n+\t\t\trequire.Len(t, out[0].IATBatches, 2)\n+\n+\t\t\tvar got []*IATBatchHeader\n+\t\t\tfor _, batch := range out[0].IATBatches {\n+\t\t\t\trequire.Len(t, batch.Entries, 1)\n+\t\t\t\tgot = append(got, batch.Header)\n+\t\t\t}\n+\t\t\tfor _, want := range []*IATBatchHeader{f1.IATBatches[0].Header, f2.IATBatches[0].Header} {\n+\t\t\t\trequire.True(t, slices.ContainsFunc(got, func(bh *IATBatchHeader) bool {\n+\t\t\t\t\treturn bh.EffectiveEntryDate == want.EffectiveEntryDate &&\n+\t\t\t\t\t\tbh.ForeignExchangeReferenceIndicator == want.ForeignExchangeReferenceIndicator &&\n+\t\t\t\t\t\tbh.ForeignExchangeReference == want.ForeignExchangeReference\n+\t\t\t\t}))\n+\t\t\t}\n+\t\t\trequire.NoError(t, out[0].Validate())\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "merge_test.go"
+ ]
+}

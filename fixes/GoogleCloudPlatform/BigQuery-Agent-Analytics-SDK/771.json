@@ -1,0 +1,40 @@
+{
+ "repo": "GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK",
+ "number": 771,
+ "url": "https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK/pull/771",
+ "title": "fix(performance_evaluator): default the LLM judge to gemini-3.8-flash",
+ "merged_at": "2026-12-07T23:36:46Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n \n ### Fixed\n \n+- `PerformanceEvaluator` now defaults its LLM judge to `gemini-3.8-flash`\n+  instead of `gemini-2.5-flash`, which was retired on Vertex AI on 2026-10-20,\n+  and gives the built-in judge prompts the same 2048 output tokens as custom\n+  rubrics. An explicitly passed `llm_judge_model` is still used as given. (#769)\n - `Span.from_bigquery_row()` now reads `content_parts` in order from any\n   iterable, including lists, tuples, one-dimensional NumPy arrays, pandas\n   Series, generators and objects iterable through `__getitem__`. A"
+  },
+  {
+   "filename": "src/bigquery_agent_analytics/failure_judge.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -931,7 +931,7 @@ class BigQueryJudgeBackend:\n   than ``max_request_bytes`` is split over several queries; a single\n   request larger than that is not sent and gets an error reply.\n \n-  * A Gemini endpoint (the default, ``gemini-2.5-flash``; also a Vertex\n+  * A Gemini endpoint (the default, ``gemini-3.8-flash``; also a Vertex\n     AI ``https://`` URL or a ``projects/...`` resource name) runs\n     through ``AI.GENERATE`` with ``output_schema``, like the categorical\n     evaluator; ``connection_id`` is optional. The reply records the"
+  },
+  {
+   "filename": "src/bigquery_agent_analytics/performance_evaluator.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 2,
+   "patch": "@@ -76,6 +76,9 @@\n \n logger = logging.getLogger(\"bigquery_agent_analytics.\" + __name__)\n \n+# gemini-2.5-flash was retired on Vertex AI on 2026-10-20.\n+_DEFAULT_JUDGE_MODEL = \"gemini-3.8-flash\"\n+\n \n class MatchType(Enum):\n   \"\"\"The type of trajectory matching to use.\"\"\"\n@@ -571,7 +574,7 @@ def __init__(\n     self._client = client\n     self._trace_client = None\n     self._warned_unlabeled_client = False\n-    self.llm_judge_model = llm_judge_model or \"gemini-2.5-flash\"\n+    self.llm_judge_model = llm_judge_model or _DEFAULT_JUDGE_MODEL\n     self.include_event_types = include_event_types or self._DEFAULT_EVENT_TYPES\n     self._custom_rubrics: list[dict[str, Any]] = []\n \n@@ -1132,7 +1135,7 @@ async def llm_judge_evaluate(\n             model=self.llm_judge_model,\n             contents=prompt,\n             config=types.GenerateContentConfig(\n-                temperature=0.1, max_output_tokens=1024\n+                temperature=0.1, max_output_tokens=2048\n             ),\n         )\n         text = (response.text or \"\").strip()"
+  },
+  {
+   "filename": "tests/test_performance_evaluator.py",
+   "status": "modified",
+   "additions": 30,
+   "deletions": 0,
+   "patch": "@@ -1477,3 +1477,33 @@ async def test_llm_judge_evaluate_one_sided(self, evaluator):\n       assert scores[\"llm_judge_sentiment\"] == 0.8\n       assert scores[\"llm_judge_hallucination\"] == 1.0\n       assert \"Sunny tone\" in feedback\n+\n+  @pytest.mark.asyncio\n+  @pytest.mark.parametrize(\"golden_response\", [None, \"Hello Seattle!\"])\n+  async def test_llm_judge_default_model_request(self, golden_response):\n+    evaluator = PerformanceEvaluator(project_id=\"proj\", dataset_id=\"ds\")\n+    trace = SessionTrace(\n+        session_id=\"sess-123\",\n+        user_id=None,\n+        events=[],\n+        tool_calls=[],\n+        final_response=\"Hello Seattle!\",\n+    )\n+    mock_client_instance = MagicMock()\n+    mock_client_instance.aio.models.generate_content = AsyncMock(\n+        return_value=MagicMock(text=\"{}\")\n+    )\n+\n+    with patch(\"google.genai.Client\", return_value=mock_client_instance):\n+      await evaluator.llm_judge_evaluate(\n+          trace=trace,\n+          task_description=\"Support weather greeting.\",\n+          expected_trajectory=None,\n+          golden_response=golden_response,\n+      )\n+\n+    calls = mock_client_instance.aio.models.generate_content.await_args_list\n+    assert calls\n+    for request in calls:\n+      assert request.kwargs[\"model\"] == \"gemini-3.8-flash\"\n+      assert request.kwargs[\"config\"].max_output_tokens == 2048"
+  }
+ ],
+ "test_files": [
+  "tests/test_performance_evaluator.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "mozilla-ai/otari-sdk-go",
+ "number": 40,
+ "url": "https://github.com/mozilla-ai/otari-sdk-go/pull/40",
+ "title": "fix: preserve streaming tool call indices",
+ "merged_at": "2026-12-11T19:11:49Z",
+ "files": [
+  {
+   "filename": "otari/client_test.go",
+   "status": "modified",
+   "additions": 44,
+   "deletions": 0,
+   "patch": "@@ -683,6 +683,50 @@ func TestCompletionStream(t *testing.T) {\n \trequire.Equal(t, \"hello\", content.String())\n }\n \n+func TestCompletionStreamToolCallIndices(t *testing.T) {\n+\tt.Parallel()\n+\n+\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {\n+\t\tw.Header().Set(\"Content-Type\", \"text/event-stream\")\n+\n+\t\tchunk := `{\"id\":\"chatcmpl-gw\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[` +\n+\t\t\t`{\"index\":0,\"id\":\"call_halifax\",\"type\":\"function\",\"function\":{\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"Halifax\\\"}\"}},` +\n+\t\t\t`{\"index\":1,\"id\":\"call_toronto\",\"type\":\"function\",\"function\":{\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"Toronto\\\"}\"}},` +\n+\t\t\t`{\"id\":\"call_no_index\",\"type\":\"function\",\"function\":{\"name\":\"weather\",\"arguments\":\"{}\"}}` +\n+\t\t\t`]},\"finish_reason\":null}]}`\n+\n+\t\t_, _ = fmt.Fprintf(w, \"data: %s\\n\\n\", chunk)\n+\t\t_, _ = fmt.Fprint(w, \"data: [DONE]\\n\\n\")\n+\t}))\n+\tt.Cleanup(srv.Close)\n+\n+\tclient, err := New(WithBaseURL(srv.URL))\n+\trequire.NoError(t, err)\n+\n+\tchunks, errs := client.CompletionStream(context.Background(), mockCompletionParams())\n+\tvar calls []ToolCall\n+\tfor chunk := range chunks {\n+\t\tfor _, choice := range chunk.Choices {\n+\t\t\tcalls = append(calls, choice.Delta.ToolCalls...)\n+\t\t}\n+\t}\n+\trequire.NoError(t, <-errs)\n+\trequire.Len(t, calls, 3)\n+\n+\trequire.NotNil(t, calls[0].Index)\n+\trequire.Equal(t, 0, *calls[0].Index)\n+\trequire.Equal(t, \"call_halifax\", calls[0].ID)\n+\trequire.NotNil(t, calls[1].Index)\n+\trequire.Equal(t, 1, *calls[1].Index)\n+\trequire.Equal(t, \"call_toronto\", calls[1].ID)\n+\trequire.Nil(t, calls[2].Index)\n+\n+\t// An absent index must stay absent when the call is sent back in a request.\n+\tencoded, err := json.Marshal(calls[2])\n+\trequire.NoError(t, err)\n+\trequire.NotContains(t, string(encoded), `\"index\"`)\n+}\n+\n func TestStreamingContextCancellation(t *testing.T) {\n \tt.Parallel()\n "
+  },
+  {
+   "filename": "otari/types.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -321,6 +321,8 @@ type Tool struct {\n \n // ToolCall represents a tool call made by the assistant.\n type ToolCall struct {\n+\t// Index identifies the tool call across streaming deltas. It is nil when absent.\n+\tIndex    *int         `json:\"index,omitempty\"`\n \tFunction FunctionCall `json:\"function\"`\n \tID       string       `json:\"id\"`\n \tType     string       `json:\"type\"`"
+  }
+ ],
+ "test_files": [
+  "otari/client_test.go"
+ ]
+}

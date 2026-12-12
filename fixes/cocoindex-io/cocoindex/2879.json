@@ -1,0 +1,26 @@
+{
+ "repo": "cocoindex-io/cocoindex",
+ "number": 2879,
+ "url": "https://github.com/cocoindex-io/cocoindex/pull/2879",
+ "title": "fix(google_docs): paginate tagged document lookup",
+ "merged_at": "2026-12-12T02:04:43Z",
+ "files": [
+  {
+   "filename": "python/cocoindex/connectors/google_docs/_target.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 12,
+   "patch": "@@ -254,21 +254,25 @@ def find(self, tag: str) -> Found | None:\n             f\"appProperties has {{ key='{_TAG_PROPERTY}' and value='{tag}' }} \"\n             \"and trashed = false\"\n         )\n-        response = _execute(\n-            self._drive.files().list(\n-                q=query,\n-                spaces=\"drive\",\n-                fields=\"files(id, createdTime, appProperties)\",\n-                pageSize=100,\n+        files = []\n+        page_token = None\n+        while True:\n+            response = _execute(\n+                self._drive.files().list(\n+                    q=query,\n+                    spaces=\"drive\",\n+                    fields=\"nextPageToken, files(id, createdTime, appProperties)\",\n+                    pageSize=100,\n+                    pageToken=page_token,\n+                )\n             )\n-        )\n-        files = sorted(\n-            response.get(\"files\", []),\n-            key=lambda f: (str(f.get(\"createdTime\", \"\")), str(f[\"id\"])),\n-        )\n+            files.extend(response.get(\"files\", []))\n+            page_token = response.get(\"nextPageToken\")\n+            if not page_token:\n+                break\n         if not files:\n             return None\n-        newest = files[-1]\n+        newest = max(files, key=lambda f: (str(f.get(\"createdTime\", \"\")), str(f[\"id\"])))\n         properties = newest.get(\"appProperties\") or {}\n         declared = properties.get(_DECLARED_PROPERTY)\n         return Found("
+  },
+  {
+   "filename": "python/tests/connectors/test_google_docs_target.py",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 3,
+   "patch": "@@ -422,6 +422,7 @@ class FakeGoogle:\n     after_read: Callable[[FakeDoc], None] | None = None\n     disabled_api: str | None = None  # \"docs\" refuses every Docs call as not enabled\n     grant_scope: str = \"\"\n+    empty_first_drive_page: bool = False\n \n     def issue(self) -> str:\n         self.issued += 1\n@@ -529,6 +530,10 @@ def _drive_api(\n             self.docs[doc_id] = FakeDoc(doc_id)\n             return 200, {\"id\": doc_id}\n         if path == \"/drive/v3/files\" and method == \"GET\":\n+            if self.empty_first_drive_page:\n+                if \"pageToken\" not in query:\n+                    return 200, {\"files\": [], \"nextPageToken\": \"second-page\"}\n+                assert query[\"pageToken\"] == \"second-page\"\n             q = query[\"q\"]\n             key, value = (\n                 q.split(\"key='\")[1].split(\"'\")[0],\n@@ -1647,12 +1652,19 @@ def run(new: str | None = None) -> int:\n     assert len(_watch_runs) - before == 1 and _watch_runs[-1] is None\n \n \n-def test_the_doc_is_the_same_for_a_run_with_a_new_state(setup: Setup) -> None:\n+@pytest.mark.parametrize(\"empty_first_drive_page\", [False, True])\n+def test_the_doc_is_the_same_for_a_run_with_a_new_state(\n+    setup: Setup, empty_first_drive_page: bool\n+) -> None:\n     \"\"\"The doc's tag comes from the declaration, so a fresh state store (another\n     machine, a deleted database) finds the doc rather than creating a copy.\"\"\"\n-    setup.run(setup.app(\"first_state\"), BRIEF)\n+    suffix = \"paginated\" if empty_first_drive_page else \"single_page\"\n+    setup.run(setup.app(f\"first_state_{suffix}\"), BRIEF)\n     (doc_id,) = setup.google.files\n-    setup.run(setup.app(\"second_state\"), BRIEF.replace(\"Ship the\", \"Ship the new\"))\n+    setup.google.empty_first_drive_page = empty_first_drive_page\n+    setup.run(\n+        setup.app(f\"second_state_{suffix}\"), BRIEF.replace(\"Ship the\", \"Ship the new\")\n+    )\n     assert list(setup.google.files) == [doc_id]\n     assert \"Ship the new connector in 1.3.\" in [\n         t for _, _, t in setup.google.only_doc().lines()"
+  }
+ ],
+ "test_files": [
+  "python/tests/connectors/test_google_docs_target.py"
+ ]
+}

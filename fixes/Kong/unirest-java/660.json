@@ -1,0 +1,34 @@
+{
+ "repo": "Kong/unirest-java",
+ "number": 660,
+ "url": "https://github.com/Kong/unirest-java/pull/660",
+ "title": "fix: do not auto-retry requests whose body is an InputStream",
+ "merged_at": "2026-12-10T22:51:49Z",
+ "files": [
+  {
+   "filename": "unirest-bdd-tests/src/test/java/BehaviorTests/RetryAsyncTest.java",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -28,6 +28,7 @@\n import kong.unirest.core.*;\n import org.junit.jupiter.api.Test;\n \n+import java.io.ByteArrayInputStream;\n import java.io.File;\n import java.nio.file.Files;\n import java.nio.file.Path;\n@@ -52,6 +53,20 @@ void whenSettingIsOff() {\n         assertEquals(429, Unirest.get(MockServer.GET).asObject(RequestCapture.class).getStatus());\n     }\n \n+    @Test\n+    void dontRetry_whenBodyIsAnInputStream() throws Exception {\n+        Unirest.config().retryAfter(true);\n+        MockServer.retryTimes(1, 429, 0.01);\n+\n+        var response = Unirest.post(MockServer.POST)\n+                .body(new ByteArrayInputStream(\"hello\".getBytes()))\n+                .asEmptyAsync()\n+                .get();\n+\n+        assertEquals(429, response.getStatus());\n+        MockServer.assertRequestCount(1);\n+    }\n+\n     @Test\n     void dontRetry_whenHeaderIsMissing(){\n         MockServer.retryTimes(100, 429, (String)null);"
+  },
+  {
+   "filename": "unirest-bdd-tests/src/test/java/BehaviorTests/RetryTest.java",
+   "status": "modified",
+   "additions": 37,
+   "deletions": 0,
+   "patch": "@@ -29,6 +29,7 @@\n import org.junit.jupiter.api.BeforeEach;\n import org.junit.jupiter.api.Test;\n \n+import java.io.ByteArrayInputStream;\n import java.io.File;\n import java.nio.file.Files;\n import java.nio.file.Path;\n@@ -62,6 +63,42 @@ void whenSettingIsOff() {\n         assertEquals(429, Unirest.get(MockServer.GET).asObject(RequestCapture.class).getStatus());\n     }\n \n+    @Test\n+    void dontRetry_whenBodyIsAnInputStream() {\n+        MockServer.retryTimes(1, 429, 0.01);\n+\n+        var response = Unirest.post(MockServer.POST)\n+                .body(new ByteArrayInputStream(\"hello\".getBytes()))\n+                .asEmpty();\n+\n+        assertEquals(429, response.getStatus());\n+        MockServer.assertRequestCount(1);\n+    }\n+\n+    @Test\n+    void dontRetry_whenAFilePartIsAnInputStream() {\n+        MockServer.retryTimes(1, 429, 0.01);\n+\n+        var response = Unirest.post(MockServer.POST)\n+                .field(\"file\", new ByteArrayInputStream(\"hello\".getBytes()), \"hello.txt\")\n+                .asEmpty();\n+\n+        assertEquals(429, response.getStatus());\n+        MockServer.assertRequestCount(1);\n+    }\n+\n+    @Test\n+    void willRetry_whenBodyCanBeSentAgain() {\n+        MockServer.retryTimes(1, 429, 0.01);\n+\n+        Unirest.post(MockServer.POST)\n+                .body(\"hello\".getBytes())\n+                .asObject(RequestCapture.class)\n+                .getBody()\n+                .assertBody(\"hello\");\n+        MockServer.assertRequestCount(2);\n+    }\n+\n     @Test\n     void dontRetry_whenHeaderIsMissing(){\n         MockServer.retryTimes(100, 429, (String)null);"
+  },
+  {
+   "filename": "unirest/src/main/java/kong/unirest/core/BaseRequest.java",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 2,
+   "patch": "@@ -26,6 +26,7 @@\n package kong.unirest.core;\n \n import java.io.File;\n+import java.io.InputStream;\n import java.net.http.HttpClient;\n import java.nio.file.CopyOption;\n import java.time.Instant;\n@@ -37,6 +38,7 @@\n import java.util.function.Consumer;\n import java.util.function.Function;\n import java.util.function.Supplier;\n+import java.util.stream.Stream;\n \n import static kong.unirest.core.CallbackFuture.wrap;\n \n@@ -366,7 +368,7 @@ private <E> HttpResponse<E> request(Function<RawResponse, HttpResponse<E>> trans\n \n         if(config.isAutomaticRetryAfter()) {\n             var retryAfter = config.getRetryStrategy();\n-            if(retryAfter.isRetryable(response) && attemptNumber < config.maxRetries()) {\n+            if(retryAfter.isRetryable(response) && attemptNumber < config.maxRetries() && canResendBody()) {\n                 long waitTime = retryAfter.getWaitTime(response);\n                 if (waitTime > 0) {\n                     retryAfter.waitFor(waitTime);\n@@ -417,7 +419,7 @@ private <T> void retryOrComplete(HttpResponse<T> response, Function<RawResponse,\n             return;\n         }\n         var retryAfter = config.getRetryStrategy();\n-        if (retryAfter.isRetryable(response) && attemptNumber < config.maxRetries()) {\n+        if (retryAfter.isRetryable(response) && attemptNumber < config.maxRetries() && canResendBody()) {\n             long waitTime = retryAfter.getWaitTime(response);\n             if (waitTime > 0) {\n                 retryAfter.waitFor(waitTime);\n@@ -431,6 +433,14 @@ private <T> void retryOrComplete(HttpResponse<T> response, Function<RawResponse,\n     }\n \n \n+    // an InputStream is consumed by the first send, so a retry would send it empty\n+    private boolean canResendBody() {\n+        return getBody()\n+                .map(body -> Stream.concat(Stream.of(body.uniPart()), body.multiParts().stream())\n+                        .noneMatch(part -> part != null && part.getValue() instanceof InputStream))\n+                .orElse(true);\n+    }\n+\n     private Function<RawResponse, HttpResponse<Object>> getConsumer(Consumer<RawResponse> consumer) {\n         return r -> {\n             consumer.accept(r);"
+  }
+ ],
+ "test_files": [
+  "unirest-bdd-tests/src/test/java/BehaviorTests/RetryAsyncTest.java",
+  "unirest-bdd-tests/src/test/java/BehaviorTests/RetryTest.java"
+ ]
+}

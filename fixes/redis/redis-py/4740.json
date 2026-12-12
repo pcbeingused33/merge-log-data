@@ -1,0 +1,26 @@
+{
+ "repo": "redis/redis-py",
+ "number": 4740,
+ "url": "https://github.com/redis/redis-py/pull/4740",
+ "title": "fix(multidb): keep unix socket transport in async health check probe",
+ "merged_at": "2026-12-11T16:14:02Z",
+ "files": [
+  {
+   "filename": "redis/asyncio/multidb/healthcheck.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -458,6 +458,12 @@ async def get_client(self, database) -> AsyncRedisClientT:\n                     # drops, so without this the probe would speak plaintext\n                     # to a TLS port and mark a healthy database unavailable.\n                     filtered_kwargs[\"ssl\"] = True\n+                if conn_kwargs.get(\"path\"):\n+                    # Unix sockets are carried as path=... with\n+                    # connection_class=UnixDomainSocketConnection, neither of\n+                    # which survives the filter; without this the probe would\n+                    # connect to localhost:6379 instead of the socket.\n+                    filtered_kwargs[\"unix_socket_path\"] = conn_kwargs[\"path\"]\n                 filtered_kwargs[\"maint_notifications_config\"] = (\n                     self._probe_maint_notifications_config(db_id, database.client)\n                 )"
+  },
+  {
+   "filename": "tests/test_asyncio/test_multidb/test_healthcheck.py",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 0,
+   "patch": "@@ -8,6 +8,9 @@\n from redis.asyncio.cluster import ClusterNode as AsyncClusterNode\n from redis.asyncio.cluster import RedisCluster as AsyncRedisCluster\n from redis.asyncio.connection import SSLConnection as AsyncSSLConnection\n+from redis.asyncio.connection import (\n+    UnixDomainSocketConnection as AsyncUnixDomainSocketConnection,\n+)\n from redis.asyncio.multidb.database import Database\n from redis.asyncio.multidb.healthcheck import (\n     PingHealthCheck,\n@@ -1345,6 +1348,34 @@ async def test_get_client_preserves_tls_for_standalone(self):\n         finally:\n             await policy.close()\n \n+    @pytest.mark.asyncio\n+    @pytest.mark.parametrize(\"client_cls\", [\"sync\", \"async\"])\n+    async def test_get_client_preserves_unix_socket_for_standalone(self, client_cls):\n+        \"\"\"\n+        Verify the health-check client connects through the underlying\n+        client's unix socket: the source connection kwargs carry the socket\n+        as path=... with connection_class=UnixDomainSocketConnection, neither\n+        of which survives the kwargs filter, so without re-expressing it as\n+        unix_socket_path the probe would connect to localhost:6379 instead.\n+        \"\"\"\n+        from redis import Redis as SyncRedis\n+\n+        redis_cls = SyncRedis if client_cls == \"sync\" else Redis\n+        underlying = redis_cls(unix_socket_path=\"/tmp/redis.sock\")\n+        mock_db = Mock(spec=Database)\n+        mock_db.client = underlying\n+\n+        policy = HealthyAllPolicy()\n+        try:\n+            client = await policy.get_client(mock_db)\n+            pool = client.connection_pool\n+            assert pool.connection_class is AsyncUnixDomainSocketConnection\n+            assert pool.connection_kwargs[\"path\"] == \"/tmp/redis.sock\"\n+        finally:\n+            await policy.close()\n+            if client_cls == \"async\":\n+                await underlying.aclose()\n+\n     @pytest.mark.asyncio\n     async def test_get_client_preserves_tls_for_cluster(self):\n         \"\"\""
+  }
+ ],
+ "test_files": [
+  "tests/test_asyncio/test_multidb/test_healthcheck.py"
+ ]
+}

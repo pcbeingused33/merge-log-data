@@ -1,0 +1,27 @@
+{
+ "repo": "getsentry/sentry-ruby",
+ "number": 3263,
+ "url": "https://github.com/getsentry/sentry-ruby/pull/3263",
+ "title": "fix(test_helper): restore main hub client in teardown_sentry_test",
+ "merged_at": "2026-12-08T12:05:37Z",
+ "files": [
+  {
+   "filename": "sentry-ruby/lib/sentry/test_helper.rb",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 1,
+   "patch": "@@ -48,6 +48,13 @@ def setup_sentry_test(&block)\n       # stale transport.\n       main_hub = Sentry.get_main_hub\n \n+      # Save the original client bound to the main hub's base layer so\n+      # `teardown_sentry_test` can restore it once the test finishes.\n+      if main_hub.instance_variable_get(:@stack).size == 1\n+        @sentry_test_original_hub = main_hub\n+        @sentry_test_original_client = main_hub.current_client\n+      end\n+\n       # the base layer's client should already use the dummy config so nothing will be sent by accident\n       base_client = Sentry::Client.new(dummy_config)\n       main_hub.bind_client(base_client)\n@@ -62,7 +69,8 @@ def setup_sentry_test(&block)\n       Sentry.set_current_hub_internal(main_hub)\n     end\n \n-    # Clears all stored events and envelopes, and restores global event processors.\n+    # Clears all stored events and envelopes, restores the main hub's original\n+    # client, and restores global event processors.\n     # It should be called **after** every test case.\n     # @return [void]\n     def teardown_sentry_test\n@@ -80,6 +88,11 @@ def teardown_sentry_test\n       if main_hub.instance_variable_get(:@stack).size > 1\n         main_hub.pop_scope\n       end\n+      if main_hub.instance_variable_get(:@stack).size == 1 && main_hub.equal?(@sentry_test_original_hub) && @sentry_test_original_client\n+        main_hub.bind_client(@sentry_test_original_client)\n+        @sentry_test_original_hub = nil\n+        @sentry_test_original_client = nil\n+      end\n       Sentry::Scope.global_event_processors.replace(@sentry_test_global_event_processors || [])\n     end\n "
+  },
+  {
+   "filename": "sentry-ruby/spec/sentry/test_helper_spec.rb",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 4,
+   "patch": "@@ -231,29 +231,54 @@ def captured_exception_messages\n \n   describe \"#teardown_sentry_test\" do\n     before do\n+      @original_client = Sentry.get_main_hub.current_client\n       setup_sentry_test\n     end\n \n     it \"clears stored events\" do\n+      transport = sentry_transport\n       Sentry.capture_message(\"foobar\")\n \n       expect(sentry_events.count).to eq(1)\n \n       teardown_sentry_test\n \n-      expect(sentry_events.count).to eq(0)\n+      expect(transport.events.count).to eq(0)\n     end\n \n     it \"clears stored envelopes\" do\n+      transport = sentry_transport\n       event = Sentry.get_current_client.event_from_message(\"foobar\")\n-      envelope = sentry_transport.envelope_from_event(event)\n-      sentry_transport.send_envelope(envelope)\n+      envelope = transport.envelope_from_event(event)\n+      transport.send_envelope(envelope)\n \n       expect(sentry_envelopes.count).to eq(1)\n \n       teardown_sentry_test\n \n-      expect(sentry_envelopes.count).to eq(0)\n+      expect(transport.envelopes.count).to eq(0)\n+    end\n+\n+    it \"restores the original client on the main hub\" do\n+      teardown_sentry_test\n+\n+      expect(Sentry.get_main_hub.current_client).to equal(@original_client)\n+      expect(Sentry.get_current_client.transport).to be_a(Sentry::HTTPTransport)\n+    end\n+\n+    it \"does not leave DUMMY_DSN or tracing enabled when initialized with a nil DSN\" do\n+      teardown_sentry_test\n+\n+      Sentry.init do |config|\n+        config.dsn = nil\n+        config.traces_sample_rate = 1.0\n+      end\n+\n+      setup_sentry_test\n+      teardown_sentry_test\n+\n+      expect(Sentry.get_main_hub.current_client.configuration.dsn).to be_nil\n+      expect(Sentry.start_transaction(name: \"after\")).to be_nil\n     end\n \n     it \"clears the scope\" do"
+  }
+ ],
+ "test_files": [
+  "sentry-ruby/lib/sentry/test_helper.rb",
+  "sentry-ruby/spec/sentry/test_helper_spec.rb"
+ ]
+}

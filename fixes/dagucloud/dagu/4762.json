@@ -1,0 +1,26 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 4762,
+ "url": "https://github.com/dagucloud/dagu/pull/4762",
+ "title": "fix(terminal): close the socket when the shell fails to start",
+ "merged_at": "2026-12-10T11:26:41Z",
+ "files": [
+  {
+   "filename": "internal/service/frontend/terminal/connection.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -156,6 +156,7 @@ func (c *Connection) Run(ctx context.Context, auditSvc *audit.Service) (retErr e\n \tif err := c.startShell(); err != nil {\n \t\tc.sendError(\"Failed to start shell: \" + err.Error())\n \t\tc.logConnectionEnd(auditSvc, terminalEndReasonPTYError)\n+\t\t_ = c.Conn.Close(websocket.StatusInternalError, \"failed to start shell\")\n \t\treturn err\n \t}\n "
+  },
+  {
+   "filename": "internal/service/frontend/terminal/connection_test.go",
+   "status": "modified",
+   "additions": 34,
+   "deletions": 1,
+   "patch": "@@ -5,15 +5,18 @@ package terminal\n \n import (\n \t\"context\"\n+\t\"encoding/json\"\n \t\"errors\"\n \t\"io\"\n \t\"net\"\n \t\"os\"\n+\t\"path/filepath\"\n \t\"sync\"\n \t\"testing\"\n \t\"time\"\n \n \t\"github.com/coder/websocket\"\n+\t\"github.com/dagucloud/dagu/v2/internal/auth\"\n \t\"github.com/stretchr/testify/assert\"\n \t\"github.com/stretchr/testify/require\"\n )\n@@ -157,6 +160,32 @@ func TestConnection_ForceKillDoesNotBypassCleanup(t *testing.T) {\n \tassert.True(t, conn.isClosing())\n }\n \n+// A shell that fails to start sends the error to the client, then closes\n+// the socket with an error status.\n+func TestConnection_RunStartFailure(t *testing.T) {\n+\tt.Parallel()\n+\n+\tfake := &fakeWebSocketConn{}\n+\tconn := &Connection{\n+\t\tConn:  fake,\n+\t\tShell: filepath.Join(t.TempDir(), \"missing-shell\"),\n+\t\tUser:  &auth.User{},\n+\t}\n+\n+\trequire.Error(t, conn.Run(context.Background(), nil))\n+\n+\trequire.Len(t, fake.writes, 1)\n+\tvar msg Message\n+\trequire.NoError(t, json.Unmarshal(fake.writes[0], &msg))\n+\tassert.Equal(t, MessageTypeError, msg.Type)\n+\tassert.Contains(t, msg.Data, \"Failed to start shell:\")\n+\tassert.Equal(t, 1, fake.writesAtClose, \"error must be sent before the close frame\")\n+\n+\tassert.Equal(t, 1, fake.closeCalls)\n+\tassert.Equal(t, websocket.StatusInternalError, fake.closeStatus)\n+\tassert.Equal(t, \"failed to start shell\", fake.closeReason)\n+}\n+\n func waitForContextDone(t *testing.T, ctx context.Context) {\n \tt.Helper()\n \n@@ -172,20 +201,24 @@ type fakeWebSocketConn struct {\n \tcloseNowCalls int\n \tcloseStatus   websocket.StatusCode\n \tcloseReason   string\n+\twrites        [][]byte\n+\twritesAtClose int\n }\n \n func (f *fakeWebSocketConn) Read(context.Context) (websocket.MessageType, []byte, error) {\n \treturn websocket.MessageText, nil, errors.New(\"unexpected read\")\n }\n \n-func (f *fakeWebSocketConn) Write(context.Context, websocket.MessageType, []byte) error {\n+func (f *fakeWebSocketConn) Write(_ context.Context, _ websocket.MessageType, p []byte) error {\n+\tf.writes = append(f.writes, p)\n \treturn nil\n }\n \n func (f *fakeWebSocketConn) Close(status websocket.StatusCode, reason string) error {\n \tf.closeCalls++\n \tf.closeStatus = status\n \tf.closeReason = reason\n+\tf.writesAtClose = len(f.writes)\n \treturn nil\n }\n "
+  }
+ ],
+ "test_files": [
+  "internal/service/frontend/terminal/connection_test.go"
+ ]
+}

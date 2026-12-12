@@ -1,0 +1,41 @@
+{
+ "repo": "dbos-inc/dbos-transact-golang",
+ "number": 564,
+ "url": "https://github.com/dbos-inc/dbos-transact-golang/pull/564",
+ "title": "fix: mask query-string and quoted passwords in logged connection strings",
+ "merged_at": "2026-12-10T23:50:11Z",
+ "files": [
+  {
+   "filename": "cmd/dbos/utils.go",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 2,
+   "patch": "@@ -8,6 +8,7 @@ import (\n \t\"net/url\"\n \t\"os\"\n \t\"regexp\"\n+\t\"strings\"\n \n \t\"github.com/dbos-inc/dbos-transact-golang/dbos\"\n \t\"github.com/jackc/pgx/v5\"\n@@ -18,6 +19,7 @@ import (\n func maskPassword(dbURL string) (string, error) {\n \tparsedURL, err := url.Parse(dbURL)\n \tif err == nil && parsedURL.Scheme != \"\" {\n+\t\tparsedURL.RawQuery = maskPasswordInQuery(parsedURL.RawQuery)\n \n \t\t// Check if there is user info with a password\n \t\tif parsedURL.User != nil {\n@@ -43,13 +45,29 @@ func maskPassword(dbURL string) (string, error) {\n \treturn maskPasswordInKeyValueFormat(dbURL), nil\n }\n \n+// maskPasswordInQuery masks the password and sslpassword URL query parameters,\n+// leaving the other parameters and their order untouched\n+func maskPasswordInQuery(rawQuery string) string {\n+\tparams := strings.Split(rawQuery, \"&\")\n+\tfor i, param := range params {\n+\t\tkey, _, hasValue := strings.Cut(param, \"=\")\n+\t\tname, err := url.QueryUnescape(key)\n+\t\tif hasValue && err == nil && (strings.EqualFold(name, \"password\") || strings.EqualFold(name, \"sslpassword\")) {\n+\t\t\tparams[i] = key + \"=***\"\n+\t\t}\n+\t}\n+\treturn strings.Join(params, \"&\")\n+}\n+\n // maskPasswordInKeyValueFormat masks password in libpq-style key-value connection strings\n // Format: \"user=foo password=bar database=db host=localhost\"\n // Supports all spacing variations: password=value, password =value, password= value, password = value\n func maskPasswordInKeyValueFormat(connStr string) string {\n \t// Match password=value (case insensitive, handles spaces around =)\n-\t// Pattern matches: password (case insensitive), optional spaces, =, optional spaces, then value until next space or end\n-\tre := regexp.MustCompile(`(?i)password\\s*=\\s*[^\\s]+`)\n+\t// Pattern matches: password (case insensitive), optional spaces, =, optional spaces, then the value:\n+\t// either single-quoted (may contain spaces) or unquoted up to the next space.\n+\t// A backslash escapes the following character in both forms, a newline included.\n+\tre := regexp.MustCompile(`(?is)password\\s*=\\s*(?:'(?:[^'\\\\]|\\\\.)*'?|(?:[^\\s\\\\]|\\\\.?)+)`)\n \treturn re.ReplaceAllString(connStr, \"password=***\")\n }\n "
+  },
+  {
+   "filename": "cmd/dbos/utils_test.go",
+   "status": "added",
+   "additions": 20,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,20 @@\n+package main\n+\n+import (\n+\t\"testing\"\n+\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestMaskPassword(t *testing.T) {\n+\tfor in, want := range map[string]string{\n+\t\t\"postgres://u@host/db?password=s3cret&sslmode=disable\": \"postgres://u@host/db?password=***&sslmode=disable\",\n+\t\t\"user=u password='a b' host=h\":                         \"user=u password=*** host=h\",\n+\t\t\"user=u password=a\\\\\\nb host=h\":                        \"user=u password=*** host=h\",\n+\t} {\n+\t\tgot, err := maskPassword(in)\n+\t\trequire.NoError(t, err)\n+\t\tassert.Equal(t, want, got)\n+\t}\n+}"
+  },
+  {
+   "filename": "dbos/internal/sysdb/mask_password_test.go",
+   "status": "added",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,33 @@\n+package sysdb\n+\n+import (\n+\t\"testing\"\n+\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestMaskPassword(t *testing.T) {\n+\tfor _, tc := range []struct {\n+\t\tname, in, want string\n+\t}{\n+\t\t{\"URLUserInfo\", \"postgres://u:s3cret@host/db?sslmode=disable\", \"postgres://u:***@host/db?sslmode=disable\"},\n+\t\t{\"URLQueryParam\", \"postgres://u@host/db?password=s3cret\", \"postgres://u@host/db?password=***\"},\n+\t\t{\"URLQueryParamsKept\", \"postgres://host/db?user=u&password=s3cret&sslmode=disable\", \"postgres://host/db?user=u&password=***&sslmode=disable\"},\n+\t\t{\"URLEncodedQueryKey\", \"postgres://u@host/db?pass%77ord=s3cret\", \"postgres://u@host/db?pass%77ord=***\"},\n+\t\t{\"URLSSLPassword\", \"postgres://u:s3cret@host/db?sslpassword=k3y\", \"postgres://u:***@host/db?sslpassword=***\"},\n+\t\t{\"KeyValue\", \"user=u password=s3cret host=h\", \"user=u password=*** host=h\"},\n+\t\t{\"KeyValueQuoted\", \"user=u password='a b' host=h\", \"user=u password=*** host=h\"},\n+\t\t{\"KeyValueQuotedEscapedQuote\", `password='a\\' b' host=h`, \"password=*** host=h\"},\n+\t\t{\"KeyValueEscapedSpace\", `password=a\\ b host=h`, \"password=*** host=h\"},\n+\t\t{\"KeyValueUnterminatedQuote\", \"host=h password='a b\", \"host=h password=***\"},\n+\t\t{\"KeyValueEscapedNewline\", \"password=a\\\\\\nb host=h\", \"password=*** host=h\"},\n+\t\t{\"KeyValueQuotedEscapedNewline\", \"password='a\\\\\\nb c' host=h\", \"password=*** host=h\"},\n+\t} {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tgot, err := MaskPassword(tc.in)\n+\t\t\trequire.NoError(t, err)\n+\t\t\tassert.Equal(t, tc.want, got)\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "dbos/internal/sysdb/system_database.go",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 2,
+   "patch": "@@ -8634,6 +8634,7 @@ func (qb *queryBuilder) addWhereLessEqual(column string, value any) {\n func MaskPassword(dbURL string) (string, error) {\n \tparsedURL, err := url.Parse(dbURL)\n \tif err == nil && parsedURL.Scheme != \"\" {\n+\t\tparsedURL.RawQuery = maskPasswordInQuery(parsedURL.RawQuery)\n \n \t\t// Check if there is user info with a password\n \t\tif parsedURL.User != nil {\n@@ -8659,13 +8660,29 @@ func MaskPassword(dbURL string) (string, error) {\n \treturn maskPasswordInKeyValueFormat(dbURL), nil\n }\n \n+// maskPasswordInQuery masks the password and sslpassword URL query parameters,\n+// leaving the other parameters and their order untouched\n+func maskPasswordInQuery(rawQuery string) string {\n+\tparams := strings.Split(rawQuery, \"&\")\n+\tfor i, param := range params {\n+\t\tkey, _, hasValue := strings.Cut(param, \"=\")\n+\t\tname, err := url.QueryUnescape(key)\n+\t\tif hasValue && err == nil && (strings.EqualFold(name, \"password\") || strings.EqualFold(name, \"sslpassword\")) {\n+\t\t\tparams[i] = key + \"=***\"\n+\t\t}\n+\t}\n+\treturn strings.Join(params, \"&\")\n+}\n+\n // maskPasswordInKeyValueFormat masks password in libpq-style key-value connection strings\n // Format: \"user=foo password=bar database=db host=localhost\"\n // Supports all spacing variations: password=value, password =value, password= value, password = value\n func maskPasswordInKeyValueFormat(connStr string) string {\n \t// Match password=value (case insensitive, handles spaces around =)\n-\t// Pattern matches: password (case insensitive), optional spaces, =, optional spaces, then value until next space or end\n-\tre := regexp.MustCompile(`(?i)password\\s*=\\s*[^\\s]+`)\n+\t// Pattern matches: password (case insensitive), optional spaces, =, optional spaces, then the value:\n+\t// either single-quoted (may contain spaces) or unquoted up to the next space.\n+\t// A backslash escapes the following character in both forms, a newline included.\n+\tre := regexp.MustCompile(`(?is)password\\s*=\\s*(?:'(?:[^'\\\\]|\\\\.)*'?|(?:[^\\s\\\\]|\\\\.?)+)`)\n \treturn re.ReplaceAllString(connStr, \"password=***\")\n }\n "
+  }
+ ],
+ "test_files": [
+  "cmd/dbos/utils_test.go",
+  "dbos/internal/sysdb/mask_password_test.go"
+ ]
+}

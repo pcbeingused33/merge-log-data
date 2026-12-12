@@ -1,0 +1,97 @@
+{
+ "repo": "microsoft/waza",
+ "number": 1251,
+ "url": "https://github.com/microsoft/waza/pull/1251",
+ "title": "fix(dev): default waza dev --copilot to auto instead of a retired model",
+ "merged_at": "2026-12-08T16:20:51Z",
+ "files": [
+  {
+   "filename": ".waza.yaml",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -19,7 +19,7 @@ server:\n   port: 3000\n   resultsDir: results/\n dev:\n-  model: claude-sonnet-4-20250514\n+  model: auto\n   target: medium-high\n   maxIterations: 5\n tokens:"
+  },
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n \n ## [Unreleased]\n \n+### Fixed\n+\n+- `waza dev --copilot` now defaults to `auto` instead of the retired\n+  `claude-sonnet-4-20250514`, and leaves the model unset for a custom provider.\n+\n ## [0.42.3] - 2026-12-08\n \n Published December 8, 2026 from qualified tag commit `06377349c31c24f57139887308a288158eb309c9`."
+  },
+  {
+   "filename": "README.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -1440,7 +1440,7 @@ When `--copilot` is set, iterative mode flags (`--target`, `--max-iterations`, `\n | `--max-iterations <n>` | Maximum improvement iterations for iterative mode (default: 5) |\n | `--auto` | Apply improvements without prompting in iterative mode |\n | `--copilot` | Generate a non-interactive markdown report with Copilot suggestions |\n-| `--model <id>` | Model to use with `--copilot` |\n+| `--model <id>` | Model to use with `--copilot` (default: `dev.model`, else `auto`) |\n \n ### `waza check [skill-path]`\n \n@@ -1659,7 +1659,7 @@ directories (scanned recursively for `.md`/`.mdx`).\n | `--format <fmt>` | Output format: `text` or `json` (default: `text`) |\n | `--min-savings <n>` | Minimum estimated token savings for heuristic suggestions |\n | `--copilot` | Enable Copilot-powered suggestions |\n-| `--model <id>` | Model to use with `--copilot` |\n+| `--model <id>` | Model to use with `--copilot` (default: `dev.model`, else `auto`) |\n \n ### `waza serve`\n "
+  },
+  {
+   "filename": "cmd/waza/dev/copilot.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -195,7 +195,11 @@ func displayCopilotReport(w io.Writer, r *copilotReport) {\n \tfprintln(w, \"# Skill Selection Suggestions\")\n \tfprintln(w)\n \n-\tfprintf(w, \"These suggestions were written by `%s` \", r.ModelID)\n+\tauthor := \"the provider's default model\"\n+\tif r.ModelID != \"\" {\n+\t\tauthor = \"`\" + r.ModelID + \"`\"\n+\t}\n+\tfprintf(w, \"These suggestions were written by %s \", author)\n \tif r.TriggerSpec != nil {\n \t\tfprintf(w, \"using %d prompt example(s) from `trigger_tests.yaml`.\\n\", r.TriggerTotal)\n \t} else {"
+  },
+  {
+   "filename": "cmd/waza/dev/copilot_model_test.go",
+   "status": "added",
+   "additions": 49,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,49 @@\n+package dev\n+\n+import (\n+\t\"bytes\"\n+\t\"testing\"\n+\n+\t\"github.com/microsoft/waza/internal/execution\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestRunDev_CopilotDefaultModel(t *testing.T) {\n+\ttests := []struct {\n+\t\tname    string\n+\t\tbaseURL string\n+\t\targs    []string\n+\t\twant    string\n+\t\treport  string\n+\t}{\n+\t\t{name: \"hosted default\", want: \"auto\", report: \"written by `auto` \"},\n+\t\t{name: \"custom provider keeps no model\", baseURL: \"http://localhost:1234/v1\", want: \"\", report: \"written by the provider's default model \"},\n+\t\t{name: \"custom provider explicit model\", baseURL: \"http://localhost:1234/v1\", args: []string{\"--model\", \"my-model\"}, want: \"my-model\", report: \"written by `my-model` \"},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tskillDir := writeSkillFixture(t, \"default-model\", \"---\\nname: default-model\\ndescription: \\\"desc\\\"\\n---\\n# Body\\n\")\n+\t\t\tt.Chdir(t.TempDir())\n+\t\t\tt.Setenv(\"COPILOT_BASE_URL\", tt.baseURL)\n+\t\t\tt.Setenv(\"COPILOT_PROVIDER_BASE_URL\", \"\")\n+\t\t\twithDevTestEngine(t, &copilotTestEngine{skillName: \"default-model\", suggestionOutput: \"1. Suggestion.\"})\n+\t\t\tbuild := newDevEngine\n+\t\t\tvar got string\n+\t\t\tnewDevEngine = func(modelID string) execution.AgentEngine {\n+\t\t\t\tgot = modelID\n+\t\t\t\treturn build(modelID)\n+\t\t\t}\n+\n+\t\t\tvar out bytes.Buffer\n+\t\t\tcmd := NewCommand()\n+\t\t\tcmd.SetOut(&out)\n+\t\t\tcmd.SetErr(&out)\n+\t\t\tcmd.SetArgs(append([]string{skillDir, \"--copilot\"}, tt.args...))\n+\n+\t\t\trequire.NoError(t, cmd.Execute())\n+\t\t\trequire.Equal(t, tt.want, got)\n+\t\t\trequire.Contains(t, out.String(), tt.report)\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "cmd/waza/dev/loop.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 1,
+   "patch": "@@ -75,7 +75,7 @@ func runDev(cmd *cobra.Command, args []string) error {\n \t// Only load model from config when in copilot mode\n \tif copilotMode {\n \t\tif !cmd.Flags().Changed(\"model\") && pcfg.Dev.Model != \"\" {\n-\t\t\tmodelID = pcfg.Dev.Model\n+\t\t\tmodelID = configuredDevModel(pcfg.Dev.Model)\n \t\t}\n \t}\n \n@@ -619,3 +619,12 @@ func runScaffoldTriggers(cmd *cobra.Command, skillDir string) error {\n \n \treturn nil\n }\n+\n+// configuredDevModel leaves the model unset when a custom provider would\n+// otherwise receive \"auto\", which is a Copilot model selection.\n+func configuredDevModel(model string) string {\n+\tif model == projectconfig.DefaultModel && (os.Getenv(\"COPILOT_BASE_URL\") != \"\" || os.Getenv(\"COPILOT_PROVIDER_BASE_URL\") != \"\") {\n+\t\treturn \"\"\n+\t}\n+\treturn model\n+}"
+  },
+  {
+   "filename": "cmd/waza/dev/root.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -1,10 +1,11 @@\n package dev\n \n import (\n+\t\"github.com/microsoft/waza/internal/projectconfig\"\n \t\"github.com/spf13/cobra\"\n )\n \n-const defaultCopilotModel = \"claude-sonnet-4-20250514\"\n+const defaultCopilotModel = projectconfig.DefaultDevModel\n \n // NewCommand returns the `waza dev` sub-command tree.\n func NewCommand() *cobra.Command {"
+  },
+  {
+   "filename": "internal/projectconfig/config.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -40,7 +40,7 @@ const (\n \tDefaultServerPort       = 3000\n \tDefaultServerResultsDir = \"results/\"\n \n-\tDefaultDevModel         = \"claude-sonnet-4-20250514\"\n+\tDefaultDevModel         = DefaultModel\n \tDefaultDevTarget        = \"medium-high\"\n \tDefaultDevMaxIterations = 5\n "
+  },
+  {
+   "filename": "internal/projectconfig/config_test.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -39,7 +39,7 @@ func TestNew_ReturnsAllDefaults(t *testing.T) {\n \tassertEqual(t, \"Server.ResultsDir\", \"results/\", cfg.Server.ResultsDir)\n \n \t// Dev\n-\tassertEqual(t, \"Dev.Model\", \"claude-sonnet-4-20250514\", cfg.Dev.Model)\n+\tassertEqual(t, \"Dev.Model\", \"auto\", cfg.Dev.Model)\n \tassertEqual(t, \"Dev.Target\", \"medium-high\", cfg.Dev.Target)\n \tassertEqualInt(t, \"Dev.MaxIterations\", 5, cfg.Dev.MaxIterations)\n "
+  },
+  {
+   "filename": "schemas/config.schema.json",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -145,8 +145,8 @@\n         \"model\": {\r\n           \"type\": \"string\",\r\n           \"description\": \"Model used for skill refinement suggestions in dev mode.\",\r\n-          \"examples\": [\"claude-sonnet-4-20250514\", \"gpt-4o\"],\r\n-          \"default\": \"claude-sonnet-4-20250514\"\r\n+          \"examples\": [\"auto\", \"gpt-4o\"],\r\n+          \"default\": \"auto\"\r\n         },\r\n         \"target\": {\r\n           \"type\": \"string\",\r"
+  },
+  {
+   "filename": "site/src/content/docs/reference/cli.mdx",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -1761,7 +1761,7 @@ The same single-target forms work with `--copilot` and `--scaffold-triggers`.\n | `--max-iterations` | Max improvement loops (default: 5) |\n | `--auto` | Auto-apply without prompting |\n | `--copilot` | Generate a non-interactive recommendations report without modifying the skill |\n-| `--model` | Model to use with `--copilot` |\n+| `--model` | Model to use with `--copilot` (default: `dev.model`, else `auto`) |\n | `--scaffold-triggers` | Generate `tests/trigger_tests.yaml` from frontmatter trigger phrases |\n | `--all` | Process all skills in the workspace |\n | `--filter` | Filter `--all` skills by adherence level |"
+  },
+  {
+   "filename": "site/src/content/docs/reference/waza-yaml.mdx",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -141,7 +141,7 @@ Settings for the `waza dev` iterative improvement command.\n \n | Field | Type | Default | Description |\n |-------|------|---------|-------------|\n-| `model` | string | `claude-sonnet-4-20250514` | Model for dev mode |\n+| `model` | string | `auto` | Model for dev mode |\n | `target` | string | `medium-high` | Target adherence level |\n | `maxIterations` | int | `5` | Maximum improvement iterations |\n \n@@ -250,7 +250,7 @@ server:\n   resultsDir: results/\n \n dev:\n-  model: claude-sonnet-4-20250514\n+  model: auto\n   target: medium-high\n   maxIterations: 5\n "
+  }
+ ],
+ "test_files": [
+  "cmd/waza/dev/copilot_model_test.go",
+  "internal/projectconfig/config_test.go"
+ ]
+}

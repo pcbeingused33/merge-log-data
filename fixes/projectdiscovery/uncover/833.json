@@ -1,0 +1,71 @@
+{
+ "repo": "projectdiscovery/uncover",
+ "number": 833,
+ "url": "https://github.com/projectdiscovery/uncover/pull/833",
+ "title": "fix: honor the result limit in quake, shodan, netlas and criminalip",
+ "merged_at": "2026-12-08T14:33:09Z",
+ "files": [
+  {
+   "filename": "sources/agent/criminalip/criminalip.go",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 3,
+   "patch": "@@ -49,7 +49,7 @@ func (agent *Agent) Query(ctx context.Context, session *sources.Session, query *\n \t\t\t\tOffset: currentPage,\n \t\t\t}\n \n-\t\t\tcriminalipResponse := agent.query(ctx, URL, session, criminalipRequest, results)\n+\t\t\tcriminalipResponse := agent.query(ctx, URL, session, criminalipRequest, results, query.Limit-numberOfResults)\n \t\t\tif criminalipResponse == nil {\n \t\t\t\tbreak\n \t\t\t}\n@@ -87,7 +87,7 @@ func (agent *Agent) queryURL(ctx context.Context, session *sources.Session, URL\n \treturn session.Do(request, agent.Name())\n }\n \n-func (agent *Agent) query(ctx context.Context, URL string, session *sources.Session, criminalipRequest *CriminalIPRequest, results chan sources.Result) *CriminalIPResponse {\n+func (agent *Agent) query(ctx context.Context, URL string, session *sources.Session, criminalipRequest *CriminalIPRequest, results chan sources.Result, remaining int) *CriminalIPResponse {\n \tresp, err := agent.queryURL(ctx, session, URL, criminalipRequest)\n \tif resp != nil && resp.Body != nil {\n \t\tdefer func() { _ = resp.Body.Close() }()\n@@ -111,7 +111,12 @@ func (agent *Agent) query(ctx context.Context, URL string, session *sources.Sess\n \t\treturn nil\n \t}\n \tif criminalipResponse.Status == http.StatusOK && criminalipResponse.Data.Count > 0 {\n-\t\tfor _, criminalipResult := range criminalipResponse.Data.Result {\n+\t\t// emit at most the rows still wanted from the last page\n+\t\trows := criminalipResponse.Data.Result\n+\t\tif remaining > 0 && len(rows) > remaining {\n+\t\t\trows = rows[:remaining]\n+\t\t}\n+\t\tfor _, criminalipResult := range rows {\n \t\t\tresult := sources.Result{Source: agent.Name()}\n \t\t\tresult.IP = criminalipResult.IP\n \t\t\tresult.Port = criminalipResult.Port"
+  },
+  {
+   "filename": "sources/agent/criminalip/criminalip_test.go",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -6,6 +6,7 @@ import (\n \t\"net/http\"\n \t\"net/http/httptest\"\n \t\"net/url\"\n+\t\"strings\"\n \t\"testing\"\n \t\"time\"\n \n@@ -308,3 +309,31 @@ func TestQueryRespectsCancelledContext(t *testing.T) {\n \t\t}\n \t}\n }\n+\n+func TestQueryHonorsLimitWithinPage(t *testing.T) {\n+\tts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\trows := make([]string, 10)\n+\t\tfor i := range rows {\n+\t\t\trows[i] = fmt.Sprintf(`{\"ip_address\":\"10.0.0.%d\",\"open_port_no\":80}`, i)\n+\t\t}\n+\t\t_, _ = fmt.Fprintf(w, `{\"status\":200,\"data\":{\"count\":100,\"result\":[%s]}}`, strings.Join(rows, \",\"))\n+\t}))\n+\tt.Cleanup(ts.Close)\n+\n+\toriginalURL := URL\n+\tURL = ts.URL + \"/?query=%s&offset=%d\"\n+\tt.Cleanup(func() { URL = originalURL })\n+\n+\tsession, err := sources.NewSession(&sources.Keys{CriminalIPToken: \"key\"}, 0, 5, 0, []string{\"criminalip\"}, time.Second, \"\")\n+\trequire.NoError(t, err)\n+\n+\tch, err := (&Agent{}).Query(context.Background(), session, &sources.Query{Query: \"port:80\", Limit: 13})\n+\trequire.NoError(t, err)\n+\n+\tcount := 0\n+\tfor result := range ch {\n+\t\trequire.NoError(t, result.Error)\n+\t\tcount++\n+\t}\n+\trequire.Equal(t, 13, count)\n+}"
+  },
+  {
+   "filename": "sources/agent/netlas/netlas.go",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 3,
+   "patch": "@@ -42,7 +42,7 @@ func (agent *Agent) Query(ctx context.Context, session *sources.Session, query *\n \t\t\t\tStart: numberOfResults,\n \t\t\t}\n \n-\t\t\tnetlasResponse := agent.query(ctx, netlasRequest.buildURL(), session, results)\n+\t\t\tnetlasResponse := agent.query(ctx, netlasRequest.buildURL(), session, results, query.Limit-numberOfResults)\n \t\t\tif netlasResponse == nil {\n \t\t\t\tbreak\n \t\t\t}\n@@ -58,7 +58,7 @@ func (agent *Agent) Query(ctx context.Context, session *sources.Session, query *\n \treturn results, nil\n }\n \n-func (agent *Agent) query(ctx context.Context, URL string, session *sources.Session, results chan sources.Result) *Response {\n+func (agent *Agent) query(ctx context.Context, URL string, session *sources.Session, results chan sources.Result, remaining int) *Response {\n \tresp, err := agent.queryURL(ctx, session, URL)\n \tif err != nil {\n \t\tsources.SendResult(ctx, results, sources.Result{Source: agent.Name(), Error: err})\n@@ -72,7 +72,12 @@ func (agent *Agent) query(ctx context.Context, URL string, session *sources.Sess\n \t\treturn nil\n \t}\n \n-\tfor _, netlasResult := range netlasResponse.Items {\n+\t// emit at most the rows still wanted from the last page\n+\titems := netlasResponse.Items\n+\tif remaining > 0 && len(items) > remaining {\n+\t\titems = items[:remaining]\n+\t}\n+\tfor _, netlasResult := range items {\n \t\tresult := sources.Result{Source: agent.Name()}\n \t\tresult.IP = netlasResult.Data.IP\n \t\tresult.Port = netlasResult.Data.Port"
+  },
+  {
+   "filename": "sources/agent/netlas/netlas_limit_test.go",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -51,3 +51,19 @@ func TestQueryStopsAtLimit(t *testing.T) {\n \trequire.Equal(t, 100, count)\n \trequire.EqualValues(t, 5, transport.requests.Load())\n }\n+\n+func TestQueryHonorsLimitWithinPage(t *testing.T) {\n+\tsession, err := sources.NewSession(&sources.Keys{NetlasToken: \"key\"}, 0, 5, 0, []string{\"netlas\"}, time.Second, \"\")\n+\trequire.NoError(t, err)\n+\tsession.Client.HTTPClient.Transport = &pagesTransport{perPage: 20}\n+\n+\tch, err := (&Agent{}).Query(context.Background(), session, &sources.Query{Query: \"port:80\", Limit: 7})\n+\trequire.NoError(t, err)\n+\n+\tcount := 0\n+\tfor result := range ch {\n+\t\trequire.NoError(t, result.Error)\n+\t\tcount++\n+\t}\n+\trequire.Equal(t, 7, count)\n+}"
+  },
+  {
+   "filename": "sources/agent/quake/quake.go",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 3,
+   "patch": "@@ -47,7 +47,7 @@ func (agent *Agent) Query(ctx context.Context, session *sources.Session, query *\n \t\t\t\tIgnoreCache: true,\n \t\t\t\tInclude:     []string{\"ip\", \"port\", \"hostname\"},\n \t\t\t}\n-\t\t\tquakeResponse := agent.query(ctx, URL, session, quakeRequest, results)\n+\t\t\tquakeResponse := agent.query(ctx, URL, session, quakeRequest, results, query.Limit-numberOfResults)\n \t\t\tif quakeResponse == nil {\n \t\t\t\tbreak\n \t\t\t}\n@@ -67,7 +67,7 @@ func (agent *Agent) Query(ctx context.Context, session *sources.Session, query *\n \treturn results, nil\n }\n \n-func (agent *Agent) query(ctx context.Context, URL string, session *sources.Session, quakeRequest *Request, results chan sources.Result) *Response {\n+func (agent *Agent) query(ctx context.Context, URL string, session *sources.Session, quakeRequest *Request, results chan sources.Result, remaining int) *Response {\n \tresp, err := agent.queryURL(ctx, session, URL, quakeRequest)\n \tif err != nil {\n \t\tsources.SendResult(ctx, results, sources.Result{Source: agent.Name(), Error: err})\n@@ -93,7 +93,12 @@ func (agent *Agent) query(ctx context.Context, URL string, session *sources.Sess\n \t\treturn nil\n \t}\n \n-\tfor _, quakeResult := range quakeResponse.Data {\n+\t// emit at most the rows still wanted from the last page\n+\trows := quakeResponse.Data\n+\tif remaining > 0 && len(rows) > remaining {\n+\t\trows = rows[:remaining]\n+\t}\n+\tfor _, quakeResult := range rows {\n \t\tresult := sources.Result{Source: agent.Name()}\n \t\tresult.IP = quakeResult.IP\n \t\tresult.Port = quakeResult.Port"
+  },
+  {
+   "filename": "sources/agent/quake/quake_limit_test.go",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -52,3 +52,19 @@ func TestQueryStopsAtLimit(t *testing.T) {\n \trequire.Equal(t, 100, count)\n \trequire.EqualValues(t, 1, transport.requests.Load())\n }\n+\n+func TestQueryHonorsLimitWithinPage(t *testing.T) {\n+\tsession, err := sources.NewSession(&sources.Keys{QuakeToken: \"key\"}, 0, 5, 0, []string{\"quake\"}, time.Second, \"\")\n+\trequire.NoError(t, err)\n+\tsession.Client.HTTPClient.Transport = &pagesTransport{perPage: 100, total: 10000}\n+\n+\tch, err := (&Agent{}).Query(context.Background(), session, &sources.Query{Query: \"port:80\", Limit: 7})\n+\trequire.NoError(t, err)\n+\n+\tcount := 0\n+\tfor result := range ch {\n+\t\trequire.NoError(t, result.Error)\n+\t\tcount++\n+\t}\n+\trequire.Equal(t, 7, count)\n+}"
+  },
+  {
+   "filename": "sources/agent/shodan/shodan.go",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 3,
+   "patch": "@@ -42,7 +42,7 @@ func (agent *Agent) Query(ctx context.Context, session *sources.Session, query *\n \t\t\t\tPage:  currentPage,\n \t\t\t}\n \n-\t\t\tshodanResponse := agent.query(ctx, URL, session, shodanRequest, results)\n+\t\t\tshodanResponse := agent.query(ctx, URL, session, shodanRequest, results, query.Limit-numberOfResults)\n \t\t\tif shodanResponse == nil {\n \t\t\t\tbreak\n \t\t\t}\n@@ -70,7 +70,7 @@ func (agent *Agent) queryURL(ctx context.Context, session *sources.Session, URL\n \treturn session.Do(request, agent.Name())\n }\n \n-func (agent *Agent) query(ctx context.Context, URL string, session *sources.Session, shodanRequest *ShodanRequest, results chan sources.Result) *ShodanResponse {\n+func (agent *Agent) query(ctx context.Context, URL string, session *sources.Session, shodanRequest *ShodanRequest, results chan sources.Result, remaining int) *ShodanResponse {\n \tresp, err := agent.queryURL(ctx, session, URL, shodanRequest)\n \tif err != nil {\n \t\tsources.SendResult(ctx, results, sources.Result{Source: agent.Name(), Error: err})\n@@ -84,7 +84,12 @@ func (agent *Agent) query(ctx context.Context, URL string, session *sources.Sess\n \t\treturn nil\n \t}\n \n-\tfor _, shodanResult := range shodanResponse.Results {\n+\t// emit at most the rows still wanted from the last page\n+\tmatches := shodanResponse.Results\n+\tif remaining > 0 && len(matches) > remaining {\n+\t\tmatches = matches[:remaining]\n+\t}\n+\tfor _, shodanResult := range matches {\n \t\tresult := sources.Result{Source: agent.Name()}\n \t\tif port, ok := shodanResult[\"port\"]; ok {\n \t\t\tresult.Port = int(port.(float64))"
+  },
+  {
+   "filename": "sources/agent/shodan/shodan_limit_test.go",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -70,3 +70,19 @@ func TestQueryStopsAtTotal(t *testing.T) {\n \trequire.Equal(t, 100, count)\n \trequire.EqualValues(t, 1, transport.requests.Load())\n }\n+\n+func TestQueryHonorsLimitWithinPage(t *testing.T) {\n+\tsession, err := sources.NewSession(&sources.Keys{Shodan: \"key\"}, 0, 5, 0, []string{\"shodan\"}, time.Second, \"\")\n+\trequire.NoError(t, err)\n+\tsession.Client.HTTPClient.Transport = &pagesTransport{perPage: 100, total: 1000}\n+\n+\tch, err := (&Agent{}).Query(context.Background(), session, &sources.Query{Query: \"port:80\", Limit: 7})\n+\trequire.NoError(t, err)\n+\n+\tcount := 0\n+\tfor result := range ch {\n+\t\trequire.NoError(t, result.Error)\n+\t\tcount++\n+\t}\n+\trequire.Equal(t, 7, count)\n+}"
+  }
+ ],
+ "test_files": [
+  "sources/agent/criminalip/criminalip_test.go",
+  "sources/agent/netlas/netlas_limit_test.go",
+  "sources/agent/quake/quake_limit_test.go",
+  "sources/agent/shodan/shodan_limit_test.go"
+ ]
+}

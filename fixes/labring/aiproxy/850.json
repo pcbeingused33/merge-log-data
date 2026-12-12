@@ -1,0 +1,33 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 850,
+ "url": "https://github.com/labring/aiproxy/pull/850",
+ "title": "fix(openai): keep tool result images in the Responses API function_call_output",
+ "merged_at": "2026-12-08T13:43:36Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/openai/chat.go",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 13,
+   "patch": "@@ -1396,30 +1396,43 @@ func appendMessageContentToResponseInput(\n \t}\n }\n \n+// functionCallOutput converts tool message content to a function_call_output\n+// output. Content with images is sent as input content parts, so the model gets\n+// the image instead of its JSON encoding.\n+func functionCallOutput(content any) any {\n+\tif text, ok := content.(string); ok {\n+\t\treturn text\n+\t}\n+\n+\tvar item relaymodel.InputItem\n+\tappendMessageContentToResponseInput(&item, relaymodel.InputContentTypeInputText, content)\n+\n+\tif slices.ContainsFunc(item.Content, func(part relaymodel.InputContent) bool {\n+\t\treturn part.Type == \"input_image\"\n+\t}) {\n+\t\treturn item.Content\n+\t}\n+\n+\tdata, err := sonic.MarshalString(content)\n+\tif err != nil {\n+\t\treturn \"\"\n+\t}\n+\n+\treturn data\n+}\n+\n // ConvertMessagesToInputItems converts Message array to InputItem array for Responses API\n func ConvertMessagesToInputItems(messages []relaymodel.Message) []relaymodel.InputItem {\n \tinputItems := make([]relaymodel.InputItem, 0, len(messages))\n \n \tfor _, msg := range messages {\n \t\t// Handle tool responses (function results from tool role)\n \t\tif msg.Role == relaymodel.RoleTool && msg.ToolCallID != \"\" {\n-\t\t\t// Extract the actual content from the tool message\n-\t\t\tvar output string\n-\t\t\tswitch content := msg.Content.(type) {\n-\t\t\tcase string:\n-\t\t\t\toutput = content\n-\t\t\tdefault:\n-\t\t\t\t// Try to marshal non-string content\n-\t\t\t\tif data, err := sonic.MarshalString(content); err == nil {\n-\t\t\t\t\toutput = data\n-\t\t\t\t}\n-\t\t\t}\n-\n \t\t\t// Create separate InputItem for function call output\n \t\t\tinputItems = append(inputItems, relaymodel.InputItem{\n \t\t\t\tType:   relaymodel.InputItemTypeFunctionCallOutput,\n \t\t\t\tCallID: msg.ToolCallID,\n-\t\t\t\tOutput: output,\n+\t\t\t\tOutput: functionCallOutput(msg.Content),\n \t\t\t})\n \n \t\t\tcontinue"
+  },
+  {
+   "filename": "core/relay/adaptor/openai/responses_tool_output_test.go",
+   "status": "added",
+   "additions": 72,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,72 @@\n+package openai_test\n+\n+import (\n+\t\"testing\"\n+\n+\t\"github.com/bytedance/sonic\"\n+\t\"github.com/labring/aiproxy/core/relay/adaptor/openai\"\n+\trelaymodel \"github.com/labring/aiproxy/core/relay/model\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestConvertMessagesToInputItemsToolOutput(t *testing.T) {\n+\tconst imageURL = \"data:image/png;base64,aGVsbG8=\"\n+\n+\ttests := []struct {\n+\t\tname    string\n+\t\tcontent any\n+\t\twant    string\n+\t}{\n+\t\t{\n+\t\t\tname:    \"string\",\n+\t\t\tcontent: \"done\",\n+\t\t\twant:    `\"done\"`,\n+\t\t},\n+\t\t{\n+\t\t\tname: \"typed text and image parts\",\n+\t\t\tcontent: []relaymodel.MessageContent{\n+\t\t\t\t{Type: relaymodel.ContentTypeText, Text: \"screenshot\"},\n+\t\t\t\t{\n+\t\t\t\t\tType:     relaymodel.ContentTypeImageURL,\n+\t\t\t\t\tImageURL: &relaymodel.ImageURL{URL: imageURL},\n+\t\t\t\t},\n+\t\t\t},\n+\t\t\twant: `[{\"type\":\"input_text\",\"text\":\"screenshot\"},` +\n+\t\t\t\t`{\"type\":\"input_image\",\"image_url\":\"` + imageURL + `\"}]`,\n+\t\t},\n+\t\t{\n+\t\t\tname: \"decoded image part\",\n+\t\t\tcontent: []any{\n+\t\t\t\tmap[string]any{\n+\t\t\t\t\t\"type\":      \"image_url\",\n+\t\t\t\t\t\"image_url\": map[string]any{\"url\": imageURL, \"detail\": \"high\"},\n+\t\t\t\t},\n+\t\t\t},\n+\t\t\twant: `[{\"type\":\"input_image\",\"image_url\":\"` + imageURL + `\",\"detail\":\"high\"}]`,\n+\t\t},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\titems := openai.ConvertMessagesToInputItems([]relaymodel.Message{{\n+\t\t\t\tRole:       relaymodel.RoleTool,\n+\t\t\t\tToolCallID: \"call_1\",\n+\t\t\t\tContent:    tt.content,\n+\t\t\t}})\n+\t\t\trequire.Len(t, items, 1)\n+\n+\t\t\tdata, err := sonic.Marshal(items[0])\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tvar got struct {\n+\t\t\t\tOutput any `json:\"output\"`\n+\t\t\t}\n+\t\t\trequire.NoError(t, sonic.Unmarshal(data, &got))\n+\n+\t\t\tvar want any\n+\t\t\trequire.NoError(t, sonic.UnmarshalString(tt.want, &want))\n+\t\t\tassert.Equal(t, want, got.Output)\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "core/relay/model/response.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -262,7 +262,7 @@ type InputItem struct {\n \tArguments string `json:\"arguments,omitempty\"`\n \t// Fields for function_result type\n \tCallID string `json:\"call_id,omitempty\"`\n-\tOutput string `json:\"output,omitempty\"`\n+\tOutput any    `json:\"output,omitempty\"` // string or []InputContent\n }\n \n // ResponseUsageDetails represents detailed token usage information"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/openai/responses_tool_output_test.go"
+ ]
+}
