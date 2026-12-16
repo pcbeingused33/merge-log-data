@@ -1,0 +1,33 @@
+{
+ "repo": "projectdiscovery/uncover",
+ "number": 838,
+ "url": "https://github.com/projectdiscovery/uncover/pull/838",
+ "title": "fix(hunter): report API errors instead of returning no results",
+ "merged_at": "2026-12-10T09:41:51Z",
+ "files": [
+  {
+   "filename": "sources/agent/hunter/hunter.go",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 1,
+   "patch": "@@ -103,7 +103,15 @@ func (agent *Agent) query(ctx context.Context, URL string, session *sources.Sess\n \t\tsources.SendResult(ctx, results, sources.Result{Source: agent.Name(), Error: err})\n \t\treturn nil\n \t}\n-\tif hunterResponse.Code == http.StatusOK && hunterResponse.Data.Total > 0 {\n+\tif hunterResponse.Code != http.StatusOK {\n+\t\tmsg := hunterResponse.Msg\n+\t\tif msg == \"\" {\n+\t\t\tmsg = hunterResponse.Message\n+\t\t}\n+\t\tsources.SendResult(ctx, results, sources.Result{Source: agent.Name(), Error: fmt.Errorf(\"hunter error (code %d): %s\", hunterResponse.Code, msg)})\n+\t\treturn nil\n+\t}\n+\tif hunterResponse.Data.Total > 0 {\n \t\temitted := 0\n \t\tfor _, hunterResult := range hunterResponse.Data.Arr {\n \t\t\tif remaining > 0 && emitted >= remaining {"
+  },
+  {
+   "filename": "sources/agent/hunter/hunter_test.go",
+   "status": "modified",
+   "additions": 36,
+   "deletions": 0,
+   "patch": "@@ -3,6 +3,7 @@ package hunter\n import (\n \t\"context\"\n \t\"encoding/json\"\n+\t\"fmt\"\n \t\"net/http\"\n \t\"net/http/httptest\"\n \t\"strconv\"\n@@ -101,3 +102,38 @@ func TestQueryWithoutLimit(t *testing.T) {\n \trequire.Len(t, results, 200)\n \trequire.Equal(t, []int{100, 100, 100}, *sizes)\n }\n+\n+func TestHunterQueryAPIError(t *testing.T) {\n+\t// Hunter reports an invalid key or an exhausted quota with HTTP 200 and\n+\t// the failure in the body code.\n+\tfor name, body := range map[string]string{\n+\t\t\"msg\":     `{\"code\":401,\"msg\":\"invalid token\",\"data\":null}`,\n+\t\t\"message\": `{\"code\":401,\"message\":\"invalid token\",\"data\":null}`,\n+\t} {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\tts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\t\t\t_, _ = fmt.Fprint(w, body)\n+\t\t\t}))\n+\t\t\tdefer ts.Close()\n+\n+\t\t\toriginalURL := URL\n+\t\t\tURL = ts.URL + \"?api-key=%s&search=%s&page=%d&page_size=%d&is_web=%d&start_time=%s&end_time=%s\"\n+\t\t\tdefer func() { URL = originalURL }()\n+\n+\t\t\tkeys := &sources.Keys{HunterToken: \"test-hunter-key\"}\n+\t\t\tsession, err := sources.NewSession(keys, 1, 5, 0, []string{\"hunter\"}, time.Second, \"\")\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tch, err := (&Agent{}).Query(context.Background(), session, &sources.Query{Query: \"ip=\\\"1.1.1.1\\\"\", Limit: 10})\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tvar results []sources.Result\n+\t\t\tfor result := range ch {\n+\t\t\t\tresults = append(results, result)\n+\t\t\t}\n+\t\t\trequire.Len(t, results, 1)\n+\t\t\trequire.EqualError(t, results[0].Error, \"hunter error (code 401): invalid token\")\n+\t\t\trequire.Equal(t, \"hunter\", results[0].Source)\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "sources/agent/hunter/response.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -15,7 +15,8 @@ type responseData struct {\n }\n \n type Response struct {\n-\tCode int          `json:\"code\"`\n-\tData responseData `json:\"data\"`\n-\tMsg  string       `json:\"msg\"`\n+\tCode    int          `json:\"code\"`\n+\tData    responseData `json:\"data\"`\n+\tMsg     string       `json:\"msg\"`\n+\tMessage string       `json:\"message\"`\n }"
+  }
+ ],
+ "test_files": [
+  "sources/agent/hunter/hunter_test.go"
+ ]
+}

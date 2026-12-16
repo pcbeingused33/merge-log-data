@@ -1,0 +1,33 @@
+{
+ "repo": "PostHog/posthog-go",
+ "number": 512,
+ "url": "https://github.com/PostHog/posthog-go/pull/512",
+ "title": "fix(flags): treat uint and json.Number as orderable in local evaluation",
+ "merged_at": "2026-12-14T17:21:48Z",
+ "files": [
+  {
+   "filename": ".changeset/orderable-uint-json-number.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"posthog-go\": patch\n+---\n+\n+Local evaluation of `gt`, `gte`, `lt` and `lte` now treats `uint` and `json.Number` values as numbers, so a flag compared against one of them is evaluated locally instead of failing as not orderable."
+  },
+  {
+   "filename": "feature_flags_matching_test.go",
+   "status": "modified",
+   "additions": 36,
+   "deletions": 0,
+   "patch": "@@ -1,6 +1,7 @@\n package posthog\n \n import (\n+\t\"encoding/json\"\n \t\"errors\"\n \t\"math\"\n \t\"runtime\"\n@@ -417,6 +418,41 @@ func TestMatchPropertyNumberStoredAsString(t *testing.T) {\n \t}\n }\n \n+func TestMatchPropertyOrderableUintAndJSONNumber(t *testing.T) {\n+\t// uint and json.Number are numbers everywhere else in the SDK, so a comparison against\n+\t// one of them has to be evaluated locally instead of failing as not orderable.\n+\tfor _, test := range []struct {\n+\t\tname     string\n+\t\tvalue    interface{}\n+\t\toperator string\n+\t\toverride interface{}\n+\t\texpected bool\n+\t}{\n+\t\t{\"uint person property\", 18, \"gt\", uint(30), true},\n+\t\t{\"uint operand\", uint(18), \"lte\", 17, true},\n+\t\t{\"json.Number person property\", 18, \"gte\", json.Number(\"18\"), true},\n+\t\t{\"json.Number operand\", json.Number(\"18.5\"), \"lt\", 18, true},\n+\t\t{\"json.Number does not match\", json.Number(\"18\"), \"gt\", 3, false},\n+\t} {\n+\t\tt.Run(test.name, func(t *testing.T) {\n+\t\t\tproperty := FlagProperty{Key: \"Number\", Value: test.value, Operator: test.operator}\n+\t\t\tmatched, err := matchProperty(property, NewProperties().Set(\"Number\", test.override))\n+\t\t\trequire.NoError(t, err)\n+\t\t\trequire.Equal(t, test.expected, matched)\n+\t\t})\n+\t}\n+}\n+\n+func TestMatchPropertyNonNumericJSONNumberIsNotOrderable(t *testing.T) {\n+\tfor _, value := range []json.Number{\"not-a-number\", \"NaN\", \"Inf\"} {\n+\t\tt.Run(string(value), func(t *testing.T) {\n+\t\t\tproperty := FlagProperty{Key: \"Number\", Value: value, Operator: \"gt\"}\n+\t\t\t_, err := matchProperty(property, NewProperties().Set(\"Number\", 7))\n+\t\t\trequire.Error(t, err)\n+\t\t})\n+\t}\n+}\n+\n func TestMatchPropertyNonNumericStringIsNotOrderable(t *testing.T) {\n \t// ParseFloat accepts \"NaN\" and \"Inf\", and a NaN comparison is false whichever way it is\n \t// asked, so accepting one would answer the condition instead of falling back."
+  },
+  {
+   "filename": "featureflags.go",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 0,
+   "patch": "@@ -3161,6 +3161,8 @@ func interfaceToFloat(val interface{}) (float64, error) {\n \t\ti = float64(t)\n \tcase float64:\n \t\ti = float64(t)\n+\tcase uint:\n+\t\ti = float64(t)\n \tcase uint8:\n \t\ti = float64(t)\n \tcase uint16:\n@@ -3180,6 +3182,13 @@ func interfaceToFloat(val interface{}) (float64, error) {\n \t\t\treturn 0.0, errors.New(\"argument not orderable\")\n \t\t}\n \t\ti = parsed\n+\tcase json.Number:\n+\t\t// A number decoded with UseNumber. Same NaN and Inf rule as the string form.\n+\t\tparsed, err := strconv.ParseFloat(string(t), 64)\n+\t\tif err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {\n+\t\t\treturn 0.0, errors.New(\"argument not orderable\")\n+\t\t}\n+\t\ti = parsed\n \tdefault:\n \t\terrMessage := \"argument not orderable\"\n \t\treturn 0.0, errors.New(errMessage)"
+  }
+ ],
+ "test_files": [
+  "feature_flags_matching_test.go"
+ ]
+}

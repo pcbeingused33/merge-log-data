@@ -1,0 +1,64 @@
+{
+ "repo": "aws-cloudformation/cfn-lint",
+ "number": 4973,
+ "url": "https://github.com/aws-cloudformation/cfn-lint/pull/4973",
+ "title": "fix(E3635): add Neptune x2iezn and x2iedn instance classes missing from pricing data",
+ "merged_at": "2026-12-15T20:40:28Z",
+ "files": [
+  {
+   "filename": "scripts/update_schemas_from_aws_api.py",
+   "status": "modified",
+   "additions": 42,
+   "deletions": 0,
+   "patch": "@@ -14,6 +14,8 @@\n from botocore.client import Config\n from botocore.exceptions import BotoCoreError, ClientError\n \n+from cfnlint.helpers import REGIONS\n+\n LOGGER = logging.getLogger(\"cfnlint\")\n \n session = boto3.session.Session()\n@@ -504,6 +506,44 @@ def rds_api():\n     write_db_instance_version_dbinstanceclass(results_db_instance_class)\n \n \n+def get_rds_client(region):\n+    return session.client(\"rds\", region_name=region, config=config)\n+\n+\n+def write_neptune_db_instance_class(results):\n+    schema = {}\n+    for region, instance_classes in sorted(results.items()):\n+        if instance_classes:\n+            schema[region] = {\"enum\": sorted(instance_classes)}\n+\n+    write_output(\"aws_neptune_dbinstance\", \"dbinstanceclass_enum\", schema)\n+\n+\n+def neptune_api():\n+    results = {}\n+    for region in REGIONS:\n+        LOGGER.info(f\"Starting Neptune DB options collection for region {region!r}\")\n+        region_client = get_rds_client(region)\n+        classes = set()\n+        try:\n+            for page in region_client.get_paginator(\n+                \"describe_orderable_db_instance_options\"\n+            ).paginate(Engine=\"neptune\"):\n+                for options in page.get(\"OrderableDBInstanceOptions\", []):\n+                    db_instance_class = options.get(\"DBInstanceClass\")\n+                    if db_instance_class:\n+                        classes.add(db_instance_class)\n+        except ClientError as err:\n+            LOGGER.warning(\n+                f\"Failed to get Neptune DB options for region {region!r}: {err}\"\n+            )\n+            continue\n+        if classes:\n+            results[region] = classes\n+\n+    write_neptune_db_instance_class(results)\n+\n+\n def get_ec2_instance_types(region):\n     \"\"\"Instance types EC2 offers in a region (#4748, #5072)\"\"\"\n     client = session.client(\"ec2\", region_name=region, config=config)\n@@ -636,6 +676,8 @@ def main():\n     configure_logging()\n     LOGGER.info(\"Starting RDS data collection\")\n     rds_api()\n+    LOGGER.info(\"Starting Neptune data collection\")\n+    neptune_api()\n     LOGGER.info(\"Starting Elasticache data collection\")\n     elasticache_api()\n     LOGGER.info(\"Starting EC2 data collection\")"
+  },
+  {
+   "filename": "scripts/update_specs_from_pricing.py",
+   "status": "modified",
+   "additions": 0,
+   "deletions": 7,
+   "patch": "@@ -442,13 +442,6 @@ def main():\n             \"AmazonDocDB\", [\"Database Instance\"], default=set([\"db.serverless\"])\n         ),\n     )\n-    write_output(\n-        \"aws_neptune_dbinstance\",\n-        \"dbinstanceclass_enum\",\n-        get_results(\n-            \"AmazonNeptune\", [\"Database Instance\"], default=set([\"db.serverless\"])\n-        ),\n-    )\n     write_output(\n         \"aws_elasticache_cachecluster\",\n         \"cachenodetype_enum\","
+  },
+  {
+   "filename": "src/cfnlint/data/schemas/extensions/aws_neptune_dbinstance/dbinstanceclass_enum.json",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 4,
+   "patch": "@@ -481,7 +481,14 @@\n    \"db.r8g.xlarge\",\n    \"db.serverless\",\n    \"db.t3.medium\",\n-   \"db.t4g.medium\"\n+   \"db.t4g.medium\",\n+   \"db.x2iedn.16xlarge\",\n+   \"db.x2iedn.24xlarge\",\n+   \"db.x2iedn.2xlarge\",\n+   \"db.x2iedn.32xlarge\",\n+   \"db.x2iedn.4xlarge\",\n+   \"db.x2iedn.8xlarge\",\n+   \"db.x2iedn.xlarge\"\n   ]\n  },\n  \"ap-southeast-2\": {\n@@ -919,7 +926,7 @@\n    \"db.t4g.medium\"\n   ]\n  },\n- \"description\": \"Automatically updated using update_specs_from_pricing\",\n+ \"description\": \"Automatically updated using aws api\",\n  \"eu-central-1\": {\n   \"enum\": [\n    \"db.r4.2xlarge\",\n@@ -1598,7 +1605,12 @@\n    \"db.x2iedn.32xlarge\",\n    \"db.x2iedn.4xlarge\",\n    \"db.x2iedn.8xlarge\",\n-   \"db.x2iedn.xlarge\"\n+   \"db.x2iedn.xlarge\",\n+   \"db.x2iezn.12xlarge\",\n+   \"db.x2iezn.2xlarge\",\n+   \"db.x2iezn.4xlarge\",\n+   \"db.x2iezn.6xlarge\",\n+   \"db.x2iezn.8xlarge\"\n   ]\n  },\n  \"us-east-2\": {\n@@ -1953,7 +1965,12 @@\n    \"db.x2iedn.32xlarge\",\n    \"db.x2iedn.4xlarge\",\n    \"db.x2iedn.8xlarge\",\n-   \"db.x2iedn.xlarge\"\n+   \"db.x2iedn.xlarge\",\n+   \"db.x2iezn.12xlarge\",\n+   \"db.x2iezn.2xlarge\",\n+   \"db.x2iezn.4xlarge\",\n+   \"db.x2iezn.6xlarge\",\n+   \"db.x2iezn.8xlarge\"\n   ]\n  }\n }"
+  },
+  {
+   "filename": "test/unit/module/maintenance/test_update_schemas_from_aws_api.py",
+   "status": "modified",
+   "additions": 81,
+   "deletions": 0,
+   "patch": "@@ -8,6 +8,8 @@\n from test.testlib.testcase import BaseTestCase\n from unittest.mock import patch\n \n+from botocore.exceptions import ClientError\n+\n _ENGINE_VERSIONS = [\n     {\"Engine\": \"mysql\", \"EngineVersion\": \"8.0.42\", \"Status\": \"available\"},\n     {\"Engine\": \"mysql\", \"EngineVersion\": \"5.7.44\", \"Status\": \"deprecated\"},\n@@ -110,6 +112,84 @@ def test_available_and_deprecated_versions_are_unchanged(self):\n         self.assertEqual(deprecated_results, {\"mysql\": {\"5.7.44\": {}}})\n \n \n+class _NeptuneOrderablePaginator:\n+    def __init__(self, options):\n+        self._options = options\n+\n+    def paginate(self, Engine):\n+        if Engine != \"neptune\":\n+            raise AssertionError(f\"unexpected engine {Engine!r}\")\n+        if isinstance(self._options, Exception):\n+            raise self._options\n+        return iter([{\"OrderableDBInstanceOptions\": self._options}])\n+\n+\n+class _StubNeptuneRdsClient:\n+    def __init__(self, options):\n+        self._options = options\n+\n+    def get_paginator(self, operation_name):\n+        if operation_name == \"describe_orderable_db_instance_options\":\n+            return _NeptuneOrderablePaginator(self._options)\n+        raise AssertionError(f\"unexpected operation {operation_name!r}\")\n+\n+\n+class TestNeptuneDbInstanceClass(BaseTestCase):\n+    \"\"\"Neptune DBInstanceClass enums come from DescribeOrderableDBInstanceOptions.\"\"\"\n+\n+    def test_neptune_api_writes_per_region_instance_classes(self):\n+        \"\"\"Each region gets only the DBInstanceClass values returned for that region.\"\"\"\n+        module = _load_update_schemas_from_aws_api()\n+        region_options = {\n+            \"us-east-1\": [\n+                {\"DBInstanceClass\": \"db.r6g.large\"},\n+                {\"DBInstanceClass\": \"db.x2iezn.2xlarge\"},\n+                {\"DBInstanceClass\": \"db.serverless\"},\n+            ],\n+            \"us-west-2\": [\n+                {\"DBInstanceClass\": \"db.r6g.large\"},\n+                {\"DBInstanceClass\": \"db.x2iezn.2xlarge\"},\n+            ],\n+            \"eu-west-1\": [\n+                {\"DBInstanceClass\": \"db.r6g.large\"},\n+            ],\n+            \"ap-southeast-1\": [\n+                {\"DBInstanceClass\": \"db.r6g.large\"},\n+                {\"DBInstanceClass\": \"db.x2iedn.xlarge\"},\n+            ],\n+            \"af-south-1\": ClientError(\n+                {\"Error\": {\"Code\": \"OptInRequired\", \"Message\": \"Opt-in required\"}},\n+                \"DescribeOrderableDBInstanceOptions\",\n+            ),\n+        }\n+\n+        with (\n+            patch.object(module, \"REGIONS\", list(region_options.keys())),\n+            patch.object(\n+                module,\n+                \"get_rds_client\",\n+                side_effect=lambda region: _StubNeptuneRdsClient(\n+                    region_options[region]\n+                ),\n+            ),\n+            patch.object(module, \"write_output\") as write_output,\n+        ):\n+            module.neptune_api()\n+\n+        write_output.assert_called_once_with(\n+            \"aws_neptune_dbinstance\",\n+            \"dbinstanceclass_enum\",\n+            {\n+                \"ap-southeast-1\": {\"enum\": [\"db.r6g.large\", \"db.x2iedn.xlarge\"]},\n+                \"eu-west-1\": {\"enum\": [\"db.r6g.large\"]},\n+                \"us-east-1\": {\n+                    \"enum\": [\"db.r6g.large\", \"db.serverless\", \"db.x2iezn.2xlarge\"]\n+                },\n+                \"us-west-2\": {\"enum\": [\"db.r6g.large\", \"db.x2iezn.2xlarge\"]},\n+            },\n+        )\n+\n+\n class _StubShape:\n     def __init__(self, enum):\n         self.enum = enum\n@@ -190,6 +270,7 @@ def test_main_collects_sagemaker(self):\n         with (\n             patch.object(module, \"configure_logging\"),\n             patch.object(module, \"rds_api\"),\n+            patch.object(module, \"neptune_api\"),\n             patch.object(module, \"elasticache_api\"),\n             patch.object(module, \"sagemaker_api\") as sagemaker_api,\n         ):"
+  },
+  {
+   "filename": "test/unit/module/maintenance/test_update_specs_from_pricing.py",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -60,6 +60,27 @@ def get_paginator(service):\n             {\"us-east-1\": set([\"db.serverless\", \"db.r6g.large\"])},\n         )\n \n+    def test_main_does_not_write_neptune(self):\n+        \"\"\"Neptune instance classes are collected from RDS API, not pricing.\"\"\"\n+        module = _load_update_specs_from_pricing()\n+        requested_services = []\n+\n+        def get_paginator(service):\n+            requested_services.append(service)\n+            return []\n+\n+        with (\n+            patch.object(module, \"configure_logging\"),\n+            patch.object(module, \"get_paginator\", side_effect=get_paginator),\n+            patch.object(module, \"get_rds_pricing\"),\n+            patch.object(module, \"write_output\") as write_output,\n+        ):\n+            module.main()\n+\n+        written_resources = {call.args[0] for call in write_output.call_args_list}\n+        self.assertNotIn(\"aws_neptune_dbinstance\", written_resources)\n+        self.assertNotIn(\"AmazonNeptune\", requested_services)\n+\n     def test_get_results_copies_default_values_per_region(self):\n         \"\"\"Default values stay isolated between generated region enums.\"\"\"\n         module = _load_update_specs_from_pricing()"
+  },
+  {
+   "filename": "test/unit/rules/resources/neptune/__init__.py",
+   "status": "added",
+   "additions": 0,
+   "deletions": 0,
+   "patch": null
+  },
+  {
+   "filename": "test/unit/rules/resources/neptune/test_db_instance_class_enum.py",
+   "status": "added",
+   "additions": 41,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,41 @@\n+\"\"\"\n+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.\n+SPDX-License-Identifier: MIT-0\n+\"\"\"\n+\n+import pytest\n+\n+from cfnlint.rules.resources.neptune.DBInstanceDBInstanceClassEnum import (\n+    DBInstanceDBInstanceClassEnum,\n+)\n+\n+\n+@pytest.fixture(scope=\"module\")\n+def rule():\n+    rule = DBInstanceDBInstanceClassEnum()\n+    yield rule\n+\n+\n+@pytest.mark.parametrize(\n+    \"name,instance,regions,err_count\",\n+    [\n+        (\"Valid instance class\", \"db.r6g.large\", [\"us-east-1\"], 0),\n+        (\"Valid serverless\", \"db.serverless\", [\"us-east-1\"], 0),\n+        (\"x2iezn in us-east-1\", \"db.x2iezn.2xlarge\", [\"us-east-1\"], 0),\n+        (\"x2iezn 12xlarge in us-west-2\", \"db.x2iezn.12xlarge\", [\"us-west-2\"], 0),\n+        (\"x2iedn in ap-southeast-1\", \"db.x2iedn.xlarge\", [\"ap-southeast-1\"], 0),\n+        (\n+            \"x2iedn 32xlarge in ap-southeast-1\",\n+            \"db.x2iedn.32xlarge\",\n+            [\"ap-southeast-1\"],\n+            0,\n+        ),\n+        (\"x2iezn not offered in eu-west-1\", \"db.x2iezn.2xlarge\", [\"eu-west-1\"], 1),\n+        (\"Not a Neptune instance class\", \"db.m5.large\", [\"us-east-1\"], 1),\n+    ],\n+)\n+def test_validate(name, instance, regions, err_count, rule, validator):\n+    validator = validator.evolve(context=validator.context.evolve(regions=regions))\n+    errors = list(rule.validate(validator, \"\", instance, {}))\n+\n+    assert len(errors) == err_count, f\"Test {name!r} got {errors!r}\""
+  }
+ ],
+ "test_files": [
+  "test/unit/module/maintenance/test_update_schemas_from_aws_api.py",
+  "test/unit/module/maintenance/test_update_specs_from_pricing.py",
+  "test/unit/rules/resources/neptune/__init__.py",
+  "test/unit/rules/resources/neptune/test_db_instance_class_enum.py"
+ ]
+}

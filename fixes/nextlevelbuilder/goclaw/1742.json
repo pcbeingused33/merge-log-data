@@ -1,0 +1,33 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1742,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1742",
+ "title": "fix(telegram): align chunkHTML and DraftStream truncation to UTF-8 rune boundaries",
+ "merged_at": "2026-12-09T13:08:53Z",
+ "files": [
+  {
+   "filename": "internal/channels/telegram/format.go",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 3,
+   "patch": "@@ -4,6 +4,7 @@ import (\n \t\"fmt\"\n \t\"regexp\"\n \t\"strings\"\n+\t\"unicode/utf8\"\n \n \t\"github.com/mattn/go-runewidth\"\n )\n@@ -392,6 +393,24 @@ func chunkPlainText(text string, maxLen int) []string {\n \treturn chunkHTML(text, maxLen)\n }\n \n+// floorUTF8Boundary returns the largest byte offset <= maxBytes that does not\n+// split a multi-byte UTF-8 rune. If maxBytes is smaller than the first rune,\n+// it returns the byte length of the first rune to guarantee forward progress.\n+func floorUTF8Boundary(s string, maxBytes int) int {\n+\tif maxBytes >= len(s) {\n+\t\treturn len(s)\n+\t}\n+\tcut := maxBytes\n+\tfor cut > 0 && !utf8.RuneStart(s[cut]) {\n+\t\tcut--\n+\t}\n+\tif cut == 0 {\n+\t\t_, size := utf8.DecodeRuneInString(s)\n+\t\treturn size\n+\t}\n+\treturn cut\n+}\n+\n func chunkHTML(text string, maxLen int) []string {\n \tif len(text) <= maxLen {\n \t\treturn []string{text}\n@@ -407,7 +426,7 @@ func chunkHTML(text string, maxLen int) []string {\n \t\t}\n \n \t\t// Strategy: search backwards for best natural breakpoint within maxLen.\n-\t\tcutAt := maxLen\n+\t\tcutAt := floorUTF8Boundary(remaining, maxLen)\n \n \t\t// 1. Look for preferred boundaries: paragraph, then newline, then space.\n \t\tif idx := strings.LastIndex(remaining[:cutAt], \"\\n\\n\"); idx > 0 {\n@@ -439,9 +458,9 @@ func chunkHTML(text string, maxLen int) []string {\n \t\t}\n \n \t\t// 3. Fallback for monolithic blocks: if boundaries or safety moved cutAt to 0,\n-\t\t// force progress by using maxLen anyway. This avoids infinite loops.\n+\t\t// force progress by using maxLen (aligned to UTF-8 boundary) anyway. This avoids infinite loops.\n \t\tif cutAt <= 0 {\n-\t\t\tcutAt = maxLen\n+\t\t\tcutAt = floorUTF8Boundary(remaining, maxLen)\n \t\t}\n \n \t\tchunks = append(chunks, strings.TrimRight(remaining[:cutAt], \" \\n\"))"
+  },
+  {
+   "filename": "internal/channels/telegram/format_test.go",
+   "status": "modified",
+   "additions": 83,
+   "deletions": 0,
+   "patch": "@@ -1,8 +1,11 @@\n package telegram\n \n import (\n+\t\"context\"\n \t\"strings\"\n \t\"testing\"\n+\t\"time\"\n+\t\"unicode/utf8\"\n )\n \n func TestDisplayWidth(t *testing.T) {\n@@ -221,3 +224,83 @@ func TestMarkdownToTelegramHTML_URLsWithUnderscores(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestChunkHTML_UTF8Boundaries(t *testing.T) {\n+\ttests := []struct {\n+\t\tname   string\n+\t\tinput  string\n+\t\tmaxLen int\n+\t}{\n+\t\t{\n+\t\t\tname:   \"Chinese without spaces\",\n+\t\t\tinput:  strings.Repeat(\"中文测试\", 5), // 60 bytes, 3 bytes/rune\n+\t\t\tmaxLen: 10,                         // not a multiple of 3\n+\t\t},\n+\t\t{\n+\t\t\tname:   \"Japanese without spaces\",\n+\t\t\tinput:  strings.Repeat(\"日本語テスト\", 4), // 72 bytes\n+\t\t\tmaxLen: 10,\n+\t\t},\n+\t\t{\n+\t\t\tname:   \"Thai without spaces\",\n+\t\t\tinput:  strings.Repeat(\"ภาษาไทย\", 4), // 84 bytes\n+\t\t\tmaxLen: 10,\n+\t\t},\n+\t\t{\n+\t\t\tname:   \"4-byte emoji without spaces\",\n+\t\t\tinput:  strings.Repeat(\"🚀\", 6), // 24 bytes\n+\t\t\tmaxLen: 10,\n+\t\t},\n+\t\t{\n+\t\t\tname:   \"unclosed tag fallback with multibyte UTF-8\",\n+\t\t\tinput:  `<a href=\"中文测试中文测试\">`, // '<' at 0 forces cutAt <= 0 fallback\n+\t\t\tmaxLen: 10,\n+\t\t},\n+\t\t{\n+\t\t\tname:   \"maxLen smaller than single rune\",\n+\t\t\tinput:  \"你好\",\n+\t\t\tmaxLen: 2,\n+\t\t},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tchunks := chunkHTML(tt.input, tt.maxLen)\n+\t\t\tif len(chunks) == 0 {\n+\t\t\t\tt.Fatalf(\"expected non-empty chunks\")\n+\t\t\t}\n+\t\t\tfor i, c := range chunks {\n+\t\t\t\tif !utf8.ValidString(c) {\n+\t\t\t\t\tt.Errorf(\"chunk[%d] is not valid UTF-8: %q\", i, c)\n+\t\t\t\t}\n+\t\t\t\tif tt.maxLen >= utf8.UTFMax && len(c) > tt.maxLen {\n+\t\t\t\t\tt.Errorf(\"chunk[%d] len %d exceeds maxLen %d\", i, len(c), tt.maxLen)\n+\t\t\t\t}\n+\t\t\t}\n+\t\t\tif got := strings.Join(chunks, \"\"); got != tt.input {\n+\t\t\t\tt.Errorf(\"rejoined chunks mismatch:\\ngot:  %q\\nwant: %q\", got, tt.input)\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n+func TestDraftStreamUpdate_UTF8Truncation(t *testing.T) {\n+\tds := &DraftStream{\n+\t\tthrottle: time.Hour,\n+\t\tlastEdit: time.Now(), // throttled so Update stores pending without calling bot\n+\t}\n+\n+\t// 1400 * 3 = 4200 bytes > streamMaxChars (4096); 4096 % 3 == 1 splits a rune\n+\tinput := strings.Repeat(\"你\", 1400)\n+\tds.Update(context.Background(), input)\n+\n+\tif !utf8.ValidString(ds.pending) {\n+\t\tt.Fatalf(\"ds.pending is not valid UTF-8 after truncation (len=%d)\", len(ds.pending))\n+\t}\n+\tif len(ds.pending) > streamMaxChars {\n+\t\tt.Fatalf(\"ds.pending len %d exceeds streamMaxChars %d\", len(ds.pending), streamMaxChars)\n+\t}\n+\tif len(ds.pending) != 4095 {\n+\t\tt.Fatalf(\"ds.pending len = %d, want 4095\", len(ds.pending))\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/channels/telegram/stream.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -125,9 +125,9 @@ func (ds *DraftStream) Update(ctx context.Context, text string) {\n \t\treturn\n \t}\n \n-\t// Truncate to Telegram max\n+\t// Truncate to Telegram max (without splitting a multi-byte UTF-8 rune)\n \tif len(text) > streamMaxChars {\n-\t\ttext = text[:streamMaxChars]\n+\t\ttext = text[:floorUTF8Boundary(text, streamMaxChars)]\n \t}\n \n \t// Dedup: skip if text unchanged"
+  }
+ ],
+ "test_files": [
+  "internal/channels/telegram/format_test.go"
+ ]
+}

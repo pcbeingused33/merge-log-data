@@ -1,0 +1,33 @@
+{
+ "repo": "PostHog/posthog-elixir",
+ "number": 278,
+ "url": "https://github.com/PostHog/posthog-elixir/pull/278",
+ "title": "fix(llm-analytics): keep Gemini usage when candidatesTokenCount is missing",
+ "merged_at": "2026-12-14T17:18:48Z",
+ "files": [
+  {
+   "filename": ".sampo/changesets/gemini-missing-candidates-tokens.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+hex/posthog: patch\n+---\n+\n+Keep the model and token counts in Req LLM analytics when a Gemini response omits `candidatesTokenCount`."
+  },
+  {
+   "filename": "lib/posthog/integrations/llm_analytics/req.ex",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 5,
+   "patch": "@@ -346,12 +346,11 @@ defmodule PostHog.Integrations.LLMAnalytics.Req do\n   defp response_properties(%{\n          \"candidates\" => output,\n          \"modelVersion\" => model,\n-         \"usageMetadata\" =>\n-           %{\n-             \"promptTokenCount\" => input_tokens,\n-             \"candidatesTokenCount\" => candidates_tokens\n-           } = usage\n+         \"usageMetadata\" => %{\"promptTokenCount\" => input_tokens} = usage\n        }) do\n+    # Gemini omits candidatesTokenCount when no candidate tokens were produced\n+    # (e.g. the thinking budget used up maxOutputTokens).\n+    candidates_tokens = usage[\"candidatesTokenCount\"] || 0\n     reasoning_tokens = usage[\"thoughtsTokenCount\"] || 0\n \n     # Built-in tools report retrieved content separately from promptTokenCount."
+  },
+  {
+   "filename": "test/posthog/integrations/llm_analytics/req_test.exs",
+   "status": "modified",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -864,6 +864,49 @@ defmodule PostHog.Integrations.LLMAnalytics.ReqTest do\n            ] = all_captured(@supervisor_name)\n   end\n \n+  test \"captures Gemini generateContent properties without candidatesTokenCount\", %{req: req} do\n+    Req.Test.expect(@mock_module, fn conn ->\n+      Req.Test.json(conn, %{\n+        \"candidates\" => [\n+          %{\n+            \"content\" => %{\"role\" => \"model\"},\n+            \"finishReason\" => \"MAX_TOKENS\",\n+            \"index\" => 0\n+          }\n+        ],\n+        \"modelVersion\" => \"gemini-2.5-flash\",\n+        \"responseId\" => \"ukoeaZ6wG8aM_PUPlbuE-A9\",\n+        \"usageMetadata\" => %{\n+          \"promptTokenCount\" => 12,\n+          \"thoughtsTokenCount\" => 31,\n+          \"totalTokenCount\" => 43\n+        }\n+      })\n+    end)\n+\n+    assert %{status: 200, body: %{}} =\n+             Req.post!(req,\n+               url:\n+                 \"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent\",\n+               path_params: [model: \"gemini-2.5-flash\"],\n+               path_params_style: :curly,\n+               json: %{contents: %{parts: [%{text: \"Hi\"}]}}\n+             )\n+\n+    assert [\n+             %{\n+               event: \"$ai_generation\",\n+               properties: %{\n+                 \"$ai_input_tokens\": 12,\n+                 \"$ai_output_tokens\": 31,\n+                 \"$ai_model\": \"gemini-2.5-flash\",\n+                 \"$ai_provider\": \"gemini\",\n+                 \"$ai_is_error\": false\n+               }\n+             }\n+           ] = all_captured(@supervisor_name)\n+  end\n+\n   test \"redacts credentials in structs nested in Gemini tool configs\", %{req: req} do\n     Req.Test.expect(@mock_module, &Req.Test.json(&1, %{}))\n "
+  }
+ ],
+ "test_files": [
+  "test/posthog/integrations/llm_analytics/req_test.exs"
+ ]
+}

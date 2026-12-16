@@ -1,0 +1,26 @@
+{
+ "repo": "grafana/sigma-rule-deployment",
+ "number": 470,
+ "url": "https://github.com/grafana/sigma-rule-deployment/pull/470",
+ "title": "fix(querytest): fail strict tests on Grafana response errors",
+ "merged_at": "2026-12-15T02:51:20Z",
+ "files": [
+  {
+   "filename": "internal/querytest/querytest.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -337,6 +337,11 @@ func (qt *QueryTester) TestQueries(queries map[string]string, cfg model.NamedCon\n \t\t\t}\n \n \t\t\tqueryResults = append(queryResults, result)\n+\t\t\t// Grafana currently returns HTTP 400 for query errors (handled in integrate.TestQuery).\n+\t\t\t// Guard against a 200 response with top-level errors in case that behaviour ever changes.\n+\t\t\tif !continueOnQueryTestingErrors && len(result.Stats.Errors) > 0 {\n+\t\t\t\treturn queryResults, fmt.Errorf(\"error testing query %s: %s\", query, strings.Join(result.Stats.Errors, \"; \"))\n+\t\t\t}\n \t\t}\n \t}\n "
+  },
+  {
+   "filename": "internal/querytest/querytest_test.go",
+   "status": "modified",
+   "additions": 48,
+   "deletions": 0,
+   "patch": "@@ -1431,3 +1431,51 @@ func TestToSIBytes(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+// TestTestQueriesHandlesResponseErrors verifies the defensive guard for a 200 response\n+// with top-level errors; Grafana currently returns HTTP 400 for query errors.\n+func TestTestQueriesHandlesResponseErrors(t *testing.T) {\n+\tt.Setenv(\"INTEGRATOR_GRAFANA_SA_TOKEN\", \"local-fixture\")\n+\tdefaults := model.ConfigBlock{\n+\t\tIntegration: model.IntegrationConfig{DataSource: \"logs\"},\n+\t\tDeployment:  model.DeploymentConfig{GrafanaInstance: model.GrafanaInstances{\"http://grafana.example.com\"}},\n+\t}\n+\tconst query = \"{job=\\\"test\\\"}\"\n+\tconst message = \"invalid expression\"\n+\tconst response = `{\"errors\":[{\"type\":\"bad_data\",\"message\":\"invalid expression\"}]}`\n+\tmock := newTestDatasourceQueryWithChangingStructure()\n+\toriginal := integrate.DefaultDatasourceQuery\n+\tintegrate.DefaultDatasourceQuery = mock\n+\tt.Cleanup(func() { integrate.DefaultDatasourceQuery = original })\n+\n+\tfor _, tt := range []struct {\n+\t\tname             string\n+\t\tbody             string\n+\t\tcontinueOnErrors bool\n+\t\twantError        bool\n+\t\twantDiagnostics  []string\n+\t}{\n+\t\t{name: \"strict\", body: response, wantError: true, wantDiagnostics: []string{message}},\n+\t\t{name: \"permissive\", body: response, continueOnErrors: true, wantDiagnostics: []string{message}},\n+\t\t{name: \"cancelled\", body: `{\"errors\":[{\"type\":\"cancelled\",\"message\":\"request cancelled\"}]}`},\n+\t\t{name: \"success\", body: `{\"results\":{}}`},\n+\t} {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tmock.AddMockResponse(query, tt.body)\n+\t\t\tqt := NewQueryTester(model.Configuration{}, nil, time.Second)\n+\t\t\tresults, err := qt.TestQueries(\n+\t\t\t\tmap[string]string{\"A0\": query},\n+\t\t\t\tmodel.NamedConfigBlock{Name: \"test\"},\n+\t\t\t\tdefaults, tt.continueOnErrors,\n+\t\t\t)\n+\t\t\tif tt.wantError {\n+\t\t\t\tassert.ErrorContains(t, err, message)\n+\t\t\t} else {\n+\t\t\t\tassert.NoError(t, err)\n+\t\t\t}\n+\t\t\tif assert.Len(t, results, 1) {\n+\t\t\t\tassert.ElementsMatch(t, tt.wantDiagnostics, results[0].Stats.Errors)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/querytest/querytest_test.go"
+ ]
+}

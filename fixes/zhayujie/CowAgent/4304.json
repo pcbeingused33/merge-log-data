@@ -1,0 +1,26 @@
+{
+ "repo": "zhayujie/CowAgent",
+ "number": 4304,
+ "url": "https://github.com/zhayujie/CowAgent/pull/4304",
+ "title": "fix(vision): allow a custom provider without an API key",
+ "merged_at": "2026-12-10T03:45:02Z",
+ "files": [
+  {
+   "filename": "agent/tools/vision/vision.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 3,
+   "patch": "@@ -743,8 +743,9 @@ def _build_custom_provider(self, provider_id: str, preferred_model: Optional[str\n             return None\n         api_key = (entry.get(\"api_key\") or \"\").strip()\n         api_base = (entry.get(\"api_base\") or \"\").strip()\n-        if not api_key or not api_base:\n-            logger.warning(f\"[Vision] custom provider '{provider_id}' missing api_key or api_base\")\n+        # api_key is optional: local endpoints (Ollama, LM Studio) need no auth.\n+        if not api_base:\n+            logger.warning(f\"[Vision] custom provider '{provider_id}' missing api_base\")\n             return None\n         model = preferred_model or entry.get(\"model\") or \"\"\n         if not model:\n@@ -1030,11 +1031,12 @@ def _call_api(self, provider: VisionProvider, model: str,\n         from models.openai.openai_http_client import resolve_host_headers\n         url = f\"{provider.api_base}{endpoint}\"\n         headers = {\n-            \"Authorization\": f\"Bearer {provider.api_key}\",\n             \"Content-Type\": \"application/json\",\n             **resolve_host_headers(url),\n             **provider.extra_headers,\n         }\n+        if provider.api_key:\n+            headers = {\"Authorization\": f\"Bearer {provider.api_key}\", **headers}\n \n         resp = requests.post(\n             url,"
+  },
+  {
+   "filename": "tests/test_vision_keyless_custom.py",
+   "status": "added",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,40 @@\n+\"\"\"A custom vision provider works without an API key (e.g. Ollama, LM Studio).\"\"\"\n+import os\n+import sys\n+from unittest import mock\n+\n+import pytest\n+\n+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))\n+\n+from agent.tools.vision.vision import Vision  # noqa: E402\n+\n+\n+def _build(monkeypatch, entry):\n+    values = {\"custom_providers\": [dict(entry, id=\"local01\", model=\"llava\")]}\n+    monkeypatch.setattr(\"models.custom_provider.conf\", lambda: dict(values))\n+    return Vision()._build_custom_provider(\"custom:local01\")\n+\n+\n+def _sent_headers(provider):\n+    with mock.patch(\"requests.post\") as post:\n+        post.return_value.status_code = 200\n+        post.return_value.json.return_value = {\"choices\": [{\"message\": {\"content\": \"a cat\"}}]}\n+        Vision()._call_api(provider, \"llava\", \"what is this?\", {\"type\": \"image_url\"})\n+    return post.call_args.kwargs[\"headers\"]\n+\n+\n+@pytest.mark.parametrize(\"entry\", [{\"api_key\": \"\"}, {}])\n+def test_keyless_custom_provider_sends_no_authorization(monkeypatch, entry):\n+    provider = _build(monkeypatch, dict(entry, api_base=\"http://localhost:11434/v1\"))\n+    assert provider is not None\n+    assert \"Authorization\" not in _sent_headers(provider)\n+\n+\n+def test_custom_provider_key_is_still_sent(monkeypatch):\n+    provider = _build(monkeypatch, {\"api_key\": \"sk-test\", \"api_base\": \"http://localhost:11434/v1\"})\n+    assert _sent_headers(provider)[\"Authorization\"] == \"Bearer sk-test\"\n+\n+\n+def test_custom_provider_without_api_base_stays_disabled(monkeypatch):\n+    assert _build(monkeypatch, {\"api_key\": \"\"}) is None"
+  }
+ ],
+ "test_files": [
+  "tests/test_vision_keyless_custom.py"
+ ]
+}

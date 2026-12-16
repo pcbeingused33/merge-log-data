@@ -1,0 +1,33 @@
+{
+ "repo": "resend/resend-go",
+ "number": 198,
+ "url": "https://github.com/resend/resend-go/pull/198",
+ "title": "fix(errors): expose the API error name on RateLimitError",
+ "merged_at": "2026-12-15T14:56:52Z",
+ "files": [
+  {
+   "filename": "errors.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -35,6 +35,12 @@ var ErrRateLimit = errors.New(\"rate limit exceeded\")\n \n // RateLimitError represents a rate limit error with metadata from response headers\n type RateLimitError struct {\n+\t// Name is the API error name, when available. It tells a per-second rate limit\n+\t// (\"rate_limit_exceeded\") apart from an exhausted sending quota\n+\t// (\"daily_quota_exceeded\", \"monthly_quota_exceeded\"), which retrying will not fix\n+\t// until the quota resets.\n+\tName string\n+\n \t// Message is the error message from the API\n \tMessage string\n "
+  },
+  {
+   "filename": "resend.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -270,13 +270,15 @@ func handleError(resp *http.Response) error {\n \t\tif strings.HasPrefix(resp.Header.Get(\"Content-Type\"), \"application/json\") {\n \t\t\terr := json.NewDecoder(resp.Body).Decode(r)\n \t\t\tif err != nil {\n-\t\t\t\tr.Message = resp.Status\n+\t\t\t\t// A failed decode can leave fields partially populated, so discard them.\n+\t\t\t\t*r = DefaultError{Message: resp.Status}\n \t\t\t}\n \t\t} else {\n \t\t\tr.Message = resp.Status\n \t\t}\n \n \t\treturn &RateLimitError{\n+\t\t\tName:       r.Name,\n \t\t\tMessage:    r.Message,\n \t\t\tLimit:      resp.Header.Get(\"ratelimit-limit\"),\n \t\t\tRemaining:  resp.Header.Get(\"ratelimit-remaining\"),\n@@ -314,6 +316,7 @@ type InvalidRequestError struct {\n }\n \n type DefaultError struct {\n+\tName    string `json:\"name\"`\n \tMessage string `json:\"message\"`\n }\n "
+  },
+  {
+   "filename": "resend_test.go",
+   "status": "modified",
+   "additions": 34,
+   "deletions": 0,
+   "patch": "@@ -257,6 +257,40 @@ func TestRateLimitErrorHandling(t *testing.T) {\n \tassert.Equal(t, \"60\", rateLimitErr.RetryAfter)\n }\n \n+func TestRateLimitErrorExposesQuotaName(t *testing.T) {\n+\ttests := []struct {\n+\t\tname    string\n+\t\tmessage string\n+\t}{\n+\t\t{name: \"rate_limit_exceeded\", message: \"Too many requests\"},\n+\t\t{name: \"daily_quota_exceeded\", message: \"You have reached your daily email sending quota.\"},\n+\t\t{name: \"monthly_quota_exceeded\", message: \"You have reached your monthly email sending quota.\"},\n+\t}\n+\n+\tfor _, tc := range tests {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tsetup()\n+\t\t\tdefer teardown()\n+\n+\t\t\tmux.HandleFunc(\"/emails\", func(w http.ResponseWriter, r *http.Request) {\n+\t\t\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\t\t\tw.WriteHeader(http.StatusTooManyRequests)\n+\t\t\t\tfmt.Fprintf(w, `{\"statusCode\":429,\"name\":%q,\"message\":%q}`, tc.name, tc.message)\n+\t\t\t})\n+\n+\t\t\t_, err := client.Emails.Send(&SendEmailRequest{To: []string{\"d@e.com\"}})\n+\n+\t\t\t// Quota errors are still rate limit errors for existing callers.\n+\t\t\tassert.True(t, errors.Is(err, ErrRateLimit))\n+\n+\t\t\tvar rateLimitErr *RateLimitError\n+\t\t\tassert.True(t, errors.As(err, &rateLimitErr))\n+\t\t\tassert.Equal(t, tc.name, rateLimitErr.Name)\n+\t\t\tassert.Equal(t, tc.message, rateLimitErr.Message)\n+\t\t})\n+\t}\n+}\n+\n func TestNewRequestSetsReplayableBody(t *testing.T) {\n \tclient := NewClient(\"123\")\n \treq, err := client.NewRequest(context.Background(), http.MethodPost, \"/emails\", map[string]string{\"a\": \"b\"})"
+  }
+ ],
+ "test_files": [
+  "resend_test.go"
+ ]
+}

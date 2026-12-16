@@ -1,0 +1,26 @@
+{
+ "repo": "Abilityai/trinity",
+ "number": 5128,
+ "url": "https://github.com/Abilityai/trinity/pull/5128",
+ "title": "fix(monitoring): on-request health checks use the stored monitoring config",
+ "merged_at": "2026-12-15T16:01:42Z",
+ "files": [
+  {
+   "filename": "src/backend/routers/monitoring.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 3,
+   "patch": "@@ -10,6 +10,7 @@\n - Manual health check triggers\n \"\"\"\n \n+import asyncio\n import json\n import logging\n from datetime import datetime, timezone\n@@ -423,7 +424,8 @@ async def get_agent_health(\n     if not aggregate_check:\n         # No health data - trigger a check\n         fresh = await perform_health_check(\n-            agent_name, DEFAULT_CONFIG, store_results=True)\n+            agent_name, await asyncio.to_thread(load_persisted_monitoring_config),\n+            store_results=True)\n         # Both build paths get the block, or a caller whose agent has never\n         # been checked would be told it has no metrics rather than that it has\n         # not been checked.\n@@ -572,7 +574,8 @@ async def trigger_health_check(\n         )\n \n     # Perform health check\n-    result = await perform_health_check(agent_name, DEFAULT_CONFIG, store_results=True)\n+    config = await asyncio.to_thread(load_persisted_monitoring_config)\n+    result = await perform_health_check(agent_name, config, store_results=True)\n \n     # Broadcast status if changed\n     previous_check = db.get_agent_health_history(agent_name, \"aggregate\", hours=1, limit=2)\n@@ -752,7 +755,8 @@ async def trigger_fleet_health_check(\n \n     # Run in background\n     async def run_checks():\n-        await perform_fleet_health_check(running_agents, DEFAULT_CONFIG, store_results=True)\n+        config = await asyncio.to_thread(load_persisted_monitoring_config)\n+        await perform_fleet_health_check(running_agents, config, store_results=True)\n \n     background_tasks.add_task(run_checks)\n "
+  },
+  {
+   "filename": "tests/unit/test_5112_manual_check_uses_stored_config.py",
+   "status": "added",
+   "additions": 74,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,74 @@\n+\"\"\"On-request health checks use the stored monitoring config (#5112).\n+\n+`POST /agents/{name}/check`, `POST /check-all` and `GET /agents/{name}` (no\n+stored check yet) passed the built-in DEFAULT_CONFIG to the health check, so a\n+stored `stuck_execution_threshold` was ignored and the stored state flipped\n+between the loop's answer and the manual one.\n+\"\"\"\n+\n+from __future__ import annotations\n+\n+import asyncio\n+import importlib\n+import json\n+from types import SimpleNamespace\n+\n+import pytest\n+\n+from db_harness import db_backend  # noqa: F401\n+\n+pytestmark = pytest.mark.unit\n+\n+_THRESHOLD = 7200\n+\n+\n+@pytest.fixture\n+def router(db_backend):  # noqa: F811\n+    from database import db\n+\n+    mod = importlib.import_module(\"routers.monitoring\")\n+    stored = mod.DEFAULT_CONFIG.model_copy(\n+        update={\"enabled\": True, \"stuck_execution_threshold\": _THRESHOLD}\n+    )\n+    db.set_setting(mod._MONITORING_CONFIG_KEY, json.dumps(stored.model_dump()))\n+    assert _THRESHOLD != mod.DEFAULT_CONFIG.stuck_execution_threshold\n+    return mod\n+\n+\n+def test_manual_check_passes_stored_config(router, monkeypatch):\n+    seen = []\n+\n+    async def fake_check(agent_name, config, store_results=False):\n+        seen.append(config)\n+        raise _Stop\n+\n+    monkeypatch.setattr(router, \"perform_health_check\", fake_check)\n+    with pytest.raises(_Stop):\n+        asyncio.run(\n+            router.trigger_health_check(\"a1\", current_user=SimpleNamespace(email=\"x\"))\n+        )\n+    assert seen[0].stuck_execution_threshold == _THRESHOLD\n+\n+\n+def test_check_all_passes_stored_config(router, monkeypatch):\n+    seen = []\n+\n+    async def fake_fleet(names, config, store_results=False):\n+        seen.append(config)\n+\n+    monkeypatch.setattr(router, \"perform_fleet_health_check\", fake_fleet)\n+    monkeypatch.setattr(\n+        \"services.docker_service.list_all_agents_fast\",\n+        lambda: [SimpleNamespace(name=\"a1\", status=\"running\", ephemeral=False)],\n+    )\n+    tasks = []\n+    bg = SimpleNamespace(add_task=lambda fn, *a: tasks.append(fn))\n+    asyncio.run(\n+        router.trigger_fleet_health_check(bg, current_user=SimpleNamespace(email=\"x\"))\n+    )\n+    asyncio.run(tasks[0]())\n+    assert seen[0].stuck_execution_threshold == _THRESHOLD\n+\n+\n+class _Stop(Exception):\n+    pass"
+  }
+ ],
+ "test_files": [
+  "tests/unit/test_5112_manual_check_uses_stored_config.py"
+ ]
+}

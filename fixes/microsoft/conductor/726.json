@@ -1,0 +1,33 @@
+{
+ "repo": "microsoft/conductor",
+ "number": 726,
+ "url": "https://github.com/microsoft/conductor/pull/726",
+ "title": "fix(providers): count cached prompt tokens in hermes usage",
+ "merged_at": "2026-12-10T15:23:04Z",
+ "files": [
+  {
+   "filename": "changelog.d/+hermes-cache-token-usage.fixed.md",
+   "status": "added",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,3 @@\n+The `hermes` provider now reports `input_tokens` including cached prompt tokens\n+and passes through the cache read/write counts, so token totals and cost are no\n+longer understated when prompt caching is active."
+  },
+  {
+   "filename": "src/conductor/providers/hermes.py",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 2,
+   "patch": "@@ -595,9 +595,16 @@ async def _finish_run(\n \n         # Populate token counts from the result dict when available.\n         # Use explicit None-check (not `or`) so legitimate zero is preserved.\n-        input_tokens: int | None = result.get(\"input_tokens\")\n+        # Hermes' ``input_tokens`` counts only the uncached part of the prompt,\n+        # while ``AgentOutput.input_tokens`` includes the cache buckets.\n+        # ``prompt_tokens`` is hermes' inclusive total, so it goes first.\n+        cache_read_tokens: int | None = result.get(\"cache_read_tokens\")\n+        cache_write_tokens: int | None = result.get(\"cache_write_tokens\")\n+        input_tokens: int | None = result.get(\"prompt_tokens\")\n         if input_tokens is None:\n-            input_tokens = result.get(\"prompt_tokens\")\n+            input_tokens = result.get(\"input_tokens\")\n+            if input_tokens is not None:\n+                input_tokens += (cache_read_tokens or 0) + (cache_write_tokens or 0)\n         output_tokens: int | None = result.get(\"output_tokens\")\n         if output_tokens is None:\n             output_tokens = result.get(\"completion_tokens\")\n@@ -643,6 +650,8 @@ async def _finish_run(\n             tokens_used=tokens_used,\n             input_tokens=input_tokens,\n             output_tokens=output_tokens,\n+            cache_read_tokens=cache_read_tokens,\n+            cache_write_tokens=cache_write_tokens,\n             last_call_input_tokens=last_call_input_tokens,\n             model=actual_model,\n             partial=is_partial,"
+  },
+  {
+   "filename": "tests/test_providers/test_hermes.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -377,6 +377,22 @@ def test_token_counts_populated(self, provider: HermesProvider) -> None:\n         assert output.output_tokens == 50\n         assert output.tokens_used == 150\n \n+    def test_cached_prompt_tokens_are_included_in_input_tokens(\n+        self, provider: HermesProvider\n+    ) -> None:\n+        \"\"\"Hermes' ``input_tokens`` excludes cache; conductor's must include it.\"\"\"\n+        result = _make_result(input_tokens=100, output_tokens=50, total_tokens=1150, api_calls=1)\n+        result.update(prompt_tokens=1100, cache_read_tokens=900, cache_write_tokens=100)\n+        with patch(\"conductor.providers.hermes.AIAgent\", create=True) as mock_agent:\n+            mock_agent.return_value.run_conversation.return_value = result\n+            output = self._run(provider.execute(_make_agent(), {}, \"p\"))\n+\n+        assert output.input_tokens == 1100\n+        assert output.cache_read_tokens == 900\n+        assert output.cache_write_tokens == 100\n+        assert output.last_call_input_tokens == 1100\n+        assert output.tokens_used == 1150\n+\n     def test_last_call_input_tokens_populated_for_single_call_run(\n         self, provider: HermesProvider\n     ) -> None:"
+  }
+ ],
+ "test_files": [
+  "tests/test_providers/test_hermes.py"
+ ]
+}

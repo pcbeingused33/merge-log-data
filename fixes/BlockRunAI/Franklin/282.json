@@ -1,0 +1,26 @@
+{
+ "repo": "BlockRunAI/Franklin",
+ "number": 282,
+ "url": "https://github.com/BlockRunAI/Franklin/pull/282",
+ "title": "fix(desktop): fill white background before JPEG encoding in prepareImageForUpload",
+ "merged_at": "2026-12-10T05:59:42Z",
+ "files": [
+  {
+   "filename": "apps/desktop/src/lib/image-compress.test.ts",
+   "status": "added",
+   "additions": 111,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,111 @@\n+import { afterEach, describe, expect, it, vi } from \"vitest\";\n+import { prepareImageForUpload } from \"./image-compress\";\n+\n+function setupBrowserMocks(opts: {\n+  naturalWidth: number;\n+  naturalHeight: number;\n+  dataUrl?: string;\n+  jpegDataUrl?: string;\n+}) {\n+  const ops: Array<{ op: string; fillStyle?: string; args: unknown[] }> = [];\n+  const ctx = {\n+    fillStyle: \"#000000\",\n+    fillRect: vi.fn((...args: unknown[]) => {\n+      ops.push({ op: \"fillRect\", fillStyle: ctx.fillStyle, args });\n+    }),\n+    drawImage: vi.fn((...args: unknown[]) => {\n+      ops.push({ op: \"drawImage\", args });\n+    }),\n+  };\n+\n+  const toDataURL = vi.fn(() => opts.jpegDataUrl ?? \"data:image/jpeg;base64,/9j/4AAQ\");\n+  const getContext = vi.spyOn(HTMLCanvasElement.prototype, \"getContext\").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);\n+  const toDataURLSpy = vi.spyOn(HTMLCanvasElement.prototype, \"toDataURL\").mockImplementation(toDataURL);\n+\n+  class MockFileReader {\n+    result: string | null = null;\n+    onload: (() => void) | null = null;\n+    onerror: (() => void) | null = null;\n+    readAsDataURL() {\n+      this.result = opts.dataUrl ?? \"data:image/png;base64,iVBORw0KGgo=\";\n+      queueMicrotask(() => this.onload?.());\n+    }\n+  }\n+\n+  class MockImage {\n+    naturalWidth = opts.naturalWidth;\n+    naturalHeight = opts.naturalHeight;\n+    onload: (() => void) | null = null;\n+    onerror: (() => void) | null = null;\n+    set src(_value: string) {\n+      queueMicrotask(() => this.onload?.());\n+    }\n+  }\n+\n+  vi.stubGlobal(\"FileReader\", MockFileReader);\n+  vi.stubGlobal(\"Image\", MockImage);\n+\n+  return { ops, ctx, getContext, toDataURLSpy };\n+}\n+\n+afterEach(() => {\n+  vi.unstubAllGlobals();\n+  vi.restoreAllMocks();\n+});\n+\n+describe(\"prepareImageForUpload\", () => {\n+  it(\"fills canvas with white before drawing when resizing a transparent PNG to JPEG\", async () => {\n+    const { ops, toDataURLSpy } = setupBrowserMocks({\n+      naturalWidth: 2000,\n+      naturalHeight: 1000,\n+    });\n+\n+    const file = new File([new Uint8Array(100)], \"diagram.png\", { type: \"image/png\" });\n+    const out = await prepareImageForUpload(file);\n+\n+    expect(out).toBe(\"data:image/jpeg;base64,/9j/4AAQ\");\n+    expect(toDataURLSpy).toHaveBeenCalledWith(\"image/jpeg\", 0.85);\n+    expect(ops).toHaveLength(2);\n+    expect(ops[0]).toEqual({\n+      op: \"fillRect\",\n+      fillStyle: \"#ffffff\",\n+      args: [0, 0, 1536, 768],\n+    });\n+    expect(ops[1]?.op).toBe(\"drawImage\");\n+    expect(ops[1]?.args.slice(1)).toEqual([0, 0, 1536, 768]);\n+  });\n+\n+  it(\"fills canvas with white before drawing when recompressing an image over 1 MB\", async () => {\n+    const { ops } = setupBrowserMocks({\n+      naturalWidth: 800,\n+      naturalHeight: 600,\n+    });\n+\n+    const file = new File([new Uint8Array(1_100_000)], \"logo.png\", { type: \"image/png\" });\n+    await prepareImageForUpload(file);\n+\n+    expect(ops).toHaveLength(2);\n+    expect(ops[0]).toEqual({\n+      op: \"fillRect\",\n+      fillStyle: \"#ffffff\",\n+      args: [0, 0, 800, 600],\n+    });\n+    expect(ops[1]?.op).toBe(\"drawImage\");\n+    expect(ops[1]?.args.slice(1)).toEqual([0, 0, 800, 600]);\n+  });\n+\n+  it(\"returns small images unchanged without canvas re-encoding\", async () => {\n+    const { ops, getContext } = setupBrowserMocks({\n+      naturalWidth: 400,\n+      naturalHeight: 300,\n+      dataUrl: \"data:image/png;base64,SMALL\",\n+    });\n+\n+    const file = new File([new Uint8Array(1024)], \"icon.png\", { type: \"image/png\" });\n+    const out = await prepareImageForUpload(file);\n+\n+    expect(out).toBe(\"data:image/png;base64,SMALL\");\n+    expect(getContext).not.toHaveBeenCalled();\n+    expect(ops).toHaveLength(0);\n+  });\n+});"
+  },
+  {
+   "filename": "apps/desktop/src/lib/image-compress.ts",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -69,6 +69,9 @@ export async function prepareImageForUpload(file: File): Promise<string> {\n   canvas.height = h;\n   const ctx = canvas.getContext(\"2d\");\n   if (!ctx) return original;\n+  // Composite transparent regions onto white before JPEG encoding (canvas defaults to transparent black).\n+  ctx.fillStyle = \"#ffffff\";\n+  ctx.fillRect(0, 0, w, h);\n   ctx.drawImage(img, 0, 0, w, h);\n \n   let quality = 0.85;"
+  }
+ ],
+ "test_files": [
+  "apps/desktop/src/lib/image-compress.test.ts"
+ ]
+}

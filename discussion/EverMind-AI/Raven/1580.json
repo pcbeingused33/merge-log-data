@@ -1,0 +1,60 @@
+{
+ "repo": "EverMind-AI/Raven",
+ "number": 1580,
+ "url": "https://github.com/EverMind-AI/Raven/pull/1580",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-08T12:34:56Z",
+   "body": "The stream now fails on a provider error instead of returning partial output. A local SSE stub confirmed normal success, an immediate error, and an error after a visible delta. In the last case the delta was delivered, but no completed reply was saved to history.\n\n- [P2] Preserve token usage already received when the stream fails (`raven/agent/subagent/backends/openai_api.py:229`). The new raise skips the code at lines 263-270 that publishes the last cumulative `usage` to the run and usage ledger and supplies it to the trace. With a `Hal` delta carrying 100 input / 20 output tokens followed by `{\"error\":{\"message\":\"overloaded\"}}`, HEAD raised as expected but both activity counts were unset. Publish already received usage once on the error path and still raise the provider error. A local mutation that did this kept the error and recorded 100 / 20; all 15 backend tests still passed. Please add a regression assertion for this case.\n\nVerification: 15 backend tests passed on HEAD. Removing error detection made the partial-output regression test fail; treating `error: null` as fatal made the success regression test fail. Each mutation was restored with `git checkout HEAD --` and followed by a clean `git status`.\n\ninclude code, tests or CI\n"
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-08T16:08:16Z",
+   "body": "[P2] Preserve usage reported on the terminal error frame (`raven/agent/subagent/backends/openai_api.py:231-242`).\n\nThe error branch breaks before reading `frame[\"usage\"]`. In a local HTTP 200 SSE test, a partial delta reported 7 input / 1 output tokens and the next frame carried both `error: {\"message\": \"overloaded\"}` and cumulative usage of 9 input / 3 output tokens. The call raised as intended, but both activity and the span outcome still received 7 / 1. With no prior report, that branch would discard the only usage report. Capture usage before checking for a terminal error, still stop before processing that frame's delta, and add a regression test for the combined frame. Moving only the usage capture made the reproduction pass.\n\nValidation: 15 existing backend tests passed. Independent loopback cases passed for success, an immediate error with no usage, and a midstream error with usage on an earlier frame. The combined error/usage case failed on HEAD as described above. Two separate mutations were caught: ignoring error frames failed the exception checks, and raising before accounting failed the usage checks. Each mutation and the diagnostic reorder were restored with `git checkout HEAD --`; the worktree was clean after each. No live provider or full CI run; the combined frame was synthetic.\n\ninclude code, tests or CI\n"
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-08T20:06:57Z",
+   "body": "Blind review of `4c000582ad6cbd3c93c811f4cde7bec1373027f9`: no blocking or non-blocking code findings in the changed stream handling.\n\nThe backend takes usage from the terminal error frame before stopping, records the latest cumulative total once, and raises instead of returning the partial text. The already-delivered delta remains visible, but the error frame's delta is not delivered and no completed assistant message is committed to history.\n\nLocal verification: all 16 backend tests passed. Additional loopback SSE probes checked success and failure with cumulative usage and a stubbed ledger writer: each path handed off the latest total exactly once. No live provider or persistent ledger was used.\n\nTwo local mutations were caught: ignoring the error frame made both error tests fail because no exception was raised; ignoring usage on the error frame made the usage test see (7, 1) instead of (9, 3). Each mutation was restored with `git checkout HEAD --` and followed by a clean `git status`; all 16 tests passed again after restoration.\n\n[Unit shard 4/4](https://github.com/EverMind-AI/Raven/actions/runs/48107937949/job/147624697423) reports 11,020 passed and 128 skipped, but `--idle-ceiling-strict` failed the session: `tests/test_cli_agents_commands.py::test_gold_new_is_discovered_ready_and_handshakes_green` recorded 3.40s idle against a 3s limit. `tests/conftest.py` turns that overage into a nonzero exit even when the tests pass. The separate event-loop teardown traceback is reported as a warning. The log identifies the failing gate, but does not establish why the CLI test idled that long or link it to this patch. I did not rerun remote CI.\n\nBlocking: none.\n"
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-15T02:55:05Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "member",
+   "created_at": "2026-12-08T08:18:22Z",
+   "body": "## Windows compatibility review — PR #1580 @ `3a48a1e827f68009987f30d46fbc82a310059cd2`\n\nScope: full base-to-head diff (2 files, +35/−0): error-frame handling in `raven/agent/subagent/backends/openai_api.py:_stream_chat` and two new tests in `tests/test_subagent_openai_backend.py`.\n\n**No Windows compatibility issue found.**\n\nWhat was checked:\n\n- The change is pure SSE frame parsing (`frame.get(\"error\")`, `jsonlib.dumps`, `RuntimeError`); it adds no filesystem, path, subprocess, or encoding surface. `ensure_ascii=False` produces a Unicode string that is only embedded in an exception message.\n- The new tests bind a loopback SSE endpoint and drive the backend over it. Both pass on native Windows, including the `[DONE]`/keep-alive/unvalid-JSON ordering and the `error: null` case that must not raise.\n- The exception path does not leak the spawned listener or leave the stream handle open in a way Windows would refuse; the harness's `async with` teardown completed normally in the run below.\n\nVerification (native Windows, isolated sparse checkout pinned to the head):\n\n```\ngit -C D:/tmp/rwsrc checkout 3a48a1e827f68009987f30d46fbc82a310059cd2\nPYTHONPATH=D:/tmp/rwsrc PYTHONUTF8=1 D:/projects/Raven/.venv/Scripts/python.exe \\\n  -m pytest tests/test_subagent_openai_backend.py -q -p no:cacheprovider\n=> 15 passed in 6.86s\n```\n\nCoverage gaps: only a local mock SSE endpoint was exercised; no real provider stream or TLS endpoint was involved. The failure message truncation at 2000 chars was not separately asserted.\n\n<!-- raven-windows-review:pr=1580;head=3a48a1e827f68009987f30d46fbc82a310059cd2;reviewer=LivXue -->\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-08T12:54:54Z",
+   "body": "Fixed in a new commit: an error frame now ends the read loop, the last reported `usage` is published once (run, usage ledger and trace), and the provider error is raised after that. The error-frame test now sends 100 / 20 tokens before the error and asserts they are recorded; it failed before the change. The backend, direct-chat and third-party subagent tests pass (416), and ruff is clean on both files.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-08T13:08:56Z",
+   "body": "## Windows compatibility review — PR #1580 at 5b3e60b5\n\nReviewed head: `5b3e60b5c9d19dfa0715afd20133036dc30e848e`. Scope: the full base-to-head diff (`raven/agent/subagent/backends/openai_api.py`, `tests/test_subagent_openai_backend.py`), the surrounding `_stream_chat`/`run` call path, and the test endpoint helper.\n\n### Findings\n\nNo Windows compatibility issue found.\n\n- The change is OS-agnostic: it inspects decoded SSE frames (`frame.get(\"error\")`), records the last `usage`, and raises after `activity.note_provider_usage`. No paths, shells, subprocesses, signals, file locking, or Unix-only imports are involved.\n- The error payload is serialized with `ensure_ascii=False` and decoded with `raw.decode(\"utf-8\", \"replace\")`; non-ASCII provider messages therefore round-trip correctly regardless of the console/ANSI code page on Windows.\n- The new test endpoint binds an explicit `127.0.0.1` (`web.TCPSite(runner, \"127.0.0.1\", port)`, and `_free_port()` probes the same address), so it does not depend on how `localhost` resolves (IPv6 first vs IPv4) on Windows.\n- `aiohttp.ClientSession` here is the same object the existing streamed tests use, so the Proactor event loop path is not new.\n\n### Verification (native Windows 11, CPython 3.12.13)\n\n```\ngit worktree add --detach D:/tmp/wt-1580 5b3e60b5c9d19dfa0715afd20133036dc30e848e\ncd D:/tmp/wt-1580 && uv sync --frozen --offline --extra dev\nuv run --no-sync pytest tests/test_subagent_openai_backend.py -q\n  -> 15 passed in 21.50s\n```\n\nThis includes the two tests added by the PR (`test_a_streamed_error_frame_fails_the_call_instead_of_returning_the_partial_text`, `test_a_streamed_call_skips_keep_alives_unreadable_frames_and_a_null_error`), executed against a real local SSE endpoint on this host.\n\n### Coverage gaps\n\n- Only local Windows execution; the repository's Windows CI result for this head was not consulted.\n- No long-running/high-throughput stream was exercised beyond the fixture and the two new frames.\n\n<!-- raven-windows-review:pr=1580;head=5b3e60b5c9d19dfa0715afd20133036dc30e848e;reviewer=LivXue -->\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-08T16:38:01Z",
+   "body": "\nFixed in a new commit: `usage` is now read before the error check, so a frame carrying both records its own report, and its delta is still not processed. A regression test covers the combined frame (7 / 1, then an error with 9 / 3); it failed before the change. The backend, direct-chat and third-party subagent tests pass (417), and ruff is clean on both files.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-09T17:26:45Z",
+   "body": "### Windows compatibility review\n\nScope: full base-to-head diff (`d5ba8561af..4c000582ad`) at head `4c000582ad6cbd3c93c811f4cde7bec1373027f9`. Run on native Windows 11, Python 3.12.13.\n\n**Findings: none.**\n\nThe change reads an SSE `error` frame, records its usage, and raises instead of returning partial text. It uses `aiohttp` + `json` only; no OS-specific API, path, or subprocess surface.\n\n**Verification**\n- `python -m pytest tests/test_subagent_openai_backend.py -q` → **16 passed**, including the new error-frame, usage-on-failure, and keep-alive/unreadable-frame tests.\n\n**Limitations**\n- The tests use a local SSE endpoint (`_sse_endpoint`), not a real provider.\n\n<!-- raven-windows-review:pr=1580;head=4c000582ad6cbd3c93c811f4cde7bec1373027f9;reviewer=LivXue -->\n"
+  }
+ ]
+}

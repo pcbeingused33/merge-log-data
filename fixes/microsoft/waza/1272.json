@@ -1,0 +1,41 @@
+{
+ "repo": "microsoft/waza",
+ "number": 1272,
+ "url": "https://github.com/microsoft/waza/pull/1272",
+ "title": "fix(webapi): keep zero totalTasks in run replay events",
+ "merged_at": "2026-12-14T00:22:25Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n \n ### Fixed\n \n+- Run replay events now send `totalTasks: 0` for a run with no stored tasks, so\n+  Dashboard Lab shows `0 / 0` instead of `Unavailable` (#1266).\n - The dashboard rate table now prices Claude Opus 4.5 through 4.8 at $5/$25 per\n   million input/output tokens (cache read $0.50, cache write $6.25) instead of\n   the Opus 4.0/4.1 rates."
+  },
+  {
+   "filename": "internal/webapi/events.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 5,
+   "patch": "@@ -47,7 +47,7 @@ type RunEventData struct {\n \tGraderType     string  `json:\"graderType,omitempty\"`\n \tPassed         *bool   `json:\"passed,omitempty\"`\n \tMessage        string  `json:\"message,omitempty\"`\n-\tTotalTasks     int     `json:\"totalTasks,omitempty\"`\n+\tTotalTasks     *int    `json:\"totalTasks,omitempty\"`\n \tCompletedTasks int     `json:\"completedTasks,omitempty\"`\n \tPassCount      int     `json:\"passCount,omitempty\"`\n \tFailCount      int     `json:\"failCount,omitempty\"`\n@@ -82,7 +82,7 @@ func runEventsFromDetail(detail *RunDetail) []RunEvent {\n \tappendEvent(RunEventStarted, RunEventData{\n \t\tSpec:       detail.Spec,\n \t\tModel:      detail.Model,\n-\t\tTotalTasks: detail.TaskCount,\n+\t\tTotalTasks: &detail.TaskCount,\n \t\tPassCount:  detail.PassCount,\n \t\tFailCount:  detail.TaskCount - detail.PassCount,\n \t})\n@@ -91,7 +91,7 @@ func runEventsFromDetail(detail *RunDetail) []RunEvent {\n \tfor _, task := range detail.Tasks {\n \t\tappendEvent(RunEventTaskStarted, RunEventData{\n \t\t\tTaskName:   task.Name,\n-\t\t\tTotalTasks: detail.TaskCount,\n+\t\t\tTotalTasks: &detail.TaskCount,\n \t\t})\n \n \t\tgraders := append([]GraderResult(nil), task.GraderResults...)\n@@ -116,7 +116,7 @@ func runEventsFromDetail(detail *RunDetail) []RunEvent {\n \t\t\tOutcome:        task.Outcome,\n \t\t\tScore:          task.Score,\n \t\t\tDuration:       task.Duration,\n-\t\t\tTotalTasks:     detail.TaskCount,\n+\t\t\tTotalTasks:     &detail.TaskCount,\n \t\t\tCompletedTasks: completed,\n \t\t})\n \t}\n@@ -131,7 +131,7 @@ func runEventsFromDetail(detail *RunDetail) []RunEvent {\n \t}\n \tappendEvent(eventType, RunEventData{\n \t\tOutcome:    detail.Outcome,\n-\t\tTotalTasks: detail.TaskCount,\n+\t\tTotalTasks: &detail.TaskCount,\n \t\tPassCount:  detail.PassCount,\n \t\tFailCount:  detail.TaskCount - detail.PassCount,\n \t\tTokens:     detail.Tokens,"
+  },
+  {
+   "filename": "internal/webapi/events_test.go",
+   "status": "modified",
+   "additions": 46,
+   "deletions": 2,
+   "patch": "@@ -96,8 +96,8 @@ func TestRunEventsFromDetailGeneratesSequencedLifecycle(t *testing.T) {\n \t\t}\n \t}\n \n-\tif events[0].Data.TotalTasks != 1 {\n-\t\tt.Fatalf(\"run_started totalTasks = %d, want 1\", events[0].Data.TotalTasks)\n+\tif got := events[0].Data.TotalTasks; got == nil || *got != 1 {\n+\t\tt.Fatalf(\"run_started totalTasks = %v, want 1\", got)\n \t}\n \tif events[2].Data.GraderName != \"code_validator\" {\n \t\tt.Fatalf(\"step_executed graderName = %q\", events[2].Data.GraderName)\n@@ -131,6 +131,30 @@ func TestRunEventsFromDetailOmitsTerminalEventForRunningRun(t *testing.T) {\n \t}\n }\n \n+func TestRunEventsZeroTaskRunKeepsTotalTasks(t *testing.T) {\n+\tevents := runEventsFromDetail(&RunDetail{RunSummary: RunSummary{ID: \"run-empty\", Outcome: \"passed\"}})\n+\tif len(events) != 2 {\n+\t\tt.Fatalf(\"expected 2 events, got %d\", len(events))\n+\t}\n+\tfor _, event := range events {\n+\t\tdata, err := json.Marshal(event.Data)\n+\t\tif err != nil {\n+\t\t\tt.Fatal(err)\n+\t\t}\n+\t\tif !strings.Contains(string(data), `\"totalTasks\":0`) {\n+\t\t\tt.Fatalf(\"%s data = %s, want explicit totalTasks 0\", event.Type, data)\n+\t\t}\n+\t}\n+\n+\tdata, err := json.Marshal(RunEventData{TaskName: \"task\", GraderName: \"grader\"})\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tif strings.Contains(string(data), \"totalTasks\") {\n+\t\tt.Fatalf(\"step data = %s, want no totalTasks\", data)\n+\t}\n+}\n+\n func TestHandleRunEventsStreamsSSE(t *testing.T) {\n \tstore := newMockStore()\n \tstore.addRun(sampleRun(\"run-001\", \"code-explainer\", \"gpt-4o\", 1, 1, 1000, time.Now()))\n@@ -168,6 +192,26 @@ func TestHandleRunEventsStreamsSSE(t *testing.T) {\n \t}\n }\n \n+func TestHandleRunEventsZeroTaskRunStreamsTotalTasks(t *testing.T) {\n+\tstore := newMockStore()\n+\tstore.addRun(&RunDetail{RunSummary: RunSummary{ID: \"run-empty\", Outcome: \"passed\"}})\n+\n+\tmux := http.NewServeMux()\n+\tRegisterRoutes(mux, store)\n+\n+\treq := httptest.NewRequest(http.MethodGet, \"/api/v1/runs/run-empty/events\", nil)\n+\trec := httptest.NewRecorder()\n+\tmux.ServeHTTP(rec, req)\n+\n+\trequire.Equal(t, http.StatusOK, rec.Code, rec.Body.String())\n+\tevents := decodeSSEEvents(t, rec.Body.String())\n+\trequire.Len(t, events, 2)\n+\tfor _, event := range events {\n+\t\trequire.NotNil(t, event.Data.TotalTasks, event.Type)\n+\t\trequire.Zero(t, *event.Data.TotalTasks, event.Type)\n+\t}\n+}\n+\n func TestHandleRunEventsReconnectUsesLastEventID(t *testing.T) {\n \tstore := newMockStore()\n \tstore.addRun(sampleRun(\"run-001\", \"code-explainer\", \"gpt-4o\", 1, 1, 1000, time.Now()))"
+  },
+  {
+   "filename": "web/e2e/dashboard-lab-real.spec.ts",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -1801,6 +1801,33 @@ test.describe(\"Real dashboard lab\", () => {\n     await expect(page.getByRole(\"alert\")).toContainText(\"invalid run event\");\n   });\n \n+  test(\"shows zero stored tasks for a replayed zero-task run\", async ({\n+    page,\n+  }) => {\n+    await mockEventSource(page);\n+    await mockResults(page);\n+    await page.goto(\"/#/lab/current\");\n+    await expect(\n+      page.getByRole(\"heading\", { name: \"Run activity\", exact: true }),\n+    ).toBeVisible();\n+    await emit(page, null, \"open\");\n+    const event = {\n+      runId: \"run-001\",\n+      sequence: 1,\n+      type: \"run_started\",\n+      timestamp: \"2024-01-03T12:00:00Z\",\n+      data: { totalTasks: 0 },\n+    };\n+    await emit(page, event);\n+    await emit(page, {\n+      ...event,\n+      sequence: 2,\n+      type: \"run_completed\",\n+      data: { totalTasks: 0, completedTasks: 0 },\n+    });\n+    await expect(page.getByText(\"0 / 0 stored tasks replayed\")).toBeVisible();\n+  });\n+\n   test(\"returns to the classic dashboard without lab style leakage\", async ({\n     page,\n   }) => {"
+  }
+ ],
+ "test_files": [
+  "internal/webapi/events_test.go",
+  "web/e2e/dashboard-lab-real.spec.ts"
+ ]
+}

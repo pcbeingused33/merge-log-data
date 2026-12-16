@@ -1,0 +1,26 @@
+{
+ "repo": "callstack/agent-device",
+ "number": 5493,
+ "url": "https://github.com/callstack/agent-device/pull/5493",
+ "title": "fix(daemon): redact app-log marker text before append",
+ "merged_at": "2026-12-13T16:10:49Z",
+ "files": [
+  {
+   "filename": "packages/daemon/src/resources/__tests__/app-log.test.ts",
+   "status": "modified",
+   "additions": 71,
+   "deletions": 0,
+   "patch": "@@ -26,6 +26,77 @@ test('marker and clear operations keep app-log file ownership in the daemon', ()\n   expect(fs.existsSync(`${outPath}.1`)).toBe(false);\n });\n \n+test('mark redacts the marker text with the configured app-log redaction patterns', () => {\n+  const root = mkdtempForTestSync('agent-device-app-log-mark-redact-');\n+  const outPath = path.join(root, 'session', 'app.log');\n+\n+  appendAppLogMarker(outPath, 'before token=abc123 after', {\n+    AGENT_DEVICE_APP_LOG_REDACT_PATTERNS: String.raw`token=\\w+`,\n+  });\n+\n+  const written = fs.readFileSync(outPath, 'utf8');\n+  expect(written).toContain('before [REDACTED] after');\n+  expect(written).not.toContain('abc123');\n+});\n+\n+test('mark redacts a multiline marker with a line-anchored pattern', () => {\n+  const root = mkdtempForTestSync('agent-device-app-log-mark-redact-multiline-');\n+  const outPath = path.join(root, 'session', 'app.log');\n+\n+  appendAppLogMarker(outPath, 'note\\ntoken=abc123', {\n+    AGENT_DEVICE_APP_LOG_REDACT_PATTERNS: String.raw`^token=\\w+`,\n+  });\n+\n+  expect(fs.readFileSync(outPath, 'utf8')).toMatch(/\\] note\\n\\[REDACTED\\]\\n$/);\n+});\n+\n+test('mark applies line-anchored patterns to the first line of the marker text', () => {\n+  const root = mkdtempForTestSync('agent-device-app-log-mark-redact-first-line-');\n+  const outPath = path.join(root, 'session', 'app.log');\n+\n+  appendAppLogMarker(outPath, 'token=abc123', {\n+    AGENT_DEVICE_APP_LOG_REDACT_PATTERNS: String.raw`^token=\\w+`,\n+  });\n+\n+  expect(fs.readFileSync(outPath, 'utf8')).toMatch(\n+    /^\\[agent-device\\]\\[mark\\]\\[[^\\]]+\\] \\[REDACTED\\]\\n$/,\n+  );\n+});\n+\n+test('mark keeps its header and record terminator out of reach of the patterns', () => {\n+  const root = mkdtempForTestSync('agent-device-app-log-mark-redact-framing-');\n+  const outPath = path.join(root, 'session', 'app.log');\n+\n+  appendAppLogMarker(outPath, 'agent-device done', {\n+    AGENT_DEVICE_APP_LOG_REDACT_PATTERNS: String.raw`agent-device,done\\n`,\n+  });\n+\n+  expect(fs.readFileSync(outPath, 'utf8')).toMatch(\n+    /^\\[agent-device\\]\\[mark\\]\\[[^\\]]+\\] \\[REDACTED\\] \\[REDACTED\\]\\n$/,\n+  );\n+});\n+\n+test('mark with an invalid redaction pattern leaves the app-log files untouched', () => {\n+  const root = mkdtempForTestSync('agent-device-app-log-mark-redact-invalid-');\n+  const outPath = path.join(root, 'session', 'app.log');\n+  fs.mkdirSync(path.dirname(outPath), { recursive: true });\n+  fs.writeFileSync(outPath, 'current');\n+  fs.writeFileSync(`${outPath}.1`, 'rotated');\n+\n+  assertThrowsAppError(\n+    () =>\n+      appendAppLogMarker(outPath, 'checkpoint', {\n+        AGENT_DEVICE_APP_LOG_MAX_BYTES: '1',\n+        AGENT_DEVICE_APP_LOG_MAX_FILES: '1',\n+        AGENT_DEVICE_APP_LOG_REDACT_PATTERNS: '(',\n+      }),\n+    { code: 'INVALID_ARGS' },\n+  );\n+\n+  expect(fs.readFileSync(outPath, 'utf8')).toBe('current');\n+  expect(fs.readFileSync(`${outPath}.1`, 'utf8')).toBe('rotated');\n+});\n+\n test.each(['metadata', 'mark', 'clear'] as const)(\n   'rejects a final app.log symlink before %s touches its target',\n   (operation) => {"
+  },
+  {
+   "filename": "packages/daemon/src/resources/app-log.ts",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 2,
+   "patch": "@@ -1,4 +1,8 @@\n-import { ensureAppLogPath } from '@agent-device/capture-kit/app-log-files';\n+import {\n+  ensureAppLogPath,\n+  redactCompleteAppLogText,\n+  resolveAppLogRedactionPatterns,\n+} from '@agent-device/capture-kit/app-log-files';\n import fs from 'node:fs';\n import path from 'node:path';\n import {\n@@ -27,8 +31,14 @@ export function getAppLogPathMetadata(outPath: string): {\n }\n \n export function appendAppLogMarker(outPath: string, marker: string, env: NodeJS.ProcessEnv): void {\n+  // Only the marker text is redactable: the header and record terminator are framing that the\n+  // app-log readers depend on. Redaction runs before any file is created or rotated.\n+  const body = redactCompleteAppLogText(\n+    `${marker.trim() || 'marker'}\\n`,\n+    resolveAppLogRedactionPatterns(env),\n+  ).replace(/\\n$/, '');\n+  const line = `[agent-device][mark][${new Date().toISOString()}] ${body}\\n`;\n   ensureAppLogPath(outPath, env);\n-  const line = `[agent-device][mark][${new Date().toISOString()}] ${marker.trim() || 'marker'}\\n`;\n   const descriptor = openVerifiedFileForAppend(outPath);\n   try {\n     fs.writeFileSync(descriptor, line, 'utf8');"
+  }
+ ],
+ "test_files": [
+  "packages/daemon/src/resources/__tests__/app-log.test.ts"
+ ]
+}

@@ -1,0 +1,42 @@
+{
+ "repo": "odin-lang/Odin",
+ "number": 8813,
+ "url": "https://github.com/odin-lang/Odin/pull/8813",
+ "title": "Fix #8152: iterate over array backed bit_sets",
+ "merged_at": "2026-12-11T15:10:38Z",
+ "files": [
+  {
+   "filename": "src/llvm_backend_stmt.cpp",
+   "status": "modified",
+   "additions": 66,
+   "deletions": 0,
+   "patch": "@@ -1972,6 +1972,72 @@ gb_internal void lb_build_range_stmt(lbProcedure *p, AstRangeStmt *rs, Scope *sc\n \t\t\tType *elem = et->BitSet.elem;\n \t\t\tType *mask = bit_set_to_int(et);\n \n+\t\t\tif (is_type_array(mask)) {\n+\t\t\t\t// Array backed: walk the words in turn, consuming the set bits of one word at a time\n+\t\t\t\tType *word = mask->Array.elem;\n+\t\t\t\ti64 word_count = mask->Array.count;\n+\t\t\t\ti64 word_bits  = 8*type_size_of(word);\n+\n+\t\t\t\tlbValue all_mask = lb_const_value(m, et, exact_bit_set_all_set_mask(et));\n+\t\t\t\tlbAddr words = lb_add_local_generated(p, mask, false);\n+\t\t\t\tlb_addr_store(p, words, lb_emit_transmute(p, the_set, mask));\n+\t\t\t\tlbAddr all_words = lb_add_local_generated(p, mask, false);\n+\t\t\t\tlb_addr_store(p, all_words, lb_emit_transmute(p, all_mask, mask));\n+\n+\t\t\t\tlbAddr next_word = lb_add_local_generated(p, t_int, false);\n+\t\t\t\tlb_addr_store(p, next_word, lb_const_int(m, t_int, 0));\n+\t\t\t\tlbAddr remaining = lb_add_local_generated(p, word, false);\n+\t\t\t\tlb_addr_store(p, remaining, lb_zero(m, word));\n+\n+\t\t\t\tloop = lb_create_block(p, \"for.bit_set.loop\");\n+\t\t\t\tlbBlock *next = lb_create_block(p, \"for.bit_set.next\");\n+\t\t\t\tlbBlock *load = lb_create_block(p, \"for.bit_set.load\");\n+\t\t\t\tlbBlock *body = lb_create_block(p, \"for.bit_set.body\");\n+\t\t\t\tdone = lb_create_block(p, \"for.bit_set.done\");\n+\n+\t\t\t\tlb_emit_jump(p, loop);\n+\t\t\t\tlb_start_block(p, loop);\n+\t\t\t\tlb_emit_if(p, lb_emit_comp(p, Token_NotEq, lb_addr_load(p, remaining), lb_zero(m, word)), body, next);\n+\n+\t\t\t\tlb_start_block(p, next);\n+\t\t\t\tlb_emit_if(p, lb_emit_comp(p, Token_Lt, lb_addr_load(p, next_word), lb_const_int(m, t_int, word_count)), load, done);\n+\n+\t\t\t\tlb_start_block(p, load);\n+\t\t\t\t{\n+\t\t\t\t\tlbValue index = lb_addr_load(p, next_word);\n+\t\t\t\t\tlb_addr_store(p, next_word, lb_emit_arith(p, Token_Add, index, lb_const_int(m, t_int, 1), t_int));\n+\t\t\t\t\tif (rs->reverse) {\n+\t\t\t\t\t\tindex = lb_emit_arith(p, Token_Sub, lb_const_int(m, t_int, word_count-1), index, t_int);\n+\t\t\t\t\t}\n+\t\t\t\t\tlbValue bits = lb_emit_load(p, lb_emit_array_ep(p, words.addr, index));\n+\t\t\t\t\tlbValue all_bits = lb_emit_load(p, lb_emit_array_ep(p, all_words.addr, index));\n+\t\t\t\t\tbits = lb_emit_arith(p, Token_And, bits, all_bits, word);\n+\t\t\t\t\tif (rs->reverse) {\n+\t\t\t\t\t\tbits = lb_emit_reverse_bits(p, bits, word);\n+\t\t\t\t\t}\n+\t\t\t\t\tlb_addr_store(p, remaining, bits);\n+\t\t\t\t}\n+\t\t\t\tlb_emit_jump(p, loop);\n+\n+\t\t\t\tlb_start_block(p, body);\n+\t\t\t\tlbValue remaining_val = lb_addr_load(p, remaining);\n+\t\t\t\tlbValue bit = lb_emit_conv(p, lb_emit_count_trailing_zeros(p, remaining_val, word), t_int);\n+\t\t\t\t// index of the word which `remaining` was loaded from\n+\t\t\t\tlbValue index = lb_emit_arith(p, Token_Sub, lb_addr_load(p, next_word), lb_const_int(m, t_int, 1), t_int);\n+\t\t\t\tif (rs->reverse) {\n+\t\t\t\t\tindex = lb_emit_arith(p, Token_Sub, lb_const_int(m, t_int, word_count-1), index, t_int);\n+\t\t\t\t\tbit = lb_emit_arith(p, Token_Sub, lb_const_int(m, t_int, word_bits-1), bit, t_int);\n+\t\t\t\t}\n+\t\t\t\tlbValue offset = lb_emit_arith(p, Token_Mul, index, lb_const_int(m, t_int, word_bits), t_int);\n+\t\t\t\toffset = lb_emit_arith(p, Token_Add, offset, bit, t_int);\n+\t\t\t\toffset = lb_emit_arith(p, Token_Add, offset, lb_const_int(m, t_int, et->BitSet.lower), t_int);\n+\t\t\t\tval = lb_emit_conv(p, offset, elem);\n+\n+\t\t\t\tlbValue reduce_val = lb_emit_arith(p, Token_Sub, remaining_val, lb_const_int(m, word, 1), word);\n+\t\t\t\tlb_addr_store(p, remaining, lb_emit_arith(p, Token_And, remaining_val, reduce_val, word));\n+\t\t\t\tbreak;\n+\t\t\t}\n+\n \t\t\tlbValue all_mask = lb_const_value(p->module, mask, exact_bit_set_all_set_mask(et));\n \t\t\tlbValue initial_mask = lb_emit_arith(p, Token_And, the_set, all_mask, mask);\n "
+  },
+  {
+   "filename": "tests/issues/run.bat",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -279,6 +279,8 @@ fc /b pr_7848.cbor pr_7848_again.cbor > nul || exit /b\n @rem )\n \n %ODIN% test \"..\\test_issue_7547\" %COMMON% || exit /b\n+%ODIN% test \"..\\test_issue_8152\" %COMMON% || exit /b\n+%ODIN% test \"..\\test_issue_8152\" -o:speed %COMMON% || exit /b\n \n %ODIN% test \"..\\test_issue_split_globals\" -define:ODIN_TEST_FANCY=false -vet -strict-style -ignore-unused-defineables || exit /b\n %ODIN% test \"..\\test_issue_split_globals\" -define:ODIN_TEST_FANCY=false -vet -strict-style -ignore-unused-defineables -debug || exit /b"
+  },
+  {
+   "filename": "tests/issues/run.sh",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -895,6 +895,8 @@ if [[ -z ${ODIN_TESTS_NO_CLANG+x} ]]; then\n \tclang -c ../test_issue_7010/test_issue_7010.c -o test_issue_7010_c.o\n \t$ODIN test ../test_issue_7010 $COMMON\n fi\n+$ODIN test ../test_issue_8152 $COMMON\n+$ODIN test ../test_issue_8152 -o:speed $COMMON\n \n $ODIN test ../test_issue_split_globals -define:ODIN_TEST_FANCY=false -vet -strict-style -ignore-unused-defineables -microarch:native\n $ODIN test ../test_issue_split_globals -define:ODIN_TEST_FANCY=false -vet -strict-style -ignore-unused-defineables -debug -microarch:native"
+  },
+  {
+   "filename": "tests/issues/test_issue_8152/test_issue_8152.odin",
+   "status": "added",
+   "additions": 91,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,91 @@\n+// Tests issue #8152 https://github.com/odin-lang/Odin/issues/8152\n+// Iterating over a `bit_set` with an array backing type.\n+package test_issues\n+\n+import \"core:testing\"\n+\n+Key :: enum {\n+\tA = 0,\n+\tB = 63,\n+\tC = 64,\n+\tD = 200,\n+\tE = 348,\n+}\n+\n+Set :: bit_set[Key; [6]u64]\n+\n+@(test)\n+test_issue_8152 :: proc(t: ^testing.T) {\n+\tset := Set{.A, .B, .C, .E}\n+\n+\texpected := [?]Key{.A, .B, .C, .E}\n+\ti := 0\n+\tfor key in set {\n+\t\ttesting.expect_value(t, key, expected[i])\n+\t\ti += 1\n+\t}\n+\ttesting.expect_value(t, i, len(expected))\n+\n+\t#reverse for key in set {\n+\t\ti -= 1\n+\t\ttesting.expect_value(t, key, expected[i])\n+\t}\n+\ttesting.expect_value(t, i, 0)\n+\n+\tempty: Set\n+\tfor key in empty {\n+\t\ttesting.expectf(t, false, \"unexpected %v\", key)\n+\t}\n+\n+\t// `continue` and `break`\n+\tcount := 0\n+\tfor key in set {\n+\t\tif key == .A {\n+\t\t\tcontinue\n+\t\t}\n+\t\tif key == .E {\n+\t\t\tbreak\n+\t\t}\n+\t\tcount += 1\n+\t}\n+\ttesting.expect_value(t, count, 2)\n+}\n+\n+@(test)\n+test_issue_8152_lower_bound :: proc(t: ^testing.T) {\n+\tNumber :: bit_set[5..<130; [3]u64]\n+\n+\tset := Number{5, 69, 129}\n+\texpected := [?]int{5, 69, 129}\n+\ti := 0\n+\tfor n in set {\n+\t\ttesting.expect_value(t, n, expected[i])\n+\t\ti += 1\n+\t}\n+\ttesting.expect_value(t, i, len(expected))\n+\n+\t#reverse for n in set {\n+\t\ti -= 1\n+\t\ttesting.expect_value(t, n, expected[i])\n+\t}\n+\ttesting.expect_value(t, i, 0)\n+}\n+\n+@(test)\n+test_issue_8152_byte_words :: proc(t: ^testing.T) {\n+\tset := bit_set[Key; [44]u8]{.B, .C, .D, .E}\n+\n+\texpected := [?]Key{.B, .C, .D, .E}\n+\ti := 0\n+\tfor key in set {\n+\t\ttesting.expect_value(t, key, expected[i])\n+\t\ti += 1\n+\t}\n+\ttesting.expect_value(t, i, len(expected))\n+\n+\t#reverse for key in set {\n+\t\ti -= 1\n+\t\ttesting.expect_value(t, key, expected[i])\n+\t}\n+\ttesting.expect_value(t, i, 0)\n+}"
+  }
+ ],
+ "test_files": [
+  "tests/issues/run.bat",
+  "tests/issues/run.sh",
+  "tests/issues/test_issue_8152/test_issue_8152.odin"
+ ]
+}

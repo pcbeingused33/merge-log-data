@@ -1,0 +1,26 @@
+{
+ "repo": "traceloop/openllmetry",
+ "number": 4632,
+ "url": "https://github.com/traceloop/openllmetry/pull/4632",
+ "title": "fix(openai): use call_id as the Responses tool call id",
+ "merged_at": "2026-12-13T11:24:25Z",
+ "files": [
+  {
+   "filename": "packages/opentelemetry-instrumentation-openai/opentelemetry/instrumentation/openai/v1/responses_wrappers.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -441,7 +441,7 @@ def _set_responses_json_messages(traced_response: TracedData, span: Span):\n                     \"parts\": [{\n                         \"type\": \"tool_call\",\n                         \"name\": block_dict.get(\"name\"),\n-                        \"id\": block_dict.get(\"id\") or block_dict.get(\"call_id\"),\n+                        \"id\": block_dict.get(\"call_id\") or block_dict.get(\"id\"),\n                         \"arguments\": _parse_arguments(block_dict.get(\"arguments\")),\n                     }],\n                 })\n@@ -470,7 +470,8 @@ def _set_responses_json_messages(traced_response: TracedData, span: Span):\n                 parts.append({\n                     \"type\": \"tool_call\",\n                     \"name\": block_dict.get(\"name\"),\n-                    \"id\": block_dict.get(\"id\"),\n+                    # call_id, not the item id: function_call_output refers to the call by call_id\n+                    \"id\": block_dict.get(\"call_id\") or block_dict.get(\"id\"),\n                     \"arguments\": _parse_arguments(block_dict.get(\"arguments\")),\n                 })\n             elif block_type == \"reasoning\":"
+  },
+  {
+   "filename": "packages/opentelemetry-instrumentation-openai/tests/traces/test_responses.py",
+   "status": "modified",
+   "additions": 46,
+   "deletions": 0,
+   "patch": "@@ -172,6 +172,16 @@ def test_responses_tool_calls(\n         == \"resp_685ff8928dc4819aac45e085ba66838101c537ddeff5c2a2\"\n     )\n \n+    # The tool call id is the function call's call_id, which the function_call_output\n+    # sent back to the model refers to, not the output item's id (fc_...).\n+    tool_calls = [\n+        part for part in get_output_messages(span)[0][\"parts\"] if part[\"type\"] == \"tool_call\"\n+    ]\n+    assert [part[\"id\"] for part in tool_calls] == [\n+        \"call_tYDv1bhtioyX33juEGDY4D6H\",\n+        \"call_lC079UhGnLJngBlPQO0FS6sv\",\n+    ]\n+\n \n @pytest.mark.vcr\n @pytest.mark.skipif(\n@@ -1515,3 +1525,39 @@ def test_non_background_stream_left_early_is_removed_from_responses_dict(\n \n     assert len(span_exporter.get_finished_spans()) == 1\n     assert len(responses_wrappers.responses) == 0\n+\n+\n+def test_responses_input_tool_call_id_matches_tool_call_response():\n+    \"\"\"A function_call replayed in the input keeps the call_id that its function_call_output refers to.\"\"\"\n+    from opentelemetry.instrumentation.openai.v1.responses_wrappers import (\n+        TracedData,\n+        _set_responses_json_messages,\n+    )\n+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor\n+\n+    provider = TracerProvider()\n+    exporter = InMemorySpanExporter()\n+    provider.add_span_processor(SimpleSpanProcessor(exporter))\n+    traced_data = TracedData(\n+        start_time=time.time_ns(),\n+        response_id=\"resp_1\",\n+        input=[\n+            {\"type\": \"message\", \"role\": \"user\", \"content\": \"What's the weather in London?\"},\n+            {\n+                \"type\": \"function_call\",\n+                \"id\": \"fc_685ff89422ec819a977b2ea385bc9b6601c537ddeff5c2a2\",\n+                \"call_id\": \"call_tYDv1bhtioyX33juEGDY4D6H\",\n+                \"name\": \"get_weather\",\n+                \"arguments\": '{\"location\":\"London\"}',\n+            },\n+            {\"type\": \"function_call_output\", \"call_id\": \"call_tYDv1bhtioyX33juEGDY4D6H\", \"output\": \"15C\"},\n+        ],\n+    )\n+\n+    with provider.get_tracer(__name__).start_as_current_span(\"openai.response\") as span:\n+        _set_responses_json_messages(traced_data, span)\n+\n+    input_messages = get_input_messages(exporter.get_finished_spans()[0])\n+    tool_call = input_messages[1][\"parts\"][0]\n+    tool_call_response = input_messages[2][\"parts\"][0]\n+    assert tool_call[\"id\"] == tool_call_response[\"id\"] == \"call_tYDv1bhtioyX33juEGDY4D6H\""
+  }
+ ],
+ "test_files": [
+  "packages/opentelemetry-instrumentation-openai/tests/traces/test_responses.py"
+ ]
+}

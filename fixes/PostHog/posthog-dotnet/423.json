@@ -1,0 +1,33 @@
+{
+ "repo": "PostHog/posthog-dotnet",
+ "number": 423,
+ "url": "https://github.com/PostHog/posthog-dotnet/pull/423",
+ "title": "fix(ai): capture OpenAI cache write tokens",
+ "merged_at": "2026-12-15T18:42:36Z",
+ "files": [
+  {
+   "filename": ".changeset/quiet-cats-cache-write.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"PostHog.AI\": patch\n+---\n+\n+Capture `$ai_cache_creation_input_tokens` from the `cache_write_tokens` that OpenAI reports under `prompt_tokens_details` (Chat Completions) and `input_tokens_details` (Responses API)."
+  },
+  {
+   "filename": "src/PostHog.AI/PostHogOpenAIHandler.cs",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -509,6 +509,19 @@ is JsonValue outputTokens\n                                 ? cacheCreationInt\n                                 : cacheCreationTokens.ToString();\n                     }\n+\n+                    // OpenAI reports cache writes under *_tokens_details.cache_write_tokens.\n+                    if (\n+                        !eventProperties.ContainsKey(PostHogAIFieldNames.CacheCreationInputTokens)\n+                        && (\n+                            (usage[\"prompt_tokens_details\"] as JsonObject)?[\"cache_write_tokens\"]\n+                            ?? (usage[\"input_tokens_details\"] as JsonObject)?[\"cache_write_tokens\"]\n+                        ) is JsonValue cacheWriteTokens\n+                        && cacheWriteTokens.TryGetValue<int>(out var cacheWriteInt)\n+                    )\n+                    {\n+                        eventProperties[PostHogAIFieldNames.CacheCreationInputTokens] = cacheWriteInt;\n+                    }\n                 }\n \n                 // Output choices (for generation)"
+  },
+  {
+   "filename": "tests/PostHog.AI.Tests/PostHogOpenAIHandlerTests.cs",
+   "status": "modified",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -1412,6 +1412,46 @@ string responseJson\n             );\n     }\n \n+    [Theory]\n+    [InlineData(\n+        \"/v1/chat/completions\",\n+        \"{\\\"model\\\":\\\"gpt-5.6\\\",\\\"choices\\\":[],\\\"usage\\\":{\\\"prompt_tokens\\\":100,\\\"completion_tokens\\\":12,\\\"total_tokens\\\":112,\\\"prompt_tokens_details\\\":{\\\"cache_write_tokens\\\":32}}}\"\n+    )]\n+    [InlineData(\n+        \"/v1/responses\",\n+        \"{\\\"model\\\":\\\"gpt-5.6\\\",\\\"output\\\":[],\\\"usage\\\":{\\\"input_tokens\\\":100,\\\"output_tokens\\\":12,\\\"total_tokens\\\":112,\\\"input_tokens_details\\\":{\\\"cache_write_tokens\\\":32}}}\"\n+    )]\n+    public async Task SendAsyncCapturesOpenAICacheWriteTokens(string path, string responseJson)\n+    {\n+        using var responseContent = new StringContent(responseJson, Encoding.UTF8, \"application/json\");\n+        _innerHandler.Response = new HttpResponseMessage(HttpStatusCode.OK)\n+        {\n+            Content = responseContent,\n+        };\n+        using var requestContent = new StringContent(\n+            \"{\\\"model\\\":\\\"gpt-5.6\\\"}\",\n+            Encoding.UTF8,\n+            \"application/json\"\n+        );\n+\n+        using var response = await _client.PostAsync(new Uri(path, UriKind.Relative), requestContent);\n+\n+        Assert.True(response.IsSuccessStatusCode);\n+        _postHogClient\n+            .Received(1)\n+            .Capture(\n+                Arg.Any<string>(),\n+                PostHogAIFieldNames.Generation,\n+                Arg.Is<Dictionary<string, object>>(props =>\n+                    props.ContainsKey(PostHogAIFieldNames.CacheCreationInputTokens)\n+                    && (int)props[PostHogAIFieldNames.CacheCreationInputTokens] == 32\n+                ),\n+                null,\n+                false,\n+                Arg.Any<DateTimeOffset?>()\n+            );\n+    }\n+\n     [Theory]\n     [InlineData(\n         \"/v1/chat/completions\","
+  }
+ ],
+ "test_files": [
+  "tests/PostHog.AI.Tests/PostHogOpenAIHandlerTests.cs"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "superlinked/sie",
+ "number": 1109,
+ "url": "https://github.com/superlinked/sie/pull/1109",
+ "title": "fix(ts-sdk): recover native score request token counts",
+ "merged_at": "2026-12-13T12:38:12Z",
+ "files": [
+  {
+   "filename": "packages/sie_ts_sdk/src/internal/parsing.ts",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -176,14 +176,42 @@ export function parseRequestMetadata(\n     audioMs: \"x-sie-units-audio-ms\",\n   } as const;\n   const usage: NonNullable<RequestMetadata[\"usage\"]> = {};\n+  let hasMeterHeaders = false;\n   for (const [field, header] of Object.entries(usageHeaders) as [\n     keyof typeof usageHeaders,\n     string,\n   ][]) {\n+    if (!headers.has(header)) continue;\n+    hasMeterHeaders = true;\n     const value = parseNonnegativeMeterHeader(headers, header);\n     if (value !== undefined) usage[field] = value;\n   }\n \n+  if (!hasMeterHeaders && typeof body === \"object\" && body !== null) {\n+    const score = body as {\n+      scores?: unknown;\n+      usage?: { input_tokens?: unknown; input_tokens_details?: { content_tokens?: unknown } };\n+    };\n+    if (Array.isArray(score.scores)) {\n+      const inputTokens = score.usage?.input_tokens;\n+      const contentTokens = score.usage?.input_tokens_details?.content_tokens;\n+      if (\n+        typeof inputTokens === \"number\" &&\n+        Number.isSafeInteger(inputTokens) &&\n+        inputTokens >= 0\n+      ) {\n+        usage.inputTokens = inputTokens;\n+      }\n+      if (\n+        typeof contentTokens === \"number\" &&\n+        Number.isSafeInteger(contentTokens) &&\n+        contentTokens >= 0\n+      ) {\n+        usage.contentInputTokens = contentTokens;\n+      }\n+    }\n+  }\n+\n   const settled = settledChargeFromBody(body);\n   if (settled !== undefined) {\n     usage.creditsCharged = settled.creditsCharged;"
+  },
+  {
+   "filename": "packages/sie_ts_sdk/tests/client.test.ts",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 0,
+   "patch": "@@ -1672,6 +1672,37 @@ describe(\"SIEClient.score() - reranking\", () => {\n     expect(result.usage).toEqual({ inputTokens: 91, images: 2 });\n   });\n \n+  it.each([\n+    { headers: {}, usage: { inputTokens: 42, contentInputTokens: 21 } },\n+    {\n+      headers: { \"x-sie-units-input-tokens\": \"50\", \"x-sie-units-content-input-tokens\": \"25\" },\n+      usage: { inputTokens: 50, contentInputTokens: 25 },\n+    },\n+    {\n+      headers: { \"x-sie-units-input-tokens\": \"0\" },\n+      usage: { inputTokens: 0 },\n+    },\n+  ])(\n+    \"uses the score body for request token counts only without meter headers (%#)\",\n+    async ({ headers, usage }) => {\n+      mockFetch.mockResolvedValueOnce(\n+        createMsgpackResponse(\n+          {\n+            model: \"m\",\n+            scores: [{ item_id: \"doc\", score: 0.9, rank: 0 }],\n+            usage: { input_tokens: 42, input_tokens_details: { content_tokens: 21 } },\n+          },\n+          200,\n+          { \"x-sie-request-id\": \"score-42\", ...headers },\n+        ),\n+      );\n+\n+      const result = await client.score(\"m\", { text: \"query\" }, [{ text: \"doc\" }]);\n+\n+      expect(result.request).toEqual({ id: \"score-42\", usage });\n+    },\n+  );\n+\n   it(\"should expose the content-token breakdown of score usage\", async () => {\n     mockFetch.mockResolvedValueOnce(\n       createMsgpackResponse({"
+  }
+ ],
+ "test_files": [
+  "packages/sie_ts_sdk/tests/client.test.ts"
+ ]
+}

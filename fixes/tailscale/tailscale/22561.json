@@ -1,0 +1,26 @@
+{
+ "repo": "tailscale/tailscale",
+ "number": 22561,
+ "url": "https://github.com/tailscale/tailscale/pull/22561",
+ "title": "cmd/k8s-operator: keep reconciling other ProxyGroups when one ProxyClass is missing",
+ "merged_at": "2026-12-13T12:28:03Z",
+ "files": [
+  {
+   "filename": "cmd/k8s-operator/operator.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -1042,7 +1042,7 @@ func nodeHandlerForProxyGroup(cl client.Client, defaultProxyClass string, logger\n \t\t\t\tif !apierrors.IsNotFound(err) {\n \t\t\t\t\tlogger.Debugf(\"error getting ProxyClass %q: %v\", pg.Spec.ProxyClass, err)\n \t\t\t\t}\n-\t\t\t\treturn nil\n+\t\t\t\tcontinue\n \t\t\t}\n \n \t\t\tstat := proxyClass.Spec.StaticEndpoints\n@@ -1062,7 +1062,7 @@ func nodeHandlerForProxyGroup(cl client.Client, defaultProxyClass string, logger\n \t\t\t})\n \t\t\tif err != nil {\n \t\t\t\tlogger.Debugf(\"error converting `spec.staticEndpoints.nodePort.selector` to Selector: %v\", err)\n-\t\t\t\treturn nil\n+\t\t\t\tcontinue\n \t\t\t}\n \n \t\t\tif selector.Matches(klabels.Set(o.GetLabels())) {"
+  },
+  {
+   "filename": "cmd/k8s-operator/operator_test.go",
+   "status": "modified",
+   "additions": 50,
+   "deletions": 0,
+   "patch": "@@ -2328,6 +2328,56 @@ func TestNodeHandlerForConnector(t *testing.T) {\n \t})\n }\n \n+func TestNodeHandlerForProxyGroup(t *testing.T) {\n+\tpc := &tsapi.ProxyClass{\n+\t\tObjectMeta: metav1.ObjectMeta{Name: \"static-endpoints\"},\n+\t\tSpec: tsapi.ProxyClassSpec{\n+\t\t\tStaticEndpoints: &tsapi.StaticEndpointsConfig{\n+\t\t\t\tNodePort: &tsapi.NodePortConfig{\n+\t\t\t\t\tPorts:    []tsapi.PortRange{{Port: 30001, EndPort: 30003}},\n+\t\t\t\t\tSelector: map[string]string{\"zone\": \"eu\"},\n+\t\t\t\t},\n+\t\t\t},\n+\t\t},\n+\t}\n+\tpgs := []*tsapi.ProxyGroup{\n+\t\t{\n+\t\t\tObjectMeta: metav1.ObjectMeta{Name: \"b-matching\"},\n+\t\t\tSpec:       tsapi.ProxyGroupSpec{ProxyClass: pc.Name},\n+\t\t},\n+\t\t// References a ProxyClass that does not exist. This must not\n+\t\t// prevent other ProxyGroups from being reconciled.\n+\t\t{\n+\t\t\tObjectMeta: metav1.ObjectMeta{Name: \"a-missing-proxyclass\"},\n+\t\t\tSpec:       tsapi.ProxyGroupSpec{ProxyClass: \"does-not-exist\"},\n+\t\t},\n+\t\t// Also matches the node, listed after the ProxyGroup with the\n+\t\t// missing ProxyClass.\n+\t\t{\n+\t\t\tObjectMeta: metav1.ObjectMeta{Name: \"c-matching-after-missing\"},\n+\t\t\tSpec:       tsapi.ProxyGroupSpec{ProxyClass: pc.Name},\n+\t\t},\n+\t}\n+\tfc := fake.NewClientBuilder().\n+\t\tWithScheme(tsapi.GlobalScheme).\n+\t\tWithObjects(pc).\n+\t\tBuild()\n+\tfor _, pg := range pgs {\n+\t\tmustCreate(t, fc, pg)\n+\t}\n+\thandler := nodeHandlerForProxyGroup(fc, \"\", zap.Must(zap.NewDevelopment()).Sugar())\n+\n+\tnode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: \"node-a\", Labels: map[string]string{\"zone\": \"eu\"}}}\n+\tgot := handler(t.Context(), node)\n+\twant := []reconcile.Request{\n+\t\t{NamespacedName: types.NamespacedName{Name: \"b-matching\"}},\n+\t\t{NamespacedName: types.NamespacedName{Name: \"c-matching-after-missing\"}},\n+\t}\n+\tif diff := cmp.Diff(want, got); diff != \"\" {\n+\t\tt.Fatalf(\"unexpected reconcile requests (-want +got):\\n%s\", diff)\n+\t}\n+}\n+\n func TestStateSecretHandlerForProxyGroup(t *testing.T) {\n \tfor _, tc := range []struct {\n \t\tname   string"
+  }
+ ],
+ "test_files": [
+  "cmd/k8s-operator/operator_test.go"
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "loro-dev/loro",
+ "number": 1387,
+ "url": "https://github.com/loro-dev/loro/pull/1387",
+ "title": "fix(undo): start a new undo item at groupStart (loro.js)",
+ "merged_at": "2026-12-13T17:11:39Z",
+ "files": [
+  {
+   "filename": ".changeset/fix-undo-group-start.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"loro.js\": patch\n+---\n+\n+`UndoManager.groupStart()` now always opens a new undo item. Previously the first commit of a group could merge into the undo item before the group, so `undo()` after the group also reverted earlier edits. This matches the Rust implementation."
+  },
+  {
+   "filename": "loro-js/src/runtime/undo.ts",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -93,6 +93,9 @@ export class UndoManager {\n   readonly #tracked = new Map<bigint, { ranges: TrackedRange[]; head: number }>();\n   #paused = false;\n   #groupDepth = 0;\n+  // Set by the outermost groupStart() until the group's first undo item is\n+  // pushed, so that item never merges into one created before the group.\n+  #groupFresh = false;\n   #unsubscribe: () => void;\n \n   constructor(doc: LoroDoc, config: UndoConfig = {}) {\n@@ -151,11 +154,13 @@ export class UndoManager {\n   }\n \n   groupStart(): void {\n+    if (this.#groupDepth === 0) this.#groupFresh = true;\n     this.#groupDepth += 1;\n   }\n \n   groupEnd(): void {\n     if (this.#groupDepth > 0) this.#groupDepth -= 1;\n+    if (this.#groupDepth === 0) this.#groupFresh = false;\n   }\n \n   canUndo(): boolean {\n@@ -289,11 +294,14 @@ export class UndoManager {\n       previous.peer === item.peer &&\n       previous.range.end === item.range.start &&\n       !conflictsWithRemote &&\n+      // The first item of a group always starts a new undo item.\n+      !this.#groupFresh &&\n       (this.#groupDepth > 0 ||\n         // A backwards wall clock must not merge otherwise separate items.\n         (this.#mergeInterval > 0 &&\n           now >= previous.timestamp &&\n           now - previous.timestamp < this.#mergeInterval));\n+    this.#groupFresh = false;\n     if (merge) {\n       previous.range = { start: previous.range.start, end: item.range.end };\n       previous.meta = item.meta;"
+  },
+  {
+   "filename": "loro-js/tests/undo-group-start.test.ts",
+   "status": "added",
+   "additions": 62,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,62 @@\n+import { afterEach, expect, test, vi } from \"vitest\";\n+\n+import { LoroDoc, UndoManager } from \"../src/index\";\n+\n+afterEach(() => {\n+  vi.useRealTimers();\n+});\n+\n+function setup() {\n+  vi.useFakeTimers();\n+  vi.setSystemTime(10_000);\n+  const doc = new LoroDoc();\n+  doc.setPeerId(1);\n+  const undo = new UndoManager(doc, { mergeInterval: 1000 });\n+  return { doc, undo, text: doc.getText(\"text\") };\n+}\n+\n+test(\"groupStart opens a new undo item after the merge interval\", () => {\n+  const { doc, undo, text } = setup();\n+  text.insert(0, \"a\");\n+  doc.commit();\n+  vi.setSystemTime(20_000);\n+  undo.groupStart();\n+  text.insert(1, \"b\");\n+  doc.commit();\n+  undo.groupEnd();\n+\n+  expect(undo.undo()).toBe(true);\n+  expect(text.toString()).toBe(\"a\");\n+});\n+\n+test(\"groupStart opens a new undo item inside the merge interval\", () => {\n+  const { doc, undo, text } = setup();\n+  text.insert(0, \"a\");\n+  doc.commit();\n+  vi.setSystemTime(10_100);\n+  undo.groupStart();\n+  text.insert(1, \"b\");\n+  doc.commit();\n+  text.insert(2, \"c\");\n+  doc.commit();\n+  undo.groupEnd();\n+\n+  expect(undo.undo()).toBe(true);\n+  expect(text.toString()).toBe(\"a\");\n+  expect(undo.undo()).toBe(true);\n+  expect(text.toString()).toBe(\"\");\n+});\n+\n+test(\"commits inside one group still merge across the merge interval\", () => {\n+  const { doc, undo, text } = setup();\n+  undo.groupStart();\n+  text.insert(0, \"a\");\n+  doc.commit();\n+  vi.setSystemTime(20_000);\n+  text.insert(1, \"b\");\n+  doc.commit();\n+  undo.groupEnd();\n+\n+  expect(undo.undo()).toBe(true);\n+  expect(text.toString()).toBe(\"\");\n+});"
+  }
+ ],
+ "test_files": [
+  "loro-js/tests/undo-group-start.test.ts"
+ ]
+}

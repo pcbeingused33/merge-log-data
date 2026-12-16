@@ -1,0 +1,26 @@
+{
+ "repo": "fim-ai/fim-one",
+ "number": 88,
+ "url": "https://github.com/fim-ai/fim-one/pull/88",
+ "title": "fix(file_ops): avoid UTF-8 decode error when truncating multi-byte characters",
+ "merged_at": "2026-12-13T06:45:59Z",
+ "files": [
+  {
+   "filename": "src/fim_one/core/tool/builtin/file_ops.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -3,6 +3,7 @@\n from __future__ import annotations\n \n import asyncio\n+import codecs\n import csv\n import io\n import json\n@@ -291,7 +292,11 @@ def _read(self, path: Path) -> str:\n         data = data[:_MAX_READ_BYTES]\n \n         try:\n-            text = data.decode(\"utf-8\")\n+            # When truncated at _MAX_READ_BYTES, the slice may split a multi-byte\n+            # UTF-8 character; an incremental decoder with final=not truncated\n+            # drops only an incomplete trailing sequence while still rejecting\n+            # genuinely invalid UTF-8 bytes.\n+            text = codecs.getincrementaldecoder(\"utf-8\")().decode(data, final=not truncated)\n         except UnicodeDecodeError:\n             return \"[Error] File is not valid UTF-8 text.\"\n "
+  },
+  {
+   "filename": "tests/test_file_ops_read.py",
+   "status": "added",
+   "additions": 64,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,64 @@\n+\"\"\"Tests for the ``file_ops`` tool's ``read`` operation UTF-8 truncation handling.\"\"\"\n+\n+from __future__ import annotations\n+\n+from pathlib import Path\n+\n+import pytest\n+\n+from fim_one.core.tool.builtin.file_ops import _MAX_READ_BYTES, FileOpsTool\n+\n+\n+@pytest.fixture()\n+def tool(tmp_path: Path) -> FileOpsTool:\n+    return FileOpsTool(workspace_dir=tmp_path)\n+\n+\n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\n+    (\"char\", \"prefix_len\"),\n+    [\n+        (\"é\", _MAX_READ_BYTES - 1),  # 2-byte UTF-8 split at byte 1\n+        (\"中\", _MAX_READ_BYTES - 1),  # 3-byte UTF-8 split at byte 1\n+        (\"中\", _MAX_READ_BYTES - 2),  # 3-byte UTF-8 split at byte 2\n+        (\"😀\", _MAX_READ_BYTES - 1),  # 4-byte UTF-8 split at byte 1\n+        (\"😀\", _MAX_READ_BYTES - 3),  # 4-byte UTF-8 split at byte 3\n+    ],\n+)\n+async def test_read_truncated_multibyte_utf8_succeeds(\n+    tool: FileOpsTool, tmp_path: Path, char: str, prefix_len: int\n+) -> None:\n+    target = tmp_path / \"multibyte.txt\"\n+    content = (\"a\" * prefix_len) + char + \"tail\"\n+    target.write_text(content, encoding=\"utf-8\")\n+\n+    result = await tool.run(operation=\"read\", path=\"multibyte.txt\")\n+\n+    assert isinstance(result, str)\n+    assert not result.startswith(\"[Error]\")\n+    assert result.startswith(\"a\" * prefix_len)\n+    assert \"[Truncated — showing first\" in result\n+\n+\n+@pytest.mark.asyncio\n+async def test_read_invalid_utf8_over_limit_still_returns_error(\n+    tool: FileOpsTool, tmp_path: Path\n+) -> None:\n+    target = tmp_path / \"binary.bin\"\n+    target.write_bytes(b\"a\" * 100 + b\"\\xff\\xfe\" + b\"b\" * _MAX_READ_BYTES)\n+\n+    result = await tool.run(operation=\"read\", path=\"binary.bin\")\n+\n+    assert result == \"[Error] File is not valid UTF-8 text.\"\n+\n+\n+@pytest.mark.asyncio\n+async def test_read_incomplete_utf8_untruncated_returns_error(\n+    tool: FileOpsTool, tmp_path: Path\n+) -> None:\n+    target = tmp_path / \"corrupt.txt\"\n+    target.write_bytes(b\"hello\" + \"中\".encode()[:2])\n+\n+    result = await tool.run(operation=\"read\", path=\"corrupt.txt\")\n+\n+    assert result == \"[Error] File is not valid UTF-8 text.\""
+  }
+ ],
+ "test_files": [
+  "tests/test_file_ops_read.py"
+ ]
+}

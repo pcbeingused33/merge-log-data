@@ -1,0 +1,33 @@
+{
+ "repo": "getsentry/symbolic",
+ "number": 1226,
+ "url": "https://github.com/getsentry/symbolic/pull/1226",
+ "title": "fix(cfi): Skip DWARF FDEs with invalid call frame instructions",
+ "merged_at": "2026-12-14T09:49:36Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -6,6 +6,7 @@\n \n - Skip only the affected function in `AsciiCfiWriter` when the unwind info of a PE function cannot be read, instead of aborting CFI generation for the rest of the module. ([#1224](https://github.com/getsentry/symbolic/pull/1224))\n - Skip only the affected function in `AsciiCfiWriter` when the unwind info of an ARM64 PE function cannot be read, instead of aborting CFI generation for the rest of the module. ([#1225](https://github.com/getsentry/symbolic/pull/1225))\n+- Skip only the affected FDE in `AsciiCfiWriter` when its DWARF call frame instructions cannot be evaluated, instead of aborting CFI generation for the rest of the module. ([#1226](https://github.com/getsentry/symbolic/pull/1226))\n \n ## 14.0.0-alpha.6\n "
+  },
+  {
+   "filename": "symbolic-cfi/src/lib.rs",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 2,
+   "patch": "@@ -784,7 +784,11 @@ impl<W: Write> AsciiCfiWriter<W> {\n         // Interpret all DWARF instructions of this Frame Description Entry. This gives us an unwind\n         // table that contains rules for retrieving registers at every instruction address. These\n         // rules can directly be transcribed to breakpad STACK CFI records.\n-        let mut table = fde.rows(&info.section, &info.bases, ctx)?;\n+        // An FDE whose instructions cannot be evaluated is skipped, so that it does not abort\n+        // the processing of the entire file.\n+        let Ok(mut table) = fde.rows(&info.section, &info.bases, ctx) else {\n+            return Ok(());\n+        };\n \n         // Collect all rows first, as we need to know the final end address in order to write the\n         // CFI INIT record describing the extent of the whole unwind table.\n@@ -796,7 +800,7 @@ impl<W: Write> AsciiCfiWriter<W> {\n                 Err(GimliError::UnknownCallFrameInstruction(_)) => continue,\n                 // NOTE: Temporary workaround for https://github.com/gimli-rs/gimli/pull/487\n                 Err(GimliError::TooManyRegisterRules) => continue,\n-                Err(e) => return Err(e.into()),\n+                Err(_) => return Ok(()),\n             }\n         }\n "
+  },
+  {
+   "filename": "symbolic-cfi/tests/test_cfi.rs",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 0,
+   "patch": "@@ -214,6 +214,37 @@ fn cfi_from_pe_arm64_unreadable_unwind_info_skips_only_that_function() -> Result\n     Ok(())\n }\n \n+#[test]\n+fn cfi_process_elf_skips_invalid_fde() -> Result<(), Error> {\n+    // File offset of the first instruction of the FDE for 0x401ec0 in `.eh_frame`.\n+    const FDE_INSTRUCTIONS_OFFSET: usize = 0x17741;\n+    // `DW_CFA_restore_state`, invalid without a preceding `DW_CFA_remember_state`.\n+    const DW_CFA_RESTORE_STATE: u8 = 0x0b;\n+\n+    let mut data = std::fs::read(fixture(\"linux/crash\"))?;\n+    let unpatched: Vec<u8> = AsciiCfiWriter::transform(&Object::parse(&data)?)?;\n+    let unpatched = str::from_utf8(&unpatched)?;\n+\n+    // `DW_CFA_advance_loc: 3`\n+    assert_eq!(data[FDE_INSTRUCTIONS_OFFSET], 0x43);\n+    data[FDE_INSTRUCTIONS_OFFSET] = DW_CFA_RESTORE_STATE;\n+\n+    let buf: Vec<u8> = AsciiCfiWriter::transform(&Object::parse(&data)?)?;\n+    let cfi = str::from_utf8(&buf)?;\n+\n+    // Only the records of the invalid FDE are missing.\n+    assert!(unpatched.contains(\"STACK CFI INIT 1ec0 \"));\n+    assert!(!cfi.contains(\"STACK CFI INIT 1ec0 \"));\n+    assert_eq!(\n+        cfi.matches(\"STACK CFI INIT\").count(),\n+        unpatched.matches(\"STACK CFI INIT\").count() - 1\n+    );\n+    // FDEs following the invalid one are still present.\n+    assert!(cfi.contains(\"STACK CFI INIT 1f00 \"));\n+\n+    Ok(())\n+}\n+\n #[test]\n fn cfi_process_pe_self_loop_terminates() {\n     let (tx, rx) = mpsc::channel();"
+  }
+ ],
+ "test_files": [
+  "symbolic-cfi/tests/test_cfi.rs"
+ ]
+}

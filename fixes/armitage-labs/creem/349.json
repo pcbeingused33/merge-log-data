@@ -1,0 +1,40 @@
+{
+ "repo": "armitage-labs/creem",
+ "number": 349,
+ "url": "https://github.com/armitage-labs/creem/pull/349",
+ "title": "fix(cli): keep emoji and other astral characters in interactive input",
+ "merged_at": "2026-12-14T08:55:27Z",
+ "files": [
+  {
+   "filename": ".changeset/quiet-pans-type.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"@creem_io/cli\": patch\n+---\n+\n+The interactive mode no longer drops emoji and other characters outside the Basic Multilingual Plane typed into search or command input, and backspace removes them whole."
+  },
+  {
+   "filename": "packages/cli/src/tui/engine.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -282,9 +282,9 @@ export async function launchInteractiveMode<T>(descriptor: TuiModuleDescriptor<T\n \n         case \"backspace_input\": {\n           if (state.mode === \"command\") {\n-            state.commandInput = state.commandInput.slice(0, -1);\n+            state.commandInput = [...state.commandInput].slice(0, -1).join(\"\");\n           } else if (state.mode === \"search\") {\n-            state.searchQuery = state.searchQuery.slice(0, -1);\n+            state.searchQuery = [...state.searchQuery].slice(0, -1).join(\"\");\n             applySearchFilter();\n             state.cursorIndex = 0;\n             state.scrollOffset = 0;"
+  },
+  {
+   "filename": "packages/cli/src/tui/keymap.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -76,8 +76,8 @@ export class VimKeymap {\n     // Ctrl-c should quit\n     if (key?.ctrl && key?.name === \"c\") return \"quit\";\n \n-    // Printable character\n-    if (str && str.length === 1 && !key?.ctrl && !key?.meta) {\n+    // Printable character. Count code points: emoji are two UTF-16 units long.\n+    if (str && [...str].length === 1 && !key?.ctrl && !key?.meta) {\n       return { type: \"char_input\", char: str };\n     }\n "
+  },
+  {
+   "filename": "packages/cli/tests/tui.test.ts",
+   "status": "modified",
+   "additions": 44,
+   "deletions": 0,
+   "patch": "@@ -4,6 +4,7 @@ import { getProductsTuiDescriptor } from \"../src/tui/products\";\n import { getCustomersTuiDescriptor } from \"../src/tui/customers\";\n import { getSubscriptionsTuiDescriptor } from \"../src/tui/subscriptions\";\n import { getTransactionsTuiDescriptor } from \"../src/tui/transactions\";\n+import { launchInteractiveMode } from \"../src/tui/engine\";\n it(\"all existing TUI lists use typed SDK pages, including authoritative subscription search\", async () => {\n   const h = harness();\n   const result = {\n@@ -41,3 +42,46 @@ it(\"shows a billing type the CLI doesn't know as it is, not as recurring\", () =>\n   // creem 2 passes values the API adds later through (open response enums).\n   expect(billing.value(product(\"usage_only\", \"every-month\"))).toBe(\"usage_only\");\n });\n+it(\"search keeps characters outside the BMP and backspace removes them whole\", async () => {\n+  const stdin = process.stdin;\n+  const saved = [stdin, process.stdout].map((s) => Object.getOwnPropertyDescriptor(s, \"isTTY\"));\n+  for (const stream of [stdin, process.stdout])\n+    Object.defineProperty(stream, \"isTTY\", { value: true, configurable: true });\n+  const setRawMode = stdin.setRawMode;\n+  stdin.setRawMode = () => stdin;\n+  vi.spyOn(stdin, \"resume\").mockReturnValue(stdin);\n+  vi.spyOn(stdin, \"pause\").mockReturnValue(stdin);\n+  vi.spyOn(process.stdout, \"write\").mockReturnValue(true);\n+  try {\n+    const queries: string[] = [];\n+    const done = launchInteractiveMode<{ id: string }>({\n+      title: \"Products\",\n+      columns: [],\n+      fetchPage: async () => ({ items: [{ id: \"prod_1\" }], hasMore: false }),\n+      getId: (p) => p.id,\n+      renderDetail: () => [],\n+      commands: [],\n+      searchFilter: (_, query) => queries.push(query) > 0,\n+    });\n+    await new Promise((resolve) => setImmediate(resolve));\n+    const type = (input: string) => stdin.emit(\"data\", Buffer.from(input));\n+\n+    type(\"/\");\n+    type(\"A🚀B\");\n+    expect(queries.at(-1)).toBe(\"A🚀B\");\n+    type(\"\\x7f\");\n+    expect(queries.at(-1)).toBe(\"A🚀\");\n+    type(\"\\x7f\");\n+    expect(queries.at(-1)).toBe(\"A\");\n+\n+    type(\"\\x03\");\n+    await done;\n+  } finally {\n+    stdin.setRawMode = setRawMode;\n+    [stdin, process.stdout].forEach((stream, i) => {\n+      if (saved[i]) Object.defineProperty(stream, \"isTTY\", saved[i]!);\n+      else delete (stream as { isTTY?: boolean }).isTTY;\n+    });\n+    vi.restoreAllMocks();\n+  }\n+});"
+  }
+ ],
+ "test_files": [
+  "packages/cli/tests/tui.test.ts"
+ ]
+}

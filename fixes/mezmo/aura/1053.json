@@ -1,0 +1,24 @@
+{
+ "repo": "mezmo/aura",
+ "number": 1053,
+ "url": "https://github.com/mezmo/aura/pull/1053",
+ "title": "fix(runtime): stop reading a run that yielded to a client tool",
+ "merged_at": "2026-12-15T19:56:39Z",
+ "files": [
+  {
+   "filename": "crates/aura/src/runtime/task.rs",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -624,6 +624,14 @@ async fn drive(\n                     // Keep the first error. Later ones follow from it.\n                     Some(Err(error)) => {\n                         outcome.error.get_or_insert_with(|| error.to_string());\n+                        // The error after a client tool's marker is the yield.\n+                        // Rig runs the next model turn if the stream is read\n+                        // again, so drop it here.\n+                        if outcome.yielded {\n+                            items = None;\n+                            close(&mut events);\n+                            record.close_to_stops();\n+                        }\n                     }\n                     Some(Ok(StreamItem::StreamUserItem(StreamedUserContent::ToolResult(result))))\n                         if result.result.contains(PASSTHROUGH_MARKER) =>"
+  },
+  {
+   "filename": "crates/aura/src/runtime/tests.rs",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 5,
+   "patch": "@@ -156,8 +156,9 @@ impl StreamingAgent for FakeAgent {\n                         yield Err(error);\n                     }\n                     // The passthrough tool returns its marker, and the agent's\n-                    // hook then ends the stream with an error so the client\n-                    // can run the tool.\n+                    // hook then cancels the next turn so the client can run\n+                    // the tool. Rig yields that as an error, and runs the\n+                    // turn anyway if the stream is polled again.\n                     Step::ClientToolCall => {\n                         yield Ok(StreamItem::StreamUserItem(StreamedUserContent::ToolResult(\n                             ToolResult {\n@@ -169,7 +170,6 @@ impl StreamingAgent for FakeAgent {\n                         )));\n                         let error: StreamError = \"prompt cancelled\".into();\n                         yield Err(error);\n-                        return;\n                     }\n                     Step::Item(item) => yield Ok(*item),\n                     Step::Bill { prompt, completion } => {\n@@ -1954,8 +1954,8 @@ async fn retiring_a_run_keeps_a_reopened_session_record() {\n // Endings the stream decides\n // ---------------------------------------------------------------------------\n \n-/// A run that calls a tool its client executes yields to the client: the\n-/// agent's hook ends the stream with an error, and the run finishes.\n+/// A run that calls a tool its client executes yields to the client and\n+/// finishes on the yield's error.\n #[tokio::test]\n async fn a_run_that_yields_to_a_client_tool_finishes() {\n     let h = harness(TestPreparer::new(\n@@ -1978,6 +1978,28 @@ async fn a_run_that_yields_to_a_client_tool_finishes() {\n     );\n }\n \n+/// A run that yields to a client tool reads nothing after the yield.\n+#[tokio::test]\n+async fn a_run_that_yields_to_a_client_tool_takes_no_further_turn() {\n+    let h = harness(TestPreparer::new(\n+        &[\"a\"],\n+        vec![Prepared::Fake(vec![\n+            Step::ClientToolCall,\n+            Step::Emit(Box::new(AgentEventPayload::TextDelta {\n+                content: \"a reply to the placeholder\".to_owned(),\n+            })),\n+        ])],\n+    ));\n+\n+    let run = h.runtime.start(on_session(\"s1\", \"q\")).await.unwrap();\n+    h.ended(run).await;\n+\n+    let journal = h.journal(&SessionId::new(\"s1\").unwrap()).await;\n+    let kinds = kinds(&journal);\n+    assert_eq!(kinds.last(), Some(&\"finished\"), \"{kinds:?}\");\n+    assert!(!kinds.contains(&\"text_delta\"), \"{kinds:?}\");\n+}\n+\n /// A run whose task panics fails like any other error, so the session is\n /// freed for its next run.\n #[tokio::test]"
+  }
+ ],
+ "test_files": []
+}

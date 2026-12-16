@@ -1,0 +1,48 @@
+{
+ "repo": "Nano-Collective/nanocoder",
+ "number": 2652,
+ "url": "https://github.com/Nano-Collective/nanocoder/pull/2652",
+ "title": "fix(plain): leave think blocks out of --plain and subagent answers",
+ "merged_at": "2026-12-14T10:47:41Z",
+ "files": [
+  {
+   "filename": ".changeset/plain-subagent-think-tags.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+'@nanocollective/nanocoder': patch\n+---\n+\n+Leave `<think>` blocks out of the final answer of `--plain` runs and subagents, so `--json-schema` can validate it."
+  },
+  {
+   "filename": "source/plain/conversation.spec.ts",
+   "status": "modified",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -3576,3 +3576,55 @@ test.serial(\"a scoped run refuses unapproved calls and carries on\", async (t) =>\n \t\t{ type: \"model\", step: 2 },\n \t]);\n });\n+\n+// --- <think> blocks streamed as plain text ---\n+\n+function makeThinkingClient(content: string): LLMClient {\n+\treturn {\n+\t\t...makeFakeClient({ responses: [] }),\n+\t\tchat: async (\n+\t\t\t_messages: Message[],\n+\t\t\t_tools: Record<string, AISDKCoreTool>,\n+\t\t\tcallbacks: { onToken?: (token: string) => void },\n+\t\t) => {\n+\t\t\tcallbacks.onToken?.(content);\n+\t\t\treturn {\n+\t\t\t\tchoices: [{ message: { role: \"assistant\", content } }],\n+\t\t\t} as LLMChatResponse;\n+\t\t},\n+\t} as unknown as LLMClient;\n+}\n+\n+test.serial(\"think blocks are left out of the final text and history\", async (t) => {\n+\tconst outcome = await runPlainConversation({\n+\t\tclient: makeThinkingClient(\"<think>hmm</think>All done.\"),\n+\t\ttoolManager: makeFakeToolManager(),\n+\t\tsystemMessage: SYSTEM,\n+\t\tinitialMessages: [USER],\n+\t\tdevelopmentMode: \"auto-accept\",\n+\t\tnonInteractiveAlwaysAllow: [],\n+\t\tabortSignal: new AbortController().signal,\n+\t\toutputFormat: \"json\",\n+\t});\n+\n+\tt.is(outcome.kind, \"success\");\n+\tt.is(outcome.finalText, \"All done.\");\n+\tt.is(outcome.messages?.at(-1)?.content, \"All done.\");\n+});\n+\n+test.serial(\"json-schema: validates an answer that follows a think block\", async (t) => {\n+\tconst outcome = await runPlainConversation({\n+\t\tclient: makeThinkingClient(\n+\t\t\t'<think>x</think>{\"verdict\":\"pass\",\"issues\":[]}',\n+\t\t),\n+\t\ttoolManager: makeFakeToolManager(),\n+\t\tsystemMessage: SYSTEM,\n+\t\tinitialMessages: [USER],\n+\t\tdevelopmentMode: \"auto-accept\",\n+\t\tnonInteractiveAlwaysAllow: [],\n+\t\tabortSignal: new AbortController().signal,\n+\t\tjsonSchema: reviewSchema,\n+\t});\n+\n+\tt.is(outcome.kind, \"success\");\n+});"
+  },
+  {
+   "filename": "source/plain/conversation.ts",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 0,
+   "patch": "@@ -29,6 +29,7 @@ import {\n \tbuildTurnEndFeedback,\n \trunLifecycleHooks,\n } from '@/services/lifecycle-hooks';\n+import {stripThinkTags} from '@/tool-calling/index';\n import {\n \ttype ExternalContentApproval,\n \tgetFileMutationCheckpointWarning,\n@@ -348,6 +349,8 @@ async function runPlainConversationBody(\n \t\tmaxTurns,\n \t\tretryLimits,\n \t\tsessionId,\n+\t\t// Reasoning streamed as plain text is not part of the answer.\n+\t\tpolicy: {stripThinkTags: true},\n \t\tadapter: {\n \t\t\thistory: {\n \t\t\t\tget: () => messages,\n@@ -410,6 +413,12 @@ async function runPlainConversationBody(\n \t\t\t\t\t},\n \t\t\t\t\treasoning: () => streamedReasoning || undefined,\n \t\t\t\t\tend: () => {\n+\t\t\t\t\t\t// Per turn, so an unclosed tag cannot swallow a later answer.\n+\t\t\t\t\t\taccumulatedFinalText =\n+\t\t\t\t\t\t\tfinalTextBeforeTurn +\n+\t\t\t\t\t\t\tstripThinkTags(\n+\t\t\t\t\t\t\t\taccumulatedFinalText.slice(finalTextBeforeTurn.length),\n+\t\t\t\t\t\t\t);\n \t\t\t\t\t\tif (streamToStdout && (reasoningPrinted || contentStarted)) {\n \t\t\t\t\t\t\twriteLine();\n \t\t\t\t\t\t}"
+  },
+  {
+   "filename": "source/subagents/subagent-executor.spec.ts",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 0,
+   "patch": "@@ -3843,3 +3843,17 @@ test.serial('a subagent frames a per-call source the tool declared', async t =>\n \t\t'and this run reports the mark upward',\n \t);\n });\n+\n+test.serial('leaves think blocks out of the answer handed to the parent', async t => {\n+\tconst executor = new SubagentExecutor(\n+\t\tcreateMockToolManager(),\n+\t\tcreateMockClient([{content: '<think>hmm</think>Here are the results'}]),\n+\t);\n+\n+\tconst result = await executor.execute({\n+\t\tsubagent_type: 'explore',\n+\t\tdescription: 'Find all test files',\n+\t});\n+\n+\tt.is(result.output, 'Here are the results');\n+});"
+  },
+  {
+   "filename": "source/subagents/subagent-executor.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -865,6 +865,8 @@ export class SubagentExecutor {\n \t\t\t// with an error naming the setting.\n \t\t\tretryLimits: getRetryLimits(),\n \t\t\tsessionId: executionContext?.sessionId,\n+\t\t\t// Reasoning streamed as plain text is not part of the answer.\n+\t\t\tpolicy: {stripThinkTags: true},\n \t\t\t// A delegated run starts marked when the parent had read outside\n \t\t\t// text: the task string it was handed was written by a model looking\n \t\t\t// at that text, so delegation must not clear the escalation."
+  }
+ ],
+ "test_files": [
+  "source/plain/conversation.spec.ts",
+  "source/subagents/subagent-executor.spec.ts"
+ ]
+}

@@ -1,0 +1,56 @@
+{
+ "repo": "PostHog/posthog-python",
+ "number": 1290,
+ "url": "https://github.com/PostHog/posthog-python/pull/1290",
+ "title": "fix(ai): use context distinct_id for OpenAI and Gemini embedding events",
+ "merged_at": "2026-12-14T17:23:46Z",
+ "files": [
+  {
+   "filename": ".sampo/changesets/embeddings-context-distinct-id.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+pypi/posthog: patch\n+---\n+\n+fix(ai): OpenAI and Gemini embedding events now use the context distinct ID instead of falling back to a personless trace ID"
+  },
+  {
+   "filename": "posthog/ai/gemini/_shared.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 3,
+   "patch": "@@ -12,10 +12,10 @@\n from ...client import Client as PostHogClient\n from ..types import StreamingEventData, TokenUsage\n from ..utils import (\n-    _user_distinct_id,\n     _ai_event_options,\n     _capture_ai_event,\n     _resolve_ai_client,\n+    _resolve_distinct_id,\n     capture_streaming_event,\n     finalize_ai_content,\n     _format_ai_error,\n@@ -275,12 +275,15 @@ def _capture_embedding_outcome(\n                 self._ph_client, privacy_mode, error\n             )\n \n+        resolved_distinct_id = _resolve_distinct_id(distinct_id)\n         _capture_ai_event(\n             self._ph_client,\n             \"$ai_embedding\",\n-            distinct_id=_user_distinct_id(distinct_id) or trace_id,\n+            distinct_id=(\n+                resolved_distinct_id if resolved_distinct_id is not None else trace_id\n+            ),\n             properties=event_properties,\n             groups=groups,\n-            personless=_user_distinct_id(distinct_id) is None,\n+            personless=resolved_distinct_id is None,\n             options=options,\n         )"
+  },
+  {
+   "filename": "posthog/ai/openai/_embeddings.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 3,
+   "patch": "@@ -4,7 +4,7 @@\n     _capture_ai_event,\n     _format_ai_error,\n     _get_http_status,\n-    _user_distinct_id,\n+    _resolve_distinct_id,\n     finalize_ai_content,\n     with_privacy_mode,\n )\n@@ -56,12 +56,15 @@ def _capture_embedding_event(\n     }\n \n     if callable(getattr(posthog_client, \"capture_ai\", None)):\n+        resolved_distinct_id = _resolve_distinct_id(distinct_id)\n         _capture_ai_event(\n             posthog_client,\n             \"$ai_embedding\",\n-            distinct_id=_user_distinct_id(distinct_id) or trace_id,\n+            distinct_id=(\n+                resolved_distinct_id if resolved_distinct_id is not None else trace_id\n+            ),\n             properties=event_properties,\n             groups=groups,\n-            personless=_user_distinct_id(distinct_id) is None,\n+            personless=resolved_distinct_id is None,\n             options=options,\n         )"
+  },
+  {
+   "filename": "posthog/test/ai/gemini/test_gemini.py",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 0,
+   "patch": "@@ -1371,6 +1371,26 @@ def mock_embed_content_response_with_stats():\n     return mock_response\n \n \n+def test_embed_content_uses_context_distinct_id(\n+    mock_client, mock_google_genai_client, mock_embed_content_response\n+):\n+    from posthog import identify_context, new_context\n+\n+    mock_google_genai_client.models.embed_content.return_value = (\n+        mock_embed_content_response\n+    )\n+\n+    client = Client(api_key=\"test-key\", posthog_client=mock_client)\n+    with new_context():\n+        identify_context(\"context-user\")\n+        client.models.embed_content(model=\"gemini-embedding-001\", contents=\"Hello\")\n+\n+    call_args = mock_client.capture_ai.call_args[1]\n+    assert call_args[\"distinct_id\"] == \"context-user\"\n+    assert call_args[\"event\"] == \"$ai_embedding\"\n+    assert \"options\" not in call_args\n+\n+\n def test_embed_content_basic(\n     mock_client, mock_google_genai_client, mock_embed_content_response\n ):"
+  },
+  {
+   "filename": "posthog/test/ai/openai/test_openai.py",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 0,
+   "patch": "@@ -465,6 +465,24 @@ def test_embeddings(mock_client, mock_embedding_response):\n         assert isinstance(props[\"$ai_latency\"], float)\n \n \n+def test_embeddings_use_context_distinct_id(mock_client, mock_embedding_response):\n+    from posthog import identify_context, new_context\n+\n+    with patch(\n+        \"openai.resources.embeddings.Embeddings.create\",\n+        return_value=mock_embedding_response,\n+    ):\n+        client = OpenAI(api_key=\"test-key\", posthog_client=mock_client)\n+        with new_context():\n+            identify_context(\"context-user\")\n+            client.embeddings.create(model=\"text-embedding-3-small\", input=\"Hello\")\n+\n+    call_args = mock_client.capture_ai.call_args[1]\n+    assert call_args[\"distinct_id\"] == \"context-user\"\n+    assert call_args[\"event\"] == \"$ai_embedding\"\n+    assert \"options\" not in call_args\n+\n+\n @pytest.mark.parametrize(\"stream_options\", [None, NOT_GIVEN, {\"foo\": \"bar\"}])\n def test_streaming_stream_options_are_not_mutated(\n     mock_client, streaming_tool_call_chunks, stream_options"
+  },
+  {
+   "filename": "posthog/test/ai/test_utils.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 4,
+   "patch": "@@ -234,13 +234,14 @@ def test_format_tool_error_keeps_plain_string_items(content, expected):\n     assert _format_tool_error(client, False, content) == expected\n \n \n-def test_resolve_distinct_id_precedence():\n+def test_resolve_distinct_id_precedence_and_blank_values():\n     from posthog import identify_context, new_context\n     from posthog.ai.utils import _resolve_distinct_id\n \n-    assert _resolve_distinct_id(None) is None\n-\n-    with new_context():\n+    with new_context(fresh=True):\n+        assert _resolve_distinct_id(None) is None\n+        identify_context(\"   \")\n+        assert _resolve_distinct_id(None) is None\n         identify_context(\"context-user\")\n         assert _resolve_distinct_id(None) == \"context-user\"\n         assert _resolve_distinct_id(\"   \") == \"context-user\""
+  }
+ ],
+ "test_files": [
+  "posthog/test/ai/gemini/test_gemini.py",
+  "posthog/test/ai/openai/test_openai.py",
+  "posthog/test/ai/test_utils.py"
+ ]
+}

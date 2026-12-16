@@ -1,0 +1,26 @@
+{
+ "repo": "dolthub/dolt",
+ "number": 12320,
+ "url": "https://github.com/dolthub/dolt/pull/12320",
+ "title": "fix(csv): return the flush error from CSVWriter.Close",
+ "merged_at": "2026-12-15T23:46:22Z",
+ "files": [
+  {
+   "filename": "go/libraries/doltcore/table/untyped/csv/writer.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -176,9 +176,12 @@ func (csvw *CSVWriter) processRowWithSqlSchema(ctx *sql.Context, r sql.Row) ([]*\n // Close should flush all writes, release resources being held\n func (csvw *CSVWriter) Close(ctx context.Context) error {\n \tif csvw.wr != nil {\n-\t\t_ = csvw.wr.Flush()\n+\t\terrFl := csvw.wr.Flush()\n \t\terrCl := csvw.closer.Close()\n \t\tcsvw.wr = nil\n+\t\tif errFl != nil {\n+\t\t\treturn errFl\n+\t\t}\n \t\treturn errCl\n \t} else {\n \t\treturn errors.New(\"Already closed.\")"
+  },
+  {
+   "filename": "go/libraries/doltcore/table/untyped/csv/writer_test.go",
+   "status": "modified",
+   "additions": 36,
+   "deletions": 0,
+   "patch": "@@ -15,6 +15,7 @@\n package csv\n \n import (\n+\t\"errors\"\n \t\"os\"\n \t\"testing\"\n \n@@ -146,3 +147,38 @@ Andy Anderson|27|\n \t\tt.Errorf(`%s != %s`, results, expected)\n \t}\n }\n+\n+type failingWriteCloser struct {\n+\twriteErr error\n+\tclosed   bool\n+}\n+\n+func (f *failingWriteCloser) Write(p []byte) (int, error) { return 0, f.writeErr }\n+func (f *failingWriteCloser) Close() error                { f.closed = true; return nil }\n+\n+// A failure while flushing buffered rows on Close must be reported, not dropped,\n+// otherwise an export that lost data still looks successful.\n+func TestWriterCloseReportsFlushError(t *testing.T) {\n+\twriteErr := errors.New(\"no space left on device\")\n+\twc := &failingWriteCloser{writeErr: writeErr}\n+\n+\tcsvWr, err := NewCSVWriter(wc, rowSch, NewCSVInfo())\n+\tif err != nil {\n+\t\tt.Fatal(\"Could not open CSVWriter\", err)\n+\t}\n+\n+\tctx := sql.NewEmptyContext()\n+\tfor _, r := range getSampleRows() {\n+\t\tif err := csvWr.WriteSqlRow(ctx, r); err != nil {\n+\t\t\tt.Fatal(\"Failed to write row\", err)\n+\t\t}\n+\t}\n+\n+\terr = csvWr.Close(ctx)\n+\tif !errors.Is(err, writeErr) {\n+\t\tt.Fatalf(\"Close() = %v, want error wrapping %v\", err, writeErr)\n+\t}\n+\tif !wc.closed {\n+\t\tt.Error(\"underlying writer was not closed after a flush error\")\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "go/libraries/doltcore/table/untyped/csv/writer_test.go"
+ ]
+}

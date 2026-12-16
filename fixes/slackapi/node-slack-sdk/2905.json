@@ -1,0 +1,33 @@
+{
+ "repo": "slackapi/node-slack-sdk",
+ "number": 2905,
+ "url": "https://github.com/slackapi/node-slack-sdk/pull/2905",
+ "title": "fix(web-api): redact OAuth secrets in debug request logs",
+ "merged_at": "2026-12-15T19:29:50Z",
+ "files": [
+  {
+   "filename": ".changeset/web-api-redact-oauth-secrets.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"@slack/web-api\": patch\n+---\n+\n+fix(web-api): redact `client_secret`, `assertion`, `code_verifier`, `code`, and `signing_secret` from debug logs"
+  },
+  {
+   "filename": "packages/web-api/src/WebClient.test.ts",
+   "status": "modified",
+   "additions": 77,
+   "deletions": 0,
+   "patch": "@@ -297,6 +297,83 @@ describe('WebClient', () => {\n       assert.ok(!resultLog.args[0].includes('xoxe.xoxp-secret-token'), 'expected raw user token to not appear in logs');\n       assert.ok(!resultLog.args[0].includes('xoxe-secret-token'), 'expected raw user token to not appear in logs');\n     });\n+\n+    it('should redact OAuth secrets in API request bodies in debug logs', async () => {\n+      const scope = nock('https://slack.com').post('/api/oauth.v2.user.access').reply(200, { ok: true });\n+      const client = new WebClient(undefined, { logLevel: LogLevel.DEBUG, logger });\n+      await client.apiCall('oauth.v2.user.access', {\n+        client_id: '12345.67890',\n+        client_secret: 'super-secret-client-secret',\n+        assertion: 'eyJhbGciOiJSUzI1NiJ9.secret-jwt-payload.signature',\n+        code_verifier: 'secret-pkce-code-verifier',\n+        code: 'secret-oauth-code',\n+      });\n+      scope.done();\n+\n+      const debugCalls = (logger.debug as sinon.SinonStub).getCalls();\n+      const bodyLog = debugCalls.find((call) => call.args[0].includes('http request body'));\n+      assert.ok(bodyLog, 'expected a debug log for the http request body');\n+      assert.ok(bodyLog.args[0].includes('12345.67890'), 'expected non-secret client_id to remain in logs');\n+      assert.ok(bodyLog.args[0].includes('\"client_secret\":\"[[REDACTED]]\"'), 'expected client_secret to be redacted');\n+      assert.ok(bodyLog.args[0].includes('\"assertion\":\"[[REDACTED]]\"'), 'expected assertion to be redacted');\n+      assert.ok(bodyLog.args[0].includes('\"code_verifier\":\"[[REDACTED]]\"'), 'expected code_verifier to be redacted');\n+      assert.ok(bodyLog.args[0].includes('\"code\":\"[[REDACTED]]\"'), 'expected code to be redacted');\n+      assert.ok(\n+        !bodyLog.args[0].includes('super-secret-client-secret'),\n+        'expected raw client_secret to not appear in logs',\n+      );\n+      assert.ok(\n+        !bodyLog.args[0].includes('eyJhbGciOiJSUzI1NiJ9.secret-jwt-payload.signature'),\n+        'expected raw assertion JWT to not appear in logs',\n+      );\n+      assert.ok(\n+        !bodyLog.args[0].includes('secret-pkce-code-verifier'),\n+        'expected raw code_verifier to not appear in logs',\n+      );\n+      assert.ok(!bodyLog.args[0].includes('secret-oauth-code'), 'expected raw code to not appear in logs');\n+    });\n+\n+    it('should redact signing_secret in API response bodies in debug logs', async () => {\n+      const scope = nock('https://slack.com')\n+        .post('/api/apps.manifest.create')\n+        .reply(200, {\n+          ok: true,\n+          app_id: 'A12345',\n+          credentials: {\n+            client_id: '12345.67890',\n+            client_secret: 'super-secret-client-secret',\n+            signing_secret: 'super-secret-signing-secret',\n+          },\n+        });\n+      const client = new WebClient(undefined, { logLevel: LogLevel.DEBUG, logger });\n+      await client.apiCall('apps.manifest.create', { manifest: '{}' });\n+      scope.done();\n+\n+      const debugCalls = (logger.debug as sinon.SinonStub).getCalls();\n+      const resultLog = debugCalls.find((call) => call.args[0].includes('http request result'));\n+      assert.ok(resultLog, 'expected a debug log for the http request result');\n+      assert.ok(resultLog.args[0].includes('12345.67890'), 'expected non-secret client_id to remain in logs');\n+      assert.ok(\n+        resultLog.args[0].includes('\"signing_secret\":\"[[REDACTED]]\"'),\n+        'expected signing_secret to be redacted',\n+      );\n+      assert.ok(\n+        !resultLog.args[0].includes('super-secret-signing-secret'),\n+        'expected raw signing_secret to not appear in logs',\n+      );\n+    });\n+\n+    it('should keep non-string code values readable in debug logs', async () => {\n+      const scope = nock('https://slack.com').post('/api/chat.postMessage').reply(200, { ok: true });\n+      const client = new WebClient(undefined, { logLevel: LogLevel.DEBUG, logger });\n+      await client.apiCall('chat.postMessage', { style: { code: true } });\n+      scope.done();\n+\n+      const debugCalls = (logger.debug as sinon.SinonStub).getCalls();\n+      const bodyLog = debugCalls.find((c) => c.args[0].startsWith('http request body:'));\n+      assert.ok(bodyLog, 'expected a debug log for the http request body');\n+      assert.ok(bodyLog.args[0].includes('\"code\":true'), 'expected boolean code flag to remain in logs');\n+    });\n   });\n \n   describe('has an option to override the timeout value', () => {"
+  },
+  {
+   "filename": "packages/web-api/src/WebClient.ts",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 2,
+   "patch": "@@ -990,8 +990,16 @@ function redact(body: object): Record<string, unknown> {\n \n     let serializedValue = value;\n \n-    // redact possible tokens\n-    if (key.match(/.*token.*/) !== null || key.match(/[Aa]uthorization/)) {\n+    // redact possible tokens and OAuth secrets\n+    if (\n+      key.match(/.*token.*/) !== null ||\n+      key.match(/[Aa]uthorization/) ||\n+      key === 'client_secret' ||\n+      key === 'assertion' ||\n+      key === 'code_verifier' ||\n+      (key === 'code' && typeof value === 'string') ||\n+      key === 'signing_secret'\n+    ) {\n       serializedValue = '[[REDACTED]]';\n     }\n "
+  }
+ ],
+ "test_files": [
+  "packages/web-api/src/WebClient.test.ts"
+ ]
+}

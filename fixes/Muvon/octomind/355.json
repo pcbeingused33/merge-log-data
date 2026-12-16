@@ -1,0 +1,24 @@
+{
+ "repo": "Muvon/octomind",
+ "number": 355,
+ "url": "https://github.com/Muvon/octomind/pull/355",
+ "title": "fix(session): record cost of discarded empty-completion attempts",
+ "merged_at": "2026-12-12T15:06:04Z",
+ "files": [
+  {
+   "filename": "src/session/chat/session/api_executor_tests.rs",
+   "status": "modified",
+   "additions": 35,
+   "deletions": 0,
+   "patch": "@@ -452,6 +452,41 @@ async fn test_empty_response_is_retried_by_validation() {\n \t}\n }\n \n+#[tokio::test]\n+async fn test_empty_response_retry_records_discarded_cost() {\n+\tlet _guard = ENV_LOCK.lock().await;\n+\tlet url = spawn_stub(vec![\n+\t\tserde_json::json!({\n+\t\t\t\"choices\": [{\n+\t\t\t\t\"message\": {\"role\": \"assistant\", \"content\": \"\"},\n+\t\t\t\t\"finish_reason\": \"stop\"\n+\t\t\t}],\n+\t\t\t\"usage\": {\"prompt_tokens\": 5, \"completion_tokens\": 0, \"total_tokens\": 5, \"cost\": 0.004}\n+\t\t}),\n+\t\tfinal_response(\"Recovered answer\"),\n+\t])\n+\t.await;\n+\tstd::env::set_var(\"OLLAMA_API_URL\", &url);\n+\n+\tlet config = fake_provider_config();\n+\tlet mut session = fake_session(\"hello?\");\n+\tsession.max_retries = 1;\n+\n+\trun_turn(&mut session, &config)\n+\t\t.await\n+\t\t.expect(\"turn should recover on second attempt\");\n+\n+\tlet total_cost = session.session.info.total_cost;\n+\tassert!(\n+\t\ttotal_cost >= 0.004 + 0.001 - 1e-9,\n+\t\t\"expected discarded empty-completion cost (0.004) + final cost (0.001) in total_cost, got {total_cost}\"\n+\t);\n+\tassert!(\n+\t\ttotal_cost < 0.006,\n+\t\t\"expected no double-counting of final response cost, got {total_cost}\"\n+\t);\n+}\n+\n /// A real successful tool round: the model calls the builtin orchestration\n /// `schedule` tool (list on an empty store), the dispatcher routes and\n /// executes it in-process, and the follow-up call produces the final answer."
+  },
+  {
+   "filename": "src/session/completion.rs",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -380,6 +380,9 @@ pub async fn chat_completion_with_validation(\n \t\t) {\n \t\t\treturn Ok(response);\n \t\t}\n+\t\tif let Some(cost) = response.exchange.usage.as_ref().and_then(|u| u.cost) {\n+\t\t\tcrate::session::external_spend::record(cost);\n+\t\t}\n \t\tlast_finish_reason = response.finish_reason.clone();\n \t\tattempts_made = attempt + 1;\n \t\tcrate::log_debug!("
+  }
+ ],
+ "test_files": []
+}

@@ -1,0 +1,24 @@
+{
+ "repo": "crabnebula-dev/cargo-packager",
+ "number": 539,
+ "url": "https://github.com/crabnebula-dev/cargo-packager/pull/539",
+ "title": "fix(packager/deb): use ~ for pre-release versions in the control file",
+ "merged_at": "2026-12-15T12:17:59Z",
+ "files": [
+  {
+   "filename": ".changes/fix-deb-prerelease-version.md",
+   "status": "added",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,6 @@\n+---\n+\"cargo-packager\": patch\n+\"@crabnebula/packager\": patch\n+---\n+\n+Use `~` for pre-releases in the `.deb` control file `Version` field (`1.0.0-beta.1` becomes `1.0.0~beta.1`), so that dpkg sorts them before the final release. Hyphens inside the pre-release and build metadata are written as dots (`1.0.0-rc-1+build-5` becomes `1.0.0~rc.1+build.5`). A version that is not semver is left unchanged."
+  },
+  {
+   "filename": "crates/packager/src/package/deb/mod.rs",
+   "status": "modified",
+   "additions": 51,
+   "deletions": 1,
+   "patch": "@@ -297,6 +297,29 @@ fn package_name(config: &Config) -> String {\n         .unwrap_or_else(|| AsKebabCase(&config.product_name).to_string())\n }\n \n+/// Converts a semver version to a Debian one.\n+///\n+/// `~` marks a pre-release so that `1.0.0~beta.1` sorts before `1.0.0`.\n+/// Hyphens inside the pre-release or build metadata become dots, because\n+/// dpkg reads a hyphen as the start of the Debian revision.\n+fn debian_version(version: &str) -> String {\n+    match semver::Version::parse(version) {\n+        Ok(v) if !v.pre.is_empty() || !v.build.is_empty() => {\n+            let mut deb_ver = format!(\"{}.{}.{}\", v.major, v.minor, v.patch);\n+            if !v.pre.is_empty() {\n+                deb_ver.push('~');\n+                deb_ver.push_str(&v.pre.as_str().replace('-', \".\"));\n+            }\n+            if !v.build.is_empty() {\n+                deb_ver.push('+');\n+                deb_ver.push_str(&v.build.as_str().replace('-', \".\"));\n+            }\n+            deb_ver\n+        }\n+        _ => version.to_string(),\n+    }\n+}\n+\n /// Generates the debian control file and stores it under the `control_dir`.\n #[tracing::instrument(level = \"trace\", skip(config))]\n fn generate_control_file(\n@@ -313,7 +336,7 @@ fn generate_control_file(\n     let pkg_name = package_name(config);\n \n     writeln!(file, \"Package: {pkg_name}\")?;\n-    writeln!(file, \"Version: {}\", config.version)?;\n+    writeln!(file, \"Version: {}\", debian_version(&config.version))?;\n     writeln!(file, \"Architecture: {arch}\")?;\n     // Installed-Size must be divided by 1024, see https://www.debian.org/doc/debian-policy/ch-controlfields.html#installed-size\n     writeln!(file, \"Installed-Size: {}\", get_size(data_dir)? / 1024)?;\n@@ -508,3 +531,30 @@ pub(crate) fn package(ctx: &Context) -> crate::Result<Vec<PathBuf>> {\n     )?;\n     Ok(vec![deb_path])\n }\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+\n+    #[test]\n+    fn control_file_version_sorts_prereleases_before_the_release() {\n+        for (version, expected) in [\n+            (\"1.0.0\", \"1.0.0\"),\n+            (\"1.0.0-beta.1\", \"1.0.0~beta.1\"),\n+            (\"1.0.0-rc-1+build.5\", \"1.0.0~rc.1+build.5\"),\n+            (\"1.0.0+build-5\", \"1.0.0+build.5\"),\n+            (\"1.0-beta\", \"1.0-beta\"),\n+        ] {\n+            let dir = tempfile::tempdir().unwrap();\n+            let mut config = Config::default();\n+            config.product_name = \"app\".into();\n+            config.version = version.into();\n+\n+            generate_control_file(&config, \"amd64\", dir.path(), dir.path()).unwrap();\n+\n+            let control = fs::read_to_string(dir.path().join(\"control\")).unwrap();\n+            let line = format!(\"Version: {expected}\");\n+            assert!(control.lines().any(|l| l == line), \"{version}: {control}\");\n+        }\n+    }\n+}"
+  }
+ ],
+ "test_files": []
+}

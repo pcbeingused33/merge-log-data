@@ -1,0 +1,26 @@
+{
+ "repo": "Termix-SSH/Termix",
+ "number": 2148,
+ "url": "https://github.com/Termix-SSH/Termix/pull/2148",
+ "title": "fix: honor wildcard, port and IPv6 entries in NO_PROXY",
+ "merged_at": "2026-12-11T02:23:46Z",
+ "files": [
+  {
+   "filename": "src/backend/tests/utils/proxy-agent.test.ts",
+   "status": "modified",
+   "additions": 40,
+   "deletions": 1,
+   "patch": "@@ -1,5 +1,5 @@\n import { createServer } from \"node:http\";\n-import { afterEach, describe, expect, it, vi } from \"vitest\";\n+import { afterEach, beforeEach, describe, expect, it, vi } from \"vitest\";\n \n const ipcMock = vi.hoisted(() => ({\n   available: false,\n@@ -14,6 +14,7 @@ vi.mock(\"../../utils/electron-ipc-bridge.js\", () => ({\n import {\n   clearResolvedProxyCache,\n   fetchWithProxy,\n+  getEnvProxyUrl,\n   resolveProxyUrl,\n } from \"../../utils/proxy-agent.js\";\n \n@@ -103,3 +104,41 @@ describe(\"fetchWithProxy\", () => {\n     ).toBeNull();\n   });\n });\n+\n+describe(\"getEnvProxyUrl NO_PROXY\", () => {\n+  const proxy = \"http://127.0.0.1:8888\";\n+\n+  beforeEach(() => {\n+    vi.stubEnv(\"https_proxy\", proxy);\n+    vi.stubEnv(\"no_proxy\", \"\");\n+  });\n+\n+  afterEach(() => {\n+    vi.unstubAllEnvs();\n+  });\n+\n+  it.each([\n+    [\"*\", \"https://termix.example/\"],\n+    [\"termix.example:8443\", \"https://termix.example:8443/\"],\n+    [\"termix.example:443\", \"https://termix.example/\"],\n+    [\"termix.example:80\", \"http://termix.example/\"],\n+    [\".termix.example:8443\", \"https://sync.termix.example:8443/\"],\n+    [\"::1\", \"http://[::1]:8080/\"],\n+    [\"[::1]\", \"http://[::1]:8080/\"],\n+    [\"[::1]:8080\", \"http://[::1]:8080/\"],\n+  ])(\"bypasses the proxy for %s and %s\", (noProxy, url) => {\n+    vi.stubEnv(\"no_proxy\", noProxy);\n+\n+    expect(getEnvProxyUrl(url)).toBeNull();\n+  });\n+\n+  it.each([\n+    [\"termix.example:8443\", \"https://termix.example/\"],\n+    [\"[::1]:8080\", \"http://[::1]:9090/\"],\n+    [\"other.example\", \"https://termix.example/\"],\n+  ])(\"keeps the proxy for %s and %s\", (noProxy, url) => {\n+    vi.stubEnv(\"no_proxy\", noProxy);\n+\n+    expect(getEnvProxyUrl(url)).toBe(proxy);\n+  });\n+});"
+  },
+  {
+   "filename": "src/backend/utils/proxy-agent.ts",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 2,
+   "patch": "@@ -36,13 +36,24 @@ export function getEnvProxyUrl(targetUrl?: string): string | null {\n \n   if (targetUrl) {\n     const noProxy = process.env.no_proxy || process.env.NO_PROXY || \"\";\n-    const hostname = new URL(targetUrl).hostname.toLowerCase();\n+    const target = new URL(targetUrl);\n+    // URL keeps the brackets around an IPv6 address.\n+    const hostname = target.hostname.toLowerCase().replace(/^\\[|\\]$/g, \"\");\n+    const port = target.port || (target.protocol === \"https:\" ? \"443\" : \"80\");\n \n     for (const entry of noProxy.split(\",\")) {\n       const trimmed = entry.trim().toLowerCase();\n       if (!trimmed) continue;\n+      if (trimmed === \"*\") return null;\n \n-      const normalized = trimmed.replace(/^\\*\\./, \"\").replace(/^\\./, \"\");\n+      // A bare IPv6 address has several colons, so none of them is a port.\n+      const [, host = trimmed, entryPort] =\n+        trimmed.match(/^\\[(.+)\\](?::(\\d+))?$/) ??\n+        trimmed.match(/^([^:]+):(\\d+)$/) ??\n+        [];\n+      if (entryPort && entryPort !== port) continue;\n+\n+      const normalized = host.replace(/^\\*\\./, \"\").replace(/^\\./, \"\");\n \n       if (hostname === normalized || hostname.endsWith(`.${normalized}`)) {\n         return null;"
+  }
+ ],
+ "test_files": [
+  "src/backend/tests/utils/proxy-agent.test.ts"
+ ]
+}

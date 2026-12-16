@@ -1,0 +1,33 @@
+{
+ "repo": "loro-dev/loro",
+ "number": 1385,
+ "url": "https://github.com/loro-dev/loro/pull/1385",
+ "title": "fix: return HistoryCleared for cursors deleted at the shallow root",
+ "merged_at": "2026-12-12T17:24:07Z",
+ "files": [
+  {
+   "filename": ".changeset/fix-cursor-shallow-root-delete.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"loro-crdt\": patch\n+---\n+\n+`getCursorPos` no longer panics on a document imported from a shallow snapshot when the cursor's character was deleted by the op at the shallow root. It now returns the history-cleared error, as it already did for characters deleted by earlier ops."
+  },
+  {
+   "filename": "crates/loro-internal/src/loro.rs",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -4475,6 +4475,11 @@ impl LoroDoc {\n                     // Should use persist mode so that it will force all the diff calculators to use the `checkout` mode\n                     let mut diff_calc = DiffCalculator::new(true);\n                     let before_frontiers: Frontiers = oplog.dag.find_deps_of_id(delete_op_id);\n+                    // The delete op may be at the shallow root, so its deps are no\n+                    // longer in the history and we cannot trace the position back.\n+                    if oplog.dag.is_before_shallow_root(&before_frontiers) {\n+                        return Err(CannotFindRelativePosition::HistoryCleared.into());\n+                    }\n                     let before = frontiers_to_vv_or_not_found(&oplog, &before_frontiers)?;\n                     // TODO: PERF: it doesn't need to calc the effects here\n                     diff_calc.try_calc_diff_internal("
+  },
+  {
+   "filename": "crates/loro/tests/integration_test/shallow_snapshot_test.rs",
+   "status": "modified",
+   "additions": 36,
+   "deletions": 0,
+   "patch": "@@ -360,6 +360,42 @@ fn test_cursor_that_cannot_be_found_when_exporting_shallow_snapshot() -> anyhow:\n     Ok(())\n }\n \n+#[test]\n+fn test_cursor_deleted_by_shallow_root_op_reports_history_cleared() -> anyhow::Result<()> {\n+    // https://github.com/loro-dev/loro/issues/1384\n+    // The character under the cursor is deleted by the op at the shallow root,\n+    // so the deps of that delete op are no longer in the history.\n+    for (deletes, cursor_pos) in [\n+        (&[(2, 1)][..], 2),\n+        (&[(2, 2)][..], 3),\n+        (&[(4, 1), (2, 1)][..], 2),\n+    ] {\n+        let doc = LoroDoc::new();\n+        doc.set_peer_id(1)?;\n+        let text = doc.get_text(\"text\");\n+        text.insert(0, \"abcdef\")?;\n+        doc.commit();\n+        let c = text\n+            .get_cursor(cursor_pos, loro::cursor::Side::Left)\n+            .unwrap();\n+        for &(pos, len) in deletes {\n+            text.delete(pos, len)?;\n+            doc.commit();\n+        }\n+        let snapshot = doc.export(ExportMode::shallow_snapshot(&doc.oplog_frontiers()))?;\n+        let new_doc = LoroDoc::new();\n+        new_doc.import(&snapshot)?;\n+        assert!(\n+            matches!(\n+                new_doc.get_cursor_pos(&c),\n+                Err(CannotFindRelativePosition::HistoryCleared)\n+            ),\n+            \"deletes={deletes:?} cursor_pos={cursor_pos}\"\n+        );\n+    }\n+    Ok(())\n+}\n+\n #[test]\n fn test_cursor_that_can_be_found_when_exporting_shallow_snapshot() -> anyhow::Result<()> {\n     let (doc, c) = setup_cursor_doc(true)?;"
+  }
+ ],
+ "test_files": [
+  "crates/loro/tests/integration_test/shallow_snapshot_test.rs"
+ ]
+}

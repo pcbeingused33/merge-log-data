@@ -1,0 +1,26 @@
+{
+ "repo": "redis/fastapi-redis-sdk",
+ "number": 118,
+ "url": "https://github.com/redis/fastapi-redis-sdk/pull/118",
+ "title": "fix(cache): evict on the right nodes in Redis Cluster",
+ "merged_at": "2026-12-14T16:46:21Z",
+ "files": [
+  {
+   "filename": "src/redis_fastapi/cache_backend.py",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 8,
+   "patch": "@@ -290,7 +290,9 @@ async def delete_group(\n         Attempts a server-side Lua script (``SCAN`` + ``UNLINK`` in a\n         single ``EVAL`` round trip).  Falls back to Python-side\n         ``scan_iter`` + ``delete`` when ``EVAL`` is unavailable (e.g.\n-        fakeredis in unit tests).\n+        fakeredis in unit tests).  On Redis Cluster the script is routed to\n+        the node that owns the group's slot; without a group, keys span all\n+        primaries, so the Python-side scan is used instead.\n \n         .. warning::\n \n@@ -320,26 +322,35 @@ async def delete_group(\n             attributes={\"cache.eviction_group\": grp},\n         ) as span:\n             with timed_operation(\"evict\", eviction_group=grp):\n-                try:\n-                    count = await self._eval_delete(pattern, scan_count)\n-                except (RedisError, OSError):\n-                    # EVAL not supported (fakeredis, ACL restrictions, etc.)\n-                    # - fall back to Python-side scan + delete.\n+                if not grp and isinstance(self._redis, AsyncRedisCluster):\n+                    # A script only sees the node it runs on; scan_iter\n+                    # visits every primary.\n                     count = await self._scan_delete(pattern, eviction_group)\n+                else:\n+                    try:\n+                        count = await self._eval_delete(pattern, grp, scan_count)\n+                    except (RedisError, OSError):\n+                        # EVAL not supported (fakeredis, ACL restrictions, etc.)\n+                        # - fall back to Python-side scan + delete.\n+                        count = await self._scan_delete(pattern, eviction_group)\n                 if span is not None:\n                     span.set_attribute(\"cache.keys_deleted\", count)\n                 return count\n \n-    async def _eval_delete(self, pattern: str, scan_count: int) -> int:\n+    async def _eval_delete(self, pattern: str, grp: str, scan_count: int) -> int:\n         \"\"\"Server-side SCAN + UNLINK via a Lua script (single round trip).\n \n         Args:\n             pattern: Glob pattern matching the keys to delete.\n+            grp: Eviction group, or ``\"\"``.  A Cluster client routes the\n+                script by the key declared for it.\n             scan_count: Hint for ``SCAN``'s ``COUNT`` option.\n         \"\"\"\n+        keys = [self._build_key(\"\", grp)] if grp else []\n         result = await self._redis.eval(\n             _DELETE_BY_PATTERN_SCRIPT,\n-            0,  # numkeys - pattern is passed as ARGV\n+            len(keys),  # the script reads no KEYS; they only select the node\n+            *keys,\n             pattern,\n             str(scan_count),\n         )"
+  },
+  {
+   "filename": "tests/unit/test_cache_backend_cluster.py",
+   "status": "added",
+   "additions": 50,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,50 @@\n+\"\"\"CacheBackend.delete_group() against a Redis Cluster client.\"\"\"\n+\n+from __future__ import annotations\n+\n+from collections.abc import AsyncIterator\n+from typing import Any\n+from unittest.mock import AsyncMock, MagicMock\n+\n+import pytest\n+from redis.asyncio.cluster import RedisCluster as AsyncRedisCluster\n+from redis.crc import key_slot\n+\n+from redis_fastapi.cache_backend import CacheBackend\n+\n+\n+def _cluster(keys: list[str]) -> MagicMock:\n+    async def scan_iter(**_: Any) -> AsyncIterator[str]:\n+        for key in keys:\n+            yield key\n+\n+    client = MagicMock(spec=AsyncRedisCluster)\n+    client.eval = AsyncMock(return_value=0)\n+    client.delete = AsyncMock(return_value=len(keys))\n+    client.scan_iter = scan_iter\n+    return client\n+\n+\n+@pytest.mark.asyncio\n+async def test_group_eviction_is_routed_to_the_group_slot() -> None:\n+    client = _cluster([])\n+    backend = CacheBackend(client)\n+\n+    await backend.delete_group(\"users\")\n+\n+    _script, numkeys, routing_key, *_ = client.eval.await_args.args\n+    assert numkeys == 1\n+    assert key_slot(routing_key.encode()) == key_slot(\n+        backend._build_key(\"42\", \"users\").encode()\n+    )\n+\n+\n+@pytest.mark.asyncio\n+async def test_full_wipe_scans_every_primary() -> None:\n+    keys = [\"a\", \"b\"]\n+    client = _cluster(keys)\n+\n+    assert await CacheBackend(client).delete_group() == 2\n+\n+    client.eval.assert_not_awaited()\n+    client.delete.assert_awaited_once_with(*keys)"
+  }
+ ],
+ "test_files": [
+  "tests/unit/test_cache_backend_cluster.py"
+ ]
+}

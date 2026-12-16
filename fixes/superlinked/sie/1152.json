@@ -1,0 +1,26 @@
+{
+ "repo": "superlinked/sie",
+ "number": 1152,
+ "url": "https://github.com/superlinked/sie/pull/1152",
+ "title": "fix(mcp): treat blank model and base URL env vars as unset",
+ "merged_at": "2026-12-13T12:48:07Z",
+ "files": [
+  {
+   "filename": "packages/sie_mcp/src/sie_mcp/config.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 5,
+   "patch": "@@ -223,7 +223,8 @@ def from_env(cls) -> \"MCPConfig\":\n         # route each tool to its own lane (docling on l4, generation on rtx6000, ...).\n         gpu = os.getenv(\"SIE_MCP_GPU\") or None\n         return cls(\n-            sie_base_url=os.getenv(\"SIE_BASE_URL\", _DEFAULT_BASE_URL),\n+            # Treat an empty/whitespace override as unset so the client keeps a real URL.\n+            sie_base_url=(os.getenv(\"SIE_BASE_URL\") or \"\").strip() or _DEFAULT_BASE_URL,\n             sie_api_key=os.getenv(\"SIE_API_KEY\") or None,\n             connector_secrets=secrets,\n             # Fail closed: anonymous access is opt-in only. A missing/misnamed secret\n@@ -234,16 +235,17 @@ def from_env(cls) -> \"MCPConfig\":\n             allowed_hosts=_parse_csv(os.getenv(\"SIE_MCP_ALLOWED_HOSTS\", \"\")),\n             max_document_bytes=_env_int(\"SIE_MCP_MAX_DOCUMENT_BYTES\", default=DEFAULT_MAX_DOCUMENT_BYTES),\n             max_image_bytes=_env_int(\"SIE_MCP_MAX_IMAGE_BYTES\", default=DEFAULT_MAX_IMAGE_BYTES),\n-            docling_model=os.getenv(\"SIE_MCP_DOCLING_MODEL\", _DEFAULT_MODEL),\n-            generate_model=os.getenv(\"SIE_MCP_GENERATE_MODEL\", _DEFAULT_GENERATE_MODEL),\n+            # Treat an empty/whitespace override as unset so a real model id always stands.\n+            docling_model=(os.getenv(\"SIE_MCP_DOCLING_MODEL\") or \"\").strip() or _DEFAULT_MODEL,\n+            generate_model=(os.getenv(\"SIE_MCP_GENERATE_MODEL\") or \"\").strip() or _DEFAULT_GENERATE_MODEL,\n             extract_model=(os.getenv(\"SIE_MCP_EXTRACT_MODEL\") or \"\").strip() or DEFAULT_EXTRACT_MODEL,\n             pii_model=(os.getenv(\"SIE_MCP_PII_MODEL\") or \"\").strip() or DEFAULT_PII_MODEL,\n             max_output_tokens=_env_int(\"SIE_MCP_MAX_OUTPUT_TOKENS\", default=_DEFAULT_MAX_OUTPUT_TOKENS),\n             # Treat an empty/whitespace override as unset so OCR routing keeps a real model id.\n             vlocr_model=(os.getenv(\"SIE_MCP_VLOCR_MODEL\") or \"\").strip() or DEFAULT_VLOCR_MODEL,\n-            encode_model=os.getenv(\"SIE_MCP_ENCODE_MODEL\", _DEFAULT_ENCODE_MODEL),\n-            rerank_model=os.getenv(\"SIE_MCP_RERANK_MODEL\", _DEFAULT_RERANK_MODEL),\n             # Treat an empty/whitespace override as unset so a real model id always stands.\n+            encode_model=(os.getenv(\"SIE_MCP_ENCODE_MODEL\") or \"\").strip() or _DEFAULT_ENCODE_MODEL,\n+            rerank_model=(os.getenv(\"SIE_MCP_RERANK_MODEL\") or \"\").strip() or _DEFAULT_RERANK_MODEL,\n             caption_model=(os.getenv(\"SIE_MCP_CAPTION_MODEL\") or \"\").strip() or _DEFAULT_CAPTION_MODEL,\n             embed_model=(os.getenv(\"SIE_MCP_EMBED_MODEL\") or \"\").strip() or _DEFAULT_EMBED_MODEL,\n             image_labels=_parse_labels(os.getenv(\"SIE_MCP_IMAGE_LABELS\", \"\"), default=_DEFAULT_IMAGE_LABELS),"
+  },
+  {
+   "filename": "packages/sie_mcp/tests/test_config.py",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -1,6 +1,11 @@\n import pytest\n from sie_mcp.config import (\n+    _DEFAULT_BASE_URL,\n+    _DEFAULT_ENCODE_MODEL,\n+    _DEFAULT_GENERATE_MODEL,\n     _DEFAULT_IMAGE_TOP_K,\n+    _DEFAULT_MODEL,\n+    _DEFAULT_RERANK_MODEL,\n     DEFAULT_EXTRACT_MODEL,\n     DEFAULT_MAX_DOCUMENT_BYTES,\n     DEFAULT_MAX_IMAGE_BYTES,\n@@ -108,6 +113,34 @@ def test_blank_gliner_models_fall_back(monkeypatch: pytest.MonkeyPatch, blank: s\n     assert cfg.pii_model == DEFAULT_PII_MODEL\n \n \n+_BLANK_FALLBACK_FIELDS = (\n+    (\"SIE_BASE_URL\", \"sie_base_url\", _DEFAULT_BASE_URL),\n+    (\"SIE_MCP_DOCLING_MODEL\", \"docling_model\", _DEFAULT_MODEL),\n+    (\"SIE_MCP_GENERATE_MODEL\", \"generate_model\", _DEFAULT_GENERATE_MODEL),\n+    (\"SIE_MCP_ENCODE_MODEL\", \"encode_model\", _DEFAULT_ENCODE_MODEL),\n+    (\"SIE_MCP_RERANK_MODEL\", \"rerank_model\", _DEFAULT_RERANK_MODEL),\n+)\n+\n+\n+@pytest.mark.parametrize(\"blank\", [\"\", \"   \"])\n+@pytest.mark.parametrize((\"env_var\", \"field\", \"default\"), _BLANK_FALLBACK_FIELDS)\n+def test_blank_model_and_base_url_fall_back(\n+    monkeypatch: pytest.MonkeyPatch, blank: str, env_var: str, field: str, default: str\n+) -> None:\n+    # An empty value (e.g. ``SIE_MCP_ENCODE_MODEL=`` in a .env file) must not\n+    # replace the default with \"\" and send an empty model id to the cluster.\n+    monkeypatch.setenv(env_var, blank)\n+    assert getattr(MCPConfig.from_env(), field) == default\n+\n+\n+@pytest.mark.parametrize((\"env_var\", \"field\", \"_default\"), _BLANK_FALLBACK_FIELDS)\n+def test_explicit_model_and_base_url_are_honored(\n+    monkeypatch: pytest.MonkeyPatch, env_var: str, field: str, _default: str\n+) -> None:\n+    monkeypatch.setenv(env_var, \"custom-value\")\n+    assert getattr(MCPConfig.from_env(), field) == \"custom-value\"\n+\n+\n _PER_TOOL_GPU_VARS = (\n     \"SIE_MCP_DOCS_GPU\",\n     \"SIE_MCP_EXTRACT_GPU\","
+  }
+ ],
+ "test_files": [
+  "packages/sie_mcp/tests/test_config.py"
+ ]
+}

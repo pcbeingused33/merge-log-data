@@ -1,0 +1,49 @@
+{
+ "repo": "TanStack/ai",
+ "number": 2337,
+ "url": "https://github.com/TanStack/ai/pull/2337",
+ "title": "fix(ai-compaction): reuse the checkpoint when providerMessages is set",
+ "merged_at": "2026-12-15T08:06:56Z",
+ "files": [
+  {
+   "filename": ".changeset/compaction-provider-view-checkpoint.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+'@tanstack/ai-compaction': patch\n+---\n+\n+Reuse the compaction checkpoint when an earlier middleware sets `providerMessages` (for example routed history), so `withCompaction` no longer summarizes the whole conversation again before every model call. This also applies to a durable run whose list is provider-only, because that run cannot write a log record and uses the checkpoint instead."
+  },
+  {
+   "filename": "packages/ai-compaction/src/index.test.ts",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 0,
+   "patch": "@@ -734,6 +734,37 @@ describe('countTokens: usage', () => {\n     expect(result?.providerMessages?.at(-1)?.content).toBe('next')\n   })\n \n+  it('reuses the checkpoint when an earlier middleware set providerMessages', async () => {\n+    const summarize = vi.fn(async () => 'the gist')\n+    const mw = withCompaction({\n+      maxTokens: 100,\n+      countTokens: 'usage',\n+      strategy: summarizeOldest({ summarize, keepRecentTokens: 50 }),\n+    })\n+    // An earlier middleware (routed history) gives each call a new array\n+    // with the same folded message in front of the canonical list.\n+    const earlier = text('user', '[Earlier speaker] ' + 'x'.repeat(160))\n+    const viewOf = (messages: Array<ModelMessage>) => ({\n+      messages,\n+      providerMessages: [earlier, ...messages],\n+      systemPrompts: [],\n+      tools: [],\n+    })\n+    const first = [big('user'), big('assistant'), big('user'), big('assistant')]\n+    const firstCall = usageContext(first)\n+    const compacted = await mw.onConfig?.(firstCall.ctx, viewOf(first))\n+    expect(compacted?.providerMessages?.[0]?.content).toContain('the gist')\n+    await mw.onUsage?.(firstCall.ctx, tokenUsage(30, 5))\n+\n+    const second = [...first, big('assistant'), text('user', 'next')]\n+    const { ctx } = usageContext(second)\n+    const result = await mw.onConfig?.(ctx, viewOf(second))\n+\n+    expect(summarize).toHaveBeenCalledOnce()\n+    expect(result?.providerMessages?.[0]?.content).toContain('the gist')\n+    expect(result?.providerMessages?.at(-1)?.content).toBe('next')\n+  })\n+\n   it('drops the saved usage after a compaction, so a call with no usage reuses the checkpoint', async () => {\n     const summarize = vi.fn(async () => 'the gist')\n     const mw = withCompaction({"
+  },
+  {
+   "filename": "packages/ai-compaction/src/index.ts",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 7,
+   "patch": "@@ -1166,18 +1166,23 @@ export function withCompaction(\n       let workingMessages = inputMessages\n       let reusedCheckpoint = false\n \n-      if (metadata && inputMessages === messages) {\n+      // The checkpoint is of the list this call compacts, also when an\n+      // earlier middleware made it provider-only. The hash of its prefix\n+      // tells whether the next call can reuse it.\n+      if (metadata) {\n         const stored = await metadata.get(CHECKPOINT_NAMESPACE, ctx.threadId)\n         if (\n           isCompactionCheckpoint(stored) &&\n           stored.strategyKey === checkpointKey &&\n-          stored.sourceMessageCount <= messages.length &&\n+          stored.sourceMessageCount <= inputMessages.length &&\n           stored.sourceHash ===\n-            (await hashMessages(messages.slice(0, stored.sourceMessageCount)))\n+            (await hashMessages(\n+              inputMessages.slice(0, stored.sourceMessageCount),\n+            ))\n         ) {\n           workingMessages = [\n             ...stored.compactedMessages,\n-            ...messages.slice(stored.sourceMessageCount),\n+            ...inputMessages.slice(stored.sourceMessageCount),\n           ]\n           reusedCheckpoint = true\n         }\n@@ -1239,11 +1244,11 @@ export function withCompaction(\n               }),\n             ])\n           }\n-        } else if (!error && metadata && inputMessages === messages) {\n+        } else if (!error && metadata) {\n           const checkpoint: CompactionCheckpoint = {\n             schemaVersion: 1,\n-            sourceMessageCount: messages.length,\n-            sourceHash: await hashMessages(messages),\n+            sourceMessageCount: inputMessages.length,\n+            sourceHash: await hashMessages(inputMessages),\n             strategyKey: checkpointKey,\n             compactedMessages: next,\n           }"
+  },
+  {
+   "filename": "testing/e2e/src/routes/api.compaction-usage-wire.ts",
+   "status": "modified",
+   "additions": 45,
+   "deletions": 3,
+   "patch": "@@ -96,15 +96,22 @@ const backgroundChat: Array<ModelMessage> = [\n   { role: 'user', content: 'x'.repeat(40) },\n ]\n \n-type Case = 'usage' | 'compact-next' | 'durable' | 'background' | 'overflow'\n+type Case =\n+  | 'usage'\n+  | 'compact-next'\n+  | 'durable'\n+  | 'background'\n+  | 'overflow'\n+  | 'provider-view'\n \n function isCase(value: string | null): value is Case {\n   return (\n     value === 'usage' ||\n     value === 'compact-next' ||\n     value === 'durable' ||\n     value === 'background' ||\n-    value === 'overflow'\n+    value === 'overflow' ||\n+    value === 'provider-view'\n   )\n }\n \n@@ -139,6 +146,9 @@ function mapStore(): MetadataStore {\n  *   summary and does not wait for it. The second run applies it.\n  * - `overflow`: the first call fails with OpenAI's `context_length_exceeded`.\n  *   `withCompaction` compacts and calls the model again in the same run.\n+ * - `provider-view`: an earlier middleware sets `providerMessages`, as\n+ *   routed history does. The first run summarizes. The second run reuses\n+ *   that checkpoint and does not summarize again.\n  */\n export const Route = createFileRoute('/api/compaction-usage-wire')({\n   server: {\n@@ -168,7 +178,10 @@ export const Route = createFileRoute('/api/compaction-usage-wire')({\n             )\n           }\n           return new Response(\n-            textStream(bodies.length, bodies.length === 1 ? 500 : 20),\n+            textStream(\n+              bodies.length,\n+              bodies.length === 1 && which !== 'provider-view' ? 500 : 20,\n+            ),\n             { headers: { 'Content-Type': 'text/event-stream' } },\n           )\n         }\n@@ -255,6 +268,35 @@ export const Route = createFileRoute('/api/compaction-usage-wire')({\n             await run(shortChat, 'durable-1', [host, compaction])\n           }\n \n+          if (which === 'provider-view') {\n+            // Like routed history: a new array on each call, with a long\n+            // folded message in front of the canonical list.\n+            const routedHistory: ChatMiddleware = {\n+              name: 'e2e-routed-history',\n+              onConfig: (_ctx, config) => ({\n+                providerMessages: [\n+                  {\n+                    role: 'user',\n+                    content: `FOLDED_SPEAKER ${'x'.repeat(400)}`,\n+                  },\n+                  ...config.messages,\n+                ],\n+              }),\n+            }\n+            let summaries = 0\n+            const compaction = withCompaction({\n+              maxTokens: 100,\n+              countTokens: 'usage',\n+              strategy: summarizeOldest({\n+                summarize: async () => `EARLIER_SUMMARY_${++summaries}`,\n+                keepRecentTokens: 15,\n+              }),\n+              onCompact,\n+            })\n+            await run(shortChat, 'provider-view-1', [routedHistory, compaction])\n+            await run(nextTurn, 'provider-view-2', [routedHistory, compaction])\n+          }\n+\n           if (which === 'background') {\n             const compaction = withCompaction({\n               maxTokens: 100,"
+  },
+  {
+   "filename": "testing/e2e/tests/compaction-usage-wire.spec.ts",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 0,
+   "patch": "@@ -41,6 +41,23 @@ test.describe('withCompaction: usage, compactNext, overflow, durable, background\n     expect(result.reasons).toEqual(['threshold'])\n   })\n \n+  test('reuses the checkpoint when an earlier middleware sets providerMessages', async ({\n+    request,\n+  }) => {\n+    const result = await runCase(request, 'provider-view')\n+\n+    // The first run summarizes the folded message away.\n+    const first = JSON.stringify(result.bodies[0])\n+    expect(first).toContain('EARLIER_SUMMARY_1')\n+    expect(first).not.toContain('FOLDED_SPEAKER')\n+    // The second run reuses that summary and does not summarize again.\n+    const second = JSON.stringify(result.bodies[1])\n+    expect(second).toContain('EARLIER_SUMMARY_1')\n+    expect(second).not.toContain('EARLIER_SUMMARY_2')\n+    expect(second).not.toContain('FOLDED_SPEAKER')\n+    expect(result.reasons).toEqual(['threshold'])\n+  })\n+\n   test('compactNext compacts the next call under maxTokens with auto off', async ({\n     request,\n   }) => {"
+  }
+ ],
+ "test_files": [
+  "packages/ai-compaction/src/index.test.ts",
+  "testing/e2e/src/routes/api.compaction-usage-wire.ts",
+  "testing/e2e/tests/compaction-usage-wire.spec.ts"
+ ]
+}

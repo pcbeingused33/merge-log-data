@@ -1,0 +1,26 @@
+{
+ "repo": "docling-project/docling",
+ "number": 5033,
+ "url": "https://github.com/docling-project/docling/pull/5033",
+ "title": "fix(vlm): report an error chunk in the streamed API response",
+ "merged_at": "2026-12-14T12:22:52Z",
+ "files": [
+  {
+   "filename": "docling/utils/api_image_request.py",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -480,6 +480,27 @@ def _result(\n                             _log.debug(\"Skipping non-JSON SSE chunk: %r\", data[:200])\n                             continue\n \n+                        # An SSE chunk can carry the server's error instead of a delta\n+                        # (`data: {\"error\": {...}}`, no `choices`). Ending the loop on it\n+                        # reported an empty, successful result.\n+                        if (\n+                            isinstance(obj, dict)\n+                            and obj.get(\"error\")\n+                            and not obj.get(\"choices\")\n+                        ):\n+                            error = obj[\"error\"]\n+                            message = (\n+                                error.get(\"message\")\n+                                if isinstance(error, dict)\n+                                else None\n+                            ) or str(error)\n+                            _log.error(\n+                                \"API returned an error in the stream: %s\", message\n+                            )\n+                            return _failed_streaming_request(\n+                                f\"Error in stream: {_response_preview(message)}\"\n+                            )\n+\n                         # OpenAI-compatible delta format\n                         # obj[\"choices\"][0][\"delta\"][\"content\"] may be None or missing\n                         # (e.g., tool calls)"
+  },
+  {
+   "filename": "tests/test_api_image_request.py",
+   "status": "modified",
+   "additions": 44,
+   "deletions": 0,
+   "patch": "@@ -531,6 +531,50 @@ def iter_lines(self, decode_unicode=True):\n         assert response.usage == {\"total_tokens\": 3}\n \n \n+class TestApiImageRequestStreamingErrors:\n+    \"\"\"An error the server sends inside the SSE stream is reported, not read as an empty answer.\"\"\"\n+\n+    @staticmethod\n+    def _run(mock_session_factory, lines):\n+        class _StreamingResponse:\n+            ok = True\n+            text = \"\"\n+\n+            def __enter__(self):\n+                return self\n+\n+            def __exit__(self, exc_type, exc, tb):\n+                return False\n+\n+            def iter_lines(self, decode_unicode=True):\n+                yield from lines\n+\n+        mock_session_factory.return_value.__enter__.return_value.post.return_value = (\n+            _StreamingResponse()\n+        )\n+        return api_image_request_streaming(\n+            image=Image.new(\"RGB\", (10, 10), color=\"red\"),\n+            prompt=\"Test prompt\",\n+            url=\"http://test.api/v1/chat/completions\",\n+        )\n+\n+    @patch(\"docling.utils.api_image_request._make_retry_session\")\n+    def test_error_chunk_without_choices_is_reported_as_a_failure(\n+        self, mock_session_factory\n+    ):\n+        response = self._run(\n+            mock_session_factory,\n+            [\n+                'data: {\"choices\": [{\"delta\": {\"content\": \"partial\"}}]}',\n+                'data: {\"error\": {\"message\": \"context length exceeded\", \"type\": \"bad\"}}',\n+            ],\n+        )\n+\n+        assert response.stop_reason == VlmStopReason.INFERENCE_ERROR\n+        assert response.error is not None\n+        assert \"context length exceeded\" in response.error\n+\n+\n @pytest.mark.parametrize(\"debug_enabled\", [False, True])\n @patch(\"docling.utils.api_image_request._make_retry_session\")\n def test_http_error_body_follows_debug_setting("
+  }
+ ],
+ "test_files": [
+  "tests/test_api_image_request.py"
+ ]
+}

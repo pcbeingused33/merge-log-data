@@ -1,0 +1,26 @@
+{
+ "repo": "rhesis-ai/rhesis",
+ "number": 3485,
+ "url": "https://github.com/rhesis-ai/rhesis/pull/3485",
+ "title": "fix(telemetry-processor): encode database credentials in analytics URL",
+ "merged_at": "2026-12-10T16:09:10Z",
+ "files": [
+  {
+   "filename": "apps/telemetry-processor/src/processor/database/connection.py",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 9,
+   "patch": "@@ -10,7 +10,7 @@\n from typing import Optional\n \n from sqlalchemy import create_engine\n-from sqlalchemy.engine import Engine, make_url\n+from sqlalchemy.engine import URL, Engine, make_url\n from sqlalchemy.orm import Session, sessionmaker\n \n logger = logging.getLogger(__name__)\n@@ -25,14 +25,18 @@ def database_url() -> str:\n     psycopg2 to SQLAlchemy 2.0 and psycopg 3 to 2.1, and only psycopg 3 is installed.\n     \"\"\"\n     url = os.getenv(\"ANALYTICS_DATABASE_URL\")\n-    if not url:\n-        user = os.getenv(\"ANALYTICS_DB_USER\", \"analytics-user\")\n-        password = os.getenv(\"ANALYTICS_DB_PASS\", \"analytics-password\")\n-        host = os.getenv(\"ANALYTICS_DB_HOST\", \"postgres-analytics\")\n-        port = os.getenv(\"ANALYTICS_DB_PORT\", \"5432\")\n-        db_name = os.getenv(\"ANALYTICS_DB_NAME\", \"rhesis-analytics\")\n-        url = f\"postgresql://{user}:{password}@{host}:{port}/{db_name}\"\n-    return make_url(url).set(drivername=DRIVER).render_as_string(hide_password=False)\n+    if url:\n+        return make_url(url).set(drivername=DRIVER).render_as_string(hide_password=False)\n+\n+    port_raw = os.getenv(\"ANALYTICS_DB_PORT\", \"5432\")\n+    return URL.create(\n+        drivername=DRIVER,\n+        username=os.getenv(\"ANALYTICS_DB_USER\", \"analytics-user\"),\n+        password=os.getenv(\"ANALYTICS_DB_PASS\", \"analytics-password\"),\n+        host=os.getenv(\"ANALYTICS_DB_HOST\", \"postgres-analytics\"),\n+        port=int(port_raw) if port_raw else None,\n+        database=os.getenv(\"ANALYTICS_DB_NAME\", \"rhesis-analytics\"),\n+    ).render_as_string(hide_password=False)\n \n \n class DatabaseManager:"
+  },
+  {
+   "filename": "tests/telemetry_processor/test_connection.py",
+   "status": "added",
+   "additions": 78,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,78 @@\n+\"\"\"Unit tests for telemetry-processor database URL construction.\"\"\"\n+\n+from sqlalchemy.engine import make_url\n+\n+from processor.database.connection import DRIVER, database_url\n+\n+\n+def test_database_url_encodes_special_chars_in_password(monkeypatch):\n+    monkeypatch.delenv(\"ANALYTICS_DATABASE_URL\", raising=False)\n+    monkeypatch.setenv(\"ANALYTICS_DB_USER\", \"analytics-user\")\n+    monkeypatch.setenv(\"ANALYTICS_DB_PASS\", \"p@ss:word/1?a#b%41c+d e\")\n+    monkeypatch.setenv(\"ANALYTICS_DB_HOST\", \"db.internal\")\n+    monkeypatch.setenv(\"ANALYTICS_DB_PORT\", \"5433\")\n+    monkeypatch.setenv(\"ANALYTICS_DB_NAME\", \"rhesis-analytics\")\n+\n+    parsed = make_url(database_url())\n+\n+    assert parsed.drivername == DRIVER\n+    assert parsed.username == \"analytics-user\"\n+    assert parsed.password == \"p@ss:word/1?a#b%41c+d e\"\n+    assert parsed.host == \"db.internal\"\n+    assert parsed.port == 5433\n+    assert parsed.database == \"rhesis-analytics\"\n+\n+\n+def test_database_url_encodes_special_chars_in_user(monkeypatch):\n+    monkeypatch.delenv(\"ANALYTICS_DATABASE_URL\", raising=False)\n+    monkeypatch.setenv(\"ANALYTICS_DB_USER\", \"user@tenant:1%20\")\n+    monkeypatch.setenv(\"ANALYTICS_DB_PASS\", \"secret\")\n+    monkeypatch.setenv(\"ANALYTICS_DB_HOST\", \"postgres-analytics\")\n+    monkeypatch.setenv(\"ANALYTICS_DB_PORT\", \"5432\")\n+    monkeypatch.setenv(\"ANALYTICS_DB_NAME\", \"rhesis-analytics\")\n+\n+    parsed = make_url(database_url())\n+\n+    assert parsed.drivername == DRIVER\n+    assert parsed.username == \"user@tenant:1%20\"\n+    assert parsed.password == \"secret\"\n+    assert parsed.host == \"postgres-analytics\"\n+    assert parsed.port == 5432\n+    assert parsed.database == \"rhesis-analytics\"\n+\n+\n+def test_database_url_preserves_explicit_analytics_database_url(monkeypatch):\n+    monkeypatch.setenv(\n+        \"ANALYTICS_DATABASE_URL\",\n+        \"postgresql://explicit_user:p%40ss@explicit-host:5439/explicit_db\",  # trufflehog:ignore\n+    )\n+\n+    parsed = make_url(database_url())\n+\n+    assert parsed.drivername == DRIVER\n+    assert parsed.username == \"explicit_user\"\n+    assert parsed.password == \"p@ss\"\n+    assert parsed.host == \"explicit-host\"\n+    assert parsed.port == 5439\n+    assert parsed.database == \"explicit_db\"\n+\n+\n+def test_database_url_defaults(monkeypatch):\n+    for var in (\n+        \"ANALYTICS_DATABASE_URL\",\n+        \"ANALYTICS_DB_USER\",\n+        \"ANALYTICS_DB_PASS\",\n+        \"ANALYTICS_DB_HOST\",\n+        \"ANALYTICS_DB_PORT\",\n+        \"ANALYTICS_DB_NAME\",\n+    ):\n+        monkeypatch.delenv(var, raising=False)\n+\n+    parsed = make_url(database_url())\n+\n+    assert parsed.drivername == DRIVER\n+    assert parsed.username == \"analytics-user\"\n+    assert parsed.password == \"analytics-password\"\n+    assert parsed.host == \"postgres-analytics\"\n+    assert parsed.port == 5432\n+    assert parsed.database == \"rhesis-analytics\""
+  }
+ ],
+ "test_files": [
+  "tests/telemetry_processor/test_connection.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "microsoft/aspire",
+ "number": 23088,
+ "url": "https://github.com/microsoft/aspire/pull/23088",
+ "title": "fix(hosting): advertise localhost for the resource service on a random port",
+ "merged_at": "2026-12-15T20:09:10Z",
+ "files": [
+  {
+   "filename": "src/Aspire.Hosting/Dashboard/DashboardServiceHost.cs",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 4,
+   "patch": "@@ -31,6 +31,7 @@ internal sealed class DashboardServiceHost : IHostedService\n     /// Provides access to the URI at which the resource service endpoint is hosted.\n     /// </summary>\n     private readonly TaskCompletionSource<string> _resourceServiceUri = new();\n+    private bool _advertiseLocalhost;\n \n     /// <summary>\n     /// <see langword=\"null\"/> if <see cref=\"DistributedApplicationOptions.DashboardEnabled\"/> is <see langword=\"false\"/>.\n@@ -140,6 +141,7 @@ void ConfigureKestrel(KestrelServerOptions kestrelOptions)\n             var randomizePorts = dcpOptions.Value.RandomizePorts;\n \n             var endpoint = ResolveEndpoint(uri, randomizePorts, allowUnsecuredTransport);\n+            _advertiseLocalhost = endpoint.AdvertiseLocalhost;\n \n             if (endpoint.UseListenLocalhost)\n             {\n@@ -198,11 +200,11 @@ internal static ResourceServiceEndpointInfo ResolveEndpoint(Uri? configuredUri,\n             // binding on IPv4 loopback when a dynamic port is needed.\n             if (effectivePort == 0)\n             {\n-                return new ResourceServiceEndpointInfo(IPAddress.Loopback, Port: 0, UseListenLocalhost: false, scheme);\n+                return new ResourceServiceEndpointInfo(IPAddress.Loopback, Port: 0, UseListenLocalhost: false, scheme, AdvertiseLocalhost: true);\n             }\n             else\n             {\n-                return new ResourceServiceEndpointInfo(IPAddress.Loopback, effectivePort, UseListenLocalhost: true, scheme);\n+                return new ResourceServiceEndpointInfo(IPAddress.Loopback, effectivePort, UseListenLocalhost: true, scheme, AdvertiseLocalhost: true);\n             }\n         }\n         else\n@@ -272,7 +274,16 @@ async Task IHostedService.StartAsync(CancellationToken cancellationToken)\n                 return;\n             }\n \n-            _resourceServiceUri.SetResult(addressFeature.Addresses.Single());\n+            var address = addressFeature.Addresses.Single();\n+\n+            if (_advertiseLocalhost)\n+            {\n+                // A dynamic port is bound on 127.0.0.1, but the dashboard must connect using \"localhost\":\n+                // the ASP.NET Core development certificate has no IP address subject names.\n+                address = new UriBuilder(address) { Host = \"localhost\" }.Uri.GetLeftPart(UriPartial.Authority);\n+            }\n+\n+            _resourceServiceUri.SetResult(address);\n         }\n     }\n \n@@ -294,4 +305,5 @@ internal readonly record struct ResourceServiceEndpointInfo(\n     IPAddress BindAddress,\n     int Port,\n     bool UseListenLocalhost,\n-    string Scheme);\n+    string Scheme,\n+    bool AdvertiseLocalhost = false);"
+  },
+  {
+   "filename": "tests/Aspire.Hosting.Tests/DistributedApplicationTests.cs",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -1542,7 +1542,8 @@ public async Task StartAsync_ResourceServiceEndpointUrl_PassedToDashboardService\n     }\n \n     [Theory]\n-    [InlineData(\"localhost\", \"127.0.0.1\")]\n+    [InlineData(\"localhost\", \"localhost\")]\n+    [InlineData(\"apphost.dev.localhost\", \"localhost\")]\n     [InlineData(\"127.0.0.1\", \"127.0.0.1\")]\n     [InlineData(\"[::1]\", \"[::1]\")]\n     public async Task StartAsync_ResourceServiceEndpointUrl_RandomizePortsIgnoresConfiguredPort(string host, string expectedHost)"
+  }
+ ],
+ "test_files": [
+  "tests/Aspire.Hosting.Tests/DistributedApplicationTests.cs"
+ ]
+}

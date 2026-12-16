@@ -1,0 +1,33 @@
+{
+ "repo": "PostHog/posthog-elixir",
+ "number": 282,
+ "url": "https://github.com/PostHog/posthog-elixir/pull/282",
+ "title": "fix(llm-analytics): report OpenAI reasoning tokens in Req integration",
+ "merged_at": "2026-12-15T18:37:39Z",
+ "files": [
+  {
+   "filename": ".sampo/changesets/openai-reasoning-tokens.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+hex/posthog: patch\n+---\n+\n+Report OpenAI reasoning tokens as `$ai_reasoning_tokens` in Req LLM analytics."
+  },
+  {
+   "filename": "lib/posthog/integrations/llm_analytics/req.ex",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 0,
+   "patch": "@@ -322,6 +322,7 @@ defmodule PostHog.Integrations.LLMAnalytics.Req do\n     model\n     |> successful_response_properties(output, input_tokens, output_tokens)\n     |> put_openai_cache(usage[\"input_tokens_details\"])\n+    |> put_openai_reasoning_tokens(usage[\"output_tokens_details\"])\n     |> Map.merge(%{\"$ai_tools\": tools, \"$ai_temperature\": temperature})\n   end\n \n@@ -335,6 +336,7 @@ defmodule PostHog.Integrations.LLMAnalytics.Req do\n     model\n     |> successful_response_properties(output, input_tokens, output_tokens)\n     |> put_openai_cache(usage[\"prompt_tokens_details\"])\n+    |> put_openai_reasoning_tokens(usage[\"completion_tokens_details\"])\n   end\n \n   # Gemini generateContent\n@@ -424,8 +426,20 @@ defmodule PostHog.Integrations.LLMAnalytics.Req do\n        when is_integer(tokens) and tokens > 0,\n        do: Map.put(properties, :\"$ai_reasoning_tokens\", tokens)\n \n+  defp put_reasoning_tokens(properties, %{\"reasoning_tokens\" => tokens})\n+       when is_integer(tokens) and tokens > 0,\n+       do: Map.put(properties, :\"$ai_reasoning_tokens\", tokens)\n+\n   defp put_reasoning_tokens(properties, _), do: properties\n \n+  # PostHog adds reasoning tokens to output tokens when pricing Gemini models,\n+  # but OpenAI-compatible gateways can already include them in output tokens.\n+  defp put_openai_reasoning_tokens(%{\"$ai_model\": model} = properties, details) do\n+    if is_binary(model) and String.contains?(String.downcase(model), \"gemini\"),\n+      do: properties,\n+      else: put_reasoning_tokens(properties, details)\n+  end\n+\n   defp gemini_url_context?(candidates) when is_list(candidates) do\n     Enum.any?(candidates, &(is_map(&1) and is_map(Map.get(&1, \"urlContextMetadata\"))))\n   end"
+  },
+  {
+   "filename": "test/posthog/integrations/llm_analytics/req_test.exs",
+   "status": "modified",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -239,6 +239,7 @@ defmodule PostHog.Integrations.LLMAnalytics.ReqTest do\n                    }\n                  ],\n                  \"$ai_output_tokens\": 873,\n+                 \"$ai_reasoning_tokens\": 832,\n                  \"$ai_provider\": \"openai\",\n                  \"$ai_request_url\": \"https://api.openai.com/v1/responses\",\n                  \"$ai_temperature\": 1.0,\n@@ -379,6 +380,7 @@ defmodule PostHog.Integrations.LLMAnalytics.ReqTest do\n                    }\n                  ],\n                  \"$ai_output_tokens\": 93,\n+                 \"$ai_reasoning_tokens\": 64,\n                  \"$ai_provider\": \"openai\",\n                  \"$ai_request_url\": \"https://api.openai.com/v1/responses\",\n                  \"$ai_temperature\": 1.0,\n@@ -488,6 +490,7 @@ defmodule PostHog.Integrations.LLMAnalytics.ReqTest do\n                    }\n                  ],\n                  \"$ai_output_tokens\": 809,\n+                 \"$ai_reasoning_tokens\": 768,\n                  \"$ai_provider\": \"openai\",\n                  \"$ai_request_url\": \"https://api.openai.com/v1/chat/completions\",\n                  \"$ai_temperature\": 0.5,\n@@ -609,6 +612,7 @@ defmodule PostHog.Integrations.LLMAnalytics.ReqTest do\n                    }\n                  ],\n                  \"$ai_output_tokens\": 96,\n+                 \"$ai_reasoning_tokens\": 64,\n                  \"$ai_provider\": \"openai\",\n                  \"$ai_request_url\": \"https://api.openai.com/v1/chat/completions\",\n                  \"$ai_temperature\": 0.5,\n@@ -1186,6 +1190,42 @@ defmodule PostHog.Integrations.LLMAnalytics.ReqTest do\n       end\n     end\n \n+    for {api, body} <- [\n+          {\"Chat Completions\",\n+           %{\n+             \"choices\" => [],\n+             \"usage\" => %{\n+               \"completion_tokens\" => 120,\n+               \"prompt_tokens\" => 5,\n+               \"completion_tokens_details\" => %{\"reasoning_tokens\" => 100}\n+             }\n+           }},\n+          {\"Responses\",\n+           %{\n+             \"output\" => [],\n+             \"tools\" => [],\n+             \"temperature\" => 1.0,\n+             \"usage\" => %{\n+               \"output_tokens\" => 120,\n+               \"input_tokens\" => 5,\n+               \"output_tokens_details\" => %{\"reasoning_tokens\" => 100}\n+             }\n+           }}\n+        ] do\n+      @body body\n+      test \"omits reasoning tokens for Gemini models via OpenAI-compatible #{api}\", %{req: req} do\n+        Req.Test.expect(@mock_module, fn conn ->\n+          Req.Test.json(conn, Map.put(@body, \"model\", \"google/gemini-2.5-flash\"))\n+        end)\n+\n+        Req.post!(req, url: \"https://openrouter.ai/api/v1\", json: %{})\n+\n+        assert [%{properties: properties}] = all_captured(@supervisor_name)\n+        assert properties[:\"$ai_output_tokens\"] == 120\n+        refute Map.has_key?(properties, :\"$ai_reasoning_tokens\")\n+      end\n+    end\n+\n     test \"captures OpenAI Chat Completions cached tokens\", %{req: req} do\n       Req.Test.expect(@mock_module, fn conn ->\n         Req.Test.json(conn, %{"
+  }
+ ],
+ "test_files": [
+  "test/posthog/integrations/llm_analytics/req_test.exs"
+ ]
+}

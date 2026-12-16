@@ -1,0 +1,41 @@
+{
+ "repo": "super-productivity/super-productivity",
+ "number": 12416,
+ "url": "https://github.com/super-productivity/super-productivity/pull/12416",
+ "title": "fix(electron): fall back to copy when rename fails with EXDEV (MSIX)",
+ "merged_at": "2026-12-11T12:06:22Z",
+ "files": [
+  {
+   "filename": "electron/secure-file.test.cjs",
+   "status": "added",
+   "additions": 42,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,42 @@\n+const test = require('node:test');\n+const assert = require('node:assert/strict');\n+const os = require('node:os');\n+const path = require('node:path');\n+const fs = require('node:fs');\n+const Module = require('node:module');\n+\n+require('ts-node/register/transpile-only');\n+\n+const originalModuleLoad = Module._load;\n+const originalRenameSync = fs.renameSync;\n+const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');\n+\n+test('writeSecretFile copies on Windows when rename fails with EXDEV', (t) => {\n+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sp-secure-file-'));\n+  t.after(() => {\n+    Module._load = originalModuleLoad;\n+    fs.renameSync = originalRenameSync;\n+    Object.defineProperty(process, 'platform', originalPlatform);\n+    fs.rmSync(dir, { recursive: true, force: true });\n+  });\n+  Module._load = function patchedLoad(request, parent, isMain) {\n+    if (request === 'electron-log/main') {\n+      return { warn: () => {} };\n+    }\n+    return originalModuleLoad.call(this, request, parent, isMain);\n+  };\n+  fs.renameSync = () => {\n+    throw Object.assign(new Error('EXDEV: cross-device link not permitted, rename'), {\n+      code: 'EXDEV',\n+    });\n+  };\n+  Object.defineProperty(process, 'platform', { value: 'win32' });\n+\n+  const { writeSecretFile } = require('./secure-file.ts');\n+  const filePath = path.join(dir, 'token');\n+  writeSecretFile(filePath, 'first', 'test token');\n+  writeSecretFile(filePath, 'second', 'test token');\n+\n+  assert.equal(fs.readFileSync(filePath, 'utf8'), 'second');\n+  assert.deepEqual(fs.readdirSync(dir), ['token']);\n+});"
+  },
+  {
+   "filename": "electron/secure-file.ts",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 1,
+   "patch": "@@ -3,6 +3,7 @@ import { randomBytes } from 'crypto';\n import {\n   chmodSync,\n   closeSync,\n+  copyFileSync,\n   existsSync,\n   fchmodSync,\n   fstatSync,\n@@ -128,6 +129,28 @@ export const fsyncDirectory = (dirPath: string): void => {\n   }\n };\n \n+const moveIntoPlace = (tmpFilePath: string, filePath: string): void => {\n+  try {\n+    renameSync(tmpFilePath, filePath);\n+  } catch (error) {\n+    // The Microsoft Store (MSIX) build virtualizes AppData, where renaming within\n+    // the same directory can fail with EXDEV (#12377). Copy instead (not atomic).\n+    // Windows only: elsewhere the copy would not be a safe substitute.\n+    if (\n+      process.platform !== 'win32' ||\n+      (error as NodeJS.ErrnoException).code !== 'EXDEV'\n+    ) {\n+      throw error;\n+    }\n+    copyFileSync(tmpFilePath, filePath);\n+    try {\n+      unlinkSync(tmpFilePath);\n+    } catch {\n+      // Best effort: the token is already in place.\n+    }\n+  }\n+};\n+\n /**\n  * Writes the token or throws. Everything up to and including the rename is\n  * deliberately not swallowed: the caller must never activate a token that did\n@@ -190,7 +213,7 @@ export const writeSecretFile = (filePath: string, token: string, label: string):\n     fsyncSync(fd);\n     closeSync(fd);\n     fd = undefined;\n-    renameSync(tmpFilePath, filePath);\n+    moveIntoPlace(tmpFilePath, filePath);\n     fsyncDirectory(dirname(filePath));\n   } catch (error) {\n     if (fd !== undefined) {"
+  },
+  {
+   "filename": "electron/simple-store.test.cjs",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 1,
+   "patch": "@@ -10,6 +10,7 @@ require('ts-node/register/transpile-only');\n \n const originalModuleLoad = Module._load;\n const originalWriteFile = fsModule.promises.writeFile;\n+const originalRename = fsModule.promises.rename;\n \n let userDataDir;\n let logCalls = [];\n@@ -54,12 +55,14 @@ test.beforeEach(async () => {\n   logCalls = [];\n   errorCalls = [];\n   fsModule.promises.writeFile = originalWriteFile;\n+  fsModule.promises.rename = originalRename;\n   installMocks();\n });\n \n test.afterEach(async () => {\n   Module._load = originalModuleLoad;\n   fsModule.promises.writeFile = originalWriteFile;\n+  fsModule.promises.rename = originalRename;\n   resetModule();\n   await fs.rm(userDataDir, { recursive: true, force: true });\n });\n@@ -74,7 +77,9 @@ test('loadSimpleStoreAll quarantines corrupt JSON files', async () => {\n   assert.deepEqual(data, {});\n \n   const dirEntries = await fs.readdir(userDataDir);\n-  const quarantined = dirEntries.find((entry) => entry.startsWith('simpleSettings.corrupt-'));\n+  const quarantined = dirEntries.find((entry) =>\n+    entry.startsWith('simpleSettings.corrupt-'),\n+  );\n   assert.ok(quarantined, 'expected corrupt file to be quarantined');\n   await assert.rejects(fs.access(storePath));\n   assert.ok(\n@@ -126,3 +131,21 @@ test('saveSimpleStore serializes concurrent writes so keys are merged', async ()\n     beta: { ok: true },\n   });\n });\n+\n+test('saveSimpleStore falls back to copying when rename fails with EXDEV', async () => {\n+  fsModule.promises.rename = async () => {\n+    throw Object.assign(new Error('EXDEV: cross-device link not permitted, rename'), {\n+      code: 'EXDEV',\n+    });\n+  };\n+\n+  const { saveSimpleStore, loadSimpleStoreAll } = loadSimpleStoreModule();\n+  await saveSimpleStore('alpha', { ok: true });\n+  await saveSimpleStore('beta', { ok: true });\n+\n+  assert.deepEqual(await loadSimpleStoreAll(), {\n+    alpha: { ok: true },\n+    beta: { ok: true },\n+  });\n+  assert.deepEqual(await fs.readdir(userDataDir), ['simpleSettings']);\n+});"
+  },
+  {
+   "filename": "electron/simple-store.ts",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 2,
+   "patch": "@@ -24,13 +24,31 @@ const _quarantineCorruptStore = async (): Promise<void> => {\n   }\n };\n \n+const _moveIntoPlace = async (tmpPath: string, dataPath: string): Promise<void> => {\n+  try {\n+    await fs.rename(tmpPath, dataPath);\n+  } catch (e: unknown) {\n+    if ((e as NodeJS.ErrnoException).code !== 'EXDEV') {\n+      throw e;\n+    }\n+    // The Microsoft Store (MSIX) build virtualizes AppData, where renaming within\n+    // the same directory can fail with EXDEV (#12377). Copy instead (not atomic).\n+    await fs.copyFile(tmpPath, dataPath);\n+    try {\n+      await fs.rm(tmpPath, { force: true });\n+    } catch {\n+      // Best effort cleanup only.\n+    }\n+  }\n+};\n+\n const _writeStoreAtomically = async (json: string): Promise<void> => {\n   const dataPath = getDataPath();\n   const tmpPath = _getTmpDataPath();\n \n   try {\n     await fs.writeFile(tmpPath, json, { encoding: 'utf8' });\n-    await fs.rename(tmpPath, dataPath);\n+    await _moveIntoPlace(tmpPath, dataPath);\n   } catch (e: unknown) {\n     const nodeErr = e as NodeJS.ErrnoException;\n     try {\n@@ -45,7 +63,7 @@ const _writeStoreAtomically = async (json: string): Promise<void> => {\n       log('simpleSettings is a directory, removing for file-based storage');\n       await fs.rm(dataPath, { recursive: true });\n       await fs.writeFile(tmpPath, json, { encoding: 'utf8' });\n-      await fs.rename(tmpPath, dataPath);\n+      await _moveIntoPlace(tmpPath, dataPath);\n     } else {\n       error('Failed to save simple store:', e);\n       throw e;"
+  }
+ ],
+ "test_files": [
+  "electron/secure-file.test.cjs",
+  "electron/simple-store.test.cjs"
+ ]
+}

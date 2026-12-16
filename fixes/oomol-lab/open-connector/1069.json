@@ -1,0 +1,26 @@
+{
+ "repo": "oomol-lab/open-connector",
+ "number": 1069,
+ "url": "https://github.com/oomol-lab/open-connector/pull/1069",
+ "title": "fix(huggingface): allow long-running inference requests",
+ "merged_at": "2026-12-10T02:07:43Z",
+ "files": [
+  {
+   "filename": "src/providers/huggingface/runtime.shared.ts",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 1,
+   "patch": "@@ -23,6 +23,10 @@ export const huggingfaceChatCompletionsUrl = \"https://router.huggingface.co/v1/c\n export const huggingfaceInferenceBaseUrl = \"https://router.huggingface.co/hf-inference/models\";\n export const huggingfaceDefaultEmbeddingModel = \"sentence-transformers/all-MiniLM-L6-v2\";\n \n+// Long completions and large embedding batches routinely exceed the shared\n+// 30 s provider default.\n+const inferenceRequestTimeoutMs = 300_000;\n+\n export interface HuggingfaceActionContext extends BearerProviderContext {\n   authType: \"oauth2\" | \"api_key\";\n }\n@@ -47,6 +51,7 @@ interface HuggingfaceRequestJsonInput {\n   body?: Record<string, unknown>;\n   query?: Record<string, string | number | boolean | undefined>;\n   mode?: \"validate\" | \"execute\";\n+  timeoutMs?: number;\n }\n \n export async function readHuggingfaceCurrentUser(context: HuggingfaceActionContext): Promise<HuggingfaceCurrentUser> {\n@@ -100,6 +105,7 @@ export async function generateHuggingfaceChatCompletion(\n     ...context,\n     url: huggingfaceChatCompletionsUrl,\n     method: \"POST\",\n+    timeoutMs: inferenceRequestTimeoutMs,\n     body: compactObject(input),\n   });\n \n@@ -115,6 +121,7 @@ export async function generateHuggingfaceEmbeddings(\n     ...context,\n     url: `${huggingfaceInferenceBaseUrl}/${model}`,\n     method: \"POST\",\n+    timeoutMs: inferenceRequestTimeoutMs,\n     body: {\n       inputs: requireProviderArray(input.inputs, \"huggingface embedding inputs\").map((item) => String(item)),\n     },\n@@ -137,7 +144,7 @@ export async function huggingfaceRequestJson<T>(input: HuggingfaceRequestJsonInp\n     ),\n   );\n \n-  const timeout = createProviderTimeout(input.signal);\n+  const timeout = createProviderTimeout(input.signal, input.timeoutMs);\n   let response: Response;\n   try {\n     response = await input.fetcher(url.toString(), {"
+  },
+  {
+   "filename": "src/providers/huggingface/runtime.test.ts",
+   "status": "added",
+   "additions": 47,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,47 @@\n+import type { HuggingfaceActionContext } from \"./runtime.shared.ts\";\n+\n+import { afterEach, describe, expect, it, vi } from \"vitest\";\n+import { generateHuggingfaceChatCompletion, generateHuggingfaceEmbeddings } from \"./runtime.shared.ts\";\n+\n+function delayedContext(delayMs: number, body: unknown): HuggingfaceActionContext {\n+  const fetcher = (_url: string | URL | Request, init?: RequestInit) =>\n+    new Promise<Response>((resolve, reject) => {\n+      const timer = setTimeout(() => resolve(Response.json(body)), delayMs);\n+      init?.signal?.addEventListener(\"abort\", () => {\n+        clearTimeout(timer);\n+        reject(new DOMException(\"aborted\", \"AbortError\"));\n+      });\n+    });\n+  return { authType: \"api_key\", accessToken: \"test-token\", fetcher };\n+}\n+\n+describe(\"Hugging Face inference timeout\", () => {\n+  afterEach(() => vi.useRealTimers());\n+\n+  it(\"waits for a chat completion that takes longer than 30 seconds\", async () => {\n+    vi.useFakeTimers();\n+    const context = delayedContext(60_000, {\n+      id: \"chatcmpl-1\",\n+      object: \"chat.completion\",\n+      created: 1,\n+      model: \"test-model\",\n+      choices: [{ index: 0, message: { role: \"assistant\", content: \"ok\" }, finish_reason: \"stop\" }],\n+    });\n+    const result = expect(\n+      generateHuggingfaceChatCompletion({ model: \"test-model\", messages: [{ role: \"user\", content: \"hi\" }] }, context),\n+    ).resolves.toMatchObject({ id: \"chatcmpl-1\" });\n+\n+    await vi.advanceTimersByTimeAsync(60_000);\n+    await result;\n+  });\n+\n+  it(\"waits for embeddings that take longer than 30 seconds\", async () => {\n+    vi.useFakeTimers();\n+    const result = expect(\n+      generateHuggingfaceEmbeddings({ inputs: [\"hi\"] }, delayedContext(60_000, [[0.1, 0.2]])),\n+    ).resolves.toMatchObject({ dimensions: 2 });\n+\n+    await vi.advanceTimersByTimeAsync(60_000);\n+    await result;\n+  });\n+});"
+  }
+ ],
+ "test_files": [
+  "src/providers/huggingface/runtime.test.ts"
+ ]
+}

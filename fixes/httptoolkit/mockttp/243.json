@@ -1,0 +1,41 @@
+{
+ "repo": "httptoolkit/mockttp",
+ "number": 243,
+ "url": "https://github.com/httptoolkit/mockttp/pull/243",
+ "title": "fix: strip quotes and trailing parameters when parsing multipart boundary",
+ "merged_at": "2026-12-11T13:51:07Z",
+ "files": [
+  {
+   "filename": "src/rules/matchers.ts",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -15,7 +15,7 @@ import {\n     normalizeUrl,\n     parseQueryString\n } from '../util/url';\n-import { waitForCompletedRequest } from '../util/request-utils';\n+import { extractMultipartBoundary, waitForCompletedRequest } from '../util/request-utils';\n import { Serializable, ClientServerChannel } from \"../serialization/serialization\";\n import { MockttpDeserializationOptions } from \"../rules/rule-deserialization\";\n import { SerializedBody, withDeserializedBodyReader, withSerializedBodyReader } from '../serialization/body-serialization';\n@@ -402,10 +402,10 @@ export class MultipartFormDataMatcher extends Serializable implements RequestMat\n         if (!contentType) return false;\n         if (!contentType.includes(\"multipart/form-data\")) return false;\n \n-        const boundary = contentType.match(/;\\s*boundary=(\\S+)/);\n+        const boundary = extractMultipartBoundary(contentType);\n         if (!boundary) return false;\n \n-        const parsedBody = multipart.parse(await request.body.asDecodedBuffer(), boundary[1]);\n+        const parsedBody = multipart.parse(await request.body.asDecodedBuffer(), boundary);\n \n         return this.matchConditions.every((condition) => {\n             const expectedContent = typeof condition.content === 'string'"
+  },
+  {
+   "filename": "src/util/request-utils.ts",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 2,
+   "patch": "@@ -210,6 +210,11 @@ export const isMockttpBody = (body: any): body is CompletedBody => {\n \n type BodyDecoder = (buffer: Buffer, headers: Headers) => MaybePromise<Buffer>;\n \n+export function extractMultipartBoundary(contentType: string): string | undefined {\n+    const match = contentType.match(/;\\s*boundary=(?:\"([^\"]+)\"|([^;\\s]+))/i);\n+    return match?.[1] ?? match?.[2];\n+}\n+\n export const buildBodyReader = (\n     body: Buffer,\n     headers: Headers,\n@@ -250,7 +255,7 @@ export const buildBodyReader = (\n                 const contentType = headers[\"content-type\"];\n                 if (!contentType?.includes(\"multipart/form-data\")) return;\n \n-                const boundary = contentType.match(/;\\s*boundary=(\\S+)/);\n+                const boundary = extractMultipartBoundary(contentType);\n \n                 // https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Type#boundary\n                 // `boundary` is required for multipart entities.\n@@ -259,7 +264,7 @@ export const buildBodyReader = (\n                 const decoded = await this.getDecodedBuffer();\n                 if (!decoded) return;\n \n-                return multipart.parse(decoded, boundary[1]);\n+                return multipart.parse(decoded, boundary);\n             });\n         },\n         async getFormData(): Promise<querystring.ParsedUrlQuery | undefined> {"
+  },
+  {
+   "filename": "test/integration/form-data.spec.ts",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -127,5 +127,33 @@ describe(\"Body getXFormData methods\", () => {\n             expect(requests.length).to.equal(1);\n             expect(await requests[0].body.getUrlEncodedFormData()).to.equal(undefined);\n         });\n+\n+        it(\"should parse multipart form data with a quoted boundary and trailing parameters\", async () => {\n+            const endpoint = await server.forPost(\"/mocked-endpoint\").thenReply(200);\n+\n+            const boundary = \"----QuotedBoundary456\";\n+            const body = [\n+                `--${boundary}`,\n+                'Content-Disposition: form-data; name=\"field\"',\n+                '',\n+                'value',\n+                `--${boundary}--`,\n+                ''\n+            ].join('\\r\\n');\n+\n+            await fetch(server.urlFor(\"/mocked-endpoint\"), {\n+                method: \"POST\",\n+                headers: {\n+                    \"Content-Type\": `multipart/form-data; boundary=\"${boundary}\"; charset=utf-8`\n+                },\n+                body\n+            });\n+\n+            const requests = await endpoint.getSeenRequests();\n+            expect(requests.length).to.equal(1);\n+            expect(await requests[0].body.getMultipartFormData()).to.deep.equal([\n+                { name: 'field', data: Buffer.from('value') }\n+            ]);\n+        });\n     });\n });\n\\ No newline at end of file"
+  },
+  {
+   "filename": "test/integration/matchers/multipart-matching.spec.ts",
+   "status": "modified",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -199,4 +199,56 @@ describe(\"Multipart form data matching\", function () {\n             }),\n         })).not.to.have.responseText(\"matched\");\n     });\n+\n+    it(\"should match requests with a quoted boundary parameter\", async () => {\n+        await server.forPost(\"/\")\n+            .withMultipartForm(\n+                { name: 'text-field', content: \"text content\" }\n+            )\n+            .thenReply(200, \"matched\");\n+\n+        const boundary = \"----QuotedBoundary123\";\n+        const body = [\n+            `--${boundary}`,\n+            'Content-Disposition: form-data; name=\"text-field\"',\n+            '',\n+            'text content',\n+            `--${boundary}--`,\n+            ''\n+        ].join('\\r\\n');\n+\n+        return expect(fetch(server.url, {\n+            method: 'POST',\n+            headers: {\n+                'Content-Type': `multipart/form-data; boundary=\"${boundary}\"`\n+            },\n+            body\n+        })).to.have.responseText(\"matched\");\n+    });\n+\n+    it(\"should match requests with a boundary followed by other parameters\", async () => {\n+        await server.forPost(\"/\")\n+            .withMultipartForm(\n+                { name: 'text-field', content: \"text content\" }\n+            )\n+            .thenReply(200, \"matched\");\n+\n+        const boundary = \"----TrailingParamBoundary\";\n+        const body = [\n+            `--${boundary}`,\n+            'Content-Disposition: form-data; name=\"text-field\"',\n+            '',\n+            'text content',\n+            `--${boundary}--`,\n+            ''\n+        ].join('\\r\\n');\n+\n+        return expect(fetch(server.url, {\n+            method: 'POST',\n+            headers: {\n+                'Content-Type': `multipart/form-data; boundary=${boundary}; charset=utf-8`\n+            },\n+            body\n+        })).to.have.responseText(\"matched\");\n+    });\n });"
+  }
+ ],
+ "test_files": [
+  "test/integration/form-data.spec.ts",
+  "test/integration/matchers/multipart-matching.spec.ts"
+ ]
+}

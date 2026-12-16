@@ -1,0 +1,26 @@
+{
+ "repo": "moov-io/ach",
+ "number": 2044,
+ "url": "https://github.com/moov-io/ach/pull/2044",
+ "title": "fix: keep batches with different header fields apart when merging",
+ "merged_at": "2026-12-11T16:41:58Z",
+ "files": [
+  {
+   "filename": "merge.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 1,
+   "patch": "@@ -871,7 +871,7 @@ func pickOutFile(fh FileHeader, file *outFile) *outFile {\n // and doesn't contain the TraceNumber from entry.\n func findOutBatch(bh *BatchHeader, batches []*batch, entry *EntryDetail) *batch {\n \tfor i := range batches {\n-\t\tif batches[i].header.Equal(bh) {\n+\t\tif batches[i].header.Equal(bh) && sameMergeHeaderFields(&batches[i].header, bh) {\n \t\t\t// Make sure this batch doesn't contain the TraceNumber already\n \t\t\tvar found bool\n \t\t\tif entry != nil {\n@@ -885,6 +885,15 @@ func findOutBatch(bh *BatchHeader, batches []*batch, entry *EntryDetail) *batch\n \treturn nil\n }\n \n+// sameMergeHeaderFields compares the BatchHeader fields which Equal ignores, but which\n+// would be lost if the entries of two batches were merged under one header.\n+func sameMergeHeaderFields(a, b *BatchHeader) bool {\n+\treturn a.CompanyDiscretionaryDataField() == b.CompanyDiscretionaryDataField() &&\n+\t\ta.CompanyDescriptiveDateField() == b.CompanyDescriptiveDateField() &&\n+\t\ta.SettlementDateField() == b.SettlementDateField() &&\n+\t\ta.OriginatorStatusCode == b.OriginatorStatusCode\n+}\n+\n // findOutIATBatch searches an array of IAT batches for one whose IATBatchHeader matches bh\n // and doesn't contain the TraceNumber from entry.\n func findOutIATBatch(bh *IATBatchHeader, batches []*iatBatch, entry *IATEntryDetail) *iatBatch {"
+  },
+  {
+   "filename": "merge_test.go",
+   "status": "modified",
+   "additions": 54,
+   "deletions": 0,
+   "patch": "@@ -1032,3 +1032,57 @@ func TestMergeFiles__IATBatchHeaderFields(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestMergeFiles__BatchHeaderFields(t *testing.T) {\n+\tnewFile := func(t *testing.T, traceNumber string, modify func(bh *BatchHeader)) *File {\n+\t\tt.Helper()\n+\n+\t\tbh := mockBatchPPDHeader()\n+\t\tmodify(bh)\n+\n+\t\tentry := mockPPDEntryDetail()\n+\t\tentry.TraceNumber = traceNumber\n+\n+\t\tbatch := NewBatchPPD(bh)\n+\t\tbatch.AddEntry(entry)\n+\t\trequire.NoError(t, batch.Create())\n+\n+\t\tfile := NewFile()\n+\t\tfile.SetHeader(mockFileHeader())\n+\t\tfile.AddBatch(batch)\n+\t\trequire.NoError(t, file.Create())\n+\t\treturn file\n+\t}\n+\n+\tcases := []struct {\n+\t\tname   string\n+\t\tmodify func(bh *BatchHeader)\n+\t}{\n+\t\t{\"CompanyDiscretionaryData\", func(bh *BatchHeader) { bh.CompanyDiscretionaryData = \"BONUS\" }},\n+\t\t{\"CompanyDescriptiveDate\", func(bh *BatchHeader) { bh.CompanyDescriptiveDate = \"261215\" }},\n+\t\t{\"SettlementDate\", func(bh *BatchHeader) { bh.SettlementDate = \"349\" }},\n+\t\t{\"OriginatorStatusCode\", func(bh *BatchHeader) { bh.OriginatorStatusCode = 2 }},\n+\t}\n+\tfor _, tc := range cases {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tf1 := newFile(t, \"121042880000001\", func(*BatchHeader) {})\n+\t\t\tf2 := newFile(t, \"121042880000002\", tc.modify)\n+\n+\t\t\tout, err := MergeFiles([]*File{f1, f2})\n+\t\t\trequire.NoError(t, err)\n+\t\t\trequire.Len(t, out, 1)\n+\t\t\trequire.Len(t, out[0].Batches, 2)\n+\n+\t\t\tvar got []string\n+\t\t\tfor _, batch := range out[0].Batches {\n+\t\t\t\trequire.Len(t, batch.GetEntries(), 1)\n+\t\t\t\tgot = append(got, batch.GetHeader().String()[:87])\n+\t\t\t}\n+\t\t\trequire.ElementsMatch(t, []string{\n+\t\t\t\tf1.Batches[0].GetHeader().String()[:87],\n+\t\t\t\tf2.Batches[0].GetHeader().String()[:87],\n+\t\t\t}, got)\n+\t\t\trequire.NoError(t, out[0].Validate())\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "merge_test.go"
+ ]
+}

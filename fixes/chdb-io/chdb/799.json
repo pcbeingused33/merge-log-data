@@ -1,0 +1,26 @@
+{
+ "repo": "chdb-io/chdb",
+ "number": 799,
+ "url": "https://github.com/chdb-io/chdb/pull/799",
+ "title": "Fix groupby sum(numeric_only=True) on a non-numeric column",
+ "merged_at": "2026-12-14T05:12:39Z",
+ "files": [
+  {
+   "filename": "datastore/column_expr.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 2,
+   "patch": "@@ -1463,12 +1463,14 @@ def _execute_groupby_aggregation(self):\n                 dropna=dropna,\n                 **({} if observed is None else {\"observed\": observed}),\n             )\n+            # numeric_only is honoured by the pandas reduction; axis is not a\n+            # SeriesGroupBy argument, and skipna is passed separately because\n+            # pandas < 3 groupby reductions don't all accept it.\n             result = getattr(grouped[value_column], pandas_func)(\n                 **{\n                     k: v\n                     for k, v in self._method_kwargs.items()\n-                    if k not in (\"axis\", \"numeric_only\")\n-                    # skipna_kwargs passes it to these where pandas takes it\n+                    if k != \"axis\"\n                     and not (k == \"skipna\" and pandas_func in SKIPNA_AGG_FUNCS)\n                 },\n                 **skipna_kwargs,"
+  },
+  {
+   "filename": "datastore/tests/test_groupby_reduction_kwargs.py",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -170,3 +170,30 @@ def test_first_last_skipna(engine, kind, column, method, skipna, tmp_path):\n         get_series(getattr(ds.groupby(\"k\")[\"v\"], method)(skipna=skipna)),\n         getattr(df.groupby(\"k\")[\"v\"], method)(skipna=skipna),\n     )\n+\n+\n+def test_sum_numeric_only_on_string_column_raises(engine, kind, tmp_path):\n+    \"\"\"A string column is not numeric: numeric_only=True raises, as in pandas.\n+\n+    The reduction is lazy, so the error surfaces when the result is materialized.\n+    \"\"\"\n+    df = pd.DataFrame({\"g\": [\"a\", \"a\", \"b\"], \"v\": [\"x\", \"y\", \"z\"]})\n+    ds = _make(kind, df, tmp_path)\n+    with pytest.raises(TypeError) as pd_err:\n+        df.groupby(\"g\")[\"v\"].sum(numeric_only=True)\n+    with pytest.raises(TypeError) as ds_err:\n+        ds.groupby(\"g\")[\"v\"].sum(numeric_only=True).to_pandas()\n+    assert str(ds_err.value) == str(pd_err.value)\n+\n+    with pytest.raises(TypeError) as agg_err:\n+        ds.groupby(\"g\")[\"v\"].agg(\"sum\", numeric_only=True).to_pandas()\n+    assert str(agg_err.value) == str(pd_err.value)\n+\n+\n+def test_sum_numeric_only_on_numeric_column(engine, kind, tmp_path):\n+    df = pd.DataFrame({\"g\": [\"a\", \"a\", \"b\"], \"v\": [1, 2, 3]})\n+    ds = _make(kind, df, tmp_path)\n+    assert_series_equal(\n+        get_series(ds.groupby(\"g\")[\"v\"].sum(numeric_only=True)),\n+        df.groupby(\"g\")[\"v\"].sum(numeric_only=True),\n+    )"
+  }
+ ],
+ "test_files": [
+  "datastore/tests/test_groupby_reduction_kwargs.py"
+ ]
+}

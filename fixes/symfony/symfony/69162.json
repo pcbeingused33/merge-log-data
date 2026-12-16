@@ -1,0 +1,34 @@
+{
+ "repo": "symfony/symfony",
+ "number": 69162,
+ "url": "https://github.com/symfony/symfony/pull/69162",
+ "title": "[Console] Avoid autoloading while Windows OEM codepage is active",
+ "merged_at": "2026-12-10T07:25:57Z",
+ "files": [
+  {
+   "filename": "src/Symfony/Component/Console/Helper/QuestionHelper.php",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 4,
+   "patch": "@@ -523,9 +523,13 @@ private function readInput($inputStream, Question $question): string|false\n \n         if (!$question->isMultiline()) {\n             $cp = $this->setIOCodepage($inputStream);\n-            $ret = $this->doReadInput($inputStream);\n+            try {\n+                $ret = $this->doReadInput($inputStream);\n+            } finally {\n+                $ret = $this->resetIOCodepage($cp, $ret ?? false);\n+            }\n \n-            return $this->resetIOCodepage($cp, $ret);\n+            return $ret;\n         }\n \n         $multiLineStreamReader = $this->cloneInputStream($inputStream);\n@@ -534,13 +538,17 @@ private function readInput($inputStream, Question $question): string|false\n         }\n \n         $cp = $this->setIOCodepage($inputStream);\n-        $ret = $this->doReadInput($multiLineStreamReader, \"\\x4\");\n+        try {\n+            $ret = $this->doReadInput($multiLineStreamReader, \"\\x4\");\n+        } finally {\n+            $ret = $this->resetIOCodepage($cp, $ret ?? false);\n+        }\n \n         if (stream_get_meta_data($inputStream)['seekable']) {\n             fseek($inputStream, ftell($multiLineStreamReader));\n         }\n \n-        return $this->resetIOCodepage($cp, $ret);\n+        return $ret;\n     }\n \n     /**\n@@ -550,6 +558,10 @@ private function setIOCodepage($inputStream): int\n     {\n         // Only standard input needs OEM conversion on Windows.\n         if ('php://stdin' === (stream_get_meta_data($inputStream)['uri'] ?? null) && \\function_exists('sapi_windows_cp_set')) {\n+            // Autoloading fails under the OEM codepage when the path to a class has non-ASCII characters\n+            class_exists(TerminalInputHelper::class);\n+            class_exists(MissingInputException::class);\n+\n             $cp = sapi_windows_cp_get();\n             sapi_windows_cp_set(sapi_windows_cp_get('oem'));\n "
+  },
+  {
+   "filename": "src/Symfony/Component/Console/Tests/Fixtures/question_helper_windows_codepage.php",
+   "status": "added",
+   "additions": 53,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,53 @@\n+<?php\n+\n+use Symfony\\Component\\Console\\Exception\\MissingInputException;\n+use Symfony\\Component\\Console\\Helper\\QuestionHelper;\n+use Symfony\\Component\\Console\\Input\\ArrayInput;\n+use Symfony\\Component\\Console\\Output\\StreamOutput;\n+use Symfony\\Component\\Console\\Question\\Question;\n+\n+$vendor = __DIR__;\n+while (!file_exists($vendor.'/vendor')) {\n+    $vendor = \\dirname($vendor);\n+}\n+require $vendor.'/vendor/autoload.php';\n+\n+$codepage = 65001;\n+$codepages = [];\n+$autoloaded = [];\n+\n+function sapi_windows_cp_get(?string $kind = null): int\n+{\n+    return 'oem' === $kind ? 852 : $GLOBALS['codepage'];\n+}\n+\n+function sapi_windows_cp_set(int $codepage): bool\n+{\n+    $GLOBALS['codepage'] = $GLOBALS['codepages'][] = $codepage;\n+\n+    return true;\n+}\n+\n+function sapi_windows_cp_conv(int|string $inCodepage, int|string $outCodepage, string $subject): string\n+{\n+    return $subject;\n+}\n+\n+spl_autoload_register(static function (string $class) {\n+    if (852 === $GLOBALS['codepage']) {\n+        $GLOBALS['autoloaded'][] = $class;\n+    }\n+}, true, true);\n+\n+$input = new ArrayInput([]);\n+$input->setStream(\\STDIN);\n+$question = new Question('Name? ');\n+$question->setMultiline('multi' === ($argv[1] ?? 'single'));\n+\n+try {\n+    $result = ['answer' => (new QuestionHelper())->ask($input, new StreamOutput(fopen('php://memory', 'r+')), $question)];\n+} catch (MissingInputException $e) {\n+    $result = ['exception' => $e->getMessage()];\n+}\n+\n+echo json_encode($result + ['codepages' => $codepages, 'autoloaded' => $autoloaded]);"
+  },
+  {
+   "filename": "src/Symfony/Component/Console/Tests/Helper/QuestionHelperTest.php",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -1074,6 +1074,34 @@ public function testExitCommandOnInputSIGINT(string $mode)\n         $p->wait();\n     }\n \n+    #[TestWith(['single'])]\n+    #[TestWith(['multi'])]\n+    public function testReadInputDoesNotAutoloadWhileWindowsCodepageIsChanged(string $mode)\n+    {\n+        if (\\function_exists('sapi_windows_cp_set')) {\n+            $this->markTestSkipped('Cannot mock sapi_windows_cp_set() when the native function exists.');\n+        }\n+\n+        $p = new Process([\\PHP_BINARY, \\dirname(__DIR__).'/Fixtures/question_helper_windows_codepage.php', $mode], null, null, \"yes\\n\", 10);\n+        $p->mustRun();\n+\n+        $this->assertSame(['answer' => 'yes', 'codepages' => [852, 65001], 'autoloaded' => []], json_decode($p->getOutput(), true));\n+    }\n+\n+    #[TestWith(['single'])]\n+    #[TestWith(['multi'])]\n+    public function testReadInputRestoresWindowsCodepageOnMissingInputException(string $mode)\n+    {\n+        if (\\function_exists('sapi_windows_cp_set')) {\n+            $this->markTestSkipped('Cannot mock sapi_windows_cp_set() when the native function exists.');\n+        }\n+\n+        $p = new Process([\\PHP_BINARY, \\dirname(__DIR__).'/Fixtures/question_helper_windows_codepage.php', $mode], null, null, '', 10);\n+        $p->mustRun();\n+\n+        $this->assertSame(['exception' => 'Aborted.', 'codepages' => [852, 65001], 'autoloaded' => []], json_decode($p->getOutput(), true));\n+    }\n+\n     protected function getInputStream($input)\n     {\n         $stream = fopen('php://memory', 'r+', false);"
+  }
+ ],
+ "test_files": [
+  "src/Symfony/Component/Console/Tests/Fixtures/question_helper_windows_codepage.php",
+  "src/Symfony/Component/Console/Tests/Helper/QuestionHelperTest.php"
+ ]
+}

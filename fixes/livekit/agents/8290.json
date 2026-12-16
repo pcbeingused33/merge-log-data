@@ -1,0 +1,26 @@
+{
+ "repo": "livekit/agents",
+ "number": 8290,
+ "url": "https://github.com/livekit/agents/pull/8290",
+ "title": "fix(aws): connect to Bedrock within conn_options.timeout and leave retries to the stream",
+ "merged_at": "2026-12-16T05:21:38Z",
+ "files": [
+  {
+   "filename": "livekit-plugins/livekit-plugins-aws/livekit/plugins/aws/llm.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 1,
+   "patch": "@@ -325,7 +325,14 @@ def __init__(\n     async def _run(self) -> None:\n         retryable = True\n         try:\n-            config = Config(user_agent_extra=\"x-client-framework:livekit-plugins-aws\")\n+            # The stream retries through `conn_options`, so boto's own retries would multiply\n+            # them; connect within the same timeout the caller gave (as the Polly TTS does)\n+            # instead of botocore's 60 s default.\n+            config = Config(\n+                user_agent_extra=\"x-client-framework:livekit-plugins-aws\",\n+                connect_timeout=self._conn_options.timeout,\n+                retries={\"mode\": \"standard\", \"total_max_attempts\": 1},\n+            )\n             async with self._session.create_client(\"bedrock-runtime\", config=config) as client:\n                 try:\n                     response = await client.converse_stream(**self._opts)"
+  },
+  {
+   "filename": "tests/test_plugin_aws_llm.py",
+   "status": "modified",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -232,3 +232,46 @@ async def converse_stream(self, **kwargs: object) -> dict:\n     if attempts == 1:\n         assert isinstance(exc_info.value, APIStatusError)\n         assert exc_info.value.status_code == 400\n+\n+\n+async def test_bedrock_client_connects_within_the_conn_options_timeout(\n+    monkeypatch: pytest.MonkeyPatch,\n+) -> None:\n+    # botocore waits 60 s to connect and retries on its own by default; a voice agent\n+    # should give up within conn_options.timeout and leave retrying to the stream.\n+    configs: list = []\n+\n+    class _Client:\n+        async def __aenter__(self) -> _Client:\n+            return self\n+\n+        async def __aexit__(self, *exc: object) -> None:\n+            return None\n+\n+        async def converse_stream(self, **kwargs: object) -> dict:\n+            raise ClientError(\n+                {\n+                    \"Error\": {\"Code\": \"ValidationException\"},\n+                    \"ResponseMetadata\": {\"HTTPStatusCode\": 400},\n+                },\n+                \"ConverseStream\",\n+            )\n+\n+    def _create_client(*args: object, **kwargs: object) -> _Client:\n+        configs.append(kwargs[\"config\"])\n+        return _Client()\n+\n+    instance = BedrockLLM(model=\"us.openai.gpt-6-sol\")\n+    monkeypatch.setattr(instance._session, \"create_client\", _create_client)\n+    chat_ctx = ChatContext()\n+    chat_ctx.add_message(role=\"user\", content=\"hi\")\n+    stream = instance.chat(\n+        chat_ctx=chat_ctx, conn_options=APIConnectOptions(timeout=7.0, retry_interval=0)\n+    )\n+\n+    with pytest.raises(APIError):\n+        await stream.collect()\n+\n+    config = configs[0]\n+    assert config.connect_timeout == 7.0\n+    assert config.retries[\"total_max_attempts\"] == 1"
+  }
+ ],
+ "test_files": [
+  "tests/test_plugin_aws_llm.py"
+ ]
+}

@@ -1,0 +1,68 @@
+{
+ "repo": "redis/redis-vl-python",
+ "number": 894,
+ "url": "https://github.com/redis/redis-vl-python/pull/894",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-09T10:54:59Z",
+   "body": "The Release Notes say these vectorizers now raise `ValueError` \"as Azure OpenAI, Ollama and Google GenAI already did\", but that matches only Azure. Ollama re-raises `ConnectionError` as is (`ollama.py:198`). Google GenAI's embed methods have no `try`, so its provider errors come through as the SDK's own exceptions. What those two share with this change is `reraise=True`.\n\nTwo other changes are visible to users and could go in the Release Notes. For these five providers, the `error.type` recorded on embedding telemetry (`_telemetry.py:55-57`) changes from `tenacity.RetryError` to `ValueError`, so a dashboard or alert keyed on the old value will stop matching. A failed dimension check in the constructor now also reports the provider's message, not `RetryError[<Future ...>]`.\n\n`VertexAIVectorizer` has a related bug that predates this PR, and it fits here. Its `_embed_many` raises `NotImplementedError` for a multimodal model before its `try` (`vertexai.py:320`). Its retry predicate excludes only `TypeError` and `ValueError`, so `embed_many` on `multimodalembedding` makes six attempts with backoff and then raises `RetryError` wrapping `NotImplementedError`. I reproduced that on this branch with the sleep patched out. Adding `reraise=True` alone would still spend the backoff. Adding `NotImplementedError` to the excluded types, or raising it before the retried method runs, would make it fail at once with its own message. A case for it in this test module would cover it.\n\nThe Review record names `c0fbda8`, but the head is now `661a919f`. Under AGENTS.md that makes the record stale, so it needs re-running."
+  },
+  {
+   "role": "collaborator",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-14T09:34:30Z",
+   "body": "The code changes and the three earlier threads are all addressed, and the 15 tests in `test_vectorizer_retry_exhaustion.py` pass at `18311e0` and all fail on `main`. What's left is the description, which still describes `c0fbda8`:\n\n- **Release Notes** still say these vectorizers now behave \"as Azure OpenAI, Ollama and Google GenAI already did\". Your comment of 12 December has the corrected wording, and it belongs in the Release Notes, together with the two other visible effects it names: the telemetry `error.type` change and the provider message in a failed dimension check. The `VertexAIVectorizer` change needs a line too: `embed_many` on a multimodal model now raises `NotImplementedError` at once, not `RetryError` after six attempts.\n- **Notes** says \"`VertexAIVectorizer` is left unchanged\", and **Changes** doesn't list it. Both are now out of date.\n- **Reviewer Brief** names `c0fbda8`, so it needs re-running against the current head."
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-15T08:23:02Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "collaborator",
+   "path": "tests/unit/test_vectorizer_retry_exhaustion.py",
+   "created_at": "2026-12-09T10:54:58Z",
+   "body": "The second sentence isn't true of every vectorizer:\n- `CohereTextVectorizer._embed` and `_aembed` have no `@retry`.\n- Google GenAI's embed methods don't wrap provider errors in `ValueError`.\n\nWithout the inventory, the docstring stays accurate as the vectorizers change:\n\n```suggestion\nWithout ``reraise=True`` tenacity raises ``RetryError`` once the attempts run\nout, so callers catching ``ValueError`` (as documented) miss it and the provider\nmessage is hidden behind ``RetryError[<Future ...>]``.\n```"
+  },
+  {
+   "role": "collaborator",
+   "path": "tests/unit/test_vectorizer_retry_exhaustion.py",
+   "created_at": "2026-12-09T10:54:59Z",
+   "body": "This fixture replaces `botocore` and `voyageai` with stub modules for every test in the file. To do that, it has to repeat the six credential errors that `BedrockVectorizer._credential_errors()` imports. The next change to that list will break these tests even though the code is still correct, and 661a919f was needed for exactly that reason.\n\nCI installs both packages (`uv sync --all-extras`), and with the fixture removed all 14 tests pass against the real modules. Deleting the fixture would avoid the problem. If a minimal install needs to keep working, `pytest.importorskip(\"botocore.exceptions\")` and `pytest.importorskip(\"voyageai.error\")` would also do it, as `tests/unit/test_bedrock_vectorizer.py:146` does."
+  },
+  {
+   "role": "collaborator",
+   "path": "tests/unit/test_vectorizer_retry_exhaustion.py",
+   "created_at": "2026-12-09T10:54:59Z",
+   "body": "The `model` column doesn't change any path these tests take. I set every model string to `\"m\"`, and all 14 cases still pass. Dropping the column and passing one model in `_vectorizer` would let most rows fit on a single line, instead of the eight lines each takes now."
+  }
+ ],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-12T03:33:38Z",
+   "body": "Pushed `72f1921` (merge of `main`) and `18311e0`. Replies to the three inline comments:\n\n- **Docstring:** the second sentence is gone. It no longer says that every embed method wraps provider errors in `ValueError` or that every one is decorated with `@retry`. It now uses the suggested wording.\n- **Fixture:** the autouse fixture that stubbed `botocore` and `voyageai` is deleted. The 14 exhaustion cases pass against the installed modules (botocore 1.43.16, voyageai 0.5.0). CI installs both with `uv sync --all-extras`.\n- **Model column:** gone. `_vectorizer` passes `model=\"m\"` for every case, and all 14 still pass.\n\n`VertexAIVectorizer._embed_many` on a multimodal model now raises `NotImplementedError` on the first attempt. `NotImplementedError` is excluded from that method's retry predicate, same as `TypeError` and `ValueError`, so the backoff is not spent. A case in `tests/unit/test_vectorizer_retry_exhaustion.py` covers it.\n\nCorrection to the release notes in the description, which is not updated yet: only Azure OpenAI already raised `ValueError`. Ollama and Google GenAI already set `reraise=True`, but Ollama re-raises `ConnectionError` unchanged and Google GenAI does not wrap the SDK's exceptions. Cohere's single-text methods have no `@retry` and already raised `ValueError` on the first failure.\n\nTwo other visible effects of `reraise=True`: embedding telemetry records `error.type` as `ValueError` instead of `tenacity.RetryError`, and a failed dimension check in the constructor includes the provider message.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "none",
+   "created_at": "2026-12-14T09:39:45Z",
+   "body": "## [Codecov](https://app.codecov.io/gh/redis/redis-vl-python/pull/894?dropdown=coverage&src=pr&el=h1&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis) Report\n:white_check_mark: All modified and coverable lines are covered by tests.\n:white_check_mark: Project coverage is 81.33%. Comparing base ([`9f09ff2`](https://app.codecov.io/gh/redis/redis-vl-python/commit/9f09ff2683ea55a33fc06b6e30b55b55eb58c638?dropdown=coverage&el=desc&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis)) to head ([`18311e0`](https://app.codecov.io/gh/redis/redis-vl-python/commit/18311e07f59fa7285db0e693a2f1853a63b03ca7?dropdown=coverage&el=desc&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis)).\n\n<details><summary>Additional details and impacted files</summary>\n\n\n\n```diff\n@@            Coverage Diff             @@\n##             main     #894      +/-   ##\n==========================================\n+ Coverage   81.01%   81.33%   +0.32%     \n==========================================\n  Files         121      121              \n  Lines       15241    15241              \n  Branches     2675     2675              \n==========================================\n+ Hits        12348    12397      +49     \n+ Misses       2191     2157      -34     \n+ Partials      702      687      -15     \n```\n\n| [Flag](https://app.codecov.io/gh/redis/redis-vl-python/pull/894/flags?src=pr&el=flags&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis) | Coverage Δ | |\n|---|---|---|\n| [core](https://app.codecov.io/gh/redis/redis-vl-python/pull/894/flags?src=pr&el=flag&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis) | `80.57% <ø> (+0.30%)` | :arrow_up: |\n\nFlags with carried forward coverage won't be shown. [Click here](https://docs.codecov.io/docs/carryforward-flags?utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=redis#carryforward-flags-in-the-pull-request-comment) to find out more.\n</details>\n<details><summary> :rocket: New features to boost your workflow: </summary>\n\n- :snowflake: [Test Analytics](https://docs.codecov.com/docs/test-analytics): Detect flaky tests, report on failures, and find test suite problems.\n</details>"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-14T22:06:25Z",
+   "body": "Updated the PR description to match `18311e0`:\n\n- **Changes** and **Notes** now cover the `VertexAIVectorizer._embed_many` multimodal change and its unit test.\n- **Release Notes** now carry the corrected provider breakdown (Azure OpenAI vs. Ollama/Google GenAI/Cohere), the telemetry `error.type` and constructor dimension-check effects, and the `VertexAIVectorizer.embed_many` change.\n- **Reviewer Brief** is updated for `18311e0`.\n\nThis comment was prepared with the help of an AI coding assistant.\n\n"
+  },
+  {
+   "role": "bot",
+   "created_at": "2026-12-15T10:41:52Z",
+   "body": "<!-- GITHUB_RELEASE COMMENT: released -->\n:rocket: PR was released in [`v0.35.0`](https://github.com/redis/redis-vl-python/releases/tag/v0.35.0) :rocket:"
+  }
+ ]
+}
