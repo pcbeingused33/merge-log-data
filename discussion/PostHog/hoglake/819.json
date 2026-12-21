@@ -1,0 +1,47 @@
+{
+ "repo": "PostHog/hoglake",
+ "number": 819,
+ "url": "https://github.com/PostHog/hoglake/pull/819",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-15T04:15:27Z",
+   "body": "Thanks for picking up #809. The counting is right for the case the issue describes: the cap comparison matches the identity path, the refusal lands before `Content-Encoding` is set and before each chunk is written, and the header parsing handles the optional fields and a header that ends at the chunk boundary.\n\nOne change requested before merge, plus two nits.\n\n**Requested: fail closed when the relay cannot measure the gzip.** See the inline comment on `GzipInflated.feed`.\n\n**Nits (not blocking):** the first chunk is inflated off the IO dispatcher, the per-chunk `copyOf`, and the inflater's close path. Inline."
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "collaborator",
+   "path": "server/src/main/kotlin/com/posthog/hoglake/store/MountHostClient.kt",
+   "created_at": "2026-12-15T04:15:27Z",
+   "body": "**Requested change: this fails open.**\n\nEvery path that sets `SKIP`, and the `inflater.finished()` return, forwards the rest of the body uncounted:\n\n- a header `deflateAt` cannot parse, or one longer than the first chunk\n- corrupt deflate (`DataFormatException`)\n- anything after the first member\n\nThe last one is a real bypass of the cap: a multi-member gzip whose first member is small passes, and standard clients (JDK `GZIPInputStream`, curl, Python, Go) inflate every member. Our own Host emits one member with a plain header, so this does not happen today, but then a gzip this relay cannot measure is not an answer the Host should be giving. The cap should be a guarantee, not a best effort.\n\nPlease refuse these with `invalid(mounts, …)` (`mount_host_invalid_response`) in place of forwarding:\n\n- header missing, invalid, or not complete in the first chunk\n- `DataFormatException`, or `needsDictionary`\n- any bytes after the first member's 8-byte trailer\n\nAnd add tests for them: an unparseable header, a two-member body whose total inflated size is over the cap, and trailing bytes after the trailer. A small direct test of `deflateAt` with `FEXTRA`/`FNAME`/`FCOMMENT`/`FHCRC` set would also be welcome, since no relay test reaches those branches.\n\nThe PR description and the changeset should then drop the \"forwarded as before\" sentence."
+  },
+  {
+   "role": "collaborator",
+   "path": "server/src/main/kotlin/com/posthog/hoglake/store/MountHostClient.kt",
+   "created_at": "2026-12-15T04:15:27Z",
+   "body": "Nit: this inflates the first chunk on the request coroutine. The equivalent `rewrite.feed(head)` a few lines down is wrapped in `withContext(io)` so that no request-dispatcher thread does this work (class doc, \"Bounds\"). Usually a few milliseconds, but 64 KiB of very compressible gzip can inflate a long way toward the default 1 GiB cap. `withContext(io) { inflated.feed(head) }` keeps it consistent."
+  },
+  {
+   "role": "collaborator",
+   "path": "server/src/main/kotlin/com/posthog/hoglake/store/MountHostClient.kt",
+   "created_at": "2026-12-15T04:15:27Z",
+   "body": "Nit: `buffer.copyOf(n)` allocates up to 64 KiB per chunk. `feed` drains its input before it returns (it leaves the loop only on `needsInput`, finished, or over the cap), so `feed(buffer, 0, n)` with an offset/length overload is safe and avoids the copy."
+  },
+  {
+   "role": "collaborator",
+   "path": "server/src/main/kotlin/com/posthog/hoglake/store/MountHostClient.kt",
+   "created_at": "2026-12-15T04:15:27Z",
+   "body": "Nit: the inflater is closed in three places and still missed if `respondBytesWriter` throws before its block runs. One `try { … } finally { inflated?.close() }` around everything after the `GzipInflated` is created covers every path and removes the `.also { inflated.close() }` and the close before `respondBytes`."
+  }
+ ],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-17T03:17:54Z",
+   "body": "Done in f0dfea1f. The relay now refuses a missing, invalid or incomplete header, deflate that does not inflate (including `needsDictionary`), and any bytes after the first member's 8-byte trailer, all as `mount_host_invalid_response`. Added tests for those, including the two-member body over the cap, plus a direct `deflateAt` test for the optional fields.\n\nAlso took the three nits: the head is inflated in `withContext(io)`, chunks are fed with offset/length, and the inflater is closed in a single `finally`. The changeset is updated and the \"forwarded as before\" sentence is gone from the description.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

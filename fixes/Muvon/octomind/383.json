@@ -1,0 +1,54 @@
+{
+ "repo": "Muvon/octomind",
+ "number": 383,
+ "url": "https://github.com/Muvon/octomind/pull/383",
+ "title": "fix(guardrails): refuse to start a non-interactive run on an unparseable guardrails.toml",
+ "merged_at": "2026-12-19T02:25:25Z",
+ "files": [
+  {
+   "filename": "doc/usage/18-guardrails.md",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 3,
+   "patch": "@@ -61,7 +61,9 @@ feedback does not undo the tool result; they push a message to the inbox that th\n ## File location\n \n `<workdir>/.agents/guardrails.toml` — loaded fresh at session start. Parse errors are printed to stderr and treated as\n-no authored rules; a broken file never crashes the session.\n+no authored rules; a broken file never crashes an interactive session. A run nobody can answer (piped input or\n+`--format`, with or without `--daemon`) fails to start instead, with the parse error and a non-zero exit, so it never\n+runs without the rules it was meant to enforce.\n \n Rules and runtime history are session-scoped. Edits are not hot-reloaded. Start a new session to reload rules and reset\n history.\n@@ -645,8 +647,9 @@ across projects, guardrails are project-local policy.\n \n ## Common questions\n \n-**Why did the rule not load?** A parse error disables the authored file as a whole. Check TOML syntax, regex escaping,\n-signed `when` entries, and unique pipe/validator names. Start a new session and inspect debug output:\n+**Why did the rule not load?** In an interactive session a parse error disables the authored file as a whole\n+(non-interactive runs refuse to start instead). Check TOML syntax, regex escaping, signed `when` entries, and unique\n+pipe/validator names. Start a new session and inspect debug output:\n \n ```bash\n octomind config --log-level debug"
+  },
+  {
+   "filename": "src/config/guardrails.rs",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 22,
+   "patch": "@@ -482,31 +482,36 @@ impl Guardrails {\n \t\tself.pipes.iter().any(|pipe| pipe.evolution.is_none())\n \t}\n \n+\t/// Read `.agents/guardrails.toml` from the given workdir.\n+\t/// Missing file = empty guardrails; a file that exists but cannot be read or parsed is an error.\n+\tpub fn try_load_from_workdir(workdir: &Path) -> Result<Self> {\n+\t\tlet path = workdir.join(FILE_PATH);\n+\t\tlet text = match std::fs::read_to_string(&path) {\n+\t\t\tOk(text) => text,\n+\t\t\tErr(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),\n+\t\t\tErr(e) => return Err(anyhow!(\"guardrails: failed to read {}: {}\", path.display(), e)),\n+\t\t};\n+\t\tlet g = Self::parse(&text).map_err(|e| anyhow!(\"guardrails: failed to parse {}: {}\", path.display(), e))?;\n+\t\tcrate::log_debug!(\n+\t\t\t\"Loaded guardrails: {} pipe(s), {} guard(s), {} hook(s), {} validator(s) from {}\",\n+\t\t\tg.pipes.len(),\n+\t\t\tg.guards.len(),\n+\t\t\tg.hooks.len(),\n+\t\t\tg.validators.len(),\n+\t\t\tpath.display()\n+\t\t);\n+\t\tOk(g)\n+\t}\n+\n \t/// Load `.agents/guardrails.toml` from the given workdir.\n \t/// Missing file = empty guardrails (silent). Parse errors are logged\n-\t/// and treated as empty so a broken file never crashes the session.\n+\t/// and treated as empty so a broken file never crashes an interactive session;\n+\t/// runs nobody watches refuse to start instead (see `session::guardrails::require_valid_file`).\n \tpub fn load_from_workdir(workdir: &Path) -> Self {\n-\t\tlet path = workdir.join(FILE_PATH);\n-\t\tlet Ok(text) = std::fs::read_to_string(&path) else {\n-\t\t\treturn Self::default();\n-\t\t};\n-\t\tmatch Self::parse(&text) {\n-\t\t\tOk(g) => {\n-\t\t\t\tcrate::log_debug!(\n-\t\t\t\t\t\"Loaded guardrails: {} pipe(s), {} guard(s), {} hook(s), {} validator(s) from {}\",\n-\t\t\t\t\tg.pipes.len(),\n-\t\t\t\t\tg.guards.len(),\n-\t\t\t\t\tg.hooks.len(),\n-\t\t\t\t\tg.validators.len(),\n-\t\t\t\t\tpath.display()\n-\t\t\t\t);\n-\t\t\t\tg\n-\t\t\t}\n-\t\t\tErr(e) => {\n-\t\t\t\teprintln!(\"guardrails: failed to parse {}: {}\", path.display(), e);\n-\t\t\t\tSelf::default()\n-\t\t\t}\n-\t\t}\n+\t\tSelf::try_load_from_workdir(workdir).unwrap_or_else(|e| {\n+\t\t\teprintln!(\"{e}\");\n+\t\t\tSelf::default()\n+\t\t})\n \t}\n \n \tpub fn parse(toml_str: &str) -> Result<Self> {"
+  },
+  {
+   "filename": "src/config/guardrails_tests.rs",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 0,
+   "patch": "@@ -325,6 +325,30 @@ fn load_from_workdir_degrades_to_default_on_a_bad_file() {\n \tassert!(g.guards.is_empty(), \"a broken file never blocks startup\");\n }\n \n+#[test]\n+fn try_load_from_workdir_reports_a_bad_file_and_accepts_a_missing_one() {\n+\tlet tmp = tempfile::tempdir().expect(\"tempdir\");\n+\tassert!(Guardrails::try_load_from_workdir(tmp.path()).is_ok(), \"no file is fine\");\n+\tstd::fs::create_dir_all(tmp.path().join(\".agents\")).expect(\"agents dir\");\n+\tstd::fs::write(\n+\t\ttmp.path().join(\".agents\").join(\"guardrails.toml\"),\n+\t\t\"[[guard]]\\nmatch = \\\"shell(command=^rm\\\\\\\\s+[)\\\"\\nmessage = \\\"rm blocked.\\\"\\n\",\n+\t)\n+\t.expect(\"write broken guardrails\");\n+\tlet err = Guardrails::try_load_from_workdir(tmp.path()).expect_err(\"a bad regex must be an error\");\n+\tassert!(err.to_string().contains(\"failed to parse\"), \"got: {err}\");\n+\tassert!(crate::session::guardrails::require_valid_file(tmp.path()).is_err());\n+}\n+\n+#[test]\n+fn try_load_from_workdir_reports_an_unreadable_file() {\n+\tlet tmp = tempfile::tempdir().expect(\"tempdir\");\n+\tstd::fs::create_dir_all(tmp.path().join(\".agents\")).expect(\"agents dir\");\n+\tstd::fs::write(tmp.path().join(\".agents\").join(\"guardrails.toml\"), [0xff, 0xfe, 0xfd]).expect(\"write non-utf8\");\n+\tlet err = Guardrails::try_load_from_workdir(tmp.path()).expect_err(\"an unreadable file must be an error\");\n+\tassert!(err.to_string().contains(\"failed to read\"), \"got: {err}\");\n+}\n+\n // ---------------------------------------------------------------------------\n // snapshot_scripts: rules run what was on disk when they were installed.\n // ---------------------------------------------------------------------------"
+  },
+  {
+   "filename": "src/session/chat/session/main_loop.rs",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -220,6 +220,8 @@ pub async fn run_interactive_session_with_input(\n \tcrate::proctitle::set_terminal_title(&title);\n \n \tcrate::session::context::with_session_id(session_id, async move {\n+\t\t// Nobody can answer here: a broken guardrails file must not leave the run unguarded.\n+\t\tcrate::session::guardrails::require_valid_file(&crate::mcp::get_thread_working_directory())?;\n \t\t// MCP init — progress display handled internally when stderr is a terminal\n \t\tcrate::mcp::initialize_mcp_for_role(&role, &config_for_role).await?;\n \t\tlet _runtime_guards = init_session_runtime(args, config, &chat_session, &role).await?;"
+  },
+  {
+   "filename": "src/session/guardrails.rs",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -93,6 +93,13 @@ pub fn init_for_session() {\n \tsync_plugin_rules(&sid);\n }\n \n+/// Fail closed for a run nobody can answer: a `.agents/guardrails.toml` that exists but does\n+/// not parse would otherwise start the run with none of its pipes and guards (and exit 0).\n+/// Interactive sessions keep the lenient load in `init_for_session`.\n+pub fn require_valid_file(workdir: &std::path::Path) -> anyhow::Result<()> {\n+\tGuardrails::try_load_from_workdir(workdir).map(|_| ())\n+}\n+\n /// Append generated rules after the already-loaded project authority. Invalid\n /// generated artifacts are rejected before this boundary, so they cannot make\n /// a valid project guardrail set disappear."
+  },
+  {
+   "filename": "tests/cli_run_e2e_test.rs",
+   "status": "modified",
+   "additions": 38,
+   "deletions": 0,
+   "patch": "@@ -857,6 +857,44 @@ async fn test_run_jsonl_format() {\n \t);\n }\n \n+/// A guardrails file that does not parse must stop a non-interactive run\n+/// instead of letting it start without its rules.\n+#[tokio::test(flavor = \"multi_thread\", worker_threads = 2)]\n+async fn test_run_refuses_unparseable_guardrails() {\n+\tlet stub_url = spawn_openai_stub().await;\n+\tlet home = tempfile::tempdir().expect(\"temp home\");\n+\twrite_sandbox_config(home.path());\n+\tstd::fs::create_dir_all(home.path().join(\".agents\")).expect(\"agents dir\");\n+\tstd::fs::write(\n+\t\thome.path().join(\".agents\").join(\"guardrails.toml\"),\n+\t\t\"[[guard]]\\nmatch = \\\"shell(command=^rm\\\\\\\\s+[)\\\"\\nmessage = \\\"rm blocked.\\\"\\n\",\n+\t)\n+\t.expect(\"write broken guardrails\");\n+\n+\tlet mut child = octomind_cmd(home.path(), &stub_url)\n+\t\t.args([\"run\", \"--format\", \"jsonl\"])\n+\t\t.stdin(Stdio::piped())\n+\t\t.stdout(Stdio::piped())\n+\t\t.stderr(Stdio::piped())\n+\t\t.spawn()\n+\t\t.expect(\"spawn octomind run\");\n+\tchild\n+\t\t.stdin\n+\t\t.take()\n+\t\t.expect(\"stdin\")\n+\t\t.write_all(b\"hello\\n\")\n+\t\t.expect(\"write prompt\");\n+\tlet output = child.wait_with_output().expect(\"octomind exits\");\n+\tlet stdout = String::from_utf8_lossy(&output.stdout);\n+\tlet stderr = String::from_utf8_lossy(&output.stderr);\n+\tassert!(\n+\t\t!output.status.success(),\n+\t\t\"run must fail on a broken guardrails file.\\nstdout:\\n{stdout}\\nstderr:\\n{stderr}\"\n+\t);\n+\tassert!(stderr.contains(\"failed to parse\"), \"stderr:\\n{stderr}\");\n+\tassert!(!stdout.contains(MARKER), \"run must not answer.\\nstdout:\\n{stdout}\");\n+}\n+\n #[cfg(unix)]\n #[tokio::test]\n async fn sighup_reload_rejection_reaches_cli_stderr_with_or_without_tracing() {"
+  }
+ ],
+ "test_files": [
+  "tests/cli_run_e2e_test.rs"
+ ]
+}

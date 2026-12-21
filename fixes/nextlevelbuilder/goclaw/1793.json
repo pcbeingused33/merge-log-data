@@ -1,0 +1,26 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1793,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1793",
+ "title": "fix(providers): treat an Ollama stream cut before the done chunk as an error",
+ "merged_at": "2026-12-18T19:14:12Z",
+ "files": [
+  {
+   "filename": "internal/providers/ollama.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 1,
+   "patch": "@@ -4,6 +4,7 @@ import (\n \t\"context\"\n \t\"encoding/base64\"\n \t\"encoding/json\"\n+\t\"errors\"\n \t\"fmt\"\n \t\"log/slog\"\n \t\"net/http\"\n@@ -219,6 +220,7 @@ func (p *OllamaProvider) ChatStream(ctx context.Context, req ChatRequest, onChun\n \tfn := func() (*ChatResponse, error) {\n \t\tacc := &ChatResponse{FinishReason: \"stop\"}\n \t\temitted := false\n+\t\tsawDone := false\n \n \t\tstreamFn := func(resp ollamaapi.ChatResponse) error {\n \t\t\tdelta := resp.Message.Content\n@@ -252,6 +254,7 @@ func (p *OllamaProvider) ChatStream(ctx context.Context, req ChatRequest, onChun\n \t\t\t}\n \n \t\t\tif resp.Done {\n+\t\t\t\tsawDone = true\n \t\t\t\tacc.FinishReason = mapDoneReason(resp.DoneReason)\n \t\t\t\tif len(acc.ToolCalls) > 0 && acc.FinishReason != \"length\" {\n \t\t\t\t\tacc.FinishReason = \"tool_calls\"\n@@ -266,7 +269,13 @@ func (p *OllamaProvider) ChatStream(ctx context.Context, req ChatRequest, onChun\n \t\t\treturn nil\n \t\t}\n \n-\t\tif err := p.client.Chat(ctx, p.buildRequest(ctx, req, true), streamFn); err != nil {\n+\t\terr := p.client.Chat(ctx, p.buildRequest(ctx, req, true), streamFn)\n+\t\tif err == nil && !sawDone {\n+\t\t\t// The body closed cleanly without the final done=true chunk: the\n+\t\t\t// reply is cut short, not finished.\n+\t\t\terr = errors.New(\"stream ended before done\")\n+\t\t}\n+\t\tif err != nil {\n \t\t\terr = fmt.Errorf(\"%s: chat stream: %w\", p.name, err)\n \t\t\t// Replaying would duplicate the chunks already delivered, so\n \t\t\t// hide the error from RetryDo and surface it below."
+  },
+  {
+   "filename": "internal/providers/ollama_test.go",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -312,3 +312,31 @@ func TestOllamaBuildRequest_ToolResultSetsToolName(t *testing.T) {\n \tassert.Equal(t, \"lookup\", ollamaReq.Messages[4].ToolName)\n \tassert.Equal(t, \"call_pruned\", ollamaReq.Messages[4].ToolCallID)\n }\n+\n+// A stream whose body closes cleanly without the final done=true chunk is a\n+// cut reply, not a finished one: it must surface as an error, not as \"stop\".\n+func TestOllamaChatStream_CutBeforeDoneChunk(t *testing.T) {\n+\tvar calls atomic.Int32\n+\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tcalls.Add(1)\n+\t\tw.Header().Set(\"Content-Type\", \"application/x-ndjson\")\n+\t\t_, _ = io.WriteString(w, `{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"done\":false}`+\"\\n\")\n+\t}))\n+\tdefer srv.Close()\n+\n+\tnumCtx := 4096\n+\tp := NewOllamaProvider(\"ollama\", srv.URL, \"m\", &numCtx, nil)\n+\tp.retryConfig = RetryConfig{Attempts: 3, MinDelay: time.Millisecond, MaxDelay: time.Millisecond}\n+\n+\tvar got string\n+\tresp, err := p.ChatStream(context.Background(), ChatRequest{\n+\t\tMessages: []Message{{Role: \"user\", Content: \"hi\"}},\n+\t\tOptions:  map[string]any{},\n+\t}, func(c StreamChunk) { got += c.Content })\n+\n+\trequire.Error(t, err)\n+\tassert.Contains(t, err.Error(), \"before done\")\n+\tassert.Nil(t, resp)\n+\tassert.Equal(t, \"Hel\", got)\n+\tassert.Equal(t, int32(1), calls.Load(), \"chat requests\")\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/providers/ollama_test.go"
+ ]
+}

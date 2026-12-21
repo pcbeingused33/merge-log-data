@@ -1,0 +1,71 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 904,
+ "url": "https://github.com/labring/aiproxy/pull/904",
+ "title": "fix(adaptor): do not complete chat streams cut off before their end",
+ "merged_at": "2026-12-14T14:20:27Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/baidu/main.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 3,
+   "patch": "@@ -2,6 +2,7 @@ package baidu\n \n import (\n \t\"bytes\"\n+\t\"errors\"\n \t\"net/http\"\n \t\"strconv\"\n \t\"strings\"\n@@ -245,9 +246,15 @@ func StreamHandler(\n \t}\n \n \t// A read failure (e.g. the upstream connection dropped) must not be\n-\t// reported to the client as a completed stream. After the final chunk the\n-\t// answer is already complete.\n-\tif err := scanner.Err(); err != nil && !failed {\n+\t// reported to the client as a completed stream, and neither must a clean\n+\t// EOF before the final is_end chunk. After the final chunk the answer is\n+\t// already complete.\n+\terr := scanner.Err()\n+\tif err == nil && written && !finished {\n+\t\terr = errors.New(\"stream ended before is_end\")\n+\t}\n+\n+\tif err != nil && !failed {\n \t\tlog.Error(\"error reading stream: \" + err.Error())\n \n \t\tif !finished {"
+  },
+  {
+   "filename": "core/relay/adaptor/baidu/stream_read_error_test.go",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -102,3 +102,14 @@ func TestStreamHandlerIgnoresReadErrorAfterFinalChunk(t *testing.T) {\n \tassert.NotContains(t, body, `\"error\"`)\n \tassert.Contains(t, body, \"[DONE]\")\n }\n+\n+func TestStreamHandlerForwardsCutStreamOnCleanEOF(t *testing.T) {\n+\trecorder, err := runStream(t, `data: {\"result\":\"Hel\",\"is_end\":false}`+\"\\n\", nil)\n+\n+\trequire.Nil(t, err)\n+\n+\tbody := recorder.Body.String()\n+\tassert.Contains(t, body, \"Hel\")\n+\tassert.Contains(t, body, `data: {\"error\":{`)\n+\tassert.NotContains(t, body, \"[DONE]\")\n+}"
+  },
+  {
+   "filename": "core/relay/adaptor/cohere/main.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 3,
+   "patch": "@@ -1,6 +1,7 @@\n package cohere\n \n import (\n+\t\"errors\"\n \t\"net/http\"\n \t\"strconv\"\n \t\"strings\"\n@@ -233,9 +234,15 @@ func StreamHandler(\n \t}\n \n \t// A read failure (e.g. the upstream connection dropped) must not be\n-\t// reported to the client as a completed stream. After the final chunk the\n-\t// answer is already complete.\n-\tif err := scanner.Err(); err != nil {\n+\t// reported to the client as a completed stream, and neither must a clean\n+\t// EOF before the stream-end event. After the final chunk the answer is\n+\t// already complete.\n+\terr := scanner.Err()\n+\tif err == nil && written && !finished {\n+\t\terr = errors.New(\"stream ended before stream-end\")\n+\t}\n+\n+\tif err != nil {\n \t\tlog.Error(\"error reading stream: \" + err.Error())\n \n \t\tif !finished {"
+  },
+  {
+   "filename": "core/relay/adaptor/cohere/stream_read_error_test.go",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -105,3 +105,14 @@ func TestStreamHandlerIgnoresReadErrorAfterFinalChunk(t *testing.T) {\n \tassert.NotContains(t, body, `\"error\"`)\n \tassert.Contains(t, body, \"[DONE]\")\n }\n+\n+func TestStreamHandlerForwardsCutStreamOnCleanEOF(t *testing.T) {\n+\trecorder, err := runStream(t, `{\"event_type\":\"text-generation\",\"text\":\"Hel\"}`+\"\\n\", nil)\n+\n+\trequire.Nil(t, err)\n+\n+\tbody := recorder.Body.String()\n+\tassert.Contains(t, body, \"Hel\")\n+\tassert.Contains(t, body, `data: {\"error\":{`)\n+\tassert.NotContains(t, body, \"[DONE]\")\n+}"
+  },
+  {
+   "filename": "core/relay/adaptor/coze/main.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 3,
+   "patch": "@@ -1,6 +1,7 @@\n package coze\n \n import (\n+\t\"errors\"\n \t\"net/http\"\n \t\"strconv\"\n \t\"strings\"\n@@ -153,9 +154,15 @@ func StreamHandler(\n \t}\n \n \t// A read failure (e.g. the upstream connection dropped) must not be\n-\t// reported to the client as a completed stream. After the final chunk the\n-\t// answer is already complete.\n-\tif err := scanner.Err(); err != nil && !failed {\n+\t// reported to the client as a completed stream, and neither must a clean\n+\t// EOF before the final chunk. After the final chunk the answer is already\n+\t// complete.\n+\terr := scanner.Err()\n+\tif err == nil && writed && !finished {\n+\t\terr = errors.New(\"stream ended before done\")\n+\t}\n+\n+\tif err != nil && !failed {\n \t\tlog.Error(\"error reading stream: \" + err.Error())\n \n \t\tif !finished {"
+  },
+  {
+   "filename": "core/relay/adaptor/coze/stream_read_error_test.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -108,3 +108,18 @@ func TestStreamHandlerIgnoresReadErrorAfterFinalChunk(t *testing.T) {\n \tassert.NotContains(t, body, `\"error\"`)\n \tassert.Contains(t, body, \"[DONE]\")\n }\n+\n+func TestStreamHandlerForwardsCutStreamOnCleanEOF(t *testing.T) {\n+\trecorder, err := runStream(\n+\t\tt,\n+\t\t`data: {\"event\":\"message\",\"message\":{\"type\":\"answer\",\"content\":\"Hel\"}}`+\"\\n\",\n+\t\tnil,\n+\t)\n+\n+\trequire.Nil(t, err)\n+\n+\tbody := recorder.Body.String()\n+\tassert.Contains(t, body, \"Hel\")\n+\tassert.Contains(t, body, `data: {\"error\":{`)\n+\tassert.NotContains(t, body, \"[DONE]\")\n+}"
+  },
+  {
+   "filename": "core/relay/adaptor/ollama/main.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 3,
+   "patch": "@@ -2,6 +2,7 @@ package ollama\n \n import (\n \t\"bytes\"\n+\t\"errors\"\n \t\"net/http\"\n \t\"strconv\"\n \t\"strings\"\n@@ -352,9 +353,15 @@ func StreamHandler(\n \t}\n \n \t// A read failure (e.g. the upstream connection dropped) must not be\n-\t// reported to the client as a completed stream. After the final chunk the\n-\t// answer is already complete.\n-\tif err := scanner.Err(); err != nil && !failed {\n+\t// reported to the client as a completed stream, and neither must a clean\n+\t// EOF before the final done chunk. After the final chunk the answer is\n+\t// already complete.\n+\terr := scanner.Err()\n+\tif err == nil && written && !finished {\n+\t\terr = errors.New(\"stream ended before done\")\n+\t}\n+\n+\tif err != nil && !failed {\n \t\tlog.Error(\"error reading stream: \" + err.Error())\n \n \t\tif !finished {"
+  },
+  {
+   "filename": "core/relay/adaptor/ollama/stream_read_error_test.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -108,3 +108,18 @@ func TestStreamHandlerIgnoresReadErrorAfterFinalChunk(t *testing.T) {\n \tassert.NotContains(t, body, `\"error\"`)\n \tassert.Contains(t, body, \"[DONE]\")\n }\n+\n+func TestStreamHandlerForwardsCutStreamOnCleanEOF(t *testing.T) {\n+\trecorder, err := runStream(\n+\t\tt,\n+\t\t`{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"done\":false}`+\"\\n\",\n+\t\tnil,\n+\t)\n+\n+\trequire.Nil(t, err)\n+\n+\tbody := recorder.Body.String()\n+\tassert.Contains(t, body, \"Hel\")\n+\tassert.Contains(t, body, `data: {\"error\":{`)\n+\tassert.NotContains(t, body, \"[DONE]\")\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/baidu/stream_read_error_test.go",
+  "core/relay/adaptor/cohere/stream_read_error_test.go",
+  "core/relay/adaptor/coze/stream_read_error_test.go",
+  "core/relay/adaptor/ollama/stream_read_error_test.go"
+ ]
+}

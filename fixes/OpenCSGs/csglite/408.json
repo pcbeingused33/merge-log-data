@@ -1,0 +1,54 @@
+{
+ "repo": "OpenCSGs/csglite",
+ "number": 408,
+ "url": "https://github.com/OpenCSGs/csglite/pull/408",
+ "title": "fix(server): honor system prompt on /api/generate",
+ "merged_at": "2026-12-16T10:32:06Z",
+ "files": [
+  {
+   "filename": "docs/api/generate.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -33,6 +33,7 @@ Content-Type: application/json\n |------|------|------|------|\n | `model` | string | 是 | 模型名称 |\n | `prompt` | string | 是 | 提示词 |\n+| `system` | string | 否 | 系统提示词（Ollama 兼容，设置时作为 system 消息发送） |\n | `stream` | bool | 否 | 是否流式输出（默认 `true`） |\n | `options` | object | 否 | 生成参数 |\n "
+  },
+  {
+   "filename": "internal/server/handlers.go",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 1,
+   "patch": "@@ -926,6 +926,14 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {\n \n \tstream := req.Stream == nil || *req.Stream\n \tinputTokens := estimateAnthropicTokens(req.Prompt)\n+\tvar messages []inference.Message\n+\tif req.System != \"\" {\n+\t\tinputTokens += estimateAnthropicTokens(req.System)\n+\t\tmessages = []inference.Message{\n+\t\t\t{Role: \"system\", Content: req.System},\n+\t\t\t{Role: \"user\", Content: req.Prompt},\n+\t\t}\n+\t}\n \tif inputTokens == 0 {\n \t\tinputTokens = 1\n \t}\n@@ -956,7 +964,12 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {\n \t\t\t})\n \t\t}\n \n-\t\t_, err := eng.Generate(r.Context(), req.Prompt, opts, onToken)\n+\t\tvar err error\n+\t\tif len(messages) > 0 {\n+\t\t\t_, err = eng.Chat(r.Context(), messages, opts, onToken)\n+\t\t} else {\n+\t\t\t_, err = eng.Generate(r.Context(), req.Prompt, opts, onToken)\n+\t\t}\n \t\tif err != nil {\n \t\t\twriteSSE(w, api.GenerateResponse{\n \t\t\t\tModel:     req.Model,\n@@ -975,6 +988,9 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {\n \t} else {\n \t\tresponse, err := runWithLocalInferenceSelfHeal(s, \"\", req.Model, engineModeChat, eng,\n \t\t\tfunc(engine inference.Engine) (string, error) {\n+\t\t\t\tif len(messages) > 0 {\n+\t\t\t\t\treturn engine.Chat(r.Context(), messages, opts, nil)\n+\t\t\t\t}\n \t\t\t\treturn engine.Generate(r.Context(), req.Prompt, opts, nil)\n \t\t\t},\n \t\t\tfunc() (inference.Engine, error) {"
+  },
+  {
+   "filename": "internal/server/handlers_generate_system_test.go",
+   "status": "added",
+   "additions": 119,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,119 @@\n+package server\n+\n+import (\n+\t\"context\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/opencsgs/csglite/internal/config\"\n+\t\"github.com/opencsgs/csglite/internal/inference\"\n+)\n+\n+type captureGenerateSystemEngine struct {\n+\tgenerateCalled bool\n+\tgeneratePrompt string\n+\tchatCalled     bool\n+\tchatMessages   []inference.Message\n+}\n+\n+func (e *captureGenerateSystemEngine) Generate(_ context.Context, prompt string, _ inference.Options, onToken inference.TokenCallback) (string, error) {\n+\te.generateCalled = true\n+\te.generatePrompt = prompt\n+\tif onToken != nil {\n+\t\tonToken(\"ok\")\n+\t}\n+\treturn \"ok\", nil\n+}\n+\n+func (e *captureGenerateSystemEngine) Chat(_ context.Context, messages []inference.Message, _ inference.Options, onToken inference.TokenCallback) (string, error) {\n+\te.chatCalled = true\n+\te.chatMessages = append([]inference.Message(nil), messages...)\n+\tif onToken != nil {\n+\t\tonToken(\"ok\")\n+\t}\n+\treturn \"ok\", nil\n+}\n+\n+func (e *captureGenerateSystemEngine) Close() error { return nil }\n+\n+func (e *captureGenerateSystemEngine) ModelName() string { return \"test/model\" }\n+\n+func TestHandleGenerateSystemPrompt(t *testing.T) {\n+\tcases := []struct {\n+\t\tname         string\n+\t\tbody         string\n+\t\twantChat     bool\n+\t\twantGenerate bool\n+\t\twantSystem   string\n+\t\twantPrompt   string\n+\t}{\n+\t\t{\n+\t\t\tname:       \"non_streaming_with_system\",\n+\t\t\tbody:       `{\"model\":\"test/model\",\"stream\":false,\"system\":\"You are concise.\",\"prompt\":\"hi\"}`,\n+\t\t\twantChat:   true,\n+\t\t\twantSystem: \"You are concise.\",\n+\t\t\twantPrompt: \"hi\",\n+\t\t},\n+\t\t{\n+\t\t\tname:       \"streaming_with_system\",\n+\t\t\tbody:       `{\"model\":\"test/model\",\"stream\":true,\"system\":\"You are terse.\",\"prompt\":\"hello\"}`,\n+\t\t\twantChat:   true,\n+\t\t\twantSystem: \"You are terse.\",\n+\t\t\twantPrompt: \"hello\",\n+\t\t},\n+\t\t{\n+\t\t\tname:         \"without_system_uses_generate\",\n+\t\t\tbody:         `{\"model\":\"test/model\",\"stream\":false,\"prompt\":\"hi\"}`,\n+\t\t\twantGenerate: true,\n+\t\t\twantPrompt:   \"hi\",\n+\t\t},\n+\t\t{\n+\t\t\tname:         \"empty_system_uses_generate\",\n+\t\t\tbody:         `{\"model\":\"test/model\",\"stream\":false,\"system\":\"\",\"prompt\":\"hi\"}`,\n+\t\t\twantGenerate: true,\n+\t\t\twantPrompt:   \"hi\",\n+\t\t},\n+\t}\n+\n+\tfor _, tc := range cases {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tuseIsolatedStorageHome(t)\n+\t\t\tt.Setenv(\"PATH\", \"\")\n+\t\t\tt.Setenv(\"APPDATA\", \"\")\n+\n+\t\t\teng := &captureGenerateSystemEngine{}\n+\t\t\ts := newTestServerWithConfig(t, &config.Config{ModelDir: t.TempDir()})\n+\t\t\ts.engines[\"test/model\"] = &managedEngine{engine: eng, numCtx: 8192, numParallel: 1}\n+\n+\t\t\treq := httptest.NewRequest(http.MethodPost, \"/api/generate\", strings.NewReader(tc.body))\n+\t\t\tw := httptest.NewRecorder()\n+\t\t\ts.handleGenerate(w, req)\n+\n+\t\t\tif w.Code != http.StatusOK {\n+\t\t\t\tt.Fatalf(\"status = %d, want 200; body=%s\", w.Code, w.Body.String())\n+\t\t\t}\n+\t\t\tif eng.chatCalled != tc.wantChat {\n+\t\t\t\tt.Fatalf(\"chatCalled = %v, want %v\", eng.chatCalled, tc.wantChat)\n+\t\t\t}\n+\t\t\tif eng.generateCalled != tc.wantGenerate {\n+\t\t\t\tt.Fatalf(\"generateCalled = %v, want %v\", eng.generateCalled, tc.wantGenerate)\n+\t\t\t}\n+\t\t\tif tc.wantChat {\n+\t\t\t\tif len(eng.chatMessages) != 2 {\n+\t\t\t\t\tt.Fatalf(\"chatMessages len = %d, want 2\", len(eng.chatMessages))\n+\t\t\t\t}\n+\t\t\t\tif eng.chatMessages[0].Role != \"system\" || eng.chatMessages[0].Content != tc.wantSystem {\n+\t\t\t\t\tt.Errorf(\"messages[0] = %+v, want role=system content=%q\", eng.chatMessages[0], tc.wantSystem)\n+\t\t\t\t}\n+\t\t\t\tif eng.chatMessages[1].Role != \"user\" || eng.chatMessages[1].Content != tc.wantPrompt {\n+\t\t\t\t\tt.Errorf(\"messages[1] = %+v, want role=user content=%q\", eng.chatMessages[1], tc.wantPrompt)\n+\t\t\t\t}\n+\t\t\t}\n+\t\t\tif tc.wantGenerate && eng.generatePrompt != tc.wantPrompt {\n+\t\t\t\tt.Errorf(\"generatePrompt = %q, want %q\", eng.generatePrompt, tc.wantPrompt)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/server/static/openapi/local-api.json",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -15485,6 +15485,10 @@\n           \"prompt\": {\n             \"type\": \"string\"\n           },\n+          \"system\": {\n+            \"type\": \"string\",\n+            \"description\": \"Optional system prompt prepended as a system message.\"\n+          },\n           \"stream\": {\n             \"type\": \"boolean\",\n             \"default\": true"
+  },
+  {
+   "filename": "openapi/local-api.json",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -15485,6 +15485,10 @@\n           \"prompt\": {\n             \"type\": \"string\"\n           },\n+          \"system\": {\n+            \"type\": \"string\",\n+            \"description\": \"Optional system prompt prepended as a system message.\"\n+          },\n           \"stream\": {\n             \"type\": \"boolean\",\n             \"default\": true"
+  },
+  {
+   "filename": "pkg/api/types.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -11,6 +11,7 @@ import (\n type GenerateRequest struct {\n \tModel   string        `json:\"model\"`\n \tPrompt  string        `json:\"prompt\"`\n+\tSystem  string        `json:\"system,omitempty\"`\n \tStream  *bool         `json:\"stream,omitempty\"`\n \tOptions *ModelOptions `json:\"options,omitempty\"`\n }"
+  }
+ ],
+ "test_files": [
+  "internal/server/handlers_generate_system_test.go"
+ ]
+}

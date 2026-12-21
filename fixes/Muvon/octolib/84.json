@@ -1,0 +1,24 @@
+{
+ "repo": "Muvon/octolib",
+ "number": 84,
+ "url": "https://github.com/Muvon/octolib/pull/84",
+ "title": "fix(xai): report incomplete and failed Responses statuses",
+ "merged_at": "2026-12-16T09:16:05Z",
+ "files": [
+  {
+   "filename": "src/llm/providers/xai.rs",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 1,
+   "patch": "@@ -588,6 +588,18 @@ async fn execute_request(\n \t}\n \n \tlet mut response_json: Value = shared::parse_response(&response.body, params.api_key.as_ref())?;\n+\t// A failed response arrives over HTTP 200 and may carry no usage.\n+\tif response_json[\"status\"] == \"failed\" {\n+\t\tlet error = anyhow::anyhow!(\"xAI response failed: {}\", response_json[\"error\"]);\n+\t\treturn Err(shared::redact_error(error, params.api_key.as_ref()));\n+\t}\n+\t// Responses has no finish_reason; a cut-off response says why here instead.\n+\tlet finish_reason = response_json[\"incomplete_details\"][\"reason\"]\n+\t\t.as_str()\n+\t\t.map(|reason| match reason {\n+\t\t\t\"max_output_tokens\" => \"length\".to_string(),\n+\t\t\t_ => reason.to_string(),\n+\t\t});\n \tlet output = response_json\n \t\t.get(\"output\")\n \t\t.and_then(Value::as_array)\n@@ -622,7 +634,7 @@ async fn execute_request(\n \t\tthinking,\n \t\texchange,\n \t\ttool_calls: (!calls.is_empty()).then_some(calls),\n-\t\tfinish_reason: None,\n+\t\tfinish_reason,\n \t\tstructured_output,\n \t\tid,\n \t})"
+  },
+  {
+   "filename": "src/llm/providers/xai_http_tests.rs",
+   "status": "modified",
+   "additions": 49,
+   "deletions": 0,
+   "patch": "@@ -315,3 +315,52 @@ fn the_api_key_comes_from_the_environment_and_its_absence_is_named() {\n \tlet _env = EnvGuard::new().set(XAI_API_KEY_ENV, \"env-key\");\n \tassert_eq!(provider.get_api_key().unwrap(), \"env-key\");\n }\n+\n+#[tokio::test]\n+#[serial_test::serial]\n+async fn incomplete_responses_report_why_they_were_cut_off() {\n+\tfor (reason, expected) in [(\"max_output_tokens\", \"length\"), (\"content_filter\", \"content_filter\")] {\n+\t\tlet body = json!({\n+\t\t\t\"id\": \"resp_cut\",\n+\t\t\t\"status\": \"incomplete\",\n+\t\t\t\"incomplete_details\": {\"reason\": reason},\n+\t\t\t\"output\": [{\"type\": \"message\", \"content\": [{\"type\": \"output_text\", \"text\": \"partial\"}]}],\n+\t\t\t\"usage\": {\"input_tokens\": 10, \"output_tokens\": 5, \"total_tokens\": 15}\n+\t\t});\n+\t\tlet mock = MockHttp::start(vec![(200, body.to_string())]);\n+\t\tlet _env = EnvGuard::new().set(\"XAI_API_URL\", mock.url.clone());\n+\n+\t\tlet params =\n+\t\t\tChatCompletionParams::new(&[Message::user(\"hello\")], \"grok-4.5\", 5).with_api_key(\"mock-key\".to_owned());\n+\t\tlet response = XaiProvider::new()\n+\t\t\t.chat_completion(params)\n+\t\t\t.await\n+\t\t\t.expect(\"mock completion\");\n+\n+\t\tassert_eq!(response.finish_reason.as_deref(), Some(expected));\n+\t\tassert_eq!(response.content, \"partial\");\n+\t}\n+}\n+\n+#[tokio::test]\n+#[serial_test::serial]\n+async fn a_failed_response_is_an_error() {\n+\tlet body = json!({\n+\t\t\"id\": \"resp_failed\",\n+\t\t\"status\": \"failed\",\n+\t\t\"error\": {\"code\": \"server_error\", \"message\": \"model crashed\"},\n+\t\t\"output\": [],\n+\t\t\"usage\": null\n+\t});\n+\tlet mock = MockHttp::start(vec![(200, body.to_string())]);\n+\tlet _env = EnvGuard::new().set(\"XAI_API_URL\", mock.url.clone());\n+\n+\tlet params =\n+\t\tChatCompletionParams::new(&[Message::user(\"hello\")], \"grok-4.5\", 5).with_api_key(\"mock-key\".to_owned());\n+\tlet error = XaiProvider::new()\n+\t\t.chat_completion(params)\n+\t\t.await\n+\t\t.expect_err(\"failed response\");\n+\n+\tassert!(error.to_string().contains(\"model crashed\"), \"{error}\");\n+}"
+  }
+ ],
+ "test_files": []
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "assafelovic/gpt-researcher",
+ "number": 2451,
+ "url": "https://github.com/assafelovic/gpt-researcher/pull/2451",
+ "title": "fix(detailed_report): forward caller-provided subtopics to GPTResearcher",
+ "merged_at": "2026-12-16T07:36:53Z",
+ "files": [
+  {
+   "filename": "backend/report_type/detailed_report/detailed_report.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -56,6 +56,7 @@ def __init__(\n             \"websocket\": self.websocket,\n             \"headers\": self.headers,\n             \"complement_source_urls\": self.complement_source_urls,\n+            \"subtopics\": self.subtopics,\n         }\n \n         # Add MCP parameters if provided"
+  },
+  {
+   "filename": "tests/test_detailed_report_subtopics.py",
+   "status": "added",
+   "additions": 99,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,99 @@\n+\"\"\"DetailedReport must forward caller-provided subtopics to the parent researcher.\"\"\"\n+\n+import json\n+from types import SimpleNamespace\n+from unittest.mock import AsyncMock\n+\n+import pytest\n+from langchain_core.runnables import RunnableLambda\n+\n+from backend.report_type import DetailedReport\n+from gpt_researcher import GPTResearcher\n+from gpt_researcher.skills.researcher import ResearchConductor\n+\n+\n+def test_detailed_report_forwards_subtopics_to_parent_researcher():\n+    subtopics = [{\"task\": \"Recycling cost\"}, {\"task\": \"Durability\"}]\n+\n+    report = DetailedReport(\n+        query=\"Compare materials\",\n+        report_type=\"detailed_report\",\n+        report_source=\"web\",\n+        subtopics=subtopics,\n+    )\n+\n+    assert report.subtopics == subtopics\n+    assert report.gpt_researcher.subtopics == subtopics\n+\n+\n+def test_detailed_report_default_subtopics_is_empty():\n+    report = DetailedReport(\n+        query=\"Compare materials\",\n+        report_type=\"detailed_report\",\n+        report_source=\"web\",\n+    )\n+\n+    assert report.gpt_researcher.subtopics == []\n+\n+\n+@pytest.mark.asyncio\n+async def test_detailed_report_includes_subtopics_in_outline_prompt(monkeypatch):\n+    marker = \"SEED_TOPIC_5107\"\n+    seeds = [{\"task\": marker}]\n+    prompts = []\n+\n+    def respond(prompt):\n+        prompts.append(prompt.to_string())\n+        return json.dumps({\"subtopics\": [{\"task\": \"Offline section\"}]})\n+\n+    provider = SimpleNamespace(llm=RunnableLambda(respond))\n+\n+    monkeypatch.setattr(\n+        \"gpt_researcher.utils.llm.get_llm\",\n+        lambda *args, **kwargs: provider,\n+    )\n+    monkeypatch.setattr(\n+        \"gpt_researcher.agent.choose_agent\",\n+        AsyncMock(return_value=(\"Offline\", \"Researcher\")),\n+    )\n+    monkeypatch.setattr(\n+        ResearchConductor,\n+        \"_get_context_by_web_search\",\n+        AsyncMock(return_value=\"Fixed context\"),\n+    )\n+    for method, result in (\n+        (\"write_introduction\", \"Introduction\"),\n+        (\"get_draft_section_titles\", \"## Findings\"),\n+        (\"get_similar_written_contents_by_draft_section_titles\", []),\n+        (\"write_report\", \"## Findings\\n\\nOffline section.\"),\n+        (\"write_report_conclusion\", \"Conclusion\"),\n+    ):\n+        monkeypatch.setattr(GPTResearcher, method, AsyncMock(return_value=result))\n+\n+    # Control: GPTResearcher receives the suggestions directly.\n+    direct = GPTResearcher(\n+        query=\"Compare materials\",\n+        subtopics=seeds.copy(),\n+        verbose=False,\n+    )\n+    direct.context = \"Fixed context\"\n+    direct_result = await direct.get_subtopics()\n+    assert direct_result.subtopics[0].task == \"Offline section\"\n+\n+    # Compare DetailedReport without and with caller-provided subtopics.\n+    for extra_kwargs in ({}, {\"subtopics\": seeds.copy()}):\n+        report = DetailedReport(\n+            query=\"Compare materials\",\n+            report_source=\"web\",\n+            report_type=\"detailed_report\",\n+            **extra_kwargs,\n+        )\n+        assert \"Offline section.\" in await report.run()\n+\n+    assert len(prompts) == 3\n+    direct_prompt, omitted_prompt, provided_prompt = prompts\n+\n+    assert marker in direct_prompt\n+    assert marker not in omitted_prompt\n+    assert marker in provided_prompt\n+    assert omitted_prompt != provided_prompt"
+  }
+ ],
+ "test_files": [
+  "tests/test_detailed_report_subtopics.py"
+ ]
+}

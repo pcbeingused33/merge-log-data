@@ -1,0 +1,33 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1763,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1763",
+ "title": "fix(providers): reject an OpenAI stream cut off before [DONE]",
+ "merged_at": "2026-12-12T10:08:47Z",
+ "files": [
+  {
+   "filename": "internal/providers/openai_chat.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -147,6 +147,7 @@ func (p *OpenAIProvider) chatStreamOnce(ctx context.Context, req ChatRequest, on\n \tvar textToolCalls []ToolCall\n \n \tsse := NewSSEScanner(cb)\n+\tsawFinish := false\n \tfor sse.Next() {\n \t\tdata := sse.Data()\n \n@@ -246,6 +247,7 @@ func (p *OpenAIProvider) chatStreamOnce(ctx context.Context, req ChatRequest, on\n \n \t\tif chunk.Choices[0].FinishReason != \"\" {\n \t\t\tresult.FinishReason = chunk.Choices[0].FinishReason\n+\t\t\tsawFinish = true\n \t\t}\n \n \t}\n@@ -259,6 +261,14 @@ func (p *OpenAIProvider) chatStreamOnce(ctx context.Context, req ChatRequest, on\n \t\treturn result, false, fmt.Errorf(\"%s: stream read error: %w\", p.name, err)\n \t}\n \n+\t// A clean EOF is not a completed reply. OpenAI-compatible servers signal\n+\t// the end with [DONE], or with a finish_reason when they omit it. Without\n+\t// either, the default FinishReason \"stop\" would present a cut stream as done.\n+\tif !sse.SawDone() && !sawFinish {\n+\t\tresult.FinishReason = \"\"\n+\t\treturn result, false, fmt.Errorf(\"%s: stream ended before [DONE] without finish_reason\", p.name)\n+\t}\n+\n \t// Parse accumulated tool call arguments.\n \t// Providers are not guaranteed to emit contiguous zero-based tc.Index\n \t// values (point-p1/9router), so walking 0..len-1 can hit a nil slot and"
+  },
+  {
+   "filename": "internal/providers/openai_stream_error_test.go",
+   "status": "modified",
+   "additions": 53,
+   "deletions": 0,
+   "patch": "@@ -66,3 +66,56 @@ func TestCodexChatStream_ErrorEventIsReturned(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestChatStream_CutBeforeDoneWithoutFinishReason(t *testing.T) {\n+\tserver := newSSEServer(`data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}` + \"\\n\\n\")\n+\tdefer server.Close()\n+\n+\tvar content string\n+\tsawDone := false\n+\t_, err := newTestOpenAIProvider(server.URL).ChatStream(context.Background(),\n+\t\tChatRequest{Messages: []Message{{Role: \"user\", Content: \"hi\"}}},\n+\t\tfunc(chunk StreamChunk) {\n+\t\t\tcontent += chunk.Content\n+\t\t\tif chunk.Done {\n+\t\t\t\tsawDone = true\n+\t\t\t}\n+\t\t})\n+\tif err == nil || !strings.Contains(err.Error(), \"before [DONE]\") {\n+\t\tt.Fatalf(\"err = %v, want stream ended before [DONE]\", err)\n+\t}\n+\tif content != \"Hel\" {\n+\t\tt.Fatalf(\"content = %q, want Hel\", content)\n+\t}\n+\tif sawDone {\n+\t\tt.Fatal(\"callback received Done on a cut stream\")\n+\t}\n+}\n+\n+func TestChatStream_FinishReasonWithoutDone(t *testing.T) {\n+\tserver := newSSEServer(`data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"},\"finish_reason\":\"stop\"}]}` + \"\\n\\n\")\n+\tdefer server.Close()\n+\n+\tresp, err := newTestOpenAIProvider(server.URL).ChatStream(context.Background(),\n+\t\tChatRequest{Messages: []Message{{Role: \"user\", Content: \"hi\"}}}, nil)\n+\tif err != nil {\n+\t\tt.Fatalf(\"err = %v, want nil\", err)\n+\t}\n+\tif resp.Content != \"Hel\" || resp.FinishReason != \"stop\" {\n+\t\tt.Fatalf(\"resp = %+v, want content Hel finish_reason stop\", resp)\n+\t}\n+}\n+\n+func TestChatStream_DoneWithoutFinishReason(t *testing.T) {\n+\tserver := newSSEServer(`data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}` + \"\\n\\ndata: [DONE]\\n\\n\")\n+\tdefer server.Close()\n+\n+\tresp, err := newTestOpenAIProvider(server.URL).ChatStream(context.Background(),\n+\t\tChatRequest{Messages: []Message{{Role: \"user\", Content: \"hi\"}}}, nil)\n+\tif err != nil {\n+\t\tt.Fatalf(\"err = %v, want nil\", err)\n+\t}\n+\tif resp.Content != \"Hel\" || resp.FinishReason != \"stop\" {\n+\t\tt.Fatalf(\"resp = %+v, want content Hel finish_reason stop\", resp)\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/providers/sse_reader.go",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -16,6 +16,7 @@ type SSEScanner struct {\n \teventType string\n \terr       error\n \tdone      bool\n+\tsawDone   bool\n }\n \n // NewSSEScanner creates an SSE scanner.\n@@ -56,6 +57,7 @@ func (s *SSEScanner) Next() bool {\n \t\t\t\tif isData {\n \t\t\t\t\t// \"[DONE]\" is the OpenAI/Codex stream terminator.\n \t\t\t\t\tif payload == \"[DONE]\" {\n+\t\t\t\t\t\ts.sawDone = true\n \t\t\t\t\t\ts.done = true\n \t\t\t\t\t\treturn false\n \t\t\t\t\t}\n@@ -98,6 +100,12 @@ func (s *SSEScanner) Err() error {\n \treturn s.err\n }\n \n+// SawDone reports whether the stream included a \"[DONE]\" data payload.\n+// A clean EOF without that payload leaves this false; Err is unchanged.\n+func (s *SSEScanner) SawDone() bool {\n+\treturn s.sawDone\n+}\n+\n // CtxBody wraps an http.Response.Body so that ctx cancellation closes the\n // underlying socket, unblocking a goroutine stuck inside a blocking read.\n // Safe for concurrent Close (sync.Once). Caller MUST defer Close() to release"
+  }
+ ],
+ "test_files": [
+  "internal/providers/openai_stream_error_test.go"
+ ]
+}

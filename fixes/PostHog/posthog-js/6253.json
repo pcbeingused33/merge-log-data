@@ -1,0 +1,33 @@
+{
+ "repo": "PostHog/posthog-js",
+ "number": 6253,
+ "url": "https://github.com/PostHog/posthog-js/pull/6253",
+ "title": "fix(core): catch throwing listeners in SimpleEventEmitter.emit",
+ "merged_at": "2026-12-17T19:24:50Z",
+ "files": [
+  {
+   "filename": ".changeset/calm-listeners-carry-on.md",
+   "status": "added",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,8 @@\n+---\n+'@posthog/core': patch\n+'posthog-node': patch\n+'posthog-react-native': patch\n+'posthog-js-lite': patch\n+---\n+\n+Fix a throwing `posthog.on()` listener interrupting SDK calls such as `capture()` and skipping the remaining listeners"
+  },
+  {
+   "filename": "packages/core/src/__tests__/eventemitter.spec.ts",
+   "status": "added",
+   "additions": 46,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,46 @@\n+import { SimpleEventEmitter } from '../eventemitter'\n+\n+describe('SimpleEventEmitter', () => {\n+  it('catches throwing listeners and still invokes remaining listeners', () => {\n+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})\n+    try {\n+      const emitter = new SimpleEventEmitter()\n+      const boom = new Error('listener boom')\n+      const secondListener = vi.fn()\n+      const wildcardListener = vi.fn()\n+\n+      emitter.on('capture', () => {\n+        throw boom\n+      })\n+      emitter.on('capture', secondListener)\n+      emitter.on('*', wildcardListener)\n+\n+      expect(() => emitter.emit('capture', { event: 'test' })).not.toThrow()\n+      expect(secondListener).toHaveBeenCalledWith({ event: 'test' })\n+      expect(wildcardListener).toHaveBeenCalledWith('capture', { event: 'test' })\n+      expect(errorSpy).toHaveBeenCalledWith('[PostHog]', 'Error in \"capture\" event listener', boom)\n+    } finally {\n+      errorSpy.mockRestore()\n+    }\n+  })\n+\n+  it('catches throwing wildcard listeners and still invokes remaining wildcard listeners', () => {\n+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})\n+    try {\n+      const emitter = new SimpleEventEmitter()\n+      const boom = new Error('wildcard boom')\n+      const secondWildcard = vi.fn()\n+\n+      emitter.on('*', () => {\n+        throw boom\n+      })\n+      emitter.on('*', secondWildcard)\n+\n+      expect(() => emitter.emit('capture', { event: 'test' })).not.toThrow()\n+      expect(secondWildcard).toHaveBeenCalledWith('capture', { event: 'test' })\n+      expect(errorSpy).toHaveBeenCalledWith('[PostHog]', 'Error in \"capture\" event listener', boom)\n+    } finally {\n+      errorSpy.mockRestore()\n+    }\n+  })\n+})"
+  },
+  {
+   "filename": "packages/core/src/eventemitter.ts",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 2,
+   "patch": "@@ -1,5 +1,18 @@\n+import { createLogger } from './utils/logger'\n+import { Logger } from './types'\n+\n+// A listener that throws must not stop the caller (e.g. `capture()`) or the other listeners.\n+const callListener = (logger: Logger, event: string, listener: (...args: any[]) => void, args: any[]): void => {\n+  try {\n+    listener(...args)\n+  } catch (error) {\n+    logger.critical(`Error in \"${event}\" event listener`, error)\n+  }\n+}\n+\n export class SimpleEventEmitter {\n   events: { [key: string]: ((...args: any[]) => void)[] } = {}\n+  private _logger: Logger = createLogger('[PostHog]')\n \n   constructor() {\n     this.events = {}\n@@ -18,10 +31,10 @@ export class SimpleEventEmitter {\n \n   emit(event: string, payload: any): void {\n     for (const listener of this.events[event] || []) {\n-      listener(payload)\n+      callListener(this._logger, event, listener, [payload])\n     }\n     for (const listener of this.events['*'] || []) {\n-      listener(event, payload)\n+      callListener(this._logger, event, listener, [event, payload])\n     }\n   }\n }"
+  }
+ ],
+ "test_files": [
+  "packages/core/src/__tests__/eventemitter.spec.ts"
+ ]
+}

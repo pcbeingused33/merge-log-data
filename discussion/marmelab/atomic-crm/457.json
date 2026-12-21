@@ -1,0 +1,59 @@
+{
+ "repo": "marmelab/atomic-crm",
+ "number": 457,
+ "url": "https://github.com/marmelab/atomic-crm/pull/457",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-14T13:36:53Z",
+   "body": "Thanks for the fix! The root cause checks out: deno-postgres v0.17 decodes `int8[]` as `bigint`, so `7n !== 7` kept the loser on every deal before the contact was deleted. The fix and the three test cases hold.\n\n### Optional\n\n1. **Move the fix to SQL and drop the per-deal loop** (`index.ts`, step 4). The JS round-trip is where the type mismatch comes from. Two statements avoid it entirely and replace the N updates:\n   ```sql\n   update deals set contact_ids = array_remove(contact_ids, $loser)\n     where contact_ids @> array[$loser]::bigint[] and contact_ids @> array[$winner]::bigint[];\n   update deals set contact_ids = array_replace(contact_ids, $loser, $winner)\n     where contact_ids @> array[$loser]::bigint[];\n   ```\n   This also keeps the winner at the loser's position instead of moving it to the end. Not blocking: the current fix is correct and tested.\n2. **The column types are wrong** in `_shared/db.ts`: `DealsTable.contact_ids` and `ContactsTable.tags` are declared `number[]` but hold `bigint`s at runtime, which is why tsc didn't catch this. Declaring them `Array<number | bigint>` would flag the next `!==` comparison. (`tags` isn't buggy today, since `mergeArraysUnique` only ever compares bigint with bigint.)\n\n### Nits\n\n- `replaceContactId.ts`: the comment tells the story of the bug (\"the loser stayed on the deal\"). It should state the invariant instead, e.g. \"ids may be bigint (int8 from deno-postgres) or number (JSON); normalize before comparing.\"\n- `replaceContactId.test.ts`: the first test name (\"that !== would keep\") describes the old implementation. Something like \"drops the loser when ids are bigints\" describes the behavior being tested.\n- `loserId`/`winnerId` are typed `number | bigint`, but every caller passes a `number`.\n- `Number(bigint)` loses precision above 2^53. Acceptable, since the rest of the app already treats ids as JS numbers.\n\n### Pre-existing (out of scope)\n\nNothing rejects `loserId === winnerId` in the POST handler. With equal ids, the merge runs and then deletes the contact. A `400` on that case would close it, probably in a separate PR.\n"
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-14T13:38:45Z",
+   "body": "Thanks for the fix! The root cause checks out: deno-postgres v0.17 decodes `int8[]` as `bigint`, so `7n !== 7` kept the loser on every deal before the contact was deleted. Comments inline.\n\nPre-existing, out of scope: nothing in the POST handler rejects `loserId === winnerId`. With equal ids, the merge runs and then deletes the contact. A `400` on that case would close it, probably in a separate PR."
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-15T09:35:25Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "supabase/functions/merge_contacts/index.ts",
+   "created_at": "2026-12-14T13:38:44Z",
+   "body": "The JS round-trip is where the type mismatch comes from. Doing it in SQL avoids it entirely and replaces the one-update-per-deal loop:\n\n```sql\nupdate deals set contact_ids = array_remove(contact_ids, $loser)\n  where contact_ids @> array[$loser]::bigint[] and contact_ids @> array[$winner]::bigint[];\nupdate deals set contact_ids = array_replace(contact_ids, $loser, $winner)\n  where contact_ids @> array[$loser]::bigint[];\n```\n\nIt also keeps the winner at the loser's position instead of moving it to the end, and `replaceContactId` (and its test file) can go."
+  },
+  {
+   "role": "contributor",
+   "path": "supabase/functions/merge_contacts/replaceContactId.ts",
+   "created_at": "2026-12-14T13:38:44Z",
+   "body": "The root reason tsc didn't catch this: `_shared/db.ts` declares `DealsTable.contact_ids` (and `ContactsTable.tags`) as `number[]`, but they hold `bigint`s at runtime. Declaring them `Array<number | bigint>` would flag the next `!==` comparison. (`tags` isn't buggy today, since `mergeArraysUnique` only ever compares bigint with bigint.)"
+  },
+  {
+   "role": "contributor",
+   "path": "supabase/functions/merge_contacts/replaceContactId.ts",
+   "created_at": "2026-12-14T13:38:44Z",
+   "body": "nit: this comment tells the story of the bug (\"the loser stayed on the deal\"). It should state the invariant instead, e.g. \"ids may be bigint (int8 from deno-postgres) or number (JSON); normalize before comparing.\""
+  },
+  {
+   "role": "contributor",
+   "path": "supabase/functions/merge_contacts/replaceContactId.ts",
+   "created_at": "2026-12-14T13:38:44Z",
+   "body": "nit: every caller passes a `number` here, so `number` is enough."
+  }
+ ],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-14T14:14:13Z",
+   "body": "\nThanks for the review! Addressed the feedback:\n\n- Updated `DealsTable.contact_ids` and `ContactsTable.tags` in `supabase/functions/_shared/db.ts` to `Array<number | bigint>` to match what `deno-postgres` returns at runtime.\n- Updated the comment in `replaceContactId.ts` to state the invariant and narrowed `loserId`/`winnerId` to `number`.\n- Renamed the first test in `replaceContactId.test.ts` to describe the behavior (`drops the loser when ids are bigints`).\n\nKept `replaceContactId` for now so the unit tests stay in place; happy to switch step 4 to the two SQL updates instead if you prefer.\n\nThese follow-up changes were prepared with AI assistance (Gemini).\n"
+  }
+ ]
+}

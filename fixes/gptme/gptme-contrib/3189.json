@@ -1,0 +1,47 @@
+{
+ "repo": "gptme/gptme-contrib",
+ "number": 3189,
+ "url": "https://github.com/gptme/gptme-contrib/pull/3189",
+ "title": "fix(gptme-sessions): split JSONL records on newlines only",
+ "merged_at": "2026-12-15T01:33:50Z",
+ "files": [
+  {
+   "filename": "packages/gptme-sessions/src/gptme_sessions/discovery.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -782,7 +782,7 @@ def _load_pi_native_records(jsonl_path: Path) -> list[dict] | None:\n             \"Reading stable prefix of Pi session with an incomplete UTF-8 tail: %s\", jsonl_path\n         )\n \n-    lines = text.splitlines()\n+    lines = text.split(\"\\n\")\n     for line_number, line in enumerate(lines, start=1):\n         line = line.strip()\n         if not line:"
+  },
+  {
+   "filename": "packages/gptme-sessions/src/gptme_sessions/dispatch_cause.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -104,7 +104,11 @@ def _pm_items(path: str) -> list[dict[str, Any]]:\n     if not path:\n         return []\n     try:\n-        return [_object(line) for line in Path(path).read_text().splitlines() if line.strip()]\n+        return [\n+            _object(line)\n+            for line in Path(path).read_text(encoding=\"utf-8\").split(\"\\n\")\n+            if line.strip()\n+        ]\n     except (OSError, UnicodeError):\n         return []\n "
+  },
+  {
+   "filename": "packages/gptme-sessions/src/gptme_sessions/lesson_events.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -69,7 +69,7 @@ def load_lesson_events(\n         return []\n \n     events: list[dict[str, Any]] = []\n-    for line in raw.splitlines():\n+    for line in raw.split(\"\\n\"):\n         line = line.strip()\n         if not line:\n             continue"
+  },
+  {
+   "filename": "packages/gptme-sessions/src/gptme_sessions/spans.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -373,7 +373,7 @@ def _extract_cc_spans_from_text(\n     spans: list[ToolSpan] = []\n     turn_index = turn_offset\n \n-    for line in text.splitlines():\n+    for line in text.split(\"\\n\"):\n         line = line.strip()\n         if not line:\n             continue\n@@ -591,7 +591,7 @@ def extract_spans_from_gptme_jsonl(\n     spans: list[ToolSpan] = []\n     turn_index = 0\n \n-    for line in text.splitlines():\n+    for line in text.split(\"\\n\"):\n         line = line.strip()\n         if not line:\n             continue\n@@ -749,7 +749,7 @@ def extract_spans_from_codex_jsonl(\n     new_turn = False  # set by a turn marker; the next dispatch opens a new turn\n     current_model: str | None = None\n \n-    for line in text.splitlines():\n+    for line in text.split(\"\\n\"):\n         line = line.strip()\n         if not line:\n             continue"
+  },
+  {
+   "filename": "packages/gptme-sessions/tests/test_jsonl_line_separators.py",
+   "status": "added",
+   "additions": 124,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,124 @@\n+\"\"\"U+2028, U+2029 and U+0085 are legal raw inside JSON strings, not JSONL breaks.\"\"\"\n+\n+from __future__ import annotations\n+\n+import json\n+from datetime import date\n+from pathlib import Path\n+\n+import pytest\n+\n+from gptme_sessions.discovery import discover_pi_sessions\n+from gptme_sessions.dispatch_cause import _pm_items\n+from gptme_sessions.lesson_events import lesson_events_path, load_lesson_events\n+from gptme_sessions.spans import (\n+    extract_spans_from_cc_jsonl,\n+    extract_spans_from_codex_jsonl,\n+    extract_spans_from_gptme_jsonl,\n+)\n+\n+SEPARATORS = [\" \", \" \", \"\\x85\"]\n+TS = \"2026-03-05T10:00:00Z\"\n+\n+\n+def _write(path: Path, records: list[dict]) -> Path:\n+    path.parent.mkdir(parents=True, exist_ok=True)\n+    text = \"\".join(json.dumps(r, ensure_ascii=False) + \"\\n\" for r in records)\n+    path.write_text(text, encoding=\"utf-8\")\n+    return path\n+\n+\n+@pytest.mark.parametrize(\"sep\", SEPARATORS)\n+def test_cc_spans(tmp_path: Path, sep: str) -> None:\n+    call = {\"type\": \"tool_use\", \"id\": \"t1\", \"name\": \"Bash\", \"input\": {\"command\": f\"a{sep}b\"}}\n+    result = {\"type\": \"tool_result\", \"tool_use_id\": \"t1\", \"content\": f\"c{sep}d\"}\n+    path = _write(\n+        tmp_path / \"s.jsonl\",\n+        [\n+            {\"type\": \"assistant\", \"timestamp\": TS, \"message\": {\"content\": [call]}},\n+            {\"type\": \"user\", \"timestamp\": TS, \"message\": {\"content\": [result]}},\n+        ],\n+    )\n+\n+    assert [s.tool_name for s in extract_spans_from_cc_jsonl(path)] == [\"Bash\"]\n+\n+\n+@pytest.mark.parametrize(\"sep\", SEPARATORS)\n+def test_gptme_spans(tmp_path: Path, sep: str) -> None:\n+    call = {\"type\": \"tooluse\", \"tool\": \"shell\", \"call_id\": \"c1\", \"args\": {\"command\": f\"a{sep}b\"}}\n+    path = _write(\n+        tmp_path / \"conversation.jsonl\",\n+        [\n+            {\n+                \"role\": \"assistant\",\n+                \"content\": f\"@shell(c1): {json.dumps(call['args'], ensure_ascii=False)}\",\n+                \"timestamp\": TS,\n+            },\n+            {\"role\": \"system\", \"content\": f\"Ran command{sep}ok\", \"call_id\": \"c1\", \"timestamp\": TS},\n+        ],\n+    )\n+\n+    assert [s.tool_name for s in extract_spans_from_gptme_jsonl(path)] == [\"shell\"]\n+\n+\n+@pytest.mark.parametrize(\"sep\", SEPARATORS)\n+def test_codex_spans(tmp_path: Path, sep: str) -> None:\n+    call = {\n+        \"type\": \"function_call\",\n+        \"name\": \"exec_command\",\n+        \"call_id\": \"c1\",\n+        \"arguments\": json.dumps({\"cmd\": f\"a{sep}b\"}, ensure_ascii=False),\n+    }\n+    output = {\"type\": \"function_call_output\", \"call_id\": \"c1\", \"output\": f\"c{sep}d\"}\n+    path = _write(\n+        tmp_path / \"rollout.jsonl\",\n+        [\n+            {\"type\": \"response_item\", \"timestamp\": TS, \"payload\": call},\n+            {\"type\": \"response_item\", \"timestamp\": TS, \"payload\": output},\n+        ],\n+    )\n+\n+    assert [s.tool_name for s in extract_spans_from_codex_jsonl(path)] == [\"exec_command\"]\n+\n+\n+@pytest.mark.parametrize(\"sep\", SEPARATORS)\n+def test_pi_discovery(tmp_path: Path, sep: str) -> None:\n+    path = _write(\n+        tmp_path / \"s.jsonl\",\n+        [\n+            {\"type\": \"session\", \"version\": 3, \"id\": \"pi\", \"timestamp\": TS, \"cwd\": \"/w\"},\n+            {\n+                \"type\": \"message\",\n+                \"id\": \"m1\",\n+                \"parentId\": None,\n+                \"timestamp\": TS,\n+                \"message\": {\"role\": \"user\", \"content\": f\"a{sep}b\"},\n+            },\n+        ],\n+    )\n+\n+    day = date(2026, 3, 5)\n+    assert discover_pi_sessions(day, day, pi_dir=tmp_path) == [path.resolve()]\n+\n+\n+@pytest.mark.parametrize(\"sep\", SEPARATORS)\n+def test_lesson_events(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sep: str) -> None:\n+    monkeypatch.setenv(\"TMPDIR\", str(tmp_path))\n+    event = {\"lesson\": f\"a{sep}b\"}\n+    _write(lesson_events_path(\"sid\"), [event])\n+\n+    assert load_lesson_events(\"sid\") == [event]\n+\n+\n+@pytest.mark.parametrize(\"sep\", SEPARATORS)\n+def test_pm_work_items(tmp_path: Path, sep: str, monkeypatch: pytest.MonkeyPatch) -> None:\n+    item = {\"title\": f\"a{sep}b\"}\n+    path = _write(tmp_path / \"work.jsonl\", [item])\n+    read_text = Path.read_text\n+\n+    def latin1_locale(self: Path, encoding: str | None = None) -> str:\n+        return read_text(self, encoding=encoding or \"latin-1\")\n+\n+    monkeypatch.setattr(Path, \"read_text\", latin1_locale)\n+\n+    assert _pm_items(str(path)) == [item]"
+  }
+ ],
+ "test_files": [
+  "packages/gptme-sessions/tests/test_jsonl_line_separators.py"
+ ]
+}

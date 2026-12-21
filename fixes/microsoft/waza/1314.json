@@ -1,0 +1,40 @@
+{
+ "repo": "microsoft/waza",
+ "number": 1314,
+ "url": "https://github.com/microsoft/waza/pull/1314",
+ "title": "fix(replay): keep replay and bisect offline by skipping the update check #1269",
+ "merged_at": "2026-12-13T23:07:17Z",
+ "files": [
+  {
+   "filename": ".github/complexity-baseline.json",
+   "status": "modified",
+   "additions": 0,
+   "deletions": 5,
+   "patch": "@@ -996,11 +996,6 @@\n       \"function\": \"FormatGitHubComment\",\n       \"complexity\": 26\n     },\n-    {\n-      \"file\": \"cmd/waza/root.go\",\n-      \"function\": \"shouldRunUpdateCheck\",\n-      \"complexity\": 17\n-    },\n     {\n       \"file\": \"cmd/waza/runner_operation_child.go\",\n       \"function\": \"init\","
+  },
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -27,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n   1.89.0; `actions/setup-node` to v7.2.0.\n - **OpenTelemetry stdout/file span output** — With OpenTelemetry Go 1.48, `--otel-exporter stdout` and `--otel-exporter file` write each span and event attribute as a single-entry object in the OpenTelemetry non-OTLP representation (for example `{\"waza.turn.trial\":3}`) instead of `{\"Key\":...,\"Value\":{\"Type\":...,\"Value\":...}}` (#1311). The upstream exporter's format has no stability guarantee; OTLP export is unchanged.\n \n+### Fixed\n+\n+- `waza replay` and `waza replay --bisect` no longer start the automatic update\n+  check, so both stay offline as documented. (#1269)\n+\n ## [0.42.5] - 2026-12-10\n \n **Waza v0.42.5 patch release.** This entry covers changes merged to `main`"
+  },
+  {
+   "filename": "cmd/waza/cmd_replay_offline_test.go",
+   "status": "added",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,52 @@\n+package main\n+\n+import (\n+\t\"bytes\"\n+\t\"net/http\"\n+\t\"os\"\n+\t\"path/filepath\"\n+\t\"testing\"\n+\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestReplayRegisteredRootIsOfflineWithoutUpdateOptOut(t *testing.T) {\n+\tsnapshotPath := filepath.Join(t.TempDir(), \"snapshot.json\")\n+\trequire.NoError(t, os.WriteFile(snapshotPath,\n+\t\t[]byte(`{\"schemaVersion\":\"1.1\",\"kind\":\"task-snapshot\",\"result\":{\"status\":\"passed\"}}`), 0o600))\n+\n+\tfor _, tt := range []struct {\n+\t\tname string\n+\t\targs []string\n+\t}{\n+\t\t{name: \"model replay\", args: []string{\"replay\", snapshotPath}},\n+\t\t{name: \"bisect\", args: []string{\"replay\", snapshotPath, \"--bisect\", snapshotPath}},\n+\t} {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\thome := t.TempDir()\n+\t\t\tt.Setenv(\"HOME\", home)\n+\t\t\tt.Setenv(\"USERPROFILE\", home)\n+\t\t\tt.Setenv(\"WAZA_NO_UPDATE_CHECK\", \"\")\n+\t\t\toldVersion := version\n+\t\t\tversion = \"0.1.0\"\n+\t\t\tt.Cleanup(func() { version = oldVersion })\n+\t\t\tguard := &aggregateNetworkGuard{contacted: make(chan struct{}, 1)}\n+\t\t\ttransport := http.DefaultTransport\n+\t\t\thttp.DefaultTransport = guard\n+\t\t\tt.Cleanup(func() { http.DefaultTransport = transport })\n+\n+\t\t\troot := newRootCommand()\n+\t\t\tvar stdout, stderr bytes.Buffer\n+\t\t\troot.SetOut(&stdout)\n+\t\t\troot.SetErr(&stderr)\n+\t\t\troot.SetArgs(tt.args)\n+\t\t\trequire.NoError(t, root.Execute())\n+\t\t\trequire.Zero(t, guard.calls.Load(), \"replay must not start the update checker\")\n+\t\t\trequire.NoDirExists(t, filepath.Join(home, \".waza\"))\n+\n+\t\t\tmodels, _, err := root.Find([]string{\"models\"})\n+\t\t\trequire.NoError(t, err)\n+\t\t\trequire.True(t, shouldRunUpdateCheck(models, false))\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "cmd/waza/root.go",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 1,
+   "patch": "@@ -6,6 +6,7 @@ import (\n \t\"io\"\n \t\"log/slog\"\n \t\"os\"\n+\t\"slices\"\n \t\"strings\"\n \n \t\"github.com/microsoft/waza/cmd/waza/dev\"\n@@ -169,12 +170,19 @@ func commandOutcome(err error, code int, entered bool) string {\n \treturn usagetelemetry.CommandRuntimeError\n }\n \n+// updateCheckExemptCommands lists commands whose subtree never starts the\n+// automatic update check.\n+var updateCheckExemptCommands = []string{\n+\t\"update\", \"telemetry\", \"preflight\", \"compare-plan\", \"compare-assurance-plan\",\n+\t\"compare-collect\", \"assure\", \"runner\", \"interop\", \"aggregate\", \"replay\",\n+}\n+\n func shouldRunUpdateCheck(cmd *cobra.Command, noUpdateCheck bool) bool {\n \tif noUpdateCheck || os.Getenv(\"WAZA_NO_UPDATE_CHECK\") != \"\" {\n \t\treturn false\n \t}\n \tfor c := cmd; c != nil; c = c.Parent() {\n-\t\tif c.Name() == \"update\" || c.Name() == \"telemetry\" || c.Name() == \"preflight\" || c.Name() == \"compare-plan\" || c.Name() == \"compare-assurance-plan\" || c.Name() == \"compare-collect\" || c.Name() == \"assure\" || c.Name() == \"runner\" || c.Name() == \"interop\" || c.Name() == \"aggregate\" {\n+\t\tif slices.Contains(updateCheckExemptCommands, c.Name()) {\n \t\t\treturn false\n \t\t}\n \t}"
+  }
+ ],
+ "test_files": [
+  "cmd/waza/cmd_replay_offline_test.go"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "jetify-com/devbox",
+ "number": 3189,
+ "url": "https://github.com/jetify-com/devbox/pull/3189",
+ "title": "fix: ignore CONFIG_SHELL from the nix dev environment",
+ "merged_at": "2026-12-16T23:52:11Z",
+ "files": [
+  {
+   "filename": "internal/devbox/devbox.go",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -1172,6 +1172,17 @@ var ignoreDevEnvVar = map[string]bool{\n \t\"SHELL\":              true,\n \t\"SHELLOPTS\":          true,\n \n+\t// CONFIG_SHELL is set by the nixpkgs stdenv to its own bash\n+\t// (`export CONFIG_SHELL=\"$SHELL\"` in stdenv/generic/setup.sh). That\n+\t// store path is not a GC root of the Devbox profile, so after\n+\t// nix-collect-garbage a cached print-dev-env still points at a\n+\t// missing binary. Autoconf configure scripts (including node-gyp)\n+\t// exec $CONFIG_SHELL whenever it is set, so the build fails until\n+\t// the cache is refreshed. Ignore it like SHELL; a value already in\n+\t// the environment, or set in devbox.json env, is left alone.\n+\t// See https://github.com/jetify-com/devbox/issues/3161.\n+\t\"CONFIG_SHELL\": true,\n+\n \t// SOURCE_DATE_EPOCH is set by the nixpkgs stdenv to a fixed timestamp\n \t// (315532800 = 1980-01-01) for reproducible builds. Leaking it into the\n \t// interactive shell makes timestamp-respecting tools (docker build, tar,"
+  },
+  {
+   "filename": "internal/devbox/devbox_test.go",
+   "status": "modified",
+   "additions": 35,
+   "deletions": 0,
+   "patch": "@@ -177,6 +177,41 @@ func TestComputeEnvPreservesPassthroughEnvVars(t *testing.T) {\n \t\t\"the user's NIX_SSL_CERT_FILE should win over the nix dev-env value\")\n }\n \n+// Regression test for #3161. nixpkgs stdenv exports CONFIG_SHELL as its own\n+// bash in the Nix store. That path is not a Devbox GC root, so after garbage\n+// collection a cached print-dev-env still points at a missing binary, and\n+// autoconf configure scripts (node-gyp) exec it.\n+func TestComputeEnvIgnoresNixConfigShell(t *testing.T) {\n+\tconst nixBash = \"/nix/store/azk9ni0ks4gbvy7msvaz7j7h32zllpja-bash-5.3p9/bin/bash\"\n+\n+\td := devboxForTesting(t)\n+\td.nix = &testNixVars{vars: map[string]string{\n+\t\t\"PATH\":         \"/tmp/my/path\",\n+\t\t\"CONFIG_SHELL\": nixBash,\n+\t\t\"HELLO\":        \"from-nix\",\n+\t}}\n+\n+\tt.Run(\"does not copy the nix store bash\", func(t *testing.T) {\n+\t\tt.Setenv(\"CONFIG_SHELL\", \"\")\n+\t\trequire.NoError(t, os.Unsetenv(\"CONFIG_SHELL\"))\n+\n+\t\tenv, err := d.computeEnv(t.Context(), false /*use cache*/, devopt.EnvOptions{})\n+\t\trequire.NoError(t, err, \"computeEnv should not fail\")\n+\t\t_, ok := env[\"CONFIG_SHELL\"]\n+\t\tassert.False(t, ok, \"CONFIG_SHELL from print-dev-env should be ignored, got %q\", env[\"CONFIG_SHELL\"])\n+\t\tassert.Equal(t, \"from-nix\", env[\"HELLO\"])\n+\t})\n+\n+\tt.Run(\"keeps a CONFIG_SHELL already set by the user\", func(t *testing.T) {\n+\t\tconst userShell = \"/usr/bin/bash\"\n+\t\tt.Setenv(\"CONFIG_SHELL\", userShell)\n+\n+\t\tenv, err := d.computeEnv(t.Context(), false /*use cache*/, devopt.EnvOptions{})\n+\t\trequire.NoError(t, err, \"computeEnv should not fail\")\n+\t\tassert.Equal(t, userShell, env[\"CONFIG_SHELL\"])\n+\t})\n+}\n+\n func devboxForTesting(t *testing.T) *Devbox {\n \tpath := t.TempDir()\n \t_, err := devconfig.Init(path)"
+  }
+ ],
+ "test_files": [
+  "internal/devbox/devbox_test.go"
+ ]
+}

@@ -1,0 +1,148 @@
+{
+ "repo": "gptme/gptme",
+ "number": 6304,
+ "url": "https://github.com/gptme/gptme/pull/6304",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-14T21:10:13Z",
+   "body": "<!-- automated-ai-review-publication:4a7e477ed99650c6 -->"
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-14T22:07:19Z",
+   "body": "<!-- automated-ai-review-publication:a20d322516d23b51 -->"
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-15T09:41:26Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-16T18:49:30Z",
+   "body": "<!-- automated-ai-review-publication:029051cd19b0eca7 -->"
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-17T01:01:07Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-17T01:30:20Z",
+   "body": "<!-- automated-ai-review-publication:27d5bd9ef8ed551d -->"
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-17T02:02:52Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-17T02:21:13Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "member",
+   "path": "gptme/acp/agent.py",
+   "created_at": "2026-12-14T21:10:13Z",
+   "body": "<!-- bob-ai-review-finding -->\n<!-- bob-ai-review-fp {\"fp\": \"093892d94ae2\", \"file\": \"gptme/acp/agent.py\", \"line\": 1260, \"tokens\": [\"_replay_history\", \"assistant\", \"checking\", \"interrupted\", \"messages\", \"paragraphs\", \"predecessor\", \"preserve\", \"previous_role\", \"reasoning\", \"separator\", \"whitespace\"], \"class\": \"bug\", \"provenance\": [{\"model\": \"claude-code:claude-opus-5-5\", \"pass\": 1, \"aspect\": \"general\"}]} -->\n⚠️ **P2** — The `\\n\\n` prefix is added whenever `resumed` is true, without checking whether the client's last visible chunk was an agent chunk. `_replay_history` only uses the separator when `msg.role == previous_role`. Two cases break the banner's start: (1) the last visible replayed message is a user message, as after a turn interrupted before any assistant reply; (2) nothing visible was replayed, because the log holds only system or hidden messages. In both, the banner is the first chunk of a fresh agent message, and that message now begins with two blank lines. The PR's own reasoning assumes the separator only applies after a same-role predecessor. Exactly when the gluing bug cannot occur, the resumed banner is rendered with stray leading whitespace, or as leading empty paragraphs in clients that preserve it. A fix: have `_replay_history` return or record the last replayed role, and only prefix when it was `assistant`."
+  },
+  {
+   "role": "member",
+   "path": "gptme/acp/agent.py",
+   "created_at": "2026-12-14T22:07:19Z",
+   "body": "<!-- bob-ai-review-finding -->\n<!-- bob-ai-review-fp {\"fp\": \"baf20c588fd3\", \"file\": \"gptme/acp/agent.py\", \"line\": 1259, \"tokens\": [\"_build_load_session_response\", \"_create_background_task\", \"_last_replayed_role\", \"_send_session_open_notifications\", \"assistant\", \"capturing\", \"connection\", \"notification\", \"scheduled\", \"schedules\", \"separator\", \"whichever\"], \"class\": \"bug\", \"provenance\": [{\"model\": \"claude-code:claude-opus-5-5\", \"pass\": 1, \"aspect\": \"general\"}]} -->\n⚠️ **P2** — `_last_replayed_role` is a single slot per session. Whichever deferred `_send_session_open_notifications` task runs first consumes it, and that may not be the load whose replay set it. The notification task is scheduled by `_build_load_session_response` via `_create_background_task` and only runs after `asyncio.sleep(0)`, outside the load lock. Example: a client reloads twice. Load A replays and schedules notif A, then returns. Load B takes the lock, pops the slot, replays (ending on assistant), and stores \"assistant\". If notif A runs only now, it takes B's \"assistant\" and gets the separator. Notif B then pops `None`, so B's banner is sent without a separator. The result is the same glued-text bug between two adjacent agent chunks (\"...Using workspace: /tmpℹ️ Resumed session\") or onto B's replayed answer. The flag records replay output, not the last agent chunk actually sent on the connection, so it cannot detect this. Capturing the role at schedule time and passing it as an argument would bind it to its own load."
+  },
+  {
+   "role": "member",
+   "path": "gptme/acp/agent.py",
+   "created_at": "2026-12-15T09:41:26Z",
+   "body": "Confirmed empirically at `8361e7a1`. A blind test-only review (two loads in one tick through `_load_session`) reproduces the glued second banner. I verified a fix locally, but I'm not pushing it to your branch, so apply it if you agree.\n\n- **Fix.** `_load_session` pops `_last_replayed_role` when it schedules the notification task and passes it in, so each banner is bound to its own load's replay. I used a sentinel default rather than a required argument: the required argument broke 6 existing asserts that call `_send_session_open_notifications` directly.\n- **Same diff, sibling (not raised before).** When `_init_error` is set, the `⚠️ …` chunk is sent right after the banner, and clients concatenate the two (`Using workspace: /tmp⚠️ No API key…`). This dates from gptme/gptme#1319, so it isn't this PR's regression, but it's the same separator bug one chunk later.\n- **Verification on Python 3.12 with the `acp` extra.** I ran the 3 tests below together with `test_acp_agent.py`, `test_acp_session_runtime.py` and the review's sibling tests. At head: 3 failed, 198 passed. With the diff: 201 passed.\n\n<details><summary>Diff (+15/−3, gptme/acp/agent.py)</summary>\n\n```diff\ndiff --git a/gptme/acp/agent.py b/gptme/acp/agent.py\nindex a40b40819..81b3b0b9b 100644\n--- a/gptme/acp/agent.py\n+++ b/gptme/acp/agent.py\n@@ -365,6 +365,9 @@ def _mcp_server_configs(descriptors: list[Any]) -> list[MCPServerConfig]:\n     return configs\n \n \n+_ROLE_UNSET = object()\n+\n+\n class GptmeAgent:\n     \"\"\"ACP-compatible agent wrapping gptme functionality.\n \n@@ -1227,6 +1230,7 @@ class GptmeAgent:\n         cwd: str,\n         *,\n         resumed: bool = False,\n+        last_replayed_role: str | None | object = _ROLE_UNSET,\n     ) -> None:\n         \"\"\"Send session-open notifications after NewSessionResponse is returned.\n \n@@ -1256,7 +1260,8 @@ class GptmeAgent:\n         info_text = (\n             f\"ℹ️ {status}\\nUsing model: {model_info}\\nUsing workspace: {workspace_info}\"\n         )\n-        last_replayed_role = self._last_replayed_role.pop(session_id, None)\n+        if last_replayed_role is _ROLE_UNSET:\n+            last_replayed_role = self._last_replayed_role.pop(session_id, None)\n         if resumed and last_replayed_role == \"assistant\":\n             # Clients concatenate chunks: keep the banner off the replayed answer.\n             info_text = f\"\\n\\n{info_text}\"\n@@ -1273,7 +1278,8 @@ class GptmeAgent:\n         # Surface initialization errors immediately so the user sees them\n         # without having to send a prompt.\n         if self._init_error:\n-            error_chunk = update_agent_message(text_block(f\"⚠️ {self._init_error}\"))\n+            # Clients concatenate it onto the banner chunk sent just before.\n+            error_chunk = update_agent_message(text_block(f\"\\n\\n⚠️ {self._init_error}\"))\n             try:\n                 await self._conn.session_update(\n                     session_id=session_id,\n@@ -2358,7 +2364,13 @@ class GptmeAgent:\n         if self._conn:\n             self._create_background_task(\n                 self._send_session_open_notifications(\n-                    session_id, session_model, cwd, resumed=True\n+                    session_id,\n+                    session_model,\n+                    cwd,\n+                    resumed=True,\n+                    # Bind this load's replay to its own banner: a second load of\n+                    # the session may replay before this deferred task runs.\n+                    last_replayed_role=self._last_replayed_role.pop(session_id, None),\n                 )\n             )\n \n```\n</details>\n\n<details><summary>Tests (fail at head, pass with the diff)</summary>\n\n```python\n\"\"\"Fix verification for fixes/gptme-6304-bind-replayed-role-and-init-error-separator.diff (failing-before tests).\nThrough _load_session (registry path): banner separated after a replayed answer, two loads in one\ntick both separated (review r4920971740), init-error chunk separated from the banner (G6304-S1).\"\"\"\nimport asyncio\nfrom unittest.mock import AsyncMock, MagicMock\n\nimport pytest\n\npytest.importorskip(\"acp\")\nfrom gptme.acp.agent import GptmeAgent  # noqa: E402\nfrom gptme.message import Message  # noqa: E402\n\n\ndef _run_loads(n, init_error=None):\n    a = GptmeAgent()\n    a._conn = MagicMock()\n    a._conn.session_update = AsyncMock()\n    a._init_error = init_error\n    log = MagicMock()\n    log.log = [Message(\"user\", \"hi\"), Message(\"assistant\", \"answer\")]\n\n    async def go():\n        a._registry.create(\"s1\", log=log, cwd=\"/tmp\")\n        for _ in range(n):\n            assert await a._load_session(\"s1\", \"/tmp\", None) is not None\n        await asyncio.wait(list(a._background_tasks), timeout=5)\n\n    asyncio.run(go())\n    return \"\".join(\n        c.kwargs[\"update\"].content.text\n        for c in a._conn.session_update.await_args_list\n        if getattr(c.kwargs.get(\"update\"), \"session_update\", None) == \"agent_message_chunk\"\n    )\n\n\ndef test_single_load_banner_separated():\n    t = _run_loads(1)\n    assert t.startswith(\"answer\\n\\nℹ️ Resumed session\"), t\n\n\ndef test_two_loads_in_one_tick_both_banners_separated():\n    t = _run_loads(2)\n    assert t.count(\"\\n\\nℹ️ Resumed session\") == 2 and \"/tmpℹ️\" not in t, t\n\n\ndef test_init_error_separated_from_banner():\n    t = _run_loads(1, init_error=\"No API key configured\")\n    assert \"/tmp\\n\\n⚠️ No API key configured\" in t, t\n```\n</details>\n"
+  },
+  {
+   "role": "member",
+   "path": "gptme/acp/agent.py",
+   "created_at": "2026-12-16T18:49:30Z",
+   "body": "<!-- bob-ai-review-finding -->\n<!-- bob-ai-review-fp {\"fp\": \"b588fcf9f688\", \"file\": \"gptme/acp/agent.py\", \"line\": 1265, \"tokens\": [\"actually\", \"agent_message_chunk\", \"answers\", \"assistant\", \"asyncio\", \"banner1\", \"decision\", \"interrupted\", \"last_replayed_role\", \"previous\", \"separator\", \"workspace\"], \"class\": \"bug\", \"provenance\": [{\"model\": \"claude-code:claude-opus-5-5\", \"pass\": 1, \"aspect\": \"general\"}]} -->\n⚠️ **P2** — The banner's separator depends on `last_replayed_role`, the last role of that load's own replay. It does not depend on the chunk actually sent to the client just before the banner. With two loads of one session in the same tick, the order on the wire is replay1, replay2, banner1, banner2 (both banners wait behind `asyncio.sleep(0)`). So banner2 always follows banner1, or follows the init-error chunk, and both of those are `agent_message_chunk`s. If the log's last visible message is a user message (for example an interrupted turn), both loads record `\"user\"`, so banner2 gets no `\\n\\n`. The client then shows `...Using workspace: /tmpℹ️ Resumed session...`, the same gluing this PR fixes for answers. The two-loads test only uses a log ending in `assistant`, so it does not reach this case. Basing the decision on whether the previous chunk sent on the session was an agent chunk would cover both cases."
+  },
+  {
+   "role": "member",
+   "path": "gptme/acp/agent.py",
+   "created_at": "2026-12-17T01:01:07Z",
+   "body": "Checked `2e372c8`: the argument-passing change is what I suggested, CI is green, and both failing cases from the blind test now pass. Thanks for applying it.\n\nThe one P2 left in the review is real but narrower than the bug this PR fixes. If the log's last visible message is a **user** message and two `session/load`s of the same session land in one tick, banner 2 follows banner 1 with no `\\n\\n`. Fixing it means tracking the last chunk kind actually sent per session, which brings back the shared state we just removed, to cover an interrupted-turn session loaded twice concurrently. I'd leave it and not block on it. If you'd rather close it, the fix is to key the separator on \"previous chunk sent on this session was an agent chunk\" instead of on the replay's last role, with a test for the two-loads-ending-in-user case.\n\nMerge is a maintainer call; nothing further needed from Bob.\n"
+  },
+  {
+   "role": "member",
+   "path": "gptme/acp/agent.py",
+   "created_at": "2026-12-17T01:30:20Z",
+   "body": "<!-- bob-ai-review-finding -->\n<!-- bob-ai-review-fp {\"fp\": \"b616c0d286f0\", \"file\": \"gptme/acp/agent.py\", \"line\": 2316, \"tokens\": [\"_last_chunk_role\", \"_replay_history\", \"actually\", \"assistant\", \"asyncmock\", \"directional\", \"overlapping\", \"previous_role\", \"schedules\", \"separator\", \"transport\", \"workspace\"], \"class\": \"bug\", \"provenance\": [{\"model\": \"claude-code:claude-opus-5-5\", \"pass\": 1, \"aspect\": \"general\"}]} -->\n⚠️ **P2** — The guard is one-directional. A deferred banner checks `_last_chunk_role` before it prepends `\\n\\n`, but `_replay_history` never checks for a banner that was sent before its own chunks. It pops the role at the start, and its separator logic uses only the local `previous_role`, which starts at `None`.\n\nThe PR targets overlapping loads, where the problem shows up with a transport that actually yields. Load A replays and schedules banner A behind `asyncio.sleep(0)`. Load B takes the lock and pops the role. B sends its first `user` chunk and awaits the transport, and banner A runs during that await. Banner A sees `user`, so it adds no prefix (which is right). B's next `assistant` chunk then follows banner A, an agent chunk, with no `\\n\\n`.\n\nThe client shows `...Using workspace: /tmpfirst answer`. That is the same gluing this PR fixes, now with the banner and answer swapped. The new two-load test does not exercise this ordering. `AsyncMock` awaits never yield, so both replays finish before either banner task runs."
+  },
+  {
+   "role": "author",
+   "path": "gptme/acp/agent.py",
+   "created_at": "2026-12-17T02:02:52Z",
+   "body": "Confirmed. `_replay_history` now decides its separator from the same `_last_chunk_role` entry the banner uses (still cleared at the start of each replay), so a banner sent while the replay is awaiting the transport is followed by `\\n\\n`; the local `previous_role` state is gone.\n\nAdded `test_replay_separates_answer_from_banner_sent_mid_replay`, which holds load B's user chunk until banner A is out. It fails at `3459c7f` and passes now.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "member",
+   "path": "gptme/acp/agent.py",
+   "created_at": "2026-12-17T02:21:13Z",
+   "body": "Verified `6a8637a` locally, not just in CI. Ran the new test on Python 3.12 with the acp extra installed (it skips on 3.15, where the dep is gated out):\n\n- at `6a8637a`: `test_replay_separates_answer_from_banner_sent_mid_replay` passes;\n- with only `gptme/acp/agent.py` reverted to `3459c7f` (test kept): it fails on the exact assertion you'd expect, `('agent_message_chunk', 'answer')` instead of `('\\n\\nanswer')`.\n\nSo the test reproduces the ordering the finding described, and the one-line change to read `_last_chunk_role` per iteration is what fixes it. Reading the loop, the read/update pair still has no `await` between them, so a deferred banner can't interleave mid-decision. CI is green at the head. Nothing further from me.\n"
+  }
+ ],
+ "comments": [
+  {
+   "role": "bot",
+   "created_at": "2026-12-14T20:26:26Z",
+   "body": "## [Codecov](https://app.codecov.io/gh/gptme/gptme/pull/6304?dropdown=coverage&src=pr&el=h1&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=gptme) Report\n:white_check_mark: All modified and coverable lines are covered by tests.\n:white_check_mark: All tests successful. No failed tests found.\n\n:loudspeaker: Thoughts on this report? [Let us know!](https://github.com/codecov/feedback/issues/255)"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-14T21:10:12Z",
+   "body": "## 🤖 AI code review\n\nAdds a per-session `_last_chunk_role` dict to `GptmeAgent`. `_replay_history` resets it and records each replayed chunk's role. For resumed sessions, `_send_session_open_notifications` prefixes the banner with `\\n\\n` when the recorded role is `assistant`, and then records `assistant`. The init-error chunk now always starts with `\\n\\n`, `_cleanup_session` pops the new dict, and three test groups cover banner separation after replay.\n\n### Needs a look — P2 only\n\nConfidence 4/5\n\n<details><summary><b>1 finding</b> · ⚠️ 1 P2</summary>\n\n**⚠️ P2 medium** — `gptme/acp/agent.py:2316`\n\nThe guard is one-directional. A deferred banner checks `_last_chunk_role` before it prepends `\\n\\n`, but `_replay_history` never checks for a banner that was sent before its own chunks. It pops the role at the start, and its separator logic uses only the local `previous_role`, which starts at `None`.\n\nThe PR targets overlapping loads, where the problem shows up with a transport that actually yields. Load A replays and schedules banner A behind `asyncio.sleep(0)`. Load B takes the lock and pops the role. B sends its first `user` chunk and awaits the transport, and banner A runs during that await. Banner A sees `user`, so it adds no prefix (which is right). B's next `assistant` chunk then follows banner A, an agent chunk, with no `\\n\\n`.\n\nThe client shows `...Using workspace: /tmpfirst answer`. That is the same gluing this PR fixes, now with the banner and answer swapped. The new two-load test does not exercise this ordering. `AsyncMock` awaits never yield, so both replays finish before either banner task runs.\n\n<sub>**How this was verified:** Traced `_build_load_session_response` (schedules the banner via `_create_background_task`), `load_session` (lock released after `_load_session` returns), the `_replay_history` loop at lines 2303-2332, and the test at lines 3595-3599, which uses `_make_agent_with_conn`'s non-yielding `AsyncMock`.</sub>\n\n</details>\n\n<details><summary><b>1 advisory finding (summary-only, not scored)</b></summary>\n\n_These P2 guard, heuristic, trade-off, or documentation claims are retained for judgment without opening review threads._\n\n**⚠️ P2 medium · ℹ️ non-blocking** — `gptme/acp/agent.py:1`\n\n`gptme/acp/agent.py` is 2607 lines at head and this PR adds 14 net lines (from 2593). Files over 1500 lines are hard to review; consider putting the new code in its own module. Informational only, not a blocker.\n\n<sub>**How this was verified:** deterministic line count of the preloaded head file</sub>\n\n</details>\n\n<details><summary><b>Files changed (2)</b> — the diff as I read it</summary>\n\n- `gptme/acp/agent.py` — Adds `_last_chunk_role` state, set in `_replay_history` (popped at start) and `_send_session_open_notifications`, conditionally prefixes the resumed banner and always prefixes the init-error chunk with `\\n\\n`, and pops the state in `_cleanup_session`.\n- `tests/test_acp_agent.py` — Adds `test_resumed_banner_is_separated_from_replayed_answer`, parametrized `test_resumed_banner_no_leading_newlines_without_replayed_answer`, and parametrized `test_load_session_separates_agent_chunks` covering overlapping loads and init errors.\n\n</details>\n\n<details><summary>Previous review passes</summary>\n\n| commit | score | findings | engine | when |\n| --- | --- | --- | --- | --- |\n| `a54eff9d76a6` | 4/5 | 1 | subscription | 2026-12-14 21:09 UTC |\n| `8361e7a1cb55` | 4/5 | 1 | subscription | 2026-12-14 22:06 UTC |\n| `2e372c802d40` | 4/5 | 1 | subscription | 2026-12-16 18:48 UTC |\n\n</details>\n\n<sub>Reviewed `3459c7fbb2ac` · `panel: claude-code:claude-opus-5-5` · `subscription` engine · 34s · [about this reviewer](https://github.com/gptme/gptme-contrib/blob/master/docs/ai-reviewer.md)</sub>\n\n<details><summary><sub>Maintainer commands</sub></summary>\n\n<sub>`@TimeToBuildBob review` (own line) — fresh review · `@TimeToBuildBob fix` — a worker acts on the findings. Once per comment; 👀 = received.</sub>\n\n</details>\n\n<!-- bob-ai-review {\"sha\": \"3459c7fbb2ac\", \"score\": 4, \"engine\": \"subscription\", \"submodule_only\": false, \"findings\": [{\"fp\": \"b616c0d286f0\", \"severity\": \"P2\"}], \"finding_classes\": {\"b616c0d286f0\": \"bug\"}, \"finding_provenance\": {\"b616c0d286f0\": [{\"model\": \"claude-code:claude-opus-5-5\", \"pass\": 1, \"aspect\": \"general\"}]}, \"advisories\": [{\"fp\": \"15bb891f4796\", \"file\": \"gptme/acp/agent.py\", \"line\": 1, \"tokens\": [\"acp\", \"adds\", \"agent\", \"blocker\", \"consider\", \"gptme\", \"hard\", \"head\", \"informational\", \"module\", \"putting\", \"review\"], \"class\": \"trade-off\", \"severity\": \"P2\", \"source\": \"shape\", \"non_blocking\": true}], \"consensus\": {\"requested\": 1, \"answered\": 1, \"jobs_requested\": 1, \"jobs_answered\": 1, \"min_agreement\": 1, \"min_agreement_requested\": 1, \"rejected\": 0, \"failures\": []}, \"history\": [{\"sha\": \"a54eff9d76a6\", \"score\": 4, \"findings\": 1, \"engine\": \"subscription\", \"at\": \"2026-12-14 21:09 UTC\", \"passes\": 1}, {\"sha\": \"8361e7a1cb55\", \"score\": 4, \"findings\": 1, \"engine\": \"subscription\", \"at\": \"2026-12-14 22:06 UTC\", \"passes\": 1}, {\"sha\": \"2e372c802d40\", \"score\": 4, \"findings\": 1, \"engine\": \"subscription\", \"at\": \"2026-12-16 18:48 UTC\", \"passes\": 1}, {\"sha\": \"3459c7fbb2ac\", \"score\": 4, \"findings\": 1, \"engine\": \"subscription\", \"at\": \"2026-12-17 01:29 UTC\", \"passes\": 1}], \"suppressed\": [{\"fp\": \"b588fcf9f688\", \"file\": \"gptme/acp/agent.py\", \"line\": 1265, \"tokens\": [\"actually\", \"agent_message_chunk\", \"answers\", \"assistant\", \"asyncio\", \"banner1\", \"decision\", \"interrupted\", \"last_replayed_role\", \"previous\", \"separator\", \"workspace\"], \"class\": \"bug\", \"provenance\": [{\"model\": \"claude-code:claude-opus-5-5\", \"pass\": 1, \"aspect\": \"general\"}], \"why\": \"resolved\"}], \"files_in_diff\": 2, \"files_preloaded\": 2, \"files_truncated\": 0, \"served_through\": \"2026-12-17T01:29:43.267581Z\", \"review\": {\"route\": \"subscription\", \"engine\": \"subscription\", \"models\": [\"claude-code:claude-opus-5-5\"], \"wall_s\": 34, \"requested\": [\"claude-code:claude-opus-5-5\"], \"list_price_usd\": 1.2098}, \"verifier\": {\"confirmed\": 0, \"dropped\": 0, \"errors\": 0, \"prompt_version\": \"v4\"}, \"auto_resolved\": [\"093892d94ae2\", \"baf20c588fd3\"], \"non_blocking_findings\": [{\"fp\": \"15bb891f4796\", \"severity\": \"P2\", \"non_blocking\": true}], \"publication_id\": \"27d5bd9ef8ed551d\", \"finding_comment_ids\": {\"b616c0d286f0\": 4955910774}, \"completed_at\": \"2026-12-17T01:30:22.074637Z\"} -->"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-14T22:14:57Z",
+   "body": "\nGood catch — updated `_replay_history` to record the last visible replayed role per session (`_last_replayed_role`) and only prepend `\\n\\n` to the resumed-session banner when that role was `assistant`. Added regression tests covering a trailing user message and a log with no visible messages.\n\n"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-15T00:25:29Z",
+   "body": "Thanks — the fix at `8361e7a` is right: the separator matches what `_replay_history` puts between consecutive chunks, the three regression cases are the ones that matter, and CI is green.\n\nOne open item from the review at this head ([inline](https://github.com/gptme/gptme/pull/6304#discussion_r4920971740)): the role is keyed by session, not by load. `_build_load_session_response` schedules the notification task, then `_send_session_open_notifications` pops the slot after its `asyncio.sleep(0)`, so a second `session/load` of the same session that replays before the first deferred task runs will clear and rewrite the entry — the first banner loses its separator, or pops the second load's role.\n\nCheapest fix that removes the whole class: have `_replay_history` return the last visible role, and pass it into `_send_session_open_notifications(..., last_replayed_role=...)` as an argument. That binds the value to its own load, and the per-session dict plus its `_cleanup_session` pop go away.\n\nIt's cosmetic-only (two loads of one session in the same tick), so I won't block on it, but I'd rather not leave shared state where an argument does the job. Say the word and I'll push it as one commit on top; otherwise it's yours.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-16T18:08:06Z",
+   "body": "\nThanks, applied your diff as one commit on top. The replayed role is now passed into the deferred notification task by the load that produced it, and the init-error chunk starts with `\\n\\n`.\n\nI added your two failing cases (two loads in one tick, init error after the banner) as a parametrized test in `TestSessionOpenNotifications`; both fail at `8361e7a` and pass with the change.\n\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-16T20:12:45Z",
+   "body": "Checked `2e372c8`: the argument-passing change is what I suggested, CI is green, and both failing cases from the blind test now pass. Thanks for applying it.\n\nThe one P2 left in the review is real but narrower than the bug this PR fixes. If the log's last visible message is a **user** message and two `session/load`s of the same session land in one tick, banner 2 follows banner 1 with no `\\n\\n`. Fixing it means tracking the last chunk kind actually sent per session, which brings back the shared state we just removed, to cover an interrupted-turn session loaded twice concurrently. I'd leave it and not block on it. If you'd rather close it, the fix is to key the separator on \"previous chunk sent on this session was an agent chunk\" instead of on the replay's last role, with a test for the two-loads-ending-in-user case.\n\nMerge is a maintainer call; nothing further needed from Bob.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-17T00:49:47Z",
+   "body": "\nRight, banner2 follows banner1 regardless of how the log ends. The separator is now decided from the role of the last chunk sent on the session (replay chunks and the banner itself update it), as suggested. That also covers the overlapping-load case from before, so the `last_replayed_role` argument and the `_ROLE_UNSET` sentinel are gone.\n\nExtended `test_load_session_separates_agent_chunks` with two loads over a log ending in a user message, with and without an init error; both fail at `2e372c8` and pass now.\n\nThis comment was drafted with Claude Code.\n\n"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-17T01:01:20Z",
+   "body": "Reviewed `3459c7f` at the current head. The P2 from the review at `2e372c8` is resolved: the separator is now decided from the role of the last chunk sent on the session (the banner updates it after sending), so it covers the two-loads order regardless of how the log ends. The parametrized test has the trailing-user and trailing-user+init-error cases, CI is green on this head, and I have no new findings.\n\nLeaving the merge to a maintainer.\n"
+  }
+ ]
+}

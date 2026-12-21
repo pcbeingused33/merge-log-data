@@ -1,0 +1,26 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1766,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1766",
+ "title": "fix(channelmemory): keep facts when a reply starts with <think>",
+ "merged_at": "2026-12-12T19:08:46Z",
+ "files": [
+  {
+   "filename": "internal/channelmemory/extractor.go",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 2,
+   "patch": "@@ -263,12 +263,32 @@ func shouldRetryExtractionParse(resp *providers.ChatResponse, err error) bool {\n \treturn raw == \"\" || strings.Contains(err.Error(), \"unexpected end of JSON input\")\n }\n \n+// stripLeadingThinkBlocks drops closed <think> blocks that some reasoning\n+// models prepend to an otherwise valid JSON array. Only a prefix is removed,\n+// so a <think> inside a JSON string value stays. An unclosed block is left\n+// unchanged.\n+func stripLeadingThinkBlocks(raw string) string {\n+\tconst open = \"<think>\"\n+\tconst close = \"</think>\"\n+\tfor {\n+\t\traw = strings.TrimSpace(raw)\n+\t\tif !strings.HasPrefix(raw, open) {\n+\t\t\treturn raw\n+\t\t}\n+\t\tend := strings.Index(raw, close)\n+\t\tif end < 0 {\n+\t\t\treturn raw\n+\t\t}\n+\t\traw = raw[end+len(close):]\n+\t}\n+}\n+\n func parseExtractionResponse(content string) ([]ExtractedItem, error) {\n-\traw := strings.TrimSpace(content)\n+\traw := stripLeadingThinkBlocks(content)\n \traw = strings.TrimPrefix(raw, \"```json\")\n \traw = strings.TrimPrefix(raw, \"```\")\n \traw = strings.TrimSuffix(raw, \"```\")\n-\traw = strings.TrimSpace(raw)\n+\traw = stripLeadingThinkBlocks(raw)\n \tvar items []ExtractedItem\n \tif err := json.Unmarshal([]byte(raw), &items); err != nil {\n \t\treturn nil, fmt.Errorf(\"parse extraction JSON: %w\", err)"
+  },
+  {
+   "filename": "internal/channelmemory/extractor_test.go",
+   "status": "modified",
+   "additions": 60,
+   "deletions": 0,
+   "patch": "@@ -211,6 +211,66 @@ func TestParseExtractionResponseStripsCodeFence(t *testing.T) {\n \t}\n }\n \n+func TestExtractKeepsFactsAfterLeadingThink(t *testing.T) {\n+\tprovider := &fakeExtractionProvider{responses: []providers.ChatResponse{\n+\t\t{\n+\t\t\tContent: \"<think>The durable fact is a Friday ship. Draft shape: {\\\"summary\\\":\\\"ignore me\\\"}.</think>\\n\" +\n+\t\t\t\t`[{\"type\":\"decisions\",\"summary\":\"Ship Friday\",\"topics\":[\"release\"],\"entities\":[\"Friday\"],\"confidence\":0.9}]`,\n+\t\t\tFinishReason: \"stop\",\n+\t\t},\n+\t}}\n+\n+\titems, err := Extract(context.Background(), provider, \"fake-model\", nil, extractionTestMessages(5), DefaultAllowedTypes)\n+\tif err != nil {\n+\t\tt.Fatalf(\"Extract() error = %v\", err)\n+\t}\n+\tif len(items) != 1 {\n+\t\tt.Fatalf(\"len(items) = %d, want 1\", len(items))\n+\t}\n+\tif items[0].Type != \"decisions\" || items[0].Summary != \"Ship Friday\" {\n+\t\tt.Fatalf(\"item = %+v\", items[0])\n+\t}\n+\tif items[0].Confidence != 0.9 {\n+\t\tt.Fatalf(\"confidence = %v, want 0.9\", items[0].Confidence)\n+\t}\n+\tif len(provider.requests) != 1 {\n+\t\tt.Fatalf(\"provider calls = %d, want 1\", len(provider.requests))\n+\t}\n+}\n+\n+func TestParseExtractionResponseIgnoresDraftFenceInsideLeadingThink(t *testing.T) {\n+\traw := \"<think>\\n```json\\n[{\\\"type\\\":\\\"projects\\\",\\\"summary\\\":\\\"draft\\\"}]\\n```\\n</think>\\n\" +\n+\t\t`[{\"type\":\"projects\",\"summary\":\"Gateway dashboard rollout\",\"confidence\":0.86}]`\n+\titems, err := parseExtractionResponse(raw)\n+\tif err != nil {\n+\t\tt.Fatalf(\"parseExtractionResponse() error = %v\", err)\n+\t}\n+\tif len(items) != 1 || items[0].Summary != \"Gateway dashboard rollout\" {\n+\t\tt.Fatalf(\"items = %+v\", items)\n+\t}\n+}\n+\n+func TestParseExtractionResponseStripsThinkInsideJSONFence(t *testing.T) {\n+\titems, err := parseExtractionResponse(\"```json\\n<think>reasoning</think>\\n[]\\n```\")\n+\tif err != nil {\n+\t\tt.Fatalf(\"parseExtractionResponse() error = %v\", err)\n+\t}\n+\tif len(items) != 0 {\n+\t\tt.Fatalf(\"len(items) = %d, want 0\", len(items))\n+\t}\n+}\n+\n+func TestParseExtractionResponseKeepsThinkInsideJSONString(t *testing.T) {\n+\traw := `[{\"type\":\"decisions\",\"summary\":\"keep <think>literal</think>\",\"confidence\":1}]`\n+\titems, err := parseExtractionResponse(raw)\n+\tif err != nil {\n+\t\tt.Fatalf(\"parseExtractionResponse() error = %v\", err)\n+\t}\n+\tif len(items) != 1 || items[0].Summary != \"keep <think>literal</think>\" {\n+\t\tt.Fatalf(\"items = %+v\", items)\n+\t}\n+}\n+\n func assertContainsInOrder(t *testing.T, text string, parts ...string) {\n \tt.Helper()\n \tpos := 0"
+  }
+ ],
+ "test_files": [
+  "internal/channelmemory/extractor_test.go"
+ ]
+}

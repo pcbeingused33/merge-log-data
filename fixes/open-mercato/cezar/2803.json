@@ -1,0 +1,33 @@
+{
+ "repo": "open-mercato/cezar",
+ "number": 2803,
+ "url": "https://github.com/open-mercato/cezar/pull/2803",
+ "title": "fix(kimi): skip additional directories that are not there",
+ "merged_at": "2026-12-16T23:18:59Z",
+ "files": [
+  {
+   "filename": "packages/cezar/scripts/mock-kimi-acp.mjs",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 1,
+   "patch": "@@ -7,7 +7,7 @@\n // prompt; `die:<code>` starts a tool and exits with <code> mid-turn; `mcp?` echoes the MCP server\n // names the session was opened with; image blocks are counted in the reply. Resuming\n // `session_gone` fails the way Kimi does for an id it no longer knows.\n-import { appendFileSync, mkdirSync } from 'node:fs';\n+import { appendFileSync, mkdirSync, statSync } from 'node:fs';\n import { join } from 'node:path';\n import readline from 'node:readline';\n \n@@ -53,6 +53,14 @@ const configOptions = () => [\n \n readline.createInterface({ input: process.stdin }).on('line', (line) => void handle(line));\n \n+// Real Kimi refuses a session whose additional directory is not there (#2800).\n+function refusedDir(id, params) {\n+  const bad = (params.additionalDirectories ?? []).find((d) => !statSync(d, { throwIfNoEntry: false })?.isDirectory());\n+  if (bad === undefined) return false;\n+  send({ id, error: { code: -32603, message: `Internal error: workspace.additional_dir must exist and be a directory: ${bad}` } });\n+  return true;\n+}\n+\n async function handle(line) {\n   const msg = JSON.parse(line);\n   const { id, method, params = {} } = msg;\n@@ -69,9 +77,11 @@ async function handle(line) {\n       },\n     });\n   } else if (method === 'session/new') {\n+    if (refusedDir(id, params)) return;\n     mcpNames = (params.mcpServers ?? []).map((s) => s.name);\n     send({ id, result: { sessionId: 'session_00000000-0000-4000-8000-00000000kimi', configOptions: configOptions() } });\n   } else if (method === 'session/resume') {\n+    if (refusedDir(id, params)) return;\n     if (params.sessionId === 'session_gone') {\n       send({ id, error: { code: -32603, message: 'Internal error', data: { details: `Unknown sessionId: ${params.sessionId}` } } });\n       return;"
+  },
+  {
+   "filename": "packages/cezar/src/core/kimi-runner.test.ts",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -122,6 +122,21 @@ describe('a KimiRunner session over the ACP mock', () => {\n     expect(ui.at(-1)).toEqual({ type: 'session.ended', reason: 'end_turn' });\n   });\n \n+  it.each([\n+    ['new', {}],\n+    ['resumed', { resume: true, sessionId: 'session_00000000-0000-4000-8000-00000000kimi' }],\n+  ])('skips a missing or non-directory additional directory on a %s session', async (_, resume) => {\n+    const gone = join(dir, 'gone');\n+    const file = join(dir, 'file');\n+    writeFileSync(file, '');\n+    const { session, events } = run({ ...resume, additionalDirectories: [gone, file, dir] });\n+    await session.result;\n+\n+    const notes = events.flatMap((e) => (e.type === 'note' ? [e.message] : []));\n+    expect(notes).toContain(`kimi: skipped additional directories that are not there: ${gone}, ${file}`);\n+    expect(notes.join('\\n')).not.toContain('could not resume');\n+  });\n+\n   it('switches to the requested model before the first prompt', async () => {\n     const { session, ui } = run({ model: 'kimi-code/k3-256k' });\n     await session.result;"
+  },
+  {
+   "filename": "packages/cezar/src/core/kimi-runner.ts",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 1,
+   "patch": "@@ -424,10 +424,18 @@ class KimiSession implements AgentSession {\n     }\n     this.noteUnenforceableTools();\n \n+    // Kimi refuses the whole session over one additional directory that is not there (#2800).\n+    const dirs: string[] = [];\n+    const missing: string[] = [];\n+    for (const dir of this.spec.additionalDirectories ?? []) (isDirectory(dir) ? dirs : missing).push(dir);\n+    if (missing.length) {\n+      this.emit({ type: 'note', message: `kimi: skipped additional directories that are not there: ${missing.join(', ')}` });\n+    }\n+\n     const base = {\n       cwd: this.spec.cwd,\n       mcpServers,\n-      ...(this.spec.additionalDirectories?.length ? { additionalDirectories: this.spec.additionalDirectories } : {}),\n+      ...(dirs.length ? { additionalDirectories: dirs } : {}),\n     };\n     let configOptions: unknown;\n     if (this.spec.resume && this.spec.sessionId) {\n@@ -919,6 +927,14 @@ function truncate(value: string, max = 200): string {\n   return value.length > max ? `${value.slice(0, max)}…` : value;\n }\n \n+function isDirectory(path: string): boolean {\n+  try {\n+    return statSync(path).isDirectory();\n+  } catch {\n+    return false;\n+  }\n+}\n+\n function isRecord(value: unknown): value is Record<string, unknown> {\n   return typeof value === 'object' && value !== null && !Array.isArray(value);\n }"
+  }
+ ],
+ "test_files": [
+  "packages/cezar/src/core/kimi-runner.test.ts"
+ ]
+}

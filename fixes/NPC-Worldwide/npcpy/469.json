@@ -1,0 +1,26 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 469,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/469",
+ "title": "fix(cli_agent): pass --system-prompt on first claude turn and --resume on follow-up turns",
+ "merged_at": "2026-12-14T22:18:26Z",
+ "files": [
+  {
+   "filename": "npcpy/gen/cli_agent.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 6,
+   "patch": "@@ -290,8 +290,10 @@ def _build_history_summary(history, max_turns=8):\n \n def _build_cli_cmd(provider, model, prompt, system_prompt=None, session_id=None, history=None, images=None, think=None):\n     if provider in (\"claude_code\", \"claude\"):\n-        sid = session_id or str(uuid.uuid4())\n-        cmd = [\"claude\", \"-p\", prompt, \"--output-format\", \"stream-json\", \"--verbose\", \"--session-id\", sid]\n+        if session_id:\n+            cmd = [\"claude\", \"-p\", prompt, \"--output-format\", \"stream-json\", \"--verbose\", \"--resume\", session_id]\n+        else:\n+            cmd = [\"claude\", \"-p\", prompt, \"--output-format\", \"stream-json\", \"--verbose\", \"--session-id\", str(uuid.uuid4())]\n         if model:\n             cmd += [\"--model\", model]\n         if system_prompt and not session_id:\n@@ -445,9 +447,6 @@ def run_cli_agent(provider, prompt, model=None, system_prompt=None, session_id=N\n         if resolver:\n             session_id = resolver()\n \n-    if provider in (\"claude\", \"claude_code\") and not session_id:\n-        session_id = str(uuid.uuid4())\n-\n     parser_cls = _STREAM_PARSERS.get(provider)\n \n     if n_samples > 1:\n@@ -482,5 +481,8 @@ def run_cli_agent(provider, prompt, model=None, system_prompt=None, session_id=N\n         if extra_usage:\n             result[\"usage\"] = {**result.get(\"usage\", {}), **extra_usage}\n \n-    result[\"session_id\"] = result.get(\"session_id\") or session_id\n+    fallback_session_id = session_id\n+    if not fallback_session_id and \"--session-id\" in cmd:\n+        fallback_session_id = cmd[cmd.index(\"--session-id\") + 1]\n+    result[\"session_id\"] = result.get(\"session_id\") or fallback_session_id\n     return result"
+  },
+  {
+   "filename": "tests/test_cli_agent_stream.py",
+   "status": "modified",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -62,3 +62,43 @@ def test_claude_parser_keeps_assistant_text_without_a_result_event():\n         parser.feed(json.dumps(event))\n \n     assert parser.finalize().text == \"Let me check.\\nAll good.\"\n+\n+\n+def test_run_cli_agent_claude_passes_system_prompt_on_first_turn(monkeypatch):\n+    captured = {}\n+\n+    def fake_run(cmd, parser, verbose=False):\n+        captured[\"cmd\"] = cmd\n+        return {\"response\": \"ok\", \"output\": \"ok\", \"messages\": [], \"usage\": {}, \"session_id\": None}\n+\n+    monkeypatch.setattr(cli_agent, \"_run_subprocess_parsed\", fake_run)\n+\n+    result = cli_agent.run_cli_agent(\"claude_code\", \"hello\", system_prompt=\"Be concise\")\n+\n+    cmd = captured[\"cmd\"]\n+    assert \"--system-prompt\" in cmd\n+    assert cmd[cmd.index(\"--system-prompt\") + 1] == \"Be concise\"\n+    assert \"--session-id\" in cmd\n+    assert \"--resume\" not in cmd\n+    assert result[\"session_id\"] == cmd[cmd.index(\"--session-id\") + 1]\n+\n+\n+def test_run_cli_agent_claude_resumes_existing_session(monkeypatch):\n+    captured = {}\n+\n+    def fake_run(cmd, parser, verbose=False):\n+        captured[\"cmd\"] = cmd\n+        return {\"response\": \"ok\", \"output\": \"ok\", \"messages\": [], \"usage\": {}, \"session_id\": \"s-claude\"}\n+\n+    monkeypatch.setattr(cli_agent, \"_run_subprocess_parsed\", fake_run)\n+\n+    result = cli_agent.run_cli_agent(\n+        \"claude_code\", \"follow up\", system_prompt=\"Be concise\", session_id=\"s-claude\"\n+    )\n+\n+    cmd = captured[\"cmd\"]\n+    assert \"--resume\" in cmd\n+    assert cmd[cmd.index(\"--resume\") + 1] == \"s-claude\"\n+    assert \"--session-id\" not in cmd\n+    assert \"--system-prompt\" not in cmd\n+    assert result[\"session_id\"] == \"s-claude\""
+  }
+ ],
+ "test_files": [
+  "tests/test_cli_agent_stream.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "rancher-sandbox/rancher-desktop",
+ "number": 11504,
+ "url": "https://github.com/rancher-sandbox/rancher-desktop/pull/11504",
+ "title": "fix(docker-proxy): preserve Content-Length on proxied request bodies",
+ "merged_at": "2026-12-13T02:40:53Z",
+ "files": [
+  {
+   "filename": "src/go/wsl-helper/pkg/dockerproxy/util/reverse_proxy.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -104,6 +104,11 @@ func (proxy *ReverseProxy) forwardRequest(w http.ResponseWriter, r *http.Request\n \t\treturn\n \t}\n \tnewReq.Header = r.Header\n+\t// NewRequestWithContext only sets ContentLength for in-memory readers.\n+\t// A server body stays at 0, so Write sends Transfer-Encoding: chunked\n+\t// and dockerd sees ContentLength -1. Copy the inbound length first;\n+\t// Director may replace the body and set its own length afterwards.\n+\tnewReq.ContentLength = r.ContentLength\n \n \t// Director function\n \t// Allows complete customization of the outgoing request"
+  },
+  {
+   "filename": "src/go/wsl-helper/pkg/dockerproxy/util/reverse_proxy_test.go",
+   "status": "modified",
+   "additions": 107,
+   "deletions": 0,
+   "patch": "@@ -17,7 +17,12 @@ limitations under the License.\n package util\n \n import (\n+\t\"context\"\n \t\"io\"\n+\t\"net\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n \t\"sync\"\n \t\"testing\"\n \t\"time\"\n@@ -84,3 +89,105 @@ func (writer *recordingFlusher) Flush() {\n \t\tclose(writer.flushCh)\n \t})\n }\n+\n+func TestReverseProxyForwardsContentLength(t *testing.T) {\n+\ttype forwarded struct {\n+\t\tn    int64\n+\t\tte   []string\n+\t\tbody string\n+\t}\n+\tgot := make(chan forwarded, 1)\n+\tbackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tbody, err := io.ReadAll(r.Body)\n+\t\tif err != nil {\n+\t\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\n+\t\t\tgot <- forwarded{body: err.Error()}\n+\t\t\treturn\n+\t\t}\n+\t\tgot <- forwarded{\n+\t\t\tn:    r.ContentLength,\n+\t\t\tte:   append([]string(nil), r.TransferEncoding...),\n+\t\t\tbody: string(body),\n+\t\t}\n+\t\tw.WriteHeader(http.StatusNoContent)\n+\t}))\n+\tt.Cleanup(backend.Close)\n+\n+\tvar director func(*http.Request)\n+\tproxy := &ReverseProxy{\n+\t\tDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {\n+\t\t\treturn (&net.Dialer{}).DialContext(ctx, \"tcp\", backend.Listener.Addr().String())\n+\t\t},\n+\t\tDirector: func(req *http.Request) {\n+\t\t\tif director != nil {\n+\t\t\t\tdirector(req)\n+\t\t\t}\n+\t\t},\n+\t}\n+\tfront := httptest.NewServer(proxy)\n+\tt.Cleanup(front.Close)\n+\n+\tpost := func(t *testing.T, body io.Reader) forwarded {\n+\t\tt.Helper()\n+\t\treq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, front.URL+\"/v1.56/containers/start-test/start\", body)\n+\t\tif !assert.NoError(t, err) {\n+\t\t\treturn forwarded{}\n+\t\t}\n+\t\treq.Header.Set(\"Content-Type\", \"application/json\")\n+\t\tresp, err := http.DefaultClient.Do(req)\n+\t\tif !assert.NoError(t, err) {\n+\t\t\treturn forwarded{}\n+\t\t}\n+\t\tdefer func() {\n+\t\t\tassert.NoError(t, resp.Body.Close())\n+\t\t}()\n+\t\t_, err = io.Copy(io.Discard, resp.Body)\n+\t\tstatusOK := assert.NoError(t, err) && assert.Equal(t, http.StatusNoContent, resp.StatusCode)\n+\t\tselect {\n+\t\tcase seen := <-got:\n+\t\t\tif !statusOK {\n+\t\t\t\treturn forwarded{}\n+\t\t\t}\n+\t\t\treturn seen\n+\t\tdefault:\n+\t\t\tt.Error(\"backend did not record the proxied request\")\n+\t\t\treturn forwarded{}\n+\t\t}\n+\t}\n+\n+\tt.Run(\"empty object\", func(t *testing.T) {\n+\t\tbody := \"{}\"\n+\t\tseen := post(t, strings.NewReader(body))\n+\t\tassert.Equal(t, int64(len(body)), seen.n)\n+\t\tassert.Empty(t, seen.te)\n+\t\tassert.Equal(t, body, seen.body)\n+\t})\n+\n+\tt.Run(\"seven bytes\", func(t *testing.T) {\n+\t\tbody := `{\"a\":1}`\n+\t\tseen := post(t, strings.NewReader(body))\n+\t\tassert.Equal(t, int64(len(body)), seen.n)\n+\t\tassert.Empty(t, seen.te)\n+\t\tassert.Equal(t, body, seen.body)\n+\t})\n+\n+\tt.Run(\"no body\", func(t *testing.T) {\n+\t\tseen := post(t, nil)\n+\t\tassert.Zero(t, seen.n)\n+\t\tassert.Empty(t, seen.te)\n+\t\tassert.Empty(t, seen.body)\n+\t})\n+\n+\tt.Run(\"director\", func(t *testing.T) {\n+\t\trewritten := `{\"rewritten\":true}`\n+\t\tdirector = func(req *http.Request) {\n+\t\t\treq.Body = io.NopCloser(strings.NewReader(rewritten))\n+\t\t\treq.ContentLength = int64(len(rewritten))\n+\t\t}\n+\t\tt.Cleanup(func() { director = nil })\n+\t\tseen := post(t, strings.NewReader(\"{}\"))\n+\t\tassert.Equal(t, int64(len(rewritten)), seen.n)\n+\t\tassert.Empty(t, seen.te)\n+\t\tassert.Equal(t, rewritten, seen.body)\n+\t})\n+}"
+  }
+ ],
+ "test_files": [
+  "src/go/wsl-helper/pkg/dockerproxy/util/reverse_proxy_test.go"
+ ]
+}

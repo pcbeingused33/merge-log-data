@@ -1,0 +1,33 @@
+{
+ "repo": "moov-io/ach",
+ "number": 2052,
+ "url": "https://github.com/moov-io/ach/pull/2052",
+ "title": "fix(achcli): describe ADV entries and controls",
+ "merged_at": "2026-12-13T16:27:41Z",
+ "files": [
+  {
+   "filename": "cmd/achcli/describe/file.go",
+   "status": "modified",
+   "additions": 49,
+   "deletions": 2,
+   "patch": "@@ -97,8 +97,14 @@ func File(ww io.Writer, file *ach.File, opts *Opts) {\n \t\t\tdumpAddenda99Contested(w, e.Addenda99Contested)\n \t\t}\n \n-\t\tbc := file.Batches[i].GetControl()\n-\t\tif bc != nil {\n+\t\tadvEntries := file.Batches[i].GetADVEntries()\n+\t\tfor j := range advEntries {\n+\t\t\tdumpADVEntry(w, opts, advEntries[j])\n+\t\t}\n+\n+\t\tif bh != nil && bh.StandardEntryClassCode == ach.ADV {\n+\t\t\tdumpADVBatchControl(w, opts, file.Batches[i].GetADVControl())\n+\t\t} else if bc := file.Batches[i].GetControl(); bc != nil {\n \t\t\tfmt.Fprintln(w, \"\\n  ServiceClassCode\\tEntryAddendaCount\\tEntryHash\\tTotalDebits\\tTotalCredits\\tMACCode\\tODFIIdentification\\tBatchNumber\")\n \n \t\t\tdebitTotal := formatAmount(opts.PrettyAmounts, bc.TotalDebitEntryDollarAmount)\n@@ -177,6 +183,10 @@ func File(ww io.Writer, file *ach.File, opts *Opts) {\n \t}\n \n \t// FileControl\n+\tif file.IsADV() {\n+\t\tdumpADVFileControl(w, opts, &file.ADVControl)\n+\t\treturn\n+\t}\n \tfmt.Fprintln(w, \"\\n  BatchCount\\tBlockCount\\tEntryAddendaCount\\tTotalDebitAmount\\tTotalCreditAmount\")\n \n \tdebitTotal := formatAmount(opts.PrettyAmounts, fc.TotalDebitEntryDollarAmountInFile)\n@@ -195,6 +205,43 @@ func formatAmount(prettyAmounts bool, amt int) string {\n \treturn printer.Sprint(formatter)\n }\n \n+func dumpADVEntry(w *tabwriter.Writer, opts *Opts, e *ach.ADVEntryDetail) {\n+\tif e == nil {\n+\t\treturn\n+\t}\n+\n+\tfmt.Fprintln(w, \"\\n    TransactionCode\\tRDFIIdentification\\tAccountNumber\\tAmount\\tName\\tAdviceRoutingNumber\\tFileIdentification\\tACHOperatorData\\tDiscretionaryData\\tACHOperatorRoutingNumber\\tJulianDay\\tSequenceNumber\\tCategory\")\n+\n+\tamount := formatAmount(opts.PrettyAmounts, e.Amount)\n+\tfmt.Fprintf(w, \"    %d %s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n\",\n+\t\te.TransactionCode, transactionCodes[e.TransactionCode], e.RDFIIdentificationField(), e.DFIAccountNumberField(), amount, e.IndividualNameField(),\n+\t\te.AdviceRoutingNumberField(), e.FileIdentificationField(), e.ACHOperatorDataField(), e.DiscretionaryDataField(), e.ACHOperatorRoutingNumberField(),\n+\t\te.JulianDateDayField(), e.SequenceNumberField(), e.Category)\n+\n+\tdumpAddenda99(w, opts, e.Addenda99)\n+}\n+\n+func dumpADVBatchControl(w *tabwriter.Writer, opts *Opts, bc *ach.ADVBatchControl) {\n+\tif bc == nil {\n+\t\treturn\n+\t}\n+\n+\tfmt.Fprintln(w, \"\\n  ServiceClassCode\\tEntryAddendaCount\\tEntryHash\\tTotalDebits\\tTotalCredits\\tACHOperatorData\\tODFIIdentification\\tBatchNumber\")\n+\n+\tdebitTotal := formatAmount(opts.PrettyAmounts, bc.TotalDebitEntryDollarAmount)\n+\tcreditTotal := formatAmount(opts.PrettyAmounts, bc.TotalCreditEntryDollarAmount)\n+\tfmt.Fprintf(w, \"  %d %s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n\",\n+\t\tbc.ServiceClassCode, serviceClassCodes[bc.ServiceClassCode], bc.EntryAddendaCountField(), bc.EntryHashField(), debitTotal, creditTotal, bc.ACHOperatorDataField(), bc.ODFIIdentificationField(), bc.BatchNumberField())\n+}\n+\n+func dumpADVFileControl(w *tabwriter.Writer, opts *Opts, fc *ach.ADVFileControl) {\n+\tfmt.Fprintln(w, \"\\n  BatchCount\\tBlockCount\\tEntryAddendaCount\\tTotalDebitAmount\\tTotalCreditAmount\")\n+\n+\tdebitTotal := formatAmount(opts.PrettyAmounts, fc.TotalDebitEntryDollarAmountInFile)\n+\tcreditTotal := formatAmount(opts.PrettyAmounts, fc.TotalCreditEntryDollarAmountInFile)\n+\tfmt.Fprintf(w, \"  %s\\t%s\\t%s\\t%s\\t%s\\n\", fc.BatchCountField(), fc.BlockCountField(), fc.EntryAddendaCountField(), debitTotal, creditTotal)\n+}\n+\n func dumpAddenda02(w *tabwriter.Writer, a *ach.Addenda02) {\n \tif a == nil {\n \t\treturn"
+  },
+  {
+   "filename": "cmd/achcli/describe/file_test.go",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -227,3 +227,30 @@ func TestDescribeRefusedNOC_Options(t *testing.T) {\n func TestDescribeRefusedNOC_Absent(t *testing.T) {\n \trequire.NotContains(t, describeFixture(t, \"cor-example.ach\", nil), \"Addenda98Refused\")\n }\n+\n+func TestDescribeADV(t *testing.T) {\n+\tfile, err := ach.ReadFile(filepath.Join(\"..\", \"..\", \"..\", \"test\", \"testdata\", \"adv.ach\"))\n+\trequire.NoError(t, err)\n+\n+\tvar buf bytes.Buffer\n+\tFile(&buf, file, &Opts{\n+\t\tOptions: mask.Options{\n+\t\t\tMaskNames:          true,\n+\t\t\tMaskAccountNumbers: true,\n+\t\t},\n+\t})\n+\tif testing.Verbose() {\n+\t\tos.Stdout.Write(buf.Bytes())\n+\t}\n+\tout := buf.String()\n+\n+\t// ADVEntryDetail records, with account numbers and names masked\n+\trequire.Contains(t, out, \"*******8-99\")\n+\trequire.NotContains(t, out, \"744-5678-99\")\n+\trequire.Contains(t, out, \"Na**\")\n+\trequire.NotRegexp(t, `250000\\s+Name\\s`, out)\n+\n+\t// ADVBatchControl and ADVFileControl totals\n+\trequire.Regexp(t, `280 \\(Accounting Advice\\)\\s+000002\\s+0046276020\\s+250000\\s+50000\\s+Company Name, Inc\\s+12104288\\s+0000001`, out)\n+\trequire.Regexp(t, `000001\\s+000001\\s+00000002\\s+250000\\s+50000`, out)\n+}"
+  },
+  {
+   "filename": "cmd/achcli/describe/mask/mask.go",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 0,
+   "patch": "@@ -64,13 +64,15 @@ func File(file *ach.File, options Options) *ach.File {\n \tout := ach.NewFile()\n \tout.Header = file.Header\n \tout.Control = file.Control\n+\tout.ADVControl = file.ADVControl\n \n \tfor b := range file.Batches {\n \t\tbatch, _ := ach.NewBatch(file.Batches[b].GetHeader())\n \t\tif batch == nil {\n \t\t\tcontinue\n \t\t}\n \t\tbatch.SetControl(file.Batches[b].GetControl())\n+\t\tbatch.SetADVControl(file.Batches[b].GetADVControl())\n \n \t\tentries := file.Batches[b].GetEntries()\n \t\tfor e := range entries {\n@@ -116,6 +118,18 @@ func File(file *ach.File, options Options) *ach.File {\n \t\t\tbatch.AddEntry(entries[e])\n \t\t}\n \n+\t\tadvEntries := file.Batches[b].GetADVEntries()\n+\t\tfor e := range advEntries {\n+\t\t\tif options.MaskAccountNumbers {\n+\t\t\t\tadvEntries[e].DFIAccountNumber = Number(advEntries[e].DFIAccountNumberField())\n+\t\t\t}\n+\t\t\tif options.MaskNames {\n+\t\t\t\tadvEntries[e].IndividualName = Name(advEntries[e].IndividualNameField())\n+\t\t\t}\n+\n+\t\t\tbatch.AddADVEntry(advEntries[e])\n+\t\t}\n+\n \t\tout.AddBatch(batch)\n \t}\n "
+  }
+ ],
+ "test_files": [
+  "cmd/achcli/describe/file_test.go"
+ ]
+}

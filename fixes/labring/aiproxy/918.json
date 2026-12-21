@@ -1,0 +1,33 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 918,
+ "url": "https://github.com/labring/aiproxy/pull/918",
+ "title": "fix(gemini): report error on clean EOF before finishReason in Claude and native streams",
+ "merged_at": "2026-12-17T11:54:40Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/gemini/claude.go",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 4,
+   "patch": "@@ -257,8 +257,10 @@ func ClaudeStreamHandler(\n \t\t\tbreak\n \t\t}\n \n+\t\tfirstChunk := !sentMessageStart\n+\n \t\t// Send message_start event (only once)\n-\t\tif !sentMessageStart {\n+\t\tif firstChunk {\n \t\t\tsentMessageStart = true\n \n \t\t\tmessageStartResp := relaymodel.ClaudeStreamResponse{\n@@ -295,6 +297,10 @@ func ClaudeStreamHandler(\n \n \t\tif geminiResponse.IsPromptBlocked() {\n \t\t\tstopReason = relaymodel.ClaudeStopReasonRefusal\n+\n+\t\t\tif firstChunk {\n+\t\t\t\tfinished = true\n+\t\t\t}\n \t\t}\n \n \t\t// Process each candidate\n@@ -412,9 +418,10 @@ func ClaudeStreamHandler(\n \t\treturn adaptor.DoResponseResult{}, relaymodel.UnwrittenStreamError(meta.Mode, scanner.Err())\n \t}\n \n-\t// A read failure must not be reported to the client as a completed stream.\n-\t// A stream that already failed or ended has nothing to report.\n-\tif err := scanner.Err(); err != nil && !finished {\n+\t// A read failure must not be reported to the client as a completed stream,\n+\t// and neither must a clean EOF before the finishReason that ends the\n+\t// answer. A stream that already failed or ended has nothing to report.\n+\tif err := streamEndErr(scanner.Err(), true, finished, failed); err != nil {\n \t\tlog.Error(\"error reading stream: \" + err.Error())\n \n \t\tcloseCurrentBlock()"
+  },
+  {
+   "filename": "core/relay/adaptor/gemini/main.go",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 4,
+   "patch": "@@ -2,6 +2,7 @@ package gemini\n \n import (\n \t\"bytes\"\n+\t\"errors\"\n \t\"net/http\"\n \t\"strconv\"\n \t\"strings\"\n@@ -353,7 +354,7 @@ func NativeStreamHandler(\n \n \t\t\ttrackStreamUsage(&usage, &outputText, &geminiResp)\n \n-\t\t\tif streamFinished(&geminiResp) {\n+\t\t\tif streamFinished(&geminiResp) || (!writed && geminiResp.IsPromptBlocked()) {\n \t\t\t\tfinished = true\n \t\t\t}\n \n@@ -371,9 +372,10 @@ func NativeStreamHandler(\n \t\twrited = true\n \t}\n \n-\t// A read failure must not be reported to the client as a completed stream.\n-\t// A stream that already failed or ended has nothing to report.\n-\tif err := scanner.Err(); err != nil && !finished && !failed {\n+\t// A read failure must not be reported to the client as a completed stream,\n+\t// and neither must a clean EOF before the finishReason that ends the\n+\t// answer. A stream that already failed or ended has nothing to report.\n+\tif err := streamEndErr(scanner.Err(), writed, finished, failed); err != nil {\n \t\tlog.Error(\"error reading stream: \" + err.Error())\n \n \t\tstreamErr := readError(meta, err)\n@@ -404,3 +406,19 @@ func NativeStreamHandler(\n \n \treturn adaptor.DoResponseResult{Usage: usage}, nil\n }\n+\n+func streamEndErr(scanErr error, writed, finished, failed bool) error {\n+\tif finished || failed {\n+\t\treturn nil\n+\t}\n+\n+\tif scanErr != nil {\n+\t\treturn scanErr\n+\t}\n+\n+\tif writed {\n+\t\treturn errors.New(\"stream ended before finishReason\")\n+\t}\n+\n+\treturn nil\n+}"
+  },
+  {
+   "filename": "core/relay/adaptor/gemini/stream_cut_test.go",
+   "status": "modified",
+   "additions": 91,
+   "deletions": 0,
+   "patch": "@@ -56,3 +56,94 @@ func TestStreamHandlerCleanEOF(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestClaudeStreamHandlerCleanEOF(t *testing.T) {\n+\tconst partial = `data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hel\"}]}}]}` +\n+\t\t\"\\n\\n\"\n+\n+\tfor _, tt := range []struct {\n+\t\tname     string\n+\t\tstream   string\n+\t\tcomplete bool\n+\t}{\n+\t\t{name: \"cut mid answer\", stream: partial},\n+\t\t{\n+\t\t\tname: \"finish reason\",\n+\t\t\tstream: partial + `data: {\"candidates\":[{\"index\":0,\"finishReason\":\"STOP\"}]}` +\n+\t\t\t\t\"\\n\\n\",\n+\t\t\tcomplete: true,\n+\t\t},\n+\t\t{\n+\t\t\tname: \"prompt blocked\",\n+\t\t\tstream: partial + `data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}` +\n+\t\t\t\t\"\\n\\n\",\n+\t\t},\n+\t\t{name: \"done without finish reason\", stream: partial + \"data: [DONE]\\n\\n\"},\n+\t} {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\trecorder, err := runGeminiStream(\n+\t\t\t\tt,\n+\t\t\t\tgemini.ClaudeStreamHandler,\n+\t\t\t\tmode.Anthropic,\n+\t\t\t\ttt.stream,\n+\t\t\t)\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tbody := recorder.Body.String()\n+\t\t\tassert.Contains(t, body, \"Hel\")\n+\n+\t\t\tif tt.complete {\n+\t\t\t\tassert.Contains(t, body, \"message_stop\")\n+\t\t\t\tassert.NotContains(t, body, \"upstream_error\")\n+\t\t\t} else {\n+\t\t\t\tassert.NotContains(t, body, \"message_stop\")\n+\t\t\t\tassert.Contains(t, body, \"event: error\")\n+\t\t\t\tassert.Contains(t, body, \"upstream_error\")\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n+func TestNativeStreamHandlerCleanEOF(t *testing.T) {\n+\tconst partial = `data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hel\"}]}}]}` +\n+\t\t\"\\n\\n\"\n+\n+\tfor _, tt := range []struct {\n+\t\tname     string\n+\t\tstream   string\n+\t\tcomplete bool\n+\t}{\n+\t\t{name: \"cut mid answer\", stream: partial},\n+\t\t{\n+\t\t\tname: \"finish reason\",\n+\t\t\tstream: partial + `data: {\"candidates\":[{\"index\":0,\"finishReason\":\"STOP\"}]}` +\n+\t\t\t\t\"\\n\\n\",\n+\t\t\tcomplete: true,\n+\t\t},\n+\t\t{\n+\t\t\tname: \"prompt blocked\",\n+\t\t\tstream: partial + `data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}` +\n+\t\t\t\t\"\\n\\n\",\n+\t\t},\n+\t\t{name: \"done without finish reason\", stream: partial + \"data: [DONE]\\n\\n\"},\n+\t} {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\trecorder, err := runGeminiStream(\n+\t\t\t\tt,\n+\t\t\t\tgemini.NativeStreamHandler,\n+\t\t\t\tmode.Gemini,\n+\t\t\t\ttt.stream,\n+\t\t\t)\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tbody := recorder.Body.String()\n+\t\t\tassert.Contains(t, body, \"Hel\")\n+\n+\t\t\tif tt.complete {\n+\t\t\t\tassert.NotContains(t, body, \"upstream_error\")\n+\t\t\t} else {\n+\t\t\t\tassert.Contains(t, body, \"upstream_error\")\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/gemini/stream_cut_test.go"
+ ]
+}

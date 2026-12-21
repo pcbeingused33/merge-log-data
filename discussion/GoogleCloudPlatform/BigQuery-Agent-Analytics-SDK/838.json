@@ -1,0 +1,40 @@
+{
+ "repo": "GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK",
+ "number": 838,
+ "url": "https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK/pull/838",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-13T13:00:20Z",
+   "body": "Looks good to me — verified the updated `EXPORT DATA` statement against the BigQuery `CLOUD_BIGTABLE` export specification and confirmed locally that `tests/test_deploy_sql_parity.py` passes (`104 passed`) while failing against the pre-PR SQL on each of the four defects (`uri`, external-table keys in `bigtable_options`, flat non-`STRUCT` columns, and raw `TIMESTAMP`).\n\nNon-blocking suggestions you may want to consider (either here or in a quick follow-up):\n\n1. **P2 — `BT_APP_PROFILE` prerequisites (`deploy/continuous_queries/bigtable_dashboard.sql:36-37`, `deploy/continuous_queries/README.md:35-36`):** BigQuery's Bigtable export limitations require an app profile with **single-cluster routing**, **low request priority (`PRIORITY_LOW`)**, and a cluster **colocated with the BigQuery dataset**. Since Bigtable defaults new profiles to high priority, expanding the placeholder note to call out low priority and colocation will prevent setup errors.\n2. **P2 — Cell timestamps (`deploy/continuous_queries/bigtable_dashboard.sql:55-73`):** Without a `_CHANGE_TIMESTAMP` column, exported cells receive timestamp `0` (Unix epoch), which causes age-based GC rules on the `metrics` family to treat newly exported cells as immediately expired and limits timestamp-range queries. Adding `TIMESTAMP_TRUNC(timestamp, MILLISECOND) AS _CHANGE_TIMESTAMP` (or `timestamp AS _CHANGE_TIMESTAMP`) matches the documented pattern — note the new test's `^  \\) AS metrics$` anchor would need `,?$` to accept the trailing comma.\n3. **P2 — Broader timestamp guard in `tests/test_deploy_sql_parity.py:221`:** `(?m)^\\s*timestamp,?$` only catches a bare `timestamp` line; `timestamp AS event_timestamp` or `TIMESTAMP_TRUNC(timestamp, SECOND) AS event_timestamp` would still pass. Checking the matched `STRUCT` body with `re.search(r\"\\btimestamp\\b(?!\\s+AS\\s+STRING\\))\", struct_body, re.I)` catches those variants while passing the current SQL.\n4. **P3 — Optional test/doc polish:**\n   - Pinning `format = 'CLOUD_BIGTABLE'` and the `rowkey` alias, adding an explicit `assert` before indexing the `bigtable_options` regex match (avoids a `TypeError` if omitted), and relaxing the `STRUCT(...) AS <family>` regex for case/whitespace/trailing comma makes the parity test less brittle.\n   - `deploy/continuous_queries/README.md:36` is missing a trailing period after `` `BT_APP_PROFILE` ``, and `CHANGELOG.md:31-34` could note the new required `BT_APP_PROFILE` placeholder.\n   - *(Pre-existing / separate issue)* All continuous-query templates call `APPENDS(TABLE ...)` without a `start_timestamp`, which fails once `agent_events` is older than the 7-day time-travel window; passing `CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE` (as in the PRD snippet) would avoid that in a follow-up.\n\n*(Note: verified against local pytest and the documented export contract — not executed against a live BigQuery/Bigtable project; fork unit-test CI workflows still need maintainer workflow approval if required by branch protection.)*\n"
+  },
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-13T14:16:36Z",
+   "body": "Thanks for this. The template itself now looks right to me: the `uri` with the app profile, `bigtable_options` trimmed to the column family mapping, the non-key columns grouped under the `metrics` struct, and the event time cast to `STRING` all line up with how `EXPORT DATA` to Bigtable is documented.\n\nThe one thing I'd like fixed before this goes in is the new guard for the timestamp. In `tests/test_deploy_sql_parity.py` (around lines 215-221) the check only rejects a line that is exactly `timestamp` (optionally with a comma). If someone later drops the cast but keeps the dashboard field name, i.e. `timestamp AS event_timestamp` inside the struct, the test stays green even though every row would again carry a raw `TIMESTAMP` cell, which Bigtable export doesn't accept. I tried that exact edit on a copy and the whole parity module still passed. Since this test is the only thing standing between the template and a repeat of the original bug, it should catch that case: for example, require `CAST(timestamp AS STRING) AS event_timestamp` (tolerant of whitespace and case) inside the captured `metrics` struct, so the separate row key cast can't satisfy it.\n\nA few smaller things, none of which need to hold this up:\n\n- While you're in the test, asserting `format = 'CLOUD_BIGTABLE'` and a top-level `AS rowkey` would make it fail closed if either were removed; right now deleting the format line or renaming the row key still passes.\n- The app profile note in the SQL and in `deploy/continuous_queries/README.md` mentions single-cluster routing, but BigQuery also needs the profile to use low request priority and to target a cluster in the dataset's region. Bigtable profiles default to high priority, so it's easy to follow the current steps and still have the export rejected.\n- The PR body mentions 102 passed / 2 skipped; I see 104 passed for that module when the optional cases run, which is fine, just a heads-up.\n"
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-13T15:05:43Z",
+   "body": "Thanks for tightening the test. It now requires `CAST(timestamp AS STRING) AS event_timestamp` inside the `metrics` struct, so dropping the cast (including the `timestamp AS event_timestamp` variant I mentioned) fails, and the template itself matches the documented `EXPORT DATA` to Bigtable shape. Approving. I collected a few remaining non-blocking notes, mostly further hardening of that check plus some pre-existing doc issues, in a follow-up issue.\n"
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-13T15:05:48Z",
+   "body": "Thanks for the follow-up — looks great at `b9936e63`:\n\n- `deploy/continuous_queries/bigtable_dashboard.sql` and `deploy/continuous_queries/README.md` now call out single-cluster routing, low request priority, and dataset colocation for `BT_APP_PROFILE` (plus the trailing README period), with executable SQL unchanged.\n- `tests/test_deploy_sql_parity.py` (`104 passed`) now pins `format = 'CLOUD_BIGTABLE'`, the `AS rowkey,` projection, and `CAST(timestamp AS STRING) AS event_timestamp` (catching dropped/misspelled `format`, renamed `rowkey`, and uncast/truncated `event_timestamp` replacements).\n\nLGTM! (Tiny optional nits if you touch the file again later: allowing double-quoted / case-insensitive `format` and flexible indentation on `AS rowkey,` avoids false failures on valid formatting edits, and \"in the dataset's location\" covers multi-region `US`/`EU` datasets alongside single regions.)\n"
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-13T14:36:33Z",
+   "body": "\nThanks, good catch. The parity test now requires `CAST(timestamp AS STRING) AS event_timestamp` inside the `metrics` struct (whitespace and case tolerant), so `timestamp AS event_timestamp` fails it. It also asserts `format = 'CLOUD_BIGTABLE'` and the `rowkey` alias, and the SQL and README notes now mention low request priority and a cluster in the dataset's region. On the counts: 102 passed / 2 skipped is without the optional cases; with them it is the 104 you saw.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

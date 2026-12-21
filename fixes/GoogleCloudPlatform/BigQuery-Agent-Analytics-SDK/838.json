@@ -1,0 +1,47 @@
+{
+ "repo": "GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK",
+ "number": 838,
+ "url": "https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK/pull/838",
+ "title": "fix(deploy): use valid CLOUD_BIGTABLE export options in bigtable_dashboard.sql",
+ "merged_at": "2026-12-13T17:54:43Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n \n ### Fixed\n \n+- **`bigtable_dashboard.sql` uses the `CLOUD_BIGTABLE` export shape (#814)** —\n+  it now sets the required `uri`, keeps only `columnFamilies` in\n+  `bigtable_options`, and writes the metrics as a `STRUCT` named `metrics`,\n+  with the event time cast to `STRING` as `event_timestamp`.\n - `SessionTrace.extract_tool_trajectory()` no longer raises on a non-string\n   `event_type` such as pandas `NA` (follow-up to #830/#831; #836).\n - `TraceReplayRunner.replay_session()` no longer raises on a non-string"
+  },
+  {
+   "filename": "deploy/continuous_queries/README.md",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 3,
+   "patch": "@@ -26,12 +26,15 @@ error detection, and alerting in real time.\n | [session_scoring.sql](session_scoring.sql) | Live session quality scoring |\n | [realtime_error_analysis.sql](realtime_error_analysis.sql) | Real-time error detection and classification |\n | [pubsub_alerting.sql](pubsub_alerting.sql) | Pub/Sub event alerting |\n-| [bigtable_dashboard.sql](bigtable_dashboard.sql) | Bigtable metrics aggregation for dashboards |\n+| [bigtable_dashboard.sql](bigtable_dashboard.sql) | Per-event Bigtable metrics for dashboards |\n \n ## Activate a Template\n \n 1. Set up the reservation ([setup_reservation.md](setup_reservation.md))\n-2. Replace `PROJECT`, `DATASET`, and `REGION` placeholders in the chosen SQL file\n+2. Replace `PROJECT`, `DATASET`, and `REGION` placeholders in the chosen SQL file.\n+   `bigtable_dashboard.sql` also needs `BT_PROJECT`, `BT_INSTANCE`, `BT_TABLE`,\n+   and `BT_APP_PROFILE`. The app profile must use single-cluster routing and low\n+   request priority, and target a cluster in the dataset's region.\n 3. Run with the continuous flag:\n \n ```bash\n@@ -46,4 +49,4 @@ bq query --use_legacy_sql=false --continuous=true < session_scoring.sql\n | `session_scoring.sql` | Session quality scoring template |\n | `realtime_error_analysis.sql` | Error detection template |\n | `pubsub_alerting.sql` | Pub/Sub alerting template |\n-| `bigtable_dashboard.sql` | Bigtable aggregation template |\n+| `bigtable_dashboard.sql` | Bigtable per-event metrics template |"
+  },
+  {
+   "filename": "deploy/continuous_queries/bigtable_dashboard.sql",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 20,
+   "patch": "@@ -33,6 +33,9 @@\n --   BT_PROJECT   — Bigtable project (often same as PROJECT)\n --   BT_INSTANCE  — Bigtable instance ID\n --   BT_TABLE     — Bigtable table name\n+--   BT_APP_PROFILE — Bigtable app profile ID (use single-cluster\n+--                    routing and low request priority, with the\n+--                    cluster in the dataset's region)\n --\n -- Start the continuous query:\n --   bq query --use_legacy_sql=false --continuous=true \\\n@@ -42,33 +45,32 @@ EXPORT DATA\n OPTIONS (\n   format = 'CLOUD_BIGTABLE',\n   overwrite = true,\n+  uri = 'https://bigtable.googleapis.com/projects/BT_PROJECT/instances/BT_INSTANCE/appProfiles/BT_APP_PROFILE/tables/BT_TABLE',\n   bigtable_options = \"\"\"{\n-    \"projectId\": \"BT_PROJECT\",\n-    \"instanceId\": \"BT_INSTANCE\",\n-    \"tableId\": \"BT_TABLE\",\n     \"columnFamilies\": [{\n-      \"familyId\": \"metrics\",\n-      \"onlyReadLatest\": true\n+      \"familyId\": \"metrics\"\n     }]\n   }\"\"\"\n )\n AS\n SELECT\n   CONCAT(session_id, '#', CAST(timestamp AS STRING)) AS rowkey,\n-  session_id,\n-  event_type,\n-  agent,\n-  CAST(\n-    JSON_VALUE(latency_ms, '$.total_ms') AS FLOAT64\n-  ) AS latency_total_ms,\n-  event_type = 'TOOL_STARTING' AS is_tool_call,\n-  event_type = 'TOOL_ERROR' AS is_tool_error,\n-  event_type = 'LLM_REQUEST' AS is_llm_call,\n-  event_type = 'USER_MESSAGE_RECEIVED' AS is_user_turn,\n-  (COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE)\n-   OR COALESCE(LOWER(TRIM(error_message)) NOT IN\n-               ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE)\n-   OR COALESCE(status = 'ERROR', FALSE)) AS is_error,\n-  timestamp\n+  STRUCT(\n+    session_id,\n+    event_type,\n+    agent,\n+    CAST(\n+      JSON_VALUE(latency_ms, '$.total_ms') AS FLOAT64\n+    ) AS latency_total_ms,\n+    event_type = 'TOOL_STARTING' AS is_tool_call,\n+    event_type = 'TOOL_ERROR' AS is_tool_error,\n+    event_type = 'LLM_REQUEST' AS is_llm_call,\n+    event_type = 'USER_MESSAGE_RECEIVED' AS is_user_turn,\n+    (COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE)\n+     OR COALESCE(LOWER(TRIM(error_message)) NOT IN\n+                 ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE)\n+     OR COALESCE(status = 'ERROR', FALSE)) AS is_error,\n+    CAST(timestamp AS STRING) AS event_timestamp\n+  ) AS metrics\n FROM\n   APPENDS(TABLE `PROJECT.DATASET.agent_events`);"
+  },
+  {
+   "filename": "docs/prd_unified_analytics_interface.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -757,7 +757,7 @@ AS (\n     STRUCT(\n       base.session_id,\n       base.agent,\n-      base.timestamp,\n+      CAST(base.timestamp AS STRING) AS event_timestamp,\n       JSON_VALUE(analysis.ml_generate_text_llm_result, \"$.quality_score\") AS quality_score,\n       JSON_VALUE(analysis.ml_generate_text_llm_result, \"$.outcome\") AS outcome,\n       JSON_VALUE(analysis.ml_generate_text_llm_result, \"$.summary\") AS summary"
+  },
+  {
+   "filename": "tests/test_deploy_sql_parity.py",
+   "status": "modified",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -15,6 +15,7 @@\n \"\"\"Parity tests for shipped deployment SQL.\"\"\"\n \n from collections import Counter\n+import json\n from pathlib import Path\n import re\n import sqlite3\n@@ -188,6 +189,45 @@ def _cloud_pubsub_export_uris(sql):\n   return uris\n \n \n+def test_cloud_bigtable_export_is_well_formed():\n+  sql = _read_required(\n+      _ROOT / \"deploy\" / \"continuous_queries\" / \"bigtable_dashboard.sql\"\n+  )\n+  code = _without_full_line_comments(sql)\n+  options = _EXPORT_OPTIONS_RE.search(code).group(\"options\")\n+\n+  assert re.search(r\"\\bformat\\s*=\\s*'CLOUD_BIGTABLE'\", options)\n+  assert re.search(r\"(?m)^  \\S.* AS rowkey,$\", code), \"No rowkey column\"\n+\n+  uri = _URI_OPTION_RE.search(options)\n+  assert uri, \"CLOUD_BIGTABLE export has no uri\"\n+  assert re.fullmatch(\n+      r\"https://bigtable\\.googleapis\\.com/projects/[\\w-]+/instances/[\\w-]+/\"\n+      r\"appProfiles/[\\w-]+/tables/[\\w-]+\",\n+      uri.group(\"uri\"),\n+  )\n+\n+  config = json.loads(\n+      re.search(r'bigtable_options\\s*=\\s*\"\"\"(.*?)\"\"\"', options, re.DOTALL)[1]\n+  )\n+  assert set(config) == {\"columnFamilies\"}\n+  families = config[\"columnFamilies\"]\n+  for family in families:\n+    assert set(family) <= {\"familyId\", \"encoding\", \"columns\"}\n+\n+  # Each column family is a STRUCT column; raw TIMESTAMP cells are rejected.\n+  for family in families:\n+    struct = re.search(\n+        rf\"(?ms)^  STRUCT\\($(.*?)^  \\) AS {family['familyId']}$\", code\n+    )\n+    assert struct, f\"No STRUCT column for family {family['familyId']}\"\n+    assert not re.search(r\"(?m)^\\s*timestamp,?$\", struct[1])\n+    assert re.search(\n+        r\"(?i)\\bCAST\\(\\s*timestamp\\s+AS\\s+STRING\\s*\\)\\s+AS\\s+event_timestamp\\b\",\n+        struct[1],\n+    ), \"event_timestamp must be the event time cast to STRING\"\n+\n+\n def _extract_where_clause(sql):\n   \"\"\"Returns the condition of the file's only WHERE clause.\"\"\"\n   code = _without_full_line_comments(sql)"
+  }
+ ],
+ "test_files": [
+  "tests/test_deploy_sql_parity.py"
+ ]
+}

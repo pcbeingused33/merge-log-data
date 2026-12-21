@@ -1,0 +1,53 @@
+{
+ "repo": "1Password/shell-plugins",
+ "number": 740,
+ "url": "https://github.com/1Password/shell-plugins/pull/740",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-18T20:23:25Z",
+   "body": "Thanks for this! The import side looks right. I tested it with real doctl on Linux: after `doctl auth init` plus `doctl auth init --context staging` and `--context production`, the importer offers all three tokens with the context names as labels, where main only offers the default one. Tests pass, and the new cases fail on main as expected.\n\nOne thing I'd like to see in this PR, plus two optional notes, all inline:\n\n- **Provisioning (main ask):** doctl ignores `DIGITALOCEAN_ACCESS_TOKEN` when a named context is active, so the named-context tokens this PR imports don't actually get used. Suggested fix: also provision `DIGITALOCEAN_CONTEXT=default`.\n- **Optional:** label the default token `default` when named contexts are present, so it's easy to tell apart in the import list.\n- **Optional / FYI:** named contexts can also hold AMD DevCloud tokens."
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-19T17:47:06Z",
+   "body": "Thanks @pcbeingused33 for the quick turnaround, and for calling out the `doctl auth list` side effect!\n\nI retested the new commit with real doctl 2.19.0 on Linux: the importer offers all three tokens (with the default one labelled `default`), and with the new provisioner doctl uses the 1Password token even when a named context is active in `config.yaml`, including after the plaintext token is removed from it. An explicit `--context` still takes precedence, as expected. Agreed on leaving the AMD DevCloud case as is.\n\nLGTM, thanks for the contribution!\n"
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "plugins/digitalocean/personal_access_token.go",
+   "created_at": "2026-12-18T20:19:15Z",
+   "body": "Optional: once named contexts are offered next to it, the default token is the only candidate without a label, so it's not obvious which one it is in the import list. Labelling it `default` only when `auth-contexts` is present keeps the existing single-token cases (and their tests) unchanged:\n\n```suggestion\n\t\tif config.AccessToken != \"\" {\n\t\t\tcandidate := sdk.ImportCandidate{\n\t\t\t\tFields: map[sdk.FieldName]string{\n\t\t\t\t\tfieldname.Token: config.AccessToken,\n\t\t\t\t},\n\t\t\t}\n\t\t\tif len(config.AuthContexts) > 0 {\n\t\t\t\tcandidate.NameHint = \"default\"\n\t\t\t}\n\t\t\tout.AddCandidate(candidate)\n\t\t}\n```\n\n(Pairs with the test suggestion on `config file with auth contexts`.)"
+  },
+  {
+   "role": "contributor",
+   "path": "plugins/digitalocean/personal_access_token.go",
+   "created_at": "2026-12-18T20:19:15Z",
+   "body": "**doctl doesn't use the provisioned token when a named context is active**\n\nThis is the part I'd like to pair with a provisioner change. The plugin hands doctl the token through `DIGITALOCEAN_ACCESS_TOKEN`, but doctl only reads that variable for the `default` context. For any other context, [`getContextAccessToken`](https://github.com/digitalocean/doctl/blob/v2.19.0/commands/command_config.go#L221-L238) reads the token straight from `auth-contexts` in `config.yaml`. So, for a token imported by this loop:\n\n1. With a named context active (`context: staging` in `config.yaml`, like the new fixture, or `--context staging`), doctl keeps authenticating with the plaintext token from `config.yaml` and ignores the token 1Password provisions.\n2. If the user then removes the plaintext token from `config.yaml` to rely on 1Password, doctl fails with `access token is required`.\n\nThe gap was already there on main, but this PR is what makes named-context tokens show up in `op plugin init doctl`, so I think it's worth closing in the same PR.\n\n**Suggestion:** also provision `DIGITALOCEAN_CONTEXT=default`. With doctl 2.19.0 I checked that setting it alongside `DIGITALOCEAN_ACCESS_TOKEN` makes doctl use the provisioned token even when `config.yaml` has `context: staging`, including after the plaintext staging token is removed. An explicit `--context` flag still wins over the env var, which seems fine since that's a deliberate choice.\n\n`provision.EnvVars` only maps env vars to item fields, so this needs a small wrapper, e.g. a new `plugins/digitalocean/provisioner.go`:\n\n```go\npackage digitalocean\n\nimport (\n\t\"context\"\n\n\t\"github.com/1Password/shell-plugins/sdk\"\n\t\"github.com/1Password/shell-plugins/sdk/provision\"\n\t\"github.com/1Password/shell-plugins/sdk/schema/fieldname\"\n)\n\n// doctl only reads DIGITALOCEAN_ACCESS_TOKEN for its \"default\" context; for a named context it\n// reads the token from auth-contexts in config.yaml. Pin the default context so the provisioned\n// token is used whichever context is active in the config file.\ntype doctlProvisioner struct {\n\tsdk.Provisioner\n}\n\nfunc DoctlProvisioner() sdk.Provisioner {\n\treturn doctlProvisioner{\n\t\tProvisioner: provision.EnvVars(map[string]sdk.FieldName{\n\t\t\t\"DIGITALOCEAN_ACCESS_TOKEN\": fieldname.Token,\n\t\t}),\n\t}\n}\n\nfunc (p doctlProvisioner) Provision(ctx context.Context, in sdk.ProvisionInput, out *sdk.ProvisionOutput) {\n\tp.Provisioner.Provision(ctx, in, out)\n\tout.AddEnvVar(\"DIGITALOCEAN_CONTEXT\", \"default\")\n}\n\nfunc (p doctlProvisioner) Description() string {\n\treturn \"Provision environment variables: DIGITALOCEAN_ACCESS_TOKEN, DIGITALOCEAN_CONTEXT\"\n}\n```\n\nThen in `PersonalAccessToken()` use `DefaultProvisioner: DoctlProvisioner(),` (and drop the `provision` import from this file), and add `\"DIGITALOCEAN_CONTEXT\": \"default\",` to the expected environment in `TestPersonalAccessTokenProvisioner`. I tried exactly this locally: tests, `go vet` and `make digitalocean/validate` pass."
+  },
+  {
+   "role": "contributor",
+   "path": "plugins/digitalocean/personal_access_token.go",
+   "created_at": "2026-12-18T20:19:15Z",
+   "body": "FYI, no change needed unless you see a clean way: named contexts can also hold AMD DevCloud tokens (saved with `doctl auth init --context amd --token-validation-server https://devcloud.amd.com`), and those would be imported here as DigitalOcean tokens. I don't think the file alone says which kind a token is, so this may just be worth knowing."
+  },
+  {
+   "role": "contributor",
+   "path": "plugins/digitalocean/personal_access_token_test.go",
+   "created_at": "2026-12-18T20:19:15Z",
+   "body": "If you take the `default` name hint suggestion, this expectation needs it too:\n\n```suggestion\n\t\t\t\t{\n\t\t\t\t\tNameHint: \"default\",\n\t\t\t\t\tFields: map[sdk.FieldName]string{\n```"
+  }
+ ],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-18T22:02:08Z",
+   "body": "Thanks for testing with real doctl. I added both changes:\n\n- The provisioner now also sets `DIGITALOCEAN_CONTEXT=default` (new `provisioner.go`, as you suggested), so the provisioned token is used even when a named context is active in `config.yaml`. An explicit `--context` flag still takes precedence. One visible effect: under `op`, `doctl auth list` will show `default` as current.\n- The default token is labelled `default` when named contexts are present.\n\nI left the AMD DevCloud case as is, since I don't see a way to tell those tokens apart from the config file alone.\n\n---\n*This comment was drafted with AI assistance.*\n"
+  }
+ ]
+}

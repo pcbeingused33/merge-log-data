@@ -1,0 +1,22 @@
+{
+ "repo": "GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK",
+ "number": 842,
+ "url": "https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK/pull/842",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-13T14:53:15Z",
+   "body": "Thanks, this looks right. All the legacy templates now call `ML.GENERATE_TEXT` / `ML.GENERATE_EMBEDDING` as table functions in `FROM`, with `flatten_json_output` and the `ml_generate_*_result` columns lined up with the existing `failure_judge` pattern, and the output aliases that callers read (`evaluation`, `facets_json`, `analysis`, `category`, `embedding`) are unchanged. The new SQL-shape tests fail on main and pass here. I put a couple of non-blocking notes in a follow-up issue.\n"
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-13T15:47:04Z",
+   "body": "LGTM — verified all 8 rewritten `ML.GENERATE_TEXT` / `ML.GENERATE_EMBEDDING` templates (and all 9 legacy call sites across `src/`):\n\n### Verification Summary\n- **GoogleSQL TVF contract:** Every call sits in `FROM` (`8/8` `TVF` parse nodes at HEAD vs `8/8` scalar `FunctionCall` nodes at merge-base), feeds the required `prompt` / `content` input column, sets `TRUE AS flatten_json_output` for text queries, reads `ml_generate_text_llm_result` / `ml_generate_embedding_result`, and preserves passthrough columns, filters, `LIMIT`s, bound parameters, and model-ref escaping.\n- **Local tests & runtime probes:** `395 passed` across the 6 modified/new test files, `1,981 passed` across 24 related unit suites, `96` SQL-shape failures on merge-base (`0` setup errors), and real `bigquery.Row` NULL/empty-result probes crash no caller. `CHANGELOG.md` adds one entry under `## [Unreleased]` → `### Fixed` cleanly.\n- **CI note:** `check-changes` and `cla/google` are green (fork unit-test workflow is awaiting maintainer approval).\n\n### Non-Blocking Suggestions (Optional Follow-Ups)\n1. **Pin TVF input/output columns in `tests/test_legacy_ml_tvf_sql.py` (recommended):** Current assertions kill scalar reverts and missing `flatten_json_output`, but renaming `AS prompt` in any of the 4 text queries, renaming `AS content` in the index or drift-production inputs, or projecting `ml_generate_embedding_status`/`_statistics` as `embedding` still passes all 1,981 unit tests. Adding a small parametrized pin closes those gaps:\n   ```python\n   _TEXT_PROMPT_INPUTS = [\n       (evaluators._LEGACY_LLM_JUDGE_BATCH_QUERY, \") AS prompt\\n    FROM session_traces\"),\n       (feedback._LEGACY_SEMANTIC_GROUPING_QUERY, \") AS prompt\\n    FROM questions\"),\n       (insights._LEGACY_FACET_EXTRACTION_QUERY, \"AS prompt\\n    FROM transcripts\"),\n       (insights._LEGACY_ANALYSIS_QUERY, \"(SELECT @analysis_prompt AS prompt)\"),\n   ]\n\n   @pytest.mark.parametrize(\"query, prompt_input\", _TEXT_PROMPT_INPUTS)\n   def test_legacy_text_queries_feed_a_prompt_column(query, prompt_input):\n     assert prompt_input in query\n\n   @pytest.mark.parametrize(\n       \"query, calls\",\n       [\n           (feedback._LEGACY_SEMANTIC_DRIFT_QUERY, 2),\n           (ai_ml_integration.BigQueryAIClient._LEGACY_GENERATE_EMBEDDING_QUERY, 1),\n           (ai_ml_integration.EmbeddingSearchClient._LEGACY_INDEX_EMBEDDINGS_QUERY, 1),\n       ],\n   )\n   def test_legacy_embedding_queries_feed_content_and_read_the_embedding(query, calls):\n     assert len(re.findall(r\"\\bAS content\\b\", query, re.I)) == calls\n     assert len(re.findall(r\"ml_generate_embedding_result AS embedding\", query, re.I)) == calls\n   ```\n   Also consider making `_CALL` case-insensitive (`re.IGNORECASE`) and matching `ML\\.GENERATE_(?:TEXT|EMBEDDING)\\s*\\(` before checking the preceding token so `(ML.GENERATE_TEXT(` or comments before `MODEL` cannot slip past the scan.\n2. **Pre-existing / follow-up items (tracked in #845):** Projecting `ml_generate_text_status` / `ml_generate_embedding_status` (as `failure_judge._ML_GENERATE_TEXT_QUERY` already does), filtering NULL/empty embeddings before `ML.DISTANCE` + `ORDER BY distance ASC` in `feedback.py` (where `NULL` sorts first and triggers keyword fallback), optionally passing `STRUCT(TRUE AS flatten_json_output)` explicitly on embedding calls, and confirming on a live BigQuery dry-run/small run that `LIMIT` inside the TVF input subquery bounds remote model invocations as expected.\n"
+  }
+ ],
+ "review_comments": [],
+ "comments": []
+}

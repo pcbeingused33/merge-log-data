@@ -1,0 +1,33 @@
+{
+ "repo": "pypa/pipenv",
+ "number": 6882,
+ "url": "https://github.com/pypa/pipenv/pull/6882",
+ "title": "fix(clean): keep an existing pylock.toml",
+ "merged_at": "2026-12-13T20:13:53Z",
+ "files": [
+  {
+   "filename": "news/+clean-keep-existing-pylock.bugfix.rst",
+   "status": "added",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,2 @@\n+Keep an existing pylock.toml when running ``pipenv clean``,\n+instead of resolving again and overwriting the pinned versions."
+  },
+  {
+   "filename": "pipenv/routines/clean.py",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 10,
+   "patch": "@@ -86,16 +86,23 @@ def remove_extraneous_packages(project, dry_run=False, bare=False, system=False)\n def ensure_lockfile(project, pypi_mirror=None):\n     \"\"\"Ensures that a lockfile exists. If one exists but is out of date, warn\n     the user but do NOT re-lock -- ``pipenv clean`` should use the current\n-    Pipfile.lock as-is.  Only create a new lock file when none exists at all.\"\"\"\n-    if project.lockfile.exists:\n-        old_hash = project.lockfile.hash()\n-        new_hash = project.pipfile.calculate_hash()\n-        if new_hash != old_hash:\n-            err.print(\n-                f\"Pipfile.lock ({old_hash[-6:]}) out of date. \"\n-                \"Run `pipenv lock` to update.\",\n-                style=\"bold yellow\",\n-            )\n+    lockfile as-is. Only create a new lock file when none exists at all.\n+\n+    ``pylock.toml`` counts as a lockfile. Re-locking when it is the only\n+    lock would resolve again and overwrite the pinned versions.\n+    \"\"\"\n+    # Pipfile.lock and pylock.toml are both locks. ``exists`` is only the\n+    # former, so a pylock-only project used to fall through into do_lock.\n+    if project.lockfile.any_exists:\n+        if project.lockfile.exists:\n+            old_hash = project.lockfile.hash()\n+            new_hash = project.pipfile.calculate_hash()\n+            if new_hash != old_hash:\n+                err.print(\n+                    f\"Pipfile.lock ({old_hash[-6:]}) out of date. \"\n+                    \"Run `pipenv lock` to update.\",\n+                    style=\"bold yellow\",\n+                )\n     else:\n         lock_ctx = RoutineContext.from_cli(pypi_mirror=pypi_mirror)\n         do_lock(project, lock_ctx)"
+  },
+  {
+   "filename": "tests/unit/test_clean_routine.py",
+   "status": "modified",
+   "additions": 88,
+   "deletions": 0,
+   "patch": "@@ -87,3 +87,91 @@ def fake_subprocess_run(command, *args, **kwargs):\n     assert captured.err == \"Permission denied: [red]\\n\"\n     if bare:\n         assert captured.out == \"\"\n+\n+\n+def _project(tmp_path, monkeypatch, pipfile, pylock=None, lockfile=None):\n+    from pipenv.project import Project\n+\n+    (tmp_path / \"Pipfile\").write_text(pipfile)\n+    if pylock is not None:\n+        pylock.write()\n+    if lockfile is not None:\n+        (tmp_path / \"Pipfile.lock\").write_text(lockfile)\n+    monkeypatch.chdir(tmp_path)\n+    monkeypatch.setenv(\"PIPENV_PIPFILE\", str(tmp_path / \"Pipfile\"))\n+    return Project(chdir=False)\n+\n+\n+def test_ensure_lockfile_keeps_existing_pylock(tmp_path, monkeypatch):\n+    \"\"\"clean must not resolve when the only lockfile is pylock.toml.\n+\n+    Resolving would rewrite the pinned versions before uninstalling.\n+    \"\"\"\n+    from pipenv.routines.clean import ensure_lockfile\n+    from pipenv.utils.pylock import PylockFile\n+\n+    pylock = PylockFile(\n+        tmp_path / \"pylock.toml\",\n+        {\n+            \"lock-version\": \"1.0\",\n+            \"created-by\": \"test\",\n+            \"requires-python\": \">=3.11\",\n+            \"dependency-groups\": [\"dev\"],\n+            \"default-groups\": [\"default\"],\n+            \"packages\": [{\"name\": \"requests\", \"version\": \"2.32.3\"}],\n+        },\n+    )\n+    project = _project(\n+        tmp_path,\n+        monkeypatch,\n+        '[packages]\\nrequests = \"==2.32.3\"\\n\\n[pipenv]\\nuse_pylock = true\\n',\n+        pylock=pylock,\n+    )\n+    original = (tmp_path / \"pylock.toml\").read_bytes()\n+\n+    def fail_lock(*_args, **_kwargs):\n+        raise AssertionError(\"clean must not lock when pylock.toml already exists\")\n+\n+    monkeypatch.setattr(\"pipenv.routines.clean.do_lock\", fail_lock)\n+\n+    ensure_lockfile(project)\n+\n+    assert project.lockfile.exists is False\n+    assert project.lockfile.pylock_exists is True\n+    assert (tmp_path / \"pylock.toml\").read_bytes() == original\n+    assert not (tmp_path / \"Pipfile.lock\").exists()\n+    loaded = project.lockfile.content[\"default\"][\"requests\"]\n+    assert loaded[\"version\"] == \"==2.32.3\"\n+\n+\n+def test_ensure_lockfile_locks_when_nothing_is_locked(tmp_path, monkeypatch):\n+    from pipenv.routines.clean import ensure_lockfile\n+\n+    project = _project(tmp_path, monkeypatch, '[packages]\\nrequests = \"*\"\\n')\n+    locked = mock.Mock()\n+    monkeypatch.setattr(\"pipenv.routines.clean.do_lock\", locked)\n+\n+    ensure_lockfile(project, pypi_mirror=\"https://example.invalid/simple\")\n+\n+    locked.assert_called_once()\n+    assert locked.call_args.args[0] is project\n+    assert locked.call_args.args[1].target_env.pypi_mirror == (\n+        \"https://example.invalid/simple\"\n+    )\n+\n+\n+def test_ensure_lockfile_does_not_relock_pipfile_lock(tmp_path, monkeypatch):\n+    from pipenv.routines.clean import ensure_lockfile\n+\n+    project = _project(\n+        tmp_path,\n+        monkeypatch,\n+        '[packages]\\nrequests = \"==2.32.3\"\\n',\n+        lockfile='{\"_meta\": {\"hash\": {\"sha256\": \"stale\"}}, \"default\": {}, \"develop\": {}}',\n+    )\n+    locked = mock.Mock()\n+    monkeypatch.setattr(\"pipenv.routines.clean.do_lock\", locked)\n+\n+    ensure_lockfile(project)\n+\n+    locked.assert_not_called()"
+  }
+ ],
+ "test_files": [
+  "tests/unit/test_clean_routine.py"
+ ]
+}

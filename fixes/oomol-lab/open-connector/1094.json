@@ -1,0 +1,26 @@
+{
+ "repo": "oomol-lab/open-connector",
+ "number": 1094,
+ "url": "https://github.com/oomol-lab/open-connector/pull/1094",
+ "title": "fix(deepseek): stop chat and message requests timing out immediately",
+ "merged_at": "2026-12-14T01:26:24Z",
+ "files": [
+  {
+   "filename": "src/providers/deepseek/executors.test.ts",
+   "status": "added",
+   "additions": 48,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,48 @@\n+import type { ExecutionContext, ResolvedCredential } from \"../../core/types.ts\";\n+\n+import { afterEach, describe, expect, it, vi } from \"vitest\";\n+import { setDefaultGuardedFetchDnsLookup } from \"../../core/guarded-fetch.ts\";\n+import { executors } from \"./executors.ts\";\n+\n+const credential: Extract<ResolvedCredential, { authType: \"api_key\" }> = {\n+  authType: \"api_key\",\n+  apiKey: \"test-key\",\n+  values: {},\n+  profile: { accountId: \"deepseek\", displayName: \"DeepSeek API Key\", grantedScopes: [] },\n+  metadata: {},\n+};\n+const context: ExecutionContext = { getCredential: async () => credential };\n+\n+describe(\"DeepSeek inference timeout\", () => {\n+  afterEach(() => {\n+    vi.useRealTimers();\n+    vi.unstubAllGlobals();\n+    setDefaultGuardedFetchDnsLookup(null);\n+  });\n+\n+  it.each([\"create_chat_completion\", \"create_anthropic_message\"])(\n+    \"%s waits for a response that takes longer than 30 seconds\",\n+    async (action) => {\n+      vi.useFakeTimers();\n+      setDefaultGuardedFetchDnsLookup(async () => [{ address: \"93.184.216.34\", family: 4 }]);\n+      vi.stubGlobal(\n+        \"fetch\",\n+        (_url: RequestInfo | URL, init?: RequestInit) =>\n+          new Promise<Response>((resolve, reject) => {\n+            const timer = setTimeout(() => resolve(Response.json({ id: \"response-1\" })), 60_000);\n+            init?.signal?.addEventListener(\"abort\", () => {\n+              clearTimeout(timer);\n+              reject(new DOMException(\"aborted\", \"AbortError\"));\n+            });\n+          }),\n+      );\n+\n+      const result = expect(\n+        executors[`deepseek.${action}`]!({ model: \"test-model\", messages: [{ role: \"user\", content: \"hi\" }] }, context),\n+      ).resolves.toMatchObject({ ok: true, output: { id: \"response-1\" } });\n+\n+      await vi.advanceTimersByTimeAsync(60_000);\n+      await result;\n+    },\n+  );\n+});"
+  },
+  {
+   "filename": "src/providers/deepseek/executors.ts",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -15,6 +15,7 @@ import {\n const service = \"deepseek\";\n const deepseekApiBaseUrl = \"https://api.deepseek.com\";\n const deepseekAnthropicApiBaseUrl = \"https://api.deepseek.com/anthropic\";\n+const inferenceTimeoutMs = 300_000;\n type DeepseekActionHandler = (input: Record<string, unknown>, context: ApiKeyProviderContext) => Promise<unknown>;\n const handlers: Record<string, DeepseekActionHandler> = {\n   search(input, context) {\n@@ -38,7 +39,7 @@ const handlers: Record<string, DeepseekActionHandler> = {\n       path: \"/chat/completions\",\n       method: \"POST\",\n       body: compactObject(input),\n-      timeoutMs: 0,\n+      timeoutMs: inferenceTimeoutMs,\n     });\n   },\n   create_anthropic_message(input, context) {\n@@ -49,7 +50,7 @@ const handlers: Record<string, DeepseekActionHandler> = {\n       method: \"POST\",\n       body: compactObject(input),\n       anthropic: true,\n-      timeoutMs: 0,\n+      timeoutMs: inferenceTimeoutMs,\n     });\n   },\n };"
+  }
+ ],
+ "test_files": [
+  "src/providers/deepseek/executors.test.ts"
+ ]
+}

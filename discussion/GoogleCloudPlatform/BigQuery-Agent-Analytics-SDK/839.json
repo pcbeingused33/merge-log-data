@@ -1,0 +1,34 @@
+{
+ "repo": "GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK",
+ "number": 839,
+ "url": "https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK/pull/839",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-13T13:56:06Z",
+   "body": "Thanks for fixing this — the scalar `AI.GENERATE` rewrite looks solid across all five templates (each now calls `AI.GENERATE` inside a subquery `SELECT` list, uses `{\"generationConfig\": {...}}`, passes a string-literal `output_schema`, keeps escaping/query-parameter handling intact, and leaves zero table-function `AI.GENERATE(` calls in the repo; `436 passed` on the 7 PR test files and `133 failed` on merge-base `src/`).\n\nTwo small items to address before merge:\n\n1. **P1/P2 — `generate_text()` returns `None` on a NULL `result`, crashing `analyze_trace()` with `TypeError` (`src/bigquery_agent_analytics/ai_ml_integration.py:328,434-438`):**\n   Now that the scalar query compiles, BigQuery still returns a row with `result = NULL` (and `status` populated) when a row's model call hits quota/safety filters or produces no non-thought text within `maxOutputTokens`. Because the `\"result\"` key exists with value `None`, `results[0].get(\"result\", \"\")` returns `None` (violating `-> str`), and `analyze_trace()` hits `if \"{\" in result:` and raises an uncaught `TypeError` (only `(json.JSONDecodeError, ValueError)` are caught).\n   Suggested fix:\n   ```python\n   if results:\n     row = results[0]\n     if row.get(\"status\"):\n       logger.warning(\"AI.GENERATE status: %s\", row.get(\"status\"))\n     return row.get(\"result\") or \"\"\n   return \"\"\n   ```\n   plus a unit test with a `result=None` row (and optionally raising `generate_text()`'s default `max_tokens=1024` at line `274` to `2048` to match the SQL templates when thinking tokens count against the budget).\n\n2. **P2/P3 — Duplicate `### Fixed` heading in `CHANGELOG.md` (`CHANGELOG.md:10` vs `:38`):**\n   This adds a second `### Fixed` section under `## [Unreleased]` above `### Changed` while `### Fixed` already exists at line `38`. Please move the bullet into the existing `### Fixed` list (and include `(#812)` to match the neighboring entries).\n\n**Non-blocking suggestions (optional / fine for a follow-up):**\n3. **Per-row `status` on typed paths (`ai_ml_integration.py:1532`, `insights.py:841`, `feedback.py:321`):** Failed rows with `status != \"\"` currently become generic parse errors in `BatchEvaluator`, neutral defaults in facet extraction (which get aggregated into insights), or `\"Other\"` in semantic grouping. Projecting `gen.status` and logging/skipping failed rows (and selecting explicit columns instead of `gen.*` to avoid pulling `full_response` on every row) would keep those failures visible.\n4. **Broader shape checks (`tests/test_ai_generate_sql_shape.py:22-26`):** The current regexes catch exact reverts, while close variants (e.g. `FROM transcripts AS t, AI.GENERATE(`, `CROSS JOIN AI.GENERATE(`, lowercase `from`, reordered flat `model_params`, `generationConfigs` typo, or `output_schema => ... || ...`) still pass. Matching `(?i)\\b(FROM|JOIN)\\b[^;()]*?\\bAI\\.GENERATE\\(`, parsing `model_params => JSON '...'` literals via `json.loads` to verify top-level keys `<= {\"generationConfig\", \"generation_config\"}`, and verifying every `output_schema =>` is a single string literal catches all of those cleanly with zero false positives.\n5. **Docs nit (`SDK.md:1451,1548`):** Examples for `BigQueryAIClient` and `BatchEvaluator` still pass `endpoint=\"gemini-2.5-flash\"` while this PR updates both defaults to `gemini-3.8-flash`.\n\n*(Verified against local unit tests and rendered SQL structure — not executed against a live BigQuery project.)*\n"
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-13T14:38:15Z",
+   "body": "Thanks for the quick follow-up — both Round 1 items are cleanly resolved:\n\n- `generate_text()` (`src/bigquery_agent_analytics/ai_ml_integration.py:327-331`) now returns `\"\"` when `result` is NULL and logs a warning when `status` is non-empty, so `analyze_trace()` returns `{\"raw_analysis\": \"\"}` instead of raising `TypeError`. Verified across 11 real `bigquery.Row` scenarios (including missing/NULL `status`, NULL `result`, empty rows, and normal JSON/text outputs); `test_null_result_with_status` fails against Round 1 (`assert None == ''`), kills `8/8` close mutations, and all 7 PR test files pass (`437 passed`).\n- `CHANGELOG.md` now has a single `### Fixed` heading under `## [Unreleased]`, with the entry ending in `(#812)`.\n\nLGTM. One optional nit (fine for a follow-up alongside the earlier non-blocking suggestions): if BigQuery returns `result = NULL` with an empty `status` (e.g. if output tokens are exhausted before text), `generate_text()` currently returns `\"\"` silently; logging that case too or raising `max_tokens=1024` would make it easier to diagnose.\n\n*(Note: verified locally on Python 3.13 without live BigQuery execution; fork unit-test CI workflows still need maintainer workflow approval if required by branch protection.)*\n"
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-13T16:06:35Z",
+   "body": "Looks good now. All five templates use the scalar `AI.GENERATE` subquery form with options nested under `generationConfig`, the facet schema is a single literal, and the column names and row handling callers depend on are unchanged. `generate_text` returning `\"\"` on a NULL result keeps `analyze_trace` safe. A few non-blocking notes are in a follow-up issue."
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-13T14:07:30Z",
+   "body": "Thanks for the review. Both items are addressed in the new commit:\n\n1. `generate_text()` now returns `\"\"` and logs the status when `result` is NULL, so `analyze_trace()` no longer raises. Added a unit test with a `result=None` row. I left the default `max_tokens` at 1024, since existing tests pin it; happy to raise it if you prefer.\n2. Moved the changelog bullet into the existing `### Fixed` list, with `(#812)`.\n\nThe non-blocking suggestions (3–5) are left out of this PR; they fit better in a follow-up.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

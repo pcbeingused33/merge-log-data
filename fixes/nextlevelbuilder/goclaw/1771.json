@@ -1,0 +1,33 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1771,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1771",
+ "title": "fix(providers): skip strict mode for tool schemas with open maps",
+ "merged_at": "2026-12-13T16:08:47Z",
+ "files": [
+  {
+   "filename": "internal/providers/schema_cleaner.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -34,7 +34,9 @@ func CleanToolSchemas(providerName string, tools []ToolDefinition) []ToolDefinit\n func cleanFunctionSchema(profile SchemaProfile, fn ToolFunctionSchema) ToolFunctionSchema {\n \t// Exempt multi-action tools from strict mode — their many optional params become\n \t// required under strict, forcing models to send empty values (~200-300 wasted tokens/call).\n-\tuseStrict := profile.StrictToolMode && !IsMultiActionSchema(fn.Parameters)\n+\t// Open maps are exempt too: strict mode rejects them.\n+\tuseStrict := profile.StrictToolMode && !IsMultiActionSchema(fn.Parameters) &&\n+\t\t!hasOpenMap(profile, fn.Parameters)\n \n \tvar strictPtr *bool\n \tif useStrict {"
+  },
+  {
+   "filename": "internal/providers/schema_strict.go",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 0,
+   "patch": "@@ -85,6 +85,32 @@ func applyStrictMode(schema map[string]any, depth int) map[string]any {\n \treturn schema\n }\n \n+// hasOpenMap reports whether any object in the schema accepts arbitrary keys\n+// (additionalProperties set to true or to a schema), e.g. a headers or metadata\n+// map. OpenAI strict mode only accepts additionalProperties:false, so such a\n+// tool fails the whole request if sent as strict.\n+func hasOpenMap(profile SchemaProfile, params map[string]any) bool {\n+\t// Normalize without the strict transform first, so maps behind $ref are seen.\n+\tprofile.StrictToolMode = false\n+\n+\tfound := false\n+\tvar walk func(schema map[string]any, depth int) map[string]any\n+\twalk = func(schema map[string]any, depth int) map[string]any {\n+\t\tif found || depth > maxSchemaDepth {\n+\t\t\treturn schema\n+\t\t}\n+\t\tif ap, ok := schema[\"additionalProperties\"]; ok && ap != false {\n+\t\t\tfound = true\n+\t\t\treturn schema\n+\t\t}\n+\t\treturn walkSchema(schema, func(child map[string]any) map[string]any {\n+\t\t\treturn walk(child, depth+1)\n+\t\t})\n+\t}\n+\twalk(normalizeWithProfile(profile, params), 0)\n+\treturn found\n+}\n+\n // IsMultiActionSchema detects tool schemas using the multi-action pattern:\n // a top-level \"action\" property with an \"enum\" list of 2+ values.\n // These tools have many optional params shared across actions;"
+  },
+  {
+   "filename": "internal/providers/schema_strict_open_map_test.go",
+   "status": "added",
+   "additions": 69,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,69 @@\n+package providers\n+\n+import (\n+\t\"reflect\"\n+\t\"testing\"\n+)\n+\n+// Strict mode requires additionalProperties:false on every object, so a tool\n+// with a free-form map must be sent without strict instead of being rejected.\n+func TestCleanToolSchemas_OpenMapSkipsStrict(t *testing.T) {\n+\tstringMap := map[string]any{\"type\": \"object\", \"additionalProperties\": map[string]any{\"type\": \"string\"}}\n+\tanyMap := map[string]any{\"type\": \"object\", \"additionalProperties\": true}\n+\n+\tcases := map[string]map[string]any{\n+\t\t\"typed map property\": {\"type\": \"object\", \"properties\": map[string]any{\"headers\": stringMap}},\n+\t\t\"any map property\":   {\"type\": \"object\", \"properties\": map[string]any{\"metadata\": anyMap}},\n+\t\t\"map in array items\": {\"type\": \"object\", \"properties\": map[string]any{\n+\t\t\t\"rows\": map[string]any{\"type\": \"array\", \"items\": anyMap},\n+\t\t}},\n+\t\t\"map behind ref\": {\n+\t\t\t\"type\":       \"object\",\n+\t\t\t\"properties\": map[string]any{\"headers\": map[string]any{\"$ref\": \"#/$defs/Headers\"}},\n+\t\t\t\"$defs\":      map[string]any{\"Headers\": stringMap},\n+\t\t},\n+\t\t\"open root object\": {\n+\t\t\t\"type\":                 \"object\",\n+\t\t\t\"properties\":           map[string]any{\"name\": map[string]any{\"type\": \"string\"}},\n+\t\t\t\"additionalProperties\": true,\n+\t\t},\n+\t}\n+\n+\tfor name, params := range cases {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\tbefore := copySchema(params)\n+\t\t\tgot := CleanToolSchemas(\"openai\", []ToolDefinition{{\n+\t\t\t\tType:     \"function\",\n+\t\t\t\tFunction: &ToolFunctionSchema{Name: \"mcp_tool\", Parameters: params},\n+\t\t\t}})[0].Function\n+\n+\t\t\tif got.Strict != nil {\n+\t\t\t\tt.Errorf(\"Strict = %v, want nil\", *got.Strict)\n+\t\t\t}\n+\t\t\tif _, ok := got.Parameters[\"required\"]; ok {\n+\t\t\t\tt.Errorf(\"strict transform applied: required = %v\", got.Parameters[\"required\"])\n+\t\t\t}\n+\t\t\tif !reflect.DeepEqual(params, before) {\n+\t\t\t\tt.Errorf(\"input schema was mutated: %v\", params)\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n+func TestCleanToolSchemas_ClosedObjectKeepsStrict(t *testing.T) {\n+\tgot := CleanToolSchemas(\"openai\", []ToolDefinition{{\n+\t\tType: \"function\",\n+\t\tFunction: &ToolFunctionSchema{Name: \"closed\", Parameters: map[string]any{\n+\t\t\t\"type\": \"object\",\n+\t\t\t\"properties\": map[string]any{\n+\t\t\t\t// A property that merely shares the keyword's name is not an open map.\n+\t\t\t\t\"additionalProperties\": map[string]any{\"type\": \"string\"},\n+\t\t\t},\n+\t\t\t\"additionalProperties\": false,\n+\t\t}},\n+\t}})[0].Function\n+\n+\tif got.Strict == nil || !*got.Strict {\n+\t\tt.Error(\"closed schema: expected Strict=true\")\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/providers/schema_strict_open_map_test.go"
+ ]
+}

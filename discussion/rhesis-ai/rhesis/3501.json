@@ -1,0 +1,98 @@
+{
+ "repo": "rhesis-ai/rhesis",
+ "number": 3501,
+ "url": "https://github.com/rhesis-ai/rhesis/pull/3501",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "bot",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-11T20:42:33Z",
+   "body": "<!-- peqy-review-id: rev_01M9KD4ZDFW5YD51E8XHD58VXA -->\n\nThe core fix makes sense and the new tests cover the intended behavior well.\n\nFound 2 issues (0 critical, 2 improvements)."
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-11T21:33:36Z",
+   "body": ""
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-11T21:33:50Z",
+   "body": ""
+  },
+  {
+   "role": "bot",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-11T21:33:54Z",
+   "body": "<!-- peqy-review-id: rev_01M9KGA40VRCVDG9RJMA0JP8H9 -->\n\nLooks good. The span lifetime now correctly matches sync-generator consumption, and the follow-up removes the duplicate exception event for non-generator failures. Ship it."
+  },
+  {
+   "role": "contributor",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-13T14:10:34Z",
+   "body": "Thanks, @pcbeingused33, for picking this up! The fix is right. The span now covers the stream, with OK and a chunk count when it finishes and ERROR with the exception when it fails.\n\nThanks also, @tonydzi, for the clear report in #3500. This PR covers it, so no need to open your own. If you have a moment, running your repro against this branch would be a great check.\n\nBefore we merge:\n\n1. **Async still records exceptions twice.** `trace_execution_async` calls `record_exception` and `set_status` inside a span context manager that does the same on exit. The same change there makes the changelog line true for both paths.\n2. **Optional, simpler structure.** The manual `__enter__`/`__exit__` and `exit_exc` can become a plain `with` plus an outer `finally`:\n   ```python\n   span = None\n   streaming = False\n   try:\n       with self.tracer.start_as_current_span(..., end_on_exit=False) as span:\n           ...\n   finally:\n       if span is not None and not streaming:\n           span.end()\n   ```\n3. **Suggestion, fine as a follow-up.** A generator dropped before its first `next()` never runs its body, so its span is never exported. A small wrapper that ends the span on close or garbage collection would cover it.\n\npeqy's threads are addressed, so feel free to resolve them."
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-13T15:00:18Z",
+   "body": "<!-- peqy-review-id: rev_01M9QYK753NN3X5GKPBFSFEWZJ -->\n\nReviewed 310d2cd2: async exception recording is now single-source (span CM only) and the added test covers it; no new findings. FYI I can’t resolve my earlier review threads due to integration permissions—please mark them resolved."
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-15T10:02:33Z",
+   "body": "<!-- peqy-review-id: rev_01M9WJ5R6W1GDS9QA8A6CSEQB3 -->\n\nReviewed `303fcbc5`: changes look good (sync generator span lifetime + single exception recording for sync/async). No new findings.\n\nNote: I can’t resolve my earlier review threads via the integration (`Resource not accessible by integration`), so they may need to be marked resolved manually."
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "bot",
+   "path": "sdk/src/rhesis/sdk/telemetry/tracer.py",
+   "created_at": "2026-12-11T20:42:33Z",
+   "body": "<!-- peqy-review-id: rev_01M9KD4ZDFW5YD51E8XHD58VXA -->\n\n[Improvement] Potential double exception recording for non-generator failures: `start_as_current_span()`’s context manager typically records exceptions in `__exit__` (and you’re now explicitly calling `span_cm.__exit__(*exit_exc)`), but the inner `except Exception as e:` block also does `span.record_exception(e)` / sets ERROR.\n\n> Fix: if our OTel version does record-on-exit by default, consider passing `record_exception=False, set_status_on_exception=False` when creating `span_cm`, or remove the manual exception recording for the non-streaming path (keep it in `_wrap_generator`, where exceptions happen after `trace_execution` returns)."
+  },
+  {
+   "role": "bot",
+   "path": "sdk/src/rhesis/sdk/telemetry/tracer.py",
+   "created_at": "2026-12-11T20:42:33Z",
+   "body": "<!-- peqy-review-id: rev_01M9KD4ZDFW5YD51E8XHD58VXA -->\n\n[Improvement] Root trace id cleanup now depends on the generator being consumed/closed: `close_root` triggers `_end_direct_root()` only in `_wrap_generator`’s `finally`. If the caller abandons the generator without exhausting it (common if they break early), the root trace id may stay set and make the next direct call incorrectly join the previous trace.\n\n> Fix: consider wrapping the generator object so `close()` is intercepted and always runs the cleanup (or ensure `_wrap_generator`’s `finally` runs on GC via `weakref.finalize`). At minimum, it’d be good to document that callers must close the generator if they don’t fully consume it."
+  },
+  {
+   "role": "bot",
+   "path": "sdk/src/rhesis/sdk/telemetry/tracer.py",
+   "created_at": "2026-12-11T21:33:36Z",
+   "body": "<!-- peqy-review-id: rev_01M9KGA40VRCVDG9RJMA0JP8H9 -->\n\nConfirmed in the new commit: the manual `record_exception`/`set_status` path for sync calls is removed, so the span CM is the single recorder (and the updated tests cover the single exception event). Resolving."
+  },
+  {
+   "role": "bot",
+   "path": "sdk/src/rhesis/sdk/telemetry/tracer.py",
+   "created_at": "2026-12-11T21:33:50Z",
+   "body": "<!-- peqy-review-id: rev_01M9KGA40VRCVDG9RJMA0JP8H9 -->\n\nThe added tests for `break` and explicit `close()` look like they cover the “partial consumption” cases I was worried about, and I agree keeping the trace active while the generator object is still held is the intended behavior here (so a `weakref.finalize` would be risky as you noted). I’m good with this as-is; feel free to mark this thread resolved."
+  }
+ ],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-11T21:31:56Z",
+   "body": "\nThe extra exception event on a sync call is gone. `trace_execution` recorded the error and then passed that same exception to the span context manager, which records it again. The context manager is now the only recorder on that path, so the span has one exception event and status ERROR (`ValueError: boom`). A generator error still happens after `trace_execution` returns, and `_wrap_generator` records that one.\n\nAn early `break` in `for chunk in stream()` already drops the generator, and its `finally` runs before the next line, so the next direct call starts its own trace. A generator the caller still holds keeps the trace until `close()` or until it is discarded. That is what lets work between chunks stay on the stream's trace. A `weakref` finalizer that always clears the current root id can run after a later call has started its own trace and would clear that id.\n\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-13T14:58:28Z",
+   "body": "Thanks for the review.\n\n1. Async now records an exception once: the span context manager is the only recorder, and there is a test for it.\n2. Applied: `trace_execution` is now a plain `with` plus an outer `finally`.\n3. Left for a follow-up, as you suggested.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "contributor",
+   "created_at": "2026-12-15T09:51:52Z",
+   "body": "Thanks, @pcbeingused33! Both points are in and the async test is a nice addition. We'll merge this ourselves, together with your other PRs, in the right order."
+  },
+  {
+   "role": "contributor",
+   "created_at": "2026-12-15T10:17:37Z",
+   "body": "Merged, thank you @pcbeingused33! #3499 had changed the same block in `tracer.py` in the meantime, so we rebased your branch onto main and kept its content-capture check in your new structure before merging. And thanks again, @tonydzi, for the report in #3500."
+  }
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 464,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/464",
+ "title": "fix(serve): send an error event when the provider fails mid-stream",
+ "merged_at": "2026-12-14T15:49:59Z",
+ "files": [
+  {
+   "filename": "npcpy/serve.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -5811,6 +5811,7 @@ def estimate_tokens():\n             print(f\"\\nAn exception occurred during streaming for {current_stream_id}: {e}\")\n             traceback.print_exc()\n             interrupted = True\n+            yield f\"data: {json.dumps({'type': 'tool_error', 'error': f'LLM call failed: {e}'})}\\n\\n\"\n         finally:\n             print(f\"\\nStream {current_stream_id} finished. Interrupted: {interrupted}\")\n             print('\\r' + ' ' * dot_count*2 + '\\r', end=\"\", flush=True)"
+  },
+  {
+   "filename": "npcpy/streaming.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -514,6 +514,7 @@ def create_chat_stream(config: StreamConfig,\n     except Exception as e:\n         print(\"Error during chat stream: {}\".format(e))\n         traceback.print_exc()\n+        yield StreamEvent('tool_error', {'error': \"LLM call failed: {}\".format(str(e))})\n \n     yield StreamEvent('message_stop', {})\n "
+  },
+  {
+   "filename": "tests/test_stream_provider_error_event.py",
+   "status": "added",
+   "additions": 70,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,70 @@\n+\"\"\"A provider error in the middle of a stream must reach the client.\n+\n+Without an error event the response ends with a bare ``message_stop``, so a\n+truncated answer looks complete.\n+\"\"\"\n+\n+import json\n+from types import SimpleNamespace as NS\n+\n+from npcpy import serve, streaming\n+\n+\n+def _failing_stream():\n+    yield NS(\n+        id=\"c1\",\n+        object=\"chat.completion.chunk\",\n+        created=0,\n+        model=\"gpt-4o-mini\",\n+        choices=[\n+            NS(\n+                index=0,\n+                finish_reason=None,\n+                delta=NS(content=\"par\", role=\"assistant\", tool_calls=None),\n+            )\n+        ],\n+        usage=None,\n+    )\n+    raise RuntimeError(\"rate limit exceeded\")\n+\n+\n+def _fake_llm(*args, **kwargs):\n+    return {\"response\": _failing_stream()}\n+\n+\n+def test_api_stream_sends_error_before_message_stop(monkeypatch):\n+    monkeypatch.setattr(serve, \"get_llm_response\", _fake_llm)\n+\n+    resp = serve.app.test_client().post(\n+        \"/api/stream\",\n+        json={\n+            \"commandstr\": \"hi\",\n+            \"conversationId\": \"conv-stream-error\",\n+            \"model\": \"gpt-4o-mini\",\n+            \"provider\": \"openai\",\n+            \"executionMode\": \"chat\",\n+            \"extractMemories\": False,\n+        },\n+    )\n+    events = [\n+        json.loads(line[len(\"data: \") :])\n+        for line in resp.get_data(as_text=True).splitlines()\n+        if line.startswith(\"data: \")\n+    ]\n+    types = [e.get(\"type\") for e in events]\n+\n+    assert \"tool_error\" in types, events\n+    assert \"rate limit exceeded\" in events[types.index(\"tool_error\")][\"error\"]\n+    assert types[-1] == \"message_stop\"\n+\n+\n+def test_create_chat_stream_yields_error_before_message_stop(monkeypatch):\n+    monkeypatch.setattr(streaming, \"get_llm_response\", _fake_llm)\n+    config = streaming.StreamConfig(\n+        commandstr=\"hi\", model=\"gpt-4o-mini\", provider=\"openai\"\n+    )\n+\n+    events = list(streaming.create_chat_stream(config))\n+\n+    assert [e.type for e in events] == [\"content_delta\", \"tool_error\", \"message_stop\"]\n+    assert \"rate limit exceeded\" in events[1].data[\"error\"]"
+  }
+ ],
+ "test_files": [
+  "tests/test_stream_provider_error_event.py"
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "BlockRunAI/blockrun-llm-ts",
+ "number": 158,
+ "url": "https://github.com/BlockRunAI/blockrun-llm-ts/pull/158",
+ "title": "fix(openai): keep reasoning fields on non-streaming create()",
+ "merged_at": "2026-12-14T02:27:44Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -2,6 +2,12 @@\n \n ## [Unreleased]\n \n+### Fixed\n+\n+- The OpenAI-compatible client's non-streaming `chat.completions.create` now\n+  keeps `message.reasoning_content`, `message.thinking` and\n+  `message.annotations` instead of dropping them from the response.\n+\n ## [4.10.0] - 2026-12-12\n \n ### Added"
+  },
+  {
+   "filename": "src/openai-compat.ts",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 9,
+   "patch": "@@ -32,6 +32,7 @@ import type {\n   Tool,\n   ToolCall,\n   ToolChoice,\n+  UrlCitation,\n   ReasoningEffort,\n   SpendLimitOptions,\n } from \"./types\";\n@@ -78,6 +79,11 @@ export interface OpenAIChatCompletionChoice {\n     role: \"assistant\";\n     content?: string | null;\n     tool_calls?: ToolCall[];\n+    /** Reasoning text returned by reasoning-capable models (DeepSeek, Grok). */\n+    reasoning_content?: string;\n+    thinking?: string;\n+    /** URL citations with positions (xAI search answers). */\n+    annotations?: UrlCitation[];\n   };\n   finish_reason: \"stop\" | \"length\" | \"content_filter\" | \"tool_calls\" | null;\n }\n@@ -281,15 +287,21 @@ class ChatCompletions {\n       object: \"chat.completion\",\n       created: response.created || Math.floor(Date.now() / 1000),\n       model: response.model,\n-      choices: response.choices.map((choice, index) => ({\n-        index: choice.index ?? index,\n-        message: {\n-          role: \"assistant\" as const,\n-          content: choice.message.content,\n-          tool_calls: choice.message.tool_calls,\n-        },\n-        finish_reason: choice.finish_reason || \"stop\",\n-      })),\n+      choices: response.choices.map((choice, index) => {\n+        const { content, tool_calls, reasoning_content, thinking, annotations } = choice.message;\n+        return {\n+          index: choice.index ?? index,\n+          message: {\n+            role: \"assistant\" as const,\n+            content,\n+            tool_calls,\n+            ...(reasoning_content !== undefined ? { reasoning_content } : {}),\n+            ...(thinking !== undefined ? { thinking } : {}),\n+            ...(annotations !== undefined ? { annotations } : {}),\n+          },\n+          finish_reason: choice.finish_reason || \"stop\",\n+        };\n+      }),\n       usage: response.usage,\n       routing: response.routing,\n     };"
+  },
+  {
+   "filename": "test/unit/openai-compat-message-fields.test.ts",
+   "status": "added",
+   "additions": 49,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,49 @@\n+import { afterEach, describe, expect, it, vi } from \"vitest\";\n+import { OpenAI } from \"../../src/openai-compat\";\n+\n+const TEST_PRIVATE_KEY = \"0x\" + \"11\".repeat(32);\n+\n+type Internal = {\n+  client: { chatCompletion: (...args: unknown[]) => Promise<unknown> };\n+};\n+\n+async function createWith(message: Record<string, unknown>) {\n+  const client = new OpenAI({ privateKey: TEST_PRIVATE_KEY });\n+  vi.spyOn((client as unknown as Internal).client, \"chatCompletion\").mockResolvedValue({\n+    id: \"c1\",\n+    created: 1,\n+    model: \"deepseek/deepseek-reasoner\",\n+    choices: [{ index: 0, message, finish_reason: \"stop\" }],\n+  });\n+  const response = await client.chat.completions.create({\n+    model: \"deepseek/deepseek-reasoner\",\n+    messages: [{ role: \"user\", content: \"hi\" }],\n+  });\n+  return response.choices[0].message;\n+}\n+\n+describe(\"OpenAI-compatible non-streaming message fields\", () => {\n+  afterEach(() => vi.restoreAllMocks());\n+\n+  it(\"keeps reasoning_content, thinking and annotations\", async () => {\n+    const extended = {\n+      reasoning_content: \"because\",\n+      thinking: \"hmm\",\n+      annotations: [\n+        { type: \"url_citation\" as const, url: \"https://example.com\", title: \"Example\" },\n+      ],\n+    };\n+\n+    const message = await createWith({ role: \"assistant\", content: \"ok\", ...extended });\n+\n+    expect(message).toMatchObject({ content: \"ok\", ...extended });\n+  });\n+\n+  it(\"leaves the fields absent when the gateway omits them\", async () => {\n+    const message = await createWith({ role: \"assistant\", content: \"ok\" });\n+\n+    expect(message).not.toHaveProperty(\"reasoning_content\");\n+    expect(message).not.toHaveProperty(\"thinking\");\n+    expect(message).not.toHaveProperty(\"annotations\");\n+  });\n+});"
+  }
+ ],
+ "test_files": [
+  "test/unit/openai-compat-message-fields.test.ts"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "getsentry/symbolic",
+ "number": 1230,
+ "url": "https://github.com/getsentry/symbolic/pull/1230",
+ "title": "fix(cfi): Skip PDB frame records with invalid program string refs",
+ "merged_at": "2026-12-17T09:41:45Z",
+ "files": [
+  {
+   "filename": "symbolic-cfi/src/lib.rs",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 10,
+   "patch": "@@ -1049,8 +1049,18 @@ impl<W: Write> AsciiCfiWriter<W> {\n         end: Rva,\n         prolog_size: u32,\n     ) -> Result<(), CfiError> {\n+        // A frame data record whose program string cannot be resolved is skipped, so that it does\n+        // not abort the processing of the entire file.\n+        let program_string = match (&frame.program, string_table) {\n+            (Some(prog_ref), Some(string_table)) => match prog_ref.to_string_lossy(string_table) {\n+                Ok(program_string) => Some(program_string),\n+                Err(_) => return Ok(()),\n+            },\n+            _ => None,\n+        };\n+\n         let code_size = end - start;\n-        let has_program = frame.program.is_some() && string_table.is_some();\n+        let has_program = program_string.is_some();\n \n         write!(\n             self.inner,\n@@ -1067,17 +1077,13 @@ impl<W: Write> AsciiCfiWriter<W> {\n             i32::from(has_program)\n         )?;\n \n-        match frame.program {\n-            Some(ref prog_ref) => {\n-                let string_table = match string_table {\n-                    Some(string_table) => string_table,\n-                    None => return Ok(writeln!(self.inner)?),\n-                };\n-\n-                let program_string = prog_ref.to_string_lossy(string_table)?;\n-\n+        match program_string {\n+            Some(program_string) => {\n                 writeln!(self.inner, \"{}\", program_string.trim())?;\n             }\n+            None if frame.program.is_some() => {\n+                writeln!(self.inner)?;\n+            }\n             None => {\n                 writeln!(self.inner, \"{}\", i32::from(frame.uses_base_pointer))?;\n             }"
+  },
+  {
+   "filename": "symbolic-cfi/tests/test_cfi.rs",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -245,6 +245,39 @@ fn cfi_process_elf_skips_invalid_fde() -> Result<(), Error> {\n     Ok(())\n }\n \n+#[test]\n+fn cfi_process_pdb_skips_invalid_program_string_ref() -> Result<(), Error> {\n+    // File offset of `frameFunc` (program `StringRef`) in the first NewFPO `FrameData` record\n+    // (RVA 0x1000, size 0x114) in `windows/crash.pdb`.\n+    const FRAME_PROGRAM_REF_OFFSET: usize = 0x7b014;\n+\n+    let mut data = std::fs::read(fixture(\"windows/crash.pdb\"))?;\n+    let unpatched: Vec<u8> = AsciiCfiWriter::transform(&Object::parse(&data)?)?;\n+    let unpatched = str::from_utf8(&unpatched)?;\n+\n+    assert_eq!(\n+        data[FRAME_PROGRAM_REF_OFFSET..FRAME_PROGRAM_REF_OFFSET + 4],\n+        0x1ddcu32.to_le_bytes()\n+    );\n+    data[FRAME_PROGRAM_REF_OFFSET..FRAME_PROGRAM_REF_OFFSET + 4]\n+        .copy_from_slice(&0xffff_ffffu32.to_le_bytes());\n+\n+    let buf: Vec<u8> = AsciiCfiWriter::transform(&Object::parse(&data)?)?;\n+    let cfi = str::from_utf8(&buf)?;\n+\n+    // Only the frame record with the invalid program string reference is missing.\n+    assert!(unpatched.contains(\"STACK WIN 4 1000 114 \"));\n+    assert!(!cfi.contains(\"STACK WIN 4 1000 114 \"));\n+    assert_eq!(\n+        cfi.matches(\"STACK WIN\").count(),\n+        unpatched.matches(\"STACK WIN\").count() - 1\n+    );\n+    // Subsequent frame records are still present.\n+    assert!(cfi.contains(\"STACK WIN 4 100f f5 \"));\n+\n+    Ok(())\n+}\n+\n #[test]\n fn cfi_process_pe_self_loop_terminates() {\n     let (tx, rx) = mpsc::channel();"
+  }
+ ],
+ "test_files": [
+  "symbolic-cfi/tests/test_cfi.rs"
+ ]
+}

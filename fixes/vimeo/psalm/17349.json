@@ -1,0 +1,26 @@
+{
+ "repo": "vimeo/psalm",
+ "number": 17349,
+ "url": "https://github.com/vimeo/psalm/pull/17349",
+ "title": "fix(fork): prevent SignalDiagnosticContext::close() from throwing on dead worker",
+ "merged_at": "2026-12-15T06:50:36Z",
+ "files": [
+  {
+   "filename": "src/Psalm/Internal/Fork/SignalDiagnosticContext.php",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 3,
+   "patch": "@@ -26,6 +26,8 @@\n  */\n final class SignalDiagnosticContext implements Context\n {\n+    private bool $closed = false;\n+\n     /**\n      * @param Context<TResult, TReceive, TSend> $context\n      * @psalm-mutation-free\n@@ -67,17 +69,22 @@ public function join(?Cancellation $cancellation = null): mixed\n     #[Override]\n     public function close(): void\n     {\n+        $this->closed = true;\n+\n         try {\n             $this->context->close();\n-        } catch (ContextException $e) {\n-            throw self::translate($e);\n+        } catch (ContextException) {\n+            // ForkContext::close() throws when the worker already died from a signal.\n+            // close() is cleanup (e.g. from ContextWorkerPool::killWorkers()), so\n+            // letting it throw would abort killing the remaining workers and replace\n+            // TaskCrashedException in Pool::run().\n         }\n     }\n \n     #[Override]\n     public function isClosed(): bool\n     {\n-        return $this->context->isClosed();\n+        return $this->closed || $this->context->isClosed();\n     }\n \n     #[Override]"
+  },
+  {
+   "filename": "tests/Internal/Fork/SignalDiagnosticContextTest.php",
+   "status": "added",
+   "additions": 49,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,49 @@\n+<?php\n+\n+declare(strict_types=1);\n+\n+namespace Psalm\\Tests\\Internal\\Fork;\n+\n+use Amp\\Parallel\\Context\\Context;\n+use Amp\\Parallel\\Context\\ContextException;\n+use Amp\\Parallel\\Context\\ContextFactory;\n+use Amp\\Parallel\\Worker\\ContextWorkerFactory;\n+use Amp\\Parallel\\Worker\\ContextWorkerPool;\n+use PHPUnit\\Framework\\TestCase;\n+use Psalm\\Internal\\Fork\\SignalDiagnosticContext;\n+\n+final class SignalDiagnosticContextTest extends TestCase\n+{\n+    public function testCloseSuppressesSignalContextExceptionAndMarksClosed(): void\n+    {\n+        $inner = $this->createStub(Context::class);\n+        $inner->method('close')->willThrowException(new ContextException('Worker exited due to signal 9', 9));\n+\n+        $context = new SignalDiagnosticContext($inner);\n+        $context->close();\n+\n+        $this->assertTrue($context->isClosed());\n+    }\n+\n+    public function testPoolKillClosesRemainingWorkersWhenOneDiedFromSignal(): void\n+    {\n+        $first = $this->createStub(Context::class);\n+        $first->method('close')->willThrowException(new ContextException('Worker exited due to signal 9', 9));\n+\n+        $second = $this->createMock(Context::class);\n+        $second->expects($this->once())->method('close');\n+\n+        $factory = $this->createStub(ContextFactory::class);\n+        $factory->method('start')->willReturnOnConsecutiveCalls(\n+            new SignalDiagnosticContext($first),\n+            new SignalDiagnosticContext($second),\n+        );\n+\n+        $pool = new ContextWorkerPool(2, new ContextWorkerFactory(contextFactory: $factory));\n+        $w1 = $pool->getWorker();\n+        $w2 = $pool->getWorker();\n+        unset($w1, $w2);\n+\n+        $pool->kill();\n+    }\n+}"
+  }
+ ],
+ "test_files": [
+  "tests/Internal/Fork/SignalDiagnosticContextTest.php"
+ ]
+}

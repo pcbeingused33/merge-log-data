@@ -1,0 +1,38 @@
+{
+ "repo": "Muvon/octomind",
+ "number": 374,
+ "url": "https://github.com/Muvon/octomind/pull/374",
+ "title": "fix(compression): count the decision call cost when the summary is unparseable",
+ "merged_at": "2026-12-15T07:12:40Z",
+ "files": [
+  {
+   "filename": "src/session/chat/conversation_compression/ai.rs",
+   "status": "modified",
+   "additions": 34,
+   "deletions": 3,
+   "patch": "@@ -144,20 +144,51 @@ pub(super) async fn run_decision_call(\n \t.await?;\n \tlet usage = response.exchange.usage.clone();\n \n-\tlet summary = if schema.is_some() {\n-\t\tparse_json_response(&response, &decision_config.model)?\n+\tlet parsed = if schema.is_some() {\n+\t\tparse_json_response(&response, &decision_config.model)\n \t} else {\n \t\tparse_xml_summary(&response.content).map_err(|e| {\n \t\t\tanyhow::anyhow!(\n \t\t\t\t\"Compression model '{}' (XML mode) produced an unparseable response: {}\",\n \t\t\t\tdecision_config.model,\n \t\t\t\te\n \t\t\t)\n-\t\t})?\n+\t\t})\n \t};\n+\tlet summary = parsed.map_err(|reason| {\n+\t\tanyhow::Error::new(UnparsedDecision {\n+\t\t\tusage: usage.clone(),\n+\t\t\treason,\n+\t\t})\n+\t})?;\n \tOk((summary, usage))\n }\n \n+/// A decision call the provider answered, and billed, with something that\n+/// cannot be parsed. It carries the call's usage so every caller can still\n+/// record what the call cost.\n+#[derive(Debug)]\n+struct UnparsedDecision {\n+\tusage: Option<crate::providers::TokenUsage>,\n+\treason: anyhow::Error,\n+}\n+\n+impl std::fmt::Display for UnparsedDecision {\n+\tfn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n+\t\twrite!(f, \"{:#}\", self.reason)\n+\t}\n+}\n+\n+impl std::error::Error for UnparsedDecision {}\n+\n+/// The usage of a decision call that failed only because its answer could not\n+/// be parsed. `None` for a call that failed before the provider answered.\n+pub(super) fn unparsed_usage(error: &anyhow::Error) -> Option<&crate::providers::TokenUsage> {\n+\terror\n+\t\t.downcast_ref::<UnparsedDecision>()\n+\t\t.and_then(|unparsed| unparsed.usage.as_ref())\n+}\n+\n /// The prompt/schema bundle a decision call needs — built in the foreground\n /// (it reads the live session), then runnable anywhere, including a spawned\n /// background task that holds no session reference."
+  },
+  {
+   "filename": "src/session/chat/conversation_compression/compression_e2e_tests.rs",
+   "status": "modified",
+   "additions": 62,
+   "deletions": 0,
+   "patch": "@@ -1367,3 +1367,65 @@ async fn idle_compaction_skips_a_fold_that_costs_more_than_it_saves() {\n \n \tstd::env::remove_var(\"OLLAMA_API_URL\");\n }\n+\n+#[serial_test::serial]\n+#[tokio::test]\n+async fn an_unparseable_inline_summary_still_counts_the_call_cost() {\n+\tlet _guard = ENV_LOCK.lock().await;\n+\tlet url = spawn_stub(vec![final_response(\"not xml at all\")]).await;\n+\tstd::env::set_var(\"OLLAMA_API_URL\", &url);\n+\n+\tlet mut config = fake_provider_config();\n+\tconfig.compression.model.model = Some(\"ollama:fake-model\".to_string());\n+\n+\tlet mut session = compressible_session();\n+\tlet before = session.session.info.total_cost;\n+\tlet (_tx, rx) = tokio::sync::watch::channel(false);\n+\tlet result = check_and_compress_conversation(&mut session, &config, rx, CompressionTrigger::Done).await;\n+\tassert!(result.is_err(), \"unparseable summary must error\");\n+\n+\t// The provider billed the call even though its answer was unusable.\n+\tlet paid = session.session.info.total_cost - before;\n+\tassert!((paid - 0.001).abs() < 1e-9, \"decision call cost missing: {paid}\");\n+\tlet stats = &session.session.info.compression_stats;\n+\tassert!(\n+\t\t(stats.cost - 0.001).abs() < 1e-9,\n+\t\t\"compression cost missing: {}\",\n+\t\tstats.cost\n+\t);\n+\n+\tstd::env::remove_var(\"OLLAMA_API_URL\");\n+}\n+\n+#[serial_test::serial]\n+#[tokio::test]\n+async fn an_unparseable_background_summary_still_counts_the_call_cost() {\n+\tlet _guard = ENV_LOCK.lock().await;\n+\tlet url = spawn_stub(vec![final_response(\"not xml at all\")]).await;\n+\tstd::env::set_var(\"OLLAMA_API_URL\", &url);\n+\tlet mut config = fake_provider_config();\n+\tconfig.compression.model.model = Some(\"ollama:fake-model\".to_string());\n+\n+\tlet mut session = regime_session(&mut config).await;\n+\tsession.session.info.api_calls_at_turn_start = session.session.info.total_api_calls;\n+\tlet before = session.session.info.total_cost;\n+\n+\tlet (_tx, rx) = tokio::sync::watch::channel(false);\n+\tlet compressed = check_and_compress_conversation(&mut session, &config, rx, CompressionTrigger::Automatic)\n+\t\t.await\n+\t\t.expect(\"compression pipeline\");\n+\tassert!(!compressed, \"the trigger call must only spawn, not block\");\n+\tlet job = session.fold_job.take().expect(\"a background fold must be parked\");\n+\twhile !job.handle.is_finished() {\n+\t\ttokio::time::sleep(std::time::Duration::from_millis(10)).await;\n+\t}\n+\tlet applied = super::collect_fold_job(&mut session, &config, job, false, false)\n+\t\t.await\n+\t\t.expect(\"a failed background fold must not end the session\");\n+\tassert!(!applied, \"an unparseable summary must not be applied\");\n+\n+\tlet paid = session.session.info.total_cost - before;\n+\tassert!((paid - 0.001).abs() < 1e-9, \"decision call cost missing: {paid}\");\n+\n+\tstd::env::remove_var(\"OLLAMA_API_URL\");\n+}"
+  },
+  {
+   "filename": "src/session/chat/conversation_compression/detached.rs",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 4,
+   "patch": "@@ -227,15 +227,19 @@ pub async fn run_detached_fold(fold: &Path, session_file: &Path, config: &Config\n \tlet (_cancel, cancel_rx) = tokio::sync::watch::channel(false);\n \tlet (summary, usage) =\n \t\tcrate::session::accounting::run_background(request.session_name, Some(session_file.to_path_buf()), async {\n-\t\t\tlet (summary, usage) = super::ai::run_decision_call(\n+\t\t\tlet call = super::ai::run_decision_call(\n \t\t\t\tconfig,\n \t\t\t\trequest.prepared.system_content,\n \t\t\t\trequest.prepared.user_content,\n \t\t\t\trequest.prepared.schema,\n \t\t\t\tcancel_rx,\n \t\t\t)\n-\t\t\t.await?;\n-\t\t\tif let Some(usage) = &usage {\n+\t\t\t.await;\n+\t\t\tlet paid = match &call {\n+\t\t\t\tOk((_, usage)) => usage.as_ref(),\n+\t\t\t\tErr(error) => super::ai::unparsed_usage(error),\n+\t\t\t};\n+\t\t\tif let Some(usage) = paid {\n \t\t\t\tcrate::session::accounting::record_call(\n \t\t\t\t\tcrate::session::accounting::CallKind::Compression,\n \t\t\t\t\tusage.input_tokens,\n@@ -246,7 +250,7 @@ pub async fn run_detached_fold(fold: &Path, session_file: &Path, config: &Config\n \t\t\t\t);\n \t\t\t\tcrate::session::accounting::checkpoint()?;\n \t\t\t}\n-\t\t\tOk((summary, usage))\n+\t\t\tcall\n \t\t})\n \t\t.await?;\n \toctolib::utils::config_file::atomic_write("
+  },
+  {
+   "filename": "src/session/chat/conversation_compression/mod.rs",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -764,6 +764,9 @@ async fn apply_fold_outcome(\n \tlet (summary, usage) = match outcome {\n \t\tOk(result) => result,\n \t\tErr(error) => {\n+\t\t\tif !ctx.detached {\n+\t\t\t\tai::record_decision_usage(session, ai::unparsed_usage(&error));\n+\t\t\t}\n \t\t\tif crate::session::cancellation::is_cancelled(&error) {\n \t\t\t\tcrate::log_error!(\"Background fold cancelled before compression could be applied\");\n \t\t\t} else {\n@@ -1477,7 +1480,8 @@ async fn check_and_compress_conversation_inner(\n \t\tprepared.schema,\n \t\toperation_rx,\n \t)\n-\t.await?;\n+\t.await\n+\t.inspect_err(|error| ai::record_decision_usage(session, ai::unparsed_usage(error)))?;\n \tfinish_fold(session, config, ctx, summary, usage, force, force_done).await\n }\n "
+  }
+ ],
+ "test_files": []
+}

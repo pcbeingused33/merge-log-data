@@ -1,0 +1,33 @@
+{
+ "repo": "LearningCircuit/local-deep-research",
+ "number": 10892,
+ "url": "https://github.com/LearningCircuit/local-deep-research/pull/10892",
+ "title": "fix(zenodo): normalize the access filter before sending it to Zenodo",
+ "merged_at": "2026-12-15T02:15:17Z",
+ "files": [
+  {
+   "filename": "changelog.d/10232.bugfix.md",
+   "status": "added",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1 @@\n+Zenodo access filter values such as `Closed` or `OPEN` are now matched regardless of case and surrounding whitespace, and unrecognized values log a warning."
+  },
+  {
+   "filename": "src/local_deep_research/web_search_engines/engines/search_engine_zenodo.py",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 6,
+   "patch": "@@ -23,6 +23,11 @@\n # handling.\n _RECORD_REFUSAL_STATUSES = frozenset({401, 403, 410, 451})\n \n+# Values of Zenodo's access_status search facet.\n+_ACCESS_STATUSES = frozenset(\n+    {\"open\", \"embargoed\", \"restricted\", \"metadata-only\"}\n+)\n+\n \n def _record_id_from_url(query: str) -> str | None:\n     \"\"\"Recognize a standalone link to a published Zenodo record.\n@@ -145,12 +150,16 @@ def _build_query_params(self, query: str) -> Dict[str, Any]:\n         if self.resource_type:\n             params[\"type\"] = self.resource_type\n \n-        if self.access_right:\n-            params[\"access_status\"] = (\n-                \"restricted\"\n-                if self.access_right == \"closed\"\n-                else self.access_right\n-            )\n+        if access_right := (self.access_right or \"\").strip().lower():\n+            if access_right == \"closed\":\n+                access_right = \"restricted\"\n+            elif access_right not in _ACCESS_STATUSES:\n+                logger.warning(\n+                    f\"Unknown Zenodo access filter {self.access_right!r}; \"\n+                    \"the search may return no results. Expected one of: \"\n+                    f\"{', '.join(sorted(_ACCESS_STATUSES))}, closed\"\n+                )\n+            params[\"access_status\"] = access_right\n \n         if self.communities:\n             params[\"communities\"] = self.communities"
+  },
+  {
+   "filename": "tests/search_engines/test_search_engine_zenodo.py",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -158,6 +158,10 @@ def test_build_query_params_with_type(self):\n             (\"embargoed\", \"embargoed\"),\n             (\"restricted\", \"restricted\"),\n             (\"closed\", \"restricted\"),\n+            (\"Closed\", \"restricted\"),\n+            (\" closed\", \"restricted\"),\n+            (\"OPEN\", \"open\"),\n+            (\" Embargoed\\n\", \"embargoed\"),\n         ],\n     )\n     def test_build_query_params_with_access(self, configured_access, facet):\n@@ -183,6 +187,35 @@ def test_build_query_params_with_access(self, configured_access, facet):\n             \"communities\": \"synthetic-community\",\n         }\n \n+    def test_blank_access_filter_is_not_sent(self):\n+        \"\"\"A whitespace-only value means no access filter.\"\"\"\n+        from local_deep_research.web_search_engines.engines.search_engine_zenodo import (\n+            ZenodoSearchEngine,\n+        )\n+\n+        engine = ZenodoSearchEngine(access_right=\"  \")\n+\n+        assert \"access_status\" not in engine._build_query_params(\"data\")\n+\n+    @pytest.mark.parametrize(\n+        (\"configured_access\", \"warns\"),\n+        [(\"public\", True), (\"Closed\", False), (\"metadata-only\", False)],\n+    )\n+    def test_unknown_access_filter_warns(\n+        self, loguru_caplog, configured_access, warns\n+    ):\n+        \"\"\"An unrecognized value is still sent, but no longer silently.\"\"\"\n+        from local_deep_research.web_search_engines.engines.search_engine_zenodo import (\n+            ZenodoSearchEngine,\n+        )\n+\n+        engine = ZenodoSearchEngine(access_right=configured_access)\n+        with loguru_caplog.at_level(\"WARNING\"):\n+            params = engine._build_query_params(\"data\")\n+\n+        assert params[\"access_status\"]\n+        assert (\"Unknown Zenodo access filter\" in loguru_caplog.text) is warns\n+\n     def test_build_query_params_with_communities(self):\n         \"\"\"Test query params with communities filter.\"\"\"\n         from local_deep_research.web_search_engines.engines.search_engine_zenodo import ("
+  }
+ ],
+ "test_files": [
+  "tests/search_engines/test_search_engine_zenodo.py"
+ ]
+}

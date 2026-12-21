@@ -1,0 +1,33 @@
+{
+ "repo": "dimagi/open-chat-studio",
+ "number": 5135,
+ "url": "https://github.com/dimagi/open-chat-studio/pull/5135",
+ "title": "fix(api): reject expired user API keys",
+ "merged_at": "2026-12-14T06:54:03Z",
+ "files": [
+  {
+   "filename": "apps/api/helpers.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -29,7 +29,11 @@ def get_team_from_request(request: HttpRequest) -> CustomUser | None:\n \n \n def _get_api_key_object(request, model_class):\n-    return model_class.objects.get_from_key(_get_api_key(request))\n+    api_key = model_class.objects.get_from_key(_get_api_key(request))\n+    # get_from_key checks the hash and the revoked flag, not expiry_date.\n+    if api_key.has_expired:\n+        raise model_class.DoesNotExist\n+    return api_key\n \n \n def _get_api_key(request):"
+  },
+  {
+   "filename": "apps/api/permissions.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -56,6 +56,9 @@ def authenticate(self, request):\n         try:\n             token = UserAPIKey.objects.get_from_key(key)\n         except UserAPIKey.DoesNotExist:\n+            token = None\n+        # get_from_key checks the hash and the revoked flag, not expiry_date.\n+        if token is None or token.has_expired:\n             _count_failed_credential_attempt(request)\n             raise exceptions.AuthenticationFailed(_(\"Invalid token.\")) from None\n "
+  },
+  {
+   "filename": "apps/api/tests/test_permissions.py",
+   "status": "modified",
+   "additions": 60,
+   "deletions": 0,
+   "patch": "@@ -7,10 +7,12 @@\n from django.core.exceptions import ImproperlyConfigured\n from django.urls import get_resolver\n from django.utils import timezone\n+from rest_framework.exceptions import AuthenticationFailed\n from rest_framework.permissions import AllowAny\n from rest_framework.request import Request, clone_request\n from rest_framework.views import APIView\n \n+from apps.api.helpers import get_user_from_request\n from apps.api.models import UserAPIKey\n from apps.api.openai import ChatCompletionsView\n from apps.api.permissions import (\n@@ -225,3 +227,61 @@ def test_the_authenticated_team_survives_a_clone_request(rf, authenticator, head\n \n     assert clone.team == team\n     assert clone.team_membership is not None\n+\n+\n+def _api_key(*, user, team, expiry):\n+    kwargs = {\"name\": \"k\", \"user\": user, \"team\": team}\n+    if expiry == \"expired\":\n+        kwargs[\"expiry_date\"] = timezone.now() - timedelta(minutes=1)\n+    elif expiry == \"future\":\n+        kwargs[\"expiry_date\"] = timezone.now() + timedelta(days=1)\n+    _, key = UserAPIKey.objects.create_key(**kwargs)\n+    return key\n+\n+\n+@pytest.mark.parametrize(\n+    (\"authenticator\", \"header_for\"),\n+    [\n+        pytest.param(\n+            ApiKeyAuthentication,\n+            lambda key: {settings.API_KEY_CUSTOM_HEADER: key},\n+            id=\"api-key\",\n+        ),\n+        pytest.param(\n+            BearerTokenAuthentication,\n+            lambda key: {\"HTTP_AUTHORIZATION\": f\"Bearer {key}\"},\n+            id=\"bearer\",\n+        ),\n+    ],\n+)\n+@pytest.mark.parametrize(\"expiry\", [\"expired\", \"future\", \"none\"], ids=[\"expired\", \"future\", \"no-expiry\"])\n+@pytest.mark.django_db()\n+def test_api_key_authentication_honors_expiry_date(rf, authenticator, header_for, expiry):\n+    \"\"\"`UserAPIKey.expiry_date` says clients cannot use the key after it expires. `get_from_key` only\n+    checks the hash and the revoked flag, so the check has to happen in the authenticator.\"\"\"\n+    team = TeamWithUsersFactory.create()\n+    user = team.members.first()\n+    key = _api_key(user=user, team=team, expiry=expiry)\n+    request = Request(rf.get(\"/api/v2/me/\", **header_for(key)))\n+\n+    if expiry == \"expired\":\n+        with pytest.raises(AuthenticationFailed):\n+            authenticator().authenticate(request)\n+        return\n+\n+    authenticated_user, token = authenticator().authenticate(request)\n+    assert authenticated_user == user\n+    assert token.prefix == key.split(\".\", 1)[0]\n+\n+\n+@pytest.mark.django_db()\n+def test_an_expired_api_key_does_not_identify_an_anonymous_user(rf):\n+    \"\"\"Anonymous requests derive the user from the API key. An expired key must not supply one.\"\"\"\n+    team = TeamWithUsersFactory.create()\n+    user = team.members.first()\n+    key = _api_key(user=user, team=team, expiry=\"expired\")\n+    request = rf.get(\"/api/v2/me/\", **{settings.API_KEY_CUSTOM_HEADER: key})\n+    request.user = AnonymousUser()\n+\n+    with pytest.raises(UserAPIKey.DoesNotExist):\n+        get_user_from_request(request)"
+  }
+ ],
+ "test_files": [
+  "apps/api/tests/test_permissions.py"
+ ]
+}

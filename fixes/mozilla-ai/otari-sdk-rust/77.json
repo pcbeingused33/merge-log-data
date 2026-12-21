@@ -1,0 +1,26 @@
+{
+ "repo": "mozilla-ai/otari-sdk-rust",
+ "number": 77,
+ "url": "https://github.com/mozilla-ai/otari-sdk-rust/pull/77",
+ "title": "fix: surface the gateway's error event in chat streams",
+ "merged_at": "2026-12-14T16:40:06Z",
+ "files": [
+  {
+   "filename": "src/client/models/stream.rs",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 1,
+   "patch": "@@ -3,7 +3,8 @@\n //! The gateway emits OpenAI-format Server-Sent Events. Each event is a\n //! `data: {json}` line, and the stream terminates with `data: [DONE]`.\n //! A chat stream that closes before `[DONE]` without any `finish_reason`\n-//! yields a terminal truncation error.\n+//! yields a terminal truncation error. An `{\"error\": ...}` event terminates\n+//! the stream with a streaming error.\n \n use eventsource_stream::{Event, EventStreamError};\n use futures::StreamExt;\n@@ -122,6 +123,17 @@ impl TryInto<CompletionStream> for GatewayStream {\n                         }\n \n                         match serde_json::from_str::<GatewayChunkRaw>(&msg.data) {\n+                            // A failure after the response started arrives as an\n+                            // error event, which has no choices.\n+                            Ok(GatewayChunkRaw {\n+                                error: Some(error), ..\n+                            }) => {\n+                                let err = OtariError::Streaming {\n+                                    provider: \"otari\".into(),\n+                                    message: error_event_message(&error).into(),\n+                                };\n+                                return Some((Err(err), None));\n+                            }\n                             Ok(raw) => {\n                                 let chunk = raw.into_chunk(&state.model);\n                                 if chunk.choices.iter().any(|c| c.finish_reason.is_some()) {\n@@ -175,6 +187,7 @@ struct GatewayChunkRaw {\n     choices: Option<Vec<RawChunkChoice>>,\n     usage: Option<RawUsage>,\n     system_fingerprint: Option<String>,\n+    error: Option<Value>,\n }\n \n #[derive(Debug, Deserialize)]\n@@ -293,6 +306,15 @@ impl GatewayChunkRaw {\n     }\n }\n \n+/// Extract the gateway's caller-facing message without exposing other fields.\n+fn error_event_message(error: &Value) -> String {\n+    error\n+        .get(\"message\")\n+        .and_then(Value::as_str)\n+        .unwrap_or(\"An error occurred during streaming\")\n+        .to_owned()\n+}\n+\n /// Extract reasoning content from a delta's extra fields.\n fn extract_delta_reasoning(extra: &serde_json::Map<String, Value>) -> Option<Reasoning> {\n     for field in REASONING_FIELD_NAMES {"
+  },
+  {
+   "filename": "tests/test_gateway.rs",
+   "status": "modified",
+   "additions": 47,
+   "deletions": 0,
+   "patch": "@@ -388,6 +388,53 @@ async fn streaming_finish_reason_without_done_ends_cleanly() {\n     );\n }\n \n+#[tokio::test]\n+async fn streaming_gateway_error_event_is_surfaced() {\n+    // The gateway reports a mid-stream failure as an error event, then [DONE].\n+    let body = [\n+        r#\"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"},\"finish_reason\":null}]}\"#,\n+        r#\"data: {\"error\":{\"message\":\"An error occurred during streaming\",\"type\":\"server_error\"}}\"#,\n+        \"data: [DONE]\",\n+        \"\",\n+    ]\n+    .join(\"\\n\\n\");\n+\n+    let items = collect_chat_stream(body).await;\n+\n+    assert_eq!(\n+        items.len(),\n+        2,\n+        \"expected the chunk and the error: {items:?}\"\n+    );\n+    assert!(items[0].is_ok());\n+    match &items[1] {\n+        Err(OtariError::Streaming { message, .. }) => {\n+            assert_eq!(&**message, \"An error occurred during streaming\");\n+        }\n+        other => panic!(\"expected a streaming error, got {other:?}\"),\n+    }\n+}\n+\n+#[tokio::test]\n+async fn streaming_gateway_error_event_without_message_ends_stream() {\n+    let body = [\n+        r#\"data: {\"error\":{\"message\":null,\"debug\":\"internal metadata\"}}\"#,\n+        r#\"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"late chunk\"},\"finish_reason\":null}]}\"#,\n+        \"\",\n+    ]\n+    .join(\"\\n\\n\");\n+\n+    let items = collect_chat_stream(body).await;\n+\n+    assert_eq!(items.len(), 1, \"expected a terminal error: {items:?}\");\n+    match &items[0] {\n+        Err(OtariError::Streaming { message, .. }) => {\n+            assert_eq!(&**message, \"An error occurred during streaming\");\n+        }\n+        other => panic!(\"expected a streaming error, got {other:?}\"),\n+    }\n+}\n+\n /// Serve one chunked SSE frame, then close without the terminating chunk.\n ///\n /// The truncated chunked body is what makes the client report a transport"
+  }
+ ],
+ "test_files": [
+  "tests/test_gateway.rs"
+ ]
+}

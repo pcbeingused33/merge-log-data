@@ -1,0 +1,33 @@
+{
+ "repo": "zhayujie/CowAgent",
+ "number": 4347,
+ "url": "https://github.com/zhayujie/CowAgent/pull/4347",
+ "title": "fix(scheduler): fail wechat_kf and wecom_bot sends that cannot be routed",
+ "merged_at": "2026-12-13T12:04:13Z",
+ "files": [
+  {
+   "filename": "channel/wechat_kf/wechat_kf_channel.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 2,
+   "patch": "@@ -168,11 +168,13 @@ def send(self, reply: Reply, context: Context):\n         open_kfid = context.get(\"open_kfid\") or (msg.open_kfid if msg else None)\n \n         if not external_userid or not open_kfid:\n-            logger.error(\n+            # Raise rather than return: a scheduled push has no inbound message\n+            # to take these from, and the scheduler reads a silent return as\n+            # \"delivered\".\n+            raise RuntimeError(\n                 \"[wechat_kf] missing external_userid or open_kfid, cannot send: \"\n                 f\"external_userid={external_userid}, open_kfid={open_kfid}\"\n             )\n-            return\n \n         if reply.type in [ReplyType.TEXT, ReplyType.ERROR, ReplyType.INFO]:\n             reply_text = remove_markdown_symbol(reply.content)"
+  },
+  {
+   "filename": "channel/wecom_bot/wecom_bot_channel.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -867,8 +867,9 @@ def _callback_send(self, reply: Reply, context: Context):\n         if not stream_id:\n             stream_id = context.get(\"wecom_stream_id\")\n         if not stream_id:\n-            logger.warning(\"[WecomBot] callback send without stream_id, dropping reply\")\n-            return\n+            # A scheduled push has no inbound stream to answer, and the scheduler\n+            # reads a silent return as \"delivered\".\n+            raise RuntimeError(\"[WecomBot] callback send without stream_id, cannot send\")\n \n         if reply.type == ReplyType.TEXT:\n             self._callback_finalize_text(stream_id, reply.content)"
+  },
+  {
+   "filename": "tests/test_scheduler_unroutable_send.py",
+   "status": "added",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,52 @@\n+\"\"\"A send() that cannot address its message must not read as delivered.\n+\n+A scheduled push carries no inbound message, so WeChat customer service has no\n+`open_kfid` and WeCom bot callback mode has no `stream_id`. The scheduler treats\n+a silent return as \"delivered\" and then deletes a one-time task.\n+\"\"\"\n+\n+import pytest\n+\n+from agent.tools.scheduler import integration\n+from bridge.context import Context, ContextType\n+from bridge.reply import Reply, ReplyType\n+from channel.wechat_kf import wechat_kf_channel\n+from channel.wecom_bot import wecom_bot_channel\n+\n+\n+def _wechat_kf():\n+    cls = wechat_kf_channel.WechatKfChannel.__wrapped__\n+    return cls.__new__(cls)\n+\n+\n+def _wecom_callback():\n+    cls = wecom_bot_channel.WecomBotChannel.__wrapped__\n+    ch = cls.__new__(cls)\n+    ch.mode = \"webhook\"\n+    return ch\n+\n+\n+CHANNELS = [\n+    (\"wechat_kf\", _wechat_kf, \"open_kfid\"),\n+    (\"wecom_bot\", _wecom_callback, \"stream_id\"),\n+]\n+\n+\n+@pytest.mark.parametrize(\"channel_type,make_channel,missing\", CHANNELS)\n+def test_send_without_routing_data_raises(channel_type, make_channel, missing):\n+    context = Context(ContextType.TEXT, \"reminder\", {\"receiver\": \"user-1\", \"msg\": None})\n+\n+    with pytest.raises(RuntimeError, match=missing):\n+        make_channel().send(Reply(ReplyType.TEXT, \"reminder\"), context)\n+\n+\n+@pytest.mark.parametrize(\"channel_type,make_channel,missing\", CHANNELS)\n+def test_scheduled_reminder_is_reported_as_not_delivered(\n+        monkeypatch, channel_type, make_channel, missing):\n+    channel = make_channel()\n+    monkeypatch.setattr(integration, \"_resolve_delivery_channel\", lambda *_: channel)\n+    monkeypatch.setattr(integration, \"_remember_delivered_output\", lambda *a, **k: None)\n+    task = {\"id\": \"t1\", \"action\": {\"content\": \"reminder\", \"receiver\": \"user-1\",\n+                                   \"channel_type\": channel_type}}\n+\n+    assert integration._execute_send_message(task, agent_bridge=None) is False"
+  }
+ ],
+ "test_files": [
+  "tests/test_scheduler_unroutable_send.py"
+ ]
+}

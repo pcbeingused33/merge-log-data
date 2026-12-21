@@ -1,0 +1,26 @@
+{
+ "repo": "tracewayapp/traceway",
+ "number": 559,
+ "url": "https://github.com/tracewayapp/traceway/pull/559",
+ "title": "fix(notifications): stop retrying Pushover messages rejected with 400",
+ "merged_at": "2026-12-15T02:47:49Z",
+ "files": [
+  {
+   "filename": "backend/app/notifications/adapter_pushover.go",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 4,
+   "patch": "@@ -11,6 +11,8 @@ import (\n \t\"strings\"\n \t\"time\"\n \t\"unicode/utf8\"\n+\n+\t\"github.com/tracewayapp/traceway/backend/v2/app/outbox\"\n )\n \n const (\n@@ -156,9 +158,14 @@ func (a *PushoverAdapter) Send(ctx context.Context, msg Message) error {\n \tvar errResult struct {\n \t\tErrors []string `json:\"errors\"`\n \t}\n-\tif err := json.Unmarshal(respBody, &errResult); err == nil && len(errResult.Errors) > 0 {\n-\t\treturn fmt.Errorf(\"Pushover returned %d: %s\", resp.StatusCode, strings.Join(errResult.Errors, \"; \"))\n+\terr = fmt.Errorf(\"Pushover returned status %d\", resp.StatusCode)\n+\tif json.Unmarshal(respBody, &errResult) == nil && len(errResult.Errors) > 0 {\n+\t\terr = fmt.Errorf(\"Pushover returned %d: %s\", resp.StatusCode, strings.Join(errResult.Errors, \"; \"))\n \t}\n-\n-\treturn fmt.Errorf(\"Pushover returned status %d\", resp.StatusCode)\n+\t// An invalid app token or user key is refused the same way on every retry.\n+\t// 429 and 5xx stay retryable.\n+\tif resp.StatusCode == http.StatusBadRequest {\n+\t\treturn &outbox.PermanentError{Err: err}\n+\t}\n+\treturn err\n }"
+  },
+  {
+   "filename": "backend/app/notifications/adapter_pushover_test.go",
+   "status": "modified",
+   "additions": 34,
+   "deletions": 0,
+   "patch": "@@ -1,11 +1,16 @@\n package notifications\n \n import (\n+\t\"context\"\n+\t\"errors\"\n+\t\"io\"\n+\t\"net/http\"\n \t\"strings\"\n \t\"testing\"\n \t\"unicode/utf8\"\n \n \t\"github.com/tracewayapp/traceway/backend/v2/app/models\"\n+\t\"github.com/tracewayapp/traceway/backend/v2/app/outbox\"\n )\n \n func TestPushoverPriority(t *testing.T) {\n@@ -66,3 +71,32 @@ func TestPushoverKeepsShortAlerts(t *testing.T) {\n \t\tt.Errorf(\"short alert changed: title %q, message %q\", form.Get(\"title\"), form.Get(\"message\"))\n \t}\n }\n+\n+func TestPushoverRejectionIsNotRetried(t *testing.T) {\n+\trespond := func(status int, body string) error {\n+\t\ttransport := http.DefaultTransport\n+\t\thttp.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {\n+\t\t\treturn &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil\n+\t\t})\n+\t\tdefer func() { http.DefaultTransport = transport }()\n+\t\treturn (&PushoverAdapter{UserKey: \"u\", AppToken: \"a\"}).Send(context.Background(), Message{Subject: \"s\", Body: \"b\"})\n+\t}\n+\n+\tvar permanent *outbox.PermanentError\n+\terr := respond(http.StatusBadRequest, `{\"status\":0,\"errors\":[\"application token is invalid\"]}`)\n+\tif !errors.As(err, &permanent) || err.Error() != \"Pushover returned 400: application token is invalid\" {\n+\t\tt.Errorf(\"error = %v, want a permanent rejection\", err)\n+\t}\n+\n+\terr = respond(http.StatusBadRequest, \"<html>bad request</html>\")\n+\tif !errors.As(err, &permanent) || err.Error() != \"Pushover returned status 400\" {\n+\t\tt.Errorf(\"error = %v, want a permanent %q\", err, \"Pushover returned status 400\")\n+\t}\n+\n+\tfor _, status := range []int{http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway} {\n+\t\terr := respond(status, `{\"status\":0,\"errors\":[\"try later\"]}`)\n+\t\tif err == nil || errors.As(err, &permanent) {\n+\t\t\tt.Errorf(\"status %d = %v, want a retryable error\", status, err)\n+\t\t}\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "backend/app/notifications/adapter_pushover_test.go"
+ ]
+}

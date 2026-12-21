@@ -1,0 +1,55 @@
+{
+ "repo": "getsentry/sentry-ruby",
+ "number": 3285,
+ "url": "https://github.com/getsentry/sentry-ruby/pull/3285",
+ "title": "fix(sidekiq): handle cron schedules with a seconds field",
+ "merged_at": "2026-12-18T12:31:11Z",
+ "files": [
+  {
+   "filename": "sentry-sidekiq/lib/sentry-sidekiq.rb",
+   "status": "modified",
+   "additions": 0,
+   "deletions": 1,
+   "patch": "@@ -62,6 +62,5 @@ def self.job_extension_for(job, default: job_extension)\n end\n \n # patches\n-require \"sentry/sidekiq/cron/helpers\"\n require \"sentry/sidekiq/cron/job\"\n require \"sentry/sidekiq-scheduler/scheduler\""
+  },
+  {
+   "filename": "sentry-sidekiq/lib/sentry/sidekiq-scheduler/scheduler.rb",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -38,7 +38,7 @@ def new_job(name, interval_type, config, schedule, options)\n         monitor_config =\n           case interval_type\n           when \"cron\"\n-            Sentry::Sidekiq::Cron::Helpers.monitor_config(schedule)\n+            Sentry::Cron::FugitSchedule.from_cron(rufus_job.cron_line)\n           when \"every\", \"interval\"\n             Sentry::Cron::MonitorConfig.from_interval(rufus_job.frequency.to_i / 60, :minute)\n           end"
+  },
+  {
+   "filename": "sentry-sidekiq/lib/sentry/sidekiq/cron/helpers.rb",
+   "status": "removed",
+   "additions": 0,
+   "deletions": 23,
+   "patch": "@@ -1,23 +0,0 @@\n-# frozen_string_literal: true\n-\n-module Sentry\n-  module Sidekiq\n-    module Cron\n-      module Helpers\n-        # This is used by Cron::Job and Scheduler\n-        def self.monitor_config(cron)\n-          cron_parts = cron.strip.split(\" \")\n-\n-          if cron_parts.length > 5\n-            timezone = cron_parts.pop\n-            cron_without_timezone = cron_parts.join(\" \")\n-\n-            Sentry::Cron::MonitorConfig.from_crontab(cron_without_timezone, timezone: timezone)\n-          else\n-            Sentry::Cron::MonitorConfig.from_crontab(cron)\n-          end\n-        end\n-      end\n-    end\n-  end\n-end"
+  },
+  {
+   "filename": "sentry-sidekiq/lib/sentry/sidekiq/cron/job.rb",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -58,10 +58,15 @@ def save\n \n           # only patch if not explicitly included in job by user\n           unless klass_const.send(:ancestors).include?(Sentry::Cron::MonitorCheckIns)\n+            monitor_config = Sentry::Cron::FugitSchedule.from_cron(parsed_cron)\n+\n+            # schedules that can't be expressed as a Crons schedule get no monitor\n+            return true if monitor_config.nil?\n+\n             klass_const.send(:include, Sentry::Cron::MonitorCheckIns)\n             klass_const.send(:sentry_monitor_check_ins,\n                              slug: name.to_s,\n-                             monitor_config: Sentry::Sidekiq::Cron::Helpers.monitor_config(parsed_cron.original))\n+                             monitor_config: monitor_config)\n           end\n \n           true"
+  },
+  {
+   "filename": "sentry-sidekiq/spec/sentry/sidekiq-scheduler/scheduler_spec.rb",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 0,
+   "patch": "@@ -80,6 +80,38 @@\n     expect(VeryLongOuterModule::VeryVeryVeryVeryLongInnerModule::Job.sentry_monitor_config.schedule.value).to eq('* * * * *')\n  end\n \n+  describe '#new_job' do\n+    let(:worker) do\n+      stub_const('SchedulerCronJob', Class.new { include Sidekiq::Worker; def perform; end })\n+    end\n+\n+    def new_job(cron)\n+      SidekiqScheduler::Scheduler.instance.new_job('cron_schedule', 'cron', { 'class' => worker.name }, cron, {})\n+    end\n+\n+    {\n+      '30 8 * * *' => '30 8 * * *',\n+      '0 30 8 * * *' => '30 8 * * *',\n+      '0 30 8 * * * Europe/Vienna' => '30 8 * * *'\n+    }.each do |cron, crontab|\n+      it \"uses #{crontab.inspect} for #{cron.inspect}\" do\n+        new_job(cron)\n+        expect(worker.sentry_monitor_config.schedule.value).to eq(crontab)\n+      end\n+    end\n+\n+    it 'converts a UTC offset to an IANA timezone' do\n+      new_job('30 8 * * * -0500')\n+      expect(worker.sentry_monitor_config.schedule.value).to eq('30 8 * * *')\n+      expect(worker.sentry_monitor_config.timezone).to eq('Etc/GMT+5')\n+    end\n+\n+    it 'does not add a monitor for a sub-minute schedule' do\n+      new_job('*/10 * * * * *')\n+      expect(worker.ancestors).not_to include(Sentry::Cron::MonitorCheckIns)\n+    end\n+  end\n+\n   describe '#enqueue_job' do\n     let(:transport) { Sentry.get_current_client.transport }\n     let(:scheduler) { SidekiqScheduler::Scheduler.instance }"
+  },
+  {
+   "filename": "sentry-sidekiq/spec/sentry/sidekiq/cron/job_spec.rb",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 0,
+   "patch": "@@ -102,6 +102,38 @@\n     expect(ReportingWorker.ancestors).not_to include(Sentry::Cron::MonitorSchedule)\n   end\n \n+  describe 'monitor config' do\n+    let(:worker) do\n+      stub_const('CronScheduleJob', Class.new { include Sidekiq::Worker; def perform; end })\n+    end\n+\n+    def save_job(cron)\n+      Sidekiq::Cron::Job.new(name: 'cron_schedule', cron: cron, class: worker.name).save\n+    end\n+\n+    {\n+      '30 8 * * *' => '30 8 * * *',\n+      '0 30 8 * * *' => '30 8 * * *',\n+      '0 30 8 * * * Europe/Vienna' => '30 8 * * *'\n+    }.each do |cron, crontab|\n+      it \"uses #{crontab.inspect} for #{cron.inspect}\" do\n+        expect(save_job(cron)).to eq(true)\n+        expect(worker.sentry_monitor_config.schedule.value).to eq(crontab)\n+      end\n+    end\n+\n+    it 'converts a UTC offset to an IANA timezone' do\n+      expect(save_job('30 8 * * * -0500')).to eq(true)\n+      expect(worker.sentry_monitor_config.schedule.value).to eq('30 8 * * *')\n+      expect(worker.sentry_monitor_config.timezone).to eq('Etc/GMT+5')\n+    end\n+\n+    it 'does not add a monitor for a sub-minute schedule' do\n+      expect(save_job('*/10 * * * * *')).to eq(true)\n+      expect(worker.ancestors).not_to include(Sentry::Cron::MonitorCheckIns)\n+    end\n+  end\n+\n   describe 'sidekiq-cron' do\n     it 'adds job to sidekiq within transaction' do\n       job = Sidekiq::Cron::Job.new(name: 'test', cron: 'not a crontab', class: 'HappyWorkerForCron')"
+  }
+ ],
+ "test_files": [
+  "sentry-sidekiq/spec/sentry/sidekiq-scheduler/scheduler_spec.rb",
+  "sentry-sidekiq/spec/sentry/sidekiq/cron/job_spec.rb"
+ ]
+}

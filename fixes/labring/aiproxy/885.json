@@ -1,0 +1,26 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 885,
+ "url": "https://github.com/labring/aiproxy/pull/885",
+ "title": "fix(openai): do not complete a chat stream cut off before [DONE]",
+ "merged_at": "2026-12-13T09:04:33Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/openai/chat.go",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 0,
+   "patch": "@@ -699,6 +699,7 @@ func StreamHandler(\n \t\tupstreamID string\n \t\twrited     bool\n \t\tfailed     bool\n+\t\tsawDone    bool\n \t)\n \n \tfor scanner.Scan() {\n@@ -709,6 +710,8 @@ func StreamHandler(\n \n \t\tdata = render.ExtractSSEData(data)\n \t\tif render.IsSSEDone(data) {\n+\t\t\tsawDone = true\n+\n \t\t\tbreak\n \t\t}\n \n@@ -828,6 +831,17 @@ func StreamHandler(\n \t\tfailed = true\n \t}\n \n+\t// A clean EOF is not a completed reply: OpenAI-compatible servers signal\n+\t// the end with [DONE]. Emitting one here would present a cut stream as\n+\t// done.\n+\tif !failed && !sawDone {\n+\t\terr := errors.New(\"stream ended before [DONE] without finish_reason\")\n+\t\tlog.Error(err.Error())\n+\n+\t\t_ = render.OpenaiObjectData(c, streamReadError(meta, err))\n+\t\tfailed = true\n+\t}\n+\n \tusage = chatStreamUsage(usage, &responseText, meta, c, failed)\n \n \tif !failed {"
+  },
+  {
+   "filename": "core/relay/adaptor/openai/stream_cut_before_done_test.go",
+   "status": "added",
+   "additions": 99,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,99 @@\n+package openai_test\n+\n+import (\n+\t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/gin-gonic/gin\"\n+\t\"github.com/labring/aiproxy/core/relay/adaptor/openai\"\n+\t\"github.com/labring/aiproxy/core/relay/meta\"\n+\t\"github.com/labring/aiproxy/core/relay/mode\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+const (\n+\tstreamCutChunk  = `data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"},\"finish_reason\":null}]}`\n+\tstreamStopChunk = `data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"},\"finish_reason\":\"stop\"}]}`\n+)\n+\n+func runOpenAIChatStream(t *testing.T, model, body string) *httptest.ResponseRecorder {\n+\tt.Helper()\n+\tgin.SetMode(gin.TestMode)\n+\n+\tresp := &http.Response{\n+\t\tStatusCode: http.StatusOK,\n+\t\tHeader:     http.Header{},\n+\t\tBody:       io.NopCloser(strings.NewReader(body)),\n+\t}\n+\n+\tw := httptest.NewRecorder()\n+\tc, _ := gin.CreateTestContext(w)\n+\tc.Request = httptest.NewRequestWithContext(\n+\t\tt.Context(),\n+\t\thttp.MethodPost,\n+\t\t\"/v1/chat/completions\",\n+\t\tnil,\n+\t)\n+\n+\t_, err := openai.StreamHandler(\n+\t\t&meta.Meta{\n+\t\t\tMode:        mode.ChatCompletions,\n+\t\t\tOriginModel: model,\n+\t\t\tActualModel: model,\n+\t\t},\n+\t\tc,\n+\t\tresp,\n+\t\tnil,\n+\t)\n+\trequire.Nil(t, err)\n+\n+\treturn w\n+}\n+\n+func TestStreamHandlerCutBeforeDoneWithoutFinishReason(t *testing.T) {\n+\tw := runOpenAIChatStream(t, \"gpt-4o\", streamCutChunk+\"\\n\\n\")\n+\n+\tout := w.Body.String()\n+\tassert.Contains(t, out, \"Hel\")\n+\tassert.Contains(t, out, \"before [DONE]\")\n+\tassert.NotContains(t, out, \"data: [DONE]\")\n+}\n+\n+func TestStreamHandlerFinishReasonWithoutDoneIsCut(t *testing.T) {\n+\t// [DONE] is the end marker of the protocol: a stream that stops after a\n+\t// finish_reason without it is a cut one.\n+\tw := runOpenAIChatStream(t, \"gpt-4o\", streamStopChunk+\"\\n\\n\")\n+\n+\tout := w.Body.String()\n+\tassert.Contains(t, out, \"Hel\")\n+\tassert.Contains(t, out, \"before [DONE]\")\n+\tassert.NotContains(t, out, \"data: [DONE]\")\n+}\n+\n+func TestStreamHandlerDoneWithoutFinishReason(t *testing.T) {\n+\tw := runOpenAIChatStream(t, \"gpt-4o\", streamCutChunk+\"\\n\\ndata: [DONE]\\n\\n\")\n+\n+\tout := w.Body.String()\n+\tassert.Contains(t, out, \"Hel\")\n+\tassert.Contains(t, out, \"data: [DONE]\")\n+\tassert.NotContains(t, out, \"before [DONE]\")\n+}\n+\n+func TestStreamHandlerDoneAfterUsage(t *testing.T) {\n+\t// include_usage puts usage on the final chunk, which carries no text: the\n+\t// [DONE] after it still completes the stream.\n+\tw := runOpenAIChatStream(\n+\t\tt,\n+\t\t\"deepseek-chat\",\n+\t\tstreamContentChunk+\"\\n\\n\"+streamUsageChunk+\"\\n\\ndata: [DONE]\\n\\n\",\n+\t)\n+\n+\tout := w.Body.String()\n+\tassert.Contains(t, out, streamUsageChunk)\n+\tassert.Contains(t, out, \"data: [DONE]\")\n+\tassert.NotContains(t, out, \"before [DONE]\")\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/openai/stream_cut_before_done_test.go"
+ ]
+}

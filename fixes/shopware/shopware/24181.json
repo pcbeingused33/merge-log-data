@@ -1,0 +1,33 @@
+{
+ "repo": "shopware/shopware",
+ "number": 24181,
+ "url": "https://github.com/shopware/shopware/pull/24181",
+ "title": "fix: bind parameters when a negated to-many filter is built twice",
+ "merged_at": "2026-12-14T15:04:21Z",
+ "files": [
+  {
+   "filename": "src/Core/Framework/DataAbstractionLayer/Dbal/FieldResolver/CriteriaPartResolver.php",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -62,6 +62,12 @@ public function resolve(array $parts, EntityDefinition $definition, QueryBuilder\n \n     private function resolveJoinGroup(JoinGroup $group, EntityDefinition $definition, QueryBuilder $query, Context $context): void\n     {\n+        // A previous build stores the EXISTS text on the filter. That text names parameters which are not kept\n+        // with it, so parsing it again nests a second EXISTS and leaves :param_ unbound.\n+        foreach ($group->getQueries() as $filter) {\n+            $filter->resetResolved();\n+        }\n+\n         $fields = EntityDefinitionQueryHelper::getFieldsOfAccessor($definition, $group->getPath(), false);\n \n         $first = array_shift($fields);"
+  },
+  {
+   "filename": "src/Core/Framework/DataAbstractionLayer/Search/Filter/SingleFieldFilter.php",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -35,4 +35,9 @@ public function setResolved(string $resolved): void\n     {\n         $this->resolved = $resolved;\n     }\n+\n+    public function resetResolved(): void\n+    {\n+        $this->resolved = null;\n+    }\n }"
+  },
+  {
+   "filename": "tests/integration/Core/Framework/DataAbstractionLayer/Dbal/ManyToManyAssociationFieldTest.php",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 0,
+   "patch": "@@ -12,17 +12,22 @@\n use Shopware\\Core\\Content\\Product\\Aggregate\\ProductTranslation\\ProductTranslationDefinition;\n use Shopware\\Core\\Content\\Product\\ProductCollection;\n use Shopware\\Core\\Content\\Product\\ProductDefinition;\n+use Shopware\\Core\\Content\\Test\\Product\\ProductBuilder;\n use Shopware\\Core\\Defaults;\n use Shopware\\Core\\Framework\\Context;\n use Shopware\\Core\\Framework\\DataAbstractionLayer\\EntityCollection;\n use Shopware\\Core\\Framework\\DataAbstractionLayer\\EntityRepository;\n use Shopware\\Core\\Framework\\DataAbstractionLayer\\Event\\EntityWrittenEvent;\n use Shopware\\Core\\Framework\\DataAbstractionLayer\\PartialEntity;\n use Shopware\\Core\\Framework\\DataAbstractionLayer\\Search\\Criteria;\n+use Shopware\\Core\\Framework\\DataAbstractionLayer\\Search\\Filter\\EqualsAnyFilter;\n+use Shopware\\Core\\Framework\\DataAbstractionLayer\\Search\\Filter\\NotFilter;\n use Shopware\\Core\\Framework\\Log\\Package;\n use Shopware\\Core\\Framework\\Test\\TestCaseBase\\IntegrationTestBehaviour;\n use Shopware\\Core\\Framework\\Uuid\\Uuid;\n use Shopware\\Core\\System\\Tax\\TaxDefinition;\n+use Shopware\\Core\\Test\\Stub\\Framework\\IdsCollection;\n+use Shopware\\Core\\Test\\TestDefaults;\n \n /**\n  * @internal\n@@ -115,6 +120,33 @@ public function testWriteWithData(): void\n         static::assertInstanceOf(EntityWrittenEvent::class, $writtenEvent->getEventByEntityName(ProductTranslationDefinition::ENTITY_NAME));\n     }\n \n+    public function testReadProductsWithNegatedToManyAssociationFilter(): void\n+    {\n+        $ids = new IdsCollection();\n+        $this->productRepository->create([\n+            (new ProductBuilder($ids, 'included'))\n+                ->price(10)\n+                ->category('category')\n+                ->build(),\n+            (new ProductBuilder($ids, 'excluded'))\n+                ->price(10)\n+                ->category('category')\n+                ->visibility()\n+                ->build(),\n+        ], $this->context);\n+\n+        $criteria = new Criteria([$ids->get('category')]);\n+        $criteria->getAssociation('products')->addFilter(new NotFilter(NotFilter::CONNECTION_AND, [\n+            new EqualsAnyFilter('visibilities.salesChannelId', [TestDefaults::SALES_CHANNEL]),\n+        ]));\n+\n+        $category = $this->categoryRepository->search($criteria, $this->context)->getEntities()->first();\n+\n+        static::assertNotNull($category);\n+        static::assertNotNull($category->getProducts());\n+        static::assertSame([$ids->get('included')], array_values($category->getProducts()->getIds()));\n+    }\n+\n     public function testReadPartialWithoutAssociationFields(): void\n     {\n         $id = Uuid::randomHex();"
+  }
+ ],
+ "test_files": [
+  "tests/integration/Core/Framework/DataAbstractionLayer/Dbal/ManyToManyAssociationFieldTest.php"
+ ]
+}

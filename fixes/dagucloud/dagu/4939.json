@@ -1,0 +1,26 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 4939,
+ "url": "https://github.com/dagucloud/dagu/pull/4939",
+ "title": "fix(cli): list elements without Screen Recording",
+ "merged_at": "2026-12-12T06:44:27Z",
+ "files": [
+  {
+   "filename": "internal/cmd/computer_elements.go",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 2,
+   "patch": "@@ -147,8 +147,11 @@ func runComputerElements(ctx *Context, _ []string) error {\n \tif err != nil {\n \t\treturn writeElementsError(ctx, opts.format, err)\n \t}\n-\tif diag := desktop.Check(); len(diag.Problems) > 0 {\n-\t\treturn writeElementsError(ctx, opts.format, &elementsError{Code: diag.Problems[0].Code, Message: diag.Err().Error()})\n+\t// Listing and --match read the accessibility tree and do not capture the\n+\t// screen. --at-pointer and --watch also read the pointer, which opens\n+\t// the desktop driver and needs every permission Check reports.\n+\tif err := elementsBlock(desktop.Check(), opts.atPointer || opts.watch); err != nil {\n+\t\treturn writeElementsError(ctx, opts.format, err)\n \t}\n \tels, err := desktop.OpenElements()\n \tif err != nil {\n@@ -171,6 +174,32 @@ func runComputerElements(ctx *Context, _ []string) error {\n \t}\n }\n \n+// elementsBlock reports the first diagnostic that blocks this elements\n+// command, or nil when the command can open the element reader. A missing\n+// Screen Recording permission does not block listing or --match: on macOS\n+// Check reports it before Accessibility, and OpenElements needs only\n+// Accessibility. Pointer modes keep it, because they open the desktop driver.\n+func elementsBlock(diag desktop.Diagnostics, pointer bool) *elementsError {\n+\tproblems := diag.Problems\n+\tif !pointer {\n+\t\tfiltered := make([]desktop.Problem, 0, len(problems))\n+\t\tfor _, problem := range problems {\n+\t\t\tif problem.Code == \"screen_recording\" {\n+\t\t\t\tcontinue\n+\t\t\t}\n+\t\t\tfiltered = append(filtered, problem)\n+\t\t}\n+\t\tproblems = filtered\n+\t}\n+\tif len(problems) == 0 {\n+\t\treturn nil\n+\t}\n+\treturn &elementsError{\n+\t\tCode:    problems[0].Code,\n+\t\tMessage: desktop.Diagnostics{Problems: problems}.Err().Error(),\n+\t}\n+}\n+\n // parseElementsOptions reads the flags and rejects what cannot run, before\n // the desktop is touched. The format is settled first, so a later error\n // is printed the way the person asked."
+  },
+  {
+   "filename": "internal/cmd/computer_elements_internal_test.go",
+   "status": "added",
+   "additions": 55,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,55 @@\n+// Copyright (C) 2026 Yota Hamada\n+// SPDX-License-Identifier: GPL-3.0-or-later\n+\n+package cmd\n+\n+import (\n+\t\"testing\"\n+\n+\t\"github.com/dagucloud/dagu/v2/internal/desktop\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+// Listing and --match read the accessibility tree. A missing Screen\n+// Recording permission is not a reason for them to fail, even when Check\n+// reports it first, ahead of Accessibility. --at-pointer and --watch also\n+// open the desktop driver, so they still fail on that permission.\n+func TestElementsBlockSkipsScreenRecording(t *testing.T) {\n+\tt.Parallel()\n+\n+\tscreen := desktop.Problem{Code: \"screen_recording\", Message: \"Screen Recording permission is missing\"}\n+\taccess := desktop.Problem{Code: \"accessibility\", Message: \"Accessibility permission is missing\"}\n+\tdisplay := desktop.Problem{Code: \"no_display\", Message: \"screen size is unavailable\"}\n+\n+\tassert.Nil(t, elementsBlock(desktop.Diagnostics{Problems: []desktop.Problem{screen}}, false))\n+\n+\terr := elementsBlock(desktop.Diagnostics{Problems: []desktop.Problem{screen, access}}, false)\n+\trequire.NotNil(t, err)\n+\tassert.Equal(t, \"accessibility\", err.Code)\n+\tassert.Equal(t, access.Message, err.Message)\n+\tassert.NotContains(t, err.Message, \"Screen Recording\")\n+\n+\terr = elementsBlock(desktop.Diagnostics{Problems: []desktop.Problem{display, screen}}, false)\n+\trequire.NotNil(t, err)\n+\tassert.Equal(t, \"no_display\", err.Code)\n+\tassert.Equal(t, display.Message, err.Message)\n+\n+\terr = elementsBlock(desktop.Diagnostics{Problems: []desktop.Problem{screen}}, true)\n+\trequire.NotNil(t, err)\n+\tassert.Equal(t, \"screen_recording\", err.Code)\n+\tassert.Equal(t, screen.Message, err.Message)\n+\n+\terr = elementsBlock(desktop.Diagnostics{Problems: []desktop.Problem{screen, access}}, true)\n+\trequire.NotNil(t, err)\n+\tassert.Equal(t, \"screen_recording\", err.Code)\n+\tassert.Contains(t, err.Message, screen.Message)\n+\tassert.Contains(t, err.Message, access.Message)\n+\n+\terr = elementsBlock(desktop.Diagnostics{Problems: []desktop.Problem{access}}, false)\n+\trequire.NotNil(t, err)\n+\tassert.Equal(t, \"accessibility\", err.Code)\n+\tassert.Equal(t, access.Message, err.Message)\n+\n+\tassert.Nil(t, elementsBlock(desktop.Diagnostics{}, false))\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/cmd/computer_elements_internal_test.go"
+ ]
+}

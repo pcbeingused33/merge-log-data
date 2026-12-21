@@ -1,0 +1,63 @@
+{
+ "repo": "dynamiq-ai/dynamiq",
+ "number": 1225,
+ "url": "https://github.com/dynamiq-ai/dynamiq/pull/1225",
+ "title": "fix(tools): keep stderr of successful AgentCore and E2B sandbox shell commands",
+ "merged_at": "2026-12-14T15:00:03Z",
+ "files": [
+  {
+   "filename": "dynamiq/nodes/tools/bedrock_agentcore_runtime_sandbox.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 2,
+   "patch": "@@ -26,7 +26,11 @@\n \n from dynamiq.connections import AWS as AWSConnection\n from dynamiq.nodes.agents.exceptions import ToolExecutionException\n-from dynamiq.nodes.tools.code_interpreter import DESCRIPTION_SANDBOX_INTERPRETER, BaseCodeInterpreterTool\n+from dynamiq.nodes.tools.code_interpreter import (\n+    DESCRIPTION_SANDBOX_INTERPRETER,\n+    BaseCodeInterpreterTool,\n+    join_shell_streams,\n+)\n from dynamiq.sandboxes.bedrock_agentcore_runtime_client import (\n     DEFAULT_BASE_PATH,\n     DEFAULT_INLINE_TRANSFER_MAX_BYTES,\n@@ -287,7 +291,7 @@ def _execute_shell_command(\n                 f\"Error during shell command execution: {result.error or result.stderr or result.stdout}\",\n                 recoverable=True,\n             )\n-        return result.stdout or \"\"\n+        return join_shell_streams(result.stdout, result.stderr)\n \n     def _install_packages(self, sandbox: BedrockAgentCoreRuntimeSandbox, packages: str) -> None:\n         if not packages:"
+  },
+  {
+   "filename": "dynamiq/nodes/tools/bedrock_agentcore_sandbox.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 2,
+   "patch": "@@ -15,7 +15,11 @@\n     normalize_sandbox_path,\n )\n from dynamiq.nodes.agents.exceptions import ToolExecutionException\n-from dynamiq.nodes.tools.code_interpreter import DESCRIPTION_SANDBOX_INTERPRETER, BaseCodeInterpreterTool\n+from dynamiq.nodes.tools.code_interpreter import (\n+    DESCRIPTION_SANDBOX_INTERPRETER,\n+    BaseCodeInterpreterTool,\n+    join_shell_streams,\n+)\n from dynamiq.utils.logger import logger\n \n AGENTCORE_DESCRIPTION_NOTE_HEADER = \"-AgentCore Notes:-\"\n@@ -198,7 +202,7 @@ def _execute_shell_command(\n \n         if result.is_error or result.exit_code != 0:\n             raise ToolExecutionException(f\"Error during shell command execution: {result.error_text}\", recoverable=True)\n-        return result.stdout\n+        return join_shell_streams(result.stdout, result.stderr)\n \n     def _install_packages(self, sandbox: AgentCoreSession, packages: str) -> None:\n         if packages:"
+  },
+  {
+   "filename": "dynamiq/nodes/tools/code_interpreter.py",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 1,
+   "patch": "@@ -233,6 +233,24 @@ def handle_file_upload(files: list[bytes | io.BytesIO | FileInfo]) -> list[io.By\n ERROR_OUTPUT_MAX_CHARS = 5000\n \n \n+def join_shell_streams(stdout: str | None, stderr: str | None) -> str:\n+    \"\"\"\n+    Build the output of a successful shell command, keeping what it wrote to stderr.\n+\n+    Warnings and logs (Python logging, pip) are written to stderr even when the command succeeds.\n+\n+    Args:\n+        stdout: The command's stdout.\n+        stderr: The command's stderr.\n+\n+    Returns:\n+        str: The stdout, followed by the stderr labelled as such if there is any.\n+    \"\"\"\n+    if not stderr:\n+        return stdout or \"\"\n+    return \"\\n\".join(part for part in (stdout, f\"[stderr] {stderr}\") if part)\n+\n+\n def tail_of_output(output: str, max_chars: int = ERROR_OUTPUT_MAX_CHARS) -> str:\n     \"\"\"\n     Shorten a failing command's output for its error message, keeping the end, where the cause usually is.\n@@ -452,7 +470,7 @@ def _execute_python_code(\n     def _execute_shell_command(\n         self, command: str, sandbox: Any, env: dict | None = None, cwd: str | None = None, timeout: int | None = None\n     ) -> str:\n-        \"\"\"Execute shell command. Return stdout. Raise ToolExecutionException on error.\"\"\"\n+        \"\"\"Execute shell command. Return stdout and any stderr. Raise ToolExecutionException on error.\"\"\"\n         ...\n \n     @abc.abstractmethod"
+  },
+  {
+   "filename": "dynamiq/nodes/tools/e2b_sandbox.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 2,
+   "patch": "@@ -9,7 +9,12 @@\n from dynamiq.nodes.tools.code_interpreter import DESCRIPTION_SANDBOX_INTERPRETER as DESCRIPTION_E2B\n from dynamiq.nodes.tools.code_interpreter import BaseCodeInterpreterTool\n from dynamiq.nodes.tools.code_interpreter import CodeInterpreterInputSchema as E2BInterpreterInputSchema  # noqa: F401\n-from dynamiq.nodes.tools.code_interpreter import shell_double_quote, split_pip_requirements, tail_of_output\n+from dynamiq.nodes.tools.code_interpreter import (\n+    join_shell_streams,\n+    shell_double_quote,\n+    split_pip_requirements,\n+    tail_of_output,\n+)\n from dynamiq.utils.logger import logger\n \n \n@@ -118,7 +123,7 @@ def _execute_shell_command(\n             raise ToolExecutionException(\n                 f\"Command failed with exit code {output.exit_code}. {message}\", recoverable=True\n             )\n-        return output.stdout\n+        return join_shell_streams(output.stdout, output.stderr)\n \n     def _install_packages(self, sandbox: Any, packages: str) -> None:\n         if packages:"
+  },
+  {
+   "filename": "tests/unit/nodes/tools/test_bedrock_agentcore_runtime_sandbox.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -385,3 +385,11 @@ def test_close_swallows_stop_errors():\n     sandbox.close.side_effect = RuntimeError(\"already gone\")\n \n     tool.close()\n+\n+\n+def test_execute_shell_command_returns_stderr_of_a_successful_command():\n+    tool = make_tool()\n+    sandbox = make_sandbox_mock()\n+    sandbox.run_command_shell.return_value = shell_ok(stderr=\"warning\")\n+\n+    assert tool._execute_shell_command(\"make\", sandbox) == \"[stderr] warning\""
+  },
+  {
+   "filename": "tests/unit/nodes/tools/test_bedrock_agentcore_sandbox.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -531,3 +531,11 @@ def test_backward_compatible_imports():\n     assert AgentCoreSession is not None\n     assert AgentCoreThrottlingError is not None\n     assert AgentCoreInvocationResult is not None\n+\n+\n+def test_shell_command_returns_stderr_of_a_successful_command(agentcore_tool, mock_agentcore):\n+    mock_agentcore[\"handlers\"][\"executeCommand\"] = lambda kwargs: make_stream(\n+        make_result(stdout=\"done\", stderr=\"warning\")\n+    )\n+\n+    assert agentcore_tool._execute_shell_command(\"make\", agentcore_tool._create_sandbox()) == \"done\\n[stderr] warning\""
+  },
+  {
+   "filename": "tests/unit/nodes/tools/test_code_interpreter_commands.py",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -184,3 +184,13 @@ def test_a_long_per_call_timeout_extends_a_sandbox_made_for_the_call():\n \n     remote.set_timeout.assert_called_once_with(1800)\n     assert tool.timeout == 600\n+\n+\n+def test_a_successful_e2b_tool_command_returns_stderr_too():\n+    handle = MagicMock()\n+    handle.wait.return_value = MagicMock(exit_code=0, stdout=\"done\", stderr=\"warning\")\n+    sandbox = MagicMock()\n+    sandbox.commands.run.return_value = handle\n+    tool = E2BInterpreterTool.model_construct(name=\"e2b\", id=\"e2b\")\n+\n+    assert tool._execute_shell_command(\"make\", sandbox) == \"done\\n[stderr] warning\""
+  }
+ ],
+ "test_files": [
+  "tests/unit/nodes/tools/test_bedrock_agentcore_runtime_sandbox.py",
+  "tests/unit/nodes/tools/test_bedrock_agentcore_sandbox.py",
+  "tests/unit/nodes/tools/test_code_interpreter_commands.py"
+ ]
+}

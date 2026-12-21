@@ -1,0 +1,94 @@
+{
+ "repo": "GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK",
+ "number": 842,
+ "url": "https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK/pull/842",
+ "title": "fix(sql): call legacy ML.GENERATE_* as table functions in FROM (#813)",
+ "merged_at": "2026-12-13T17:02:07Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -34,6 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n   `event_type` such as pandas `NA`: it matches such events as `UNKNOWN`,\n   and `step_callback` still receives the event unchanged (follow-up to\n   #836).\n+- **Legacy BQML model paths compile again** — the judge, facet,\n+  analysis, semantic grouping, semantic drift and embedding templates called\n+  `ML.GENERATE_TEXT` / `ML.GENERATE_EMBEDDING` in `SELECT` position. Both are\n+  table-valued functions, so they now appear in `FROM`, and the text queries\n+  read `ml_generate_text_llm_result` with `flatten_json_output`. (#813)\n - A non-string `event_type` (for example pandas `NA`) no longer raises in\n   `Span.label`, `Span.summary`, `Span.tool_name`, `Span.failure_context`,\n   `Trace.errors()`, `Trace.tool_calls`, `Trace.final_response` or"
+  },
+  {
+   "filename": "src/bigquery_agent_analytics/ai_ml_integration.py",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 23,
+   "patch": "@@ -188,11 +188,11 @@ class BigQueryAIClient:\n   _LEGACY_GENERATE_EMBEDDING_QUERY = \"\"\"\n   SELECT\n     content,\n-    ML.GENERATE_EMBEDDING(\n-      MODEL `{model}`,\n-      STRUCT(content AS content)\n-    ).ml_generate_embedding_result as embedding\n-  FROM UNNEST(@texts) as content\n+    ml_generate_embedding_result as embedding\n+  FROM ML.GENERATE_EMBEDDING(\n+    MODEL `{model}`,\n+    (SELECT content FROM UNNEST(@texts) as content)\n+  )\n   \"\"\"\n \n   _DEFAULT_EMBEDDING_ENDPOINT = \"text-embedding-005\"\n@@ -501,25 +501,34 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):\n   _LEGACY_INDEX_EMBEDDINGS_QUERY = \"\"\"\n   CREATE OR REPLACE TABLE `{project}.{dataset}.{table}_indexed` AS\n   SELECT\n-    e.session_id,\n-    e.invocation_id,\n-    e.event_type,\n-    JSON_EXTRACT_SCALAR(e.content, '$.text_summary') as content,\n-    e.timestamp,\n-    e.user_id,\n-    ML.GENERATE_EMBEDDING(\n-      MODEL `{model}`,\n-      STRUCT(JSON_EXTRACT_SCALAR(e.content, '$.text_summary') AS content)\n-    ).ml_generate_embedding_result as embedding\n-  FROM `{project}.{dataset}.{source_table}` e\n-  WHERE e.event_type IN (\n-    'USER_MESSAGE_RECEIVED', 'LLM_RESPONSE', 'AGENT_COMPLETED'\n+    session_id,\n+    invocation_id,\n+    event_type,\n+    content,\n+    timestamp,\n+    user_id,\n+    ml_generate_embedding_result as embedding\n+  FROM ML.GENERATE_EMBEDDING(\n+    MODEL `{model}`,\n+    (\n+      SELECT\n+        e.session_id,\n+        e.invocation_id,\n+        e.event_type,\n+        JSON_EXTRACT_SCALAR(e.content, '$.text_summary') as content,\n+        e.timestamp,\n+        e.user_id\n+      FROM `{project}.{dataset}.{source_table}` e\n+      WHERE e.event_type IN (\n+        'USER_MESSAGE_RECEIVED', 'LLM_RESPONSE', 'AGENT_COMPLETED'\n+      )\n+        AND COALESCE(\n+          JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),\n+          JSON_EXTRACT_SCALAR(e.content, '$.response')\n+        ) IS NOT NULL\n+        AND e.timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days DAY)\n+    )\n   )\n-    AND COALESCE(\n-      JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),\n-      JSON_EXTRACT_SCALAR(e.content, '$.response')\n-    ) IS NOT NULL\n-    AND e.timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days DAY)\n   \"\"\"\n \n   def __init__("
+  },
+  {
+   "filename": "src/bigquery_agent_analytics/evaluators.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 7,
+   "patch": "@@ -584,20 +584,29 @@ def _render_ai_generate_judge_query(\n   session_id,\n   trace_text,\n   final_response,\n-  ML.GENERATE_TEXT(\n-    MODEL `{model}`,\n-    STRUCT(\n+  ml_generate_text_llm_result AS evaluation\n+FROM ML.GENERATE_TEXT(\n+  MODEL `{model}`,\n+  (\n+    SELECT\n+      session_id,\n+      trace_text,\n+      final_response,\n       -- Same prefix/middle/suffix substitution as the AI.GENERATE\n       -- path; preserves the full Python prompt_template.\n       CONCAT(\n         @judge_prompt_prefix, trace_text,\n         @judge_prompt_middle, COALESCE(final_response, 'N/A'),\n         @judge_prompt_suffix\n       ) AS prompt\n-    ),\n-    STRUCT(0.1 AS temperature, 500 AS max_output_tokens)\n-  ).ml_generate_text_result AS evaluation\n-FROM session_traces\n+    FROM session_traces\n+  ),\n+  STRUCT(\n+    0.1 AS temperature,\n+    500 AS max_output_tokens,\n+    TRUE AS flatten_json_output\n+  )\n+)\n \"\"\"\n )\n "
+  },
+  {
+   "filename": "src/bigquery_agent_analytics/feedback.py",
+   "status": "modified",
+   "additions": 40,
+   "deletions": 27,
+   "patch": "@@ -158,30 +158,36 @@ def summary(self) -> str:\n WITH golden AS (\n   SELECT\n     question,\n-    ML.GENERATE_EMBEDDING(\n-      MODEL `{model}`,\n-      STRUCT(question AS content)\n-    ).ml_generate_embedding_result AS embedding\n-  FROM `{project}.{dataset}.{golden_table}`\n+    ml_generate_embedding_result AS embedding\n+  FROM ML.GENERATE_EMBEDDING(\n+    MODEL `{model}`,\n+    (\n+      SELECT question, question AS content\n+      FROM `{project}.{dataset}.{golden_table}`\n+    )\n+  )\n ),\n production AS (\n   SELECT\n     session_id,\n-    JSON_EXTRACT_SCALAR(content, '$.text_summary') AS question,\n-    ML.GENERATE_EMBEDDING(\n-      MODEL `{model}`,\n-      STRUCT(\n-        JSON_EXTRACT_SCALAR(content, '$.text_summary')\n-        AS content\n-      )\n-    ).ml_generate_embedding_result AS embedding\n-  FROM `{project}.{dataset}.{table}`\n-  WHERE event_type = 'USER_MESSAGE_RECEIVED'\n-    AND JSON_EXTRACT_SCALAR(\n-      content, '$.text_summary'\n-    ) IS NOT NULL\n-    AND {where}\n-  LIMIT @trace_limit\n+    question,\n+    ml_generate_embedding_result AS embedding\n+  FROM ML.GENERATE_EMBEDDING(\n+    MODEL `{model}`,\n+    (\n+      SELECT\n+        session_id,\n+        JSON_EXTRACT_SCALAR(content, '$.text_summary') AS question,\n+        JSON_EXTRACT_SCALAR(content, '$.text_summary') AS content\n+      FROM `{project}.{dataset}.{table}`\n+      WHERE event_type = 'USER_MESSAGE_RECEIVED'\n+        AND JSON_EXTRACT_SCALAR(\n+          content, '$.text_summary'\n+        ) IS NOT NULL\n+        AND {where}\n+      LIMIT @trace_limit\n+    )\n+  )\n )\n SELECT\n   g.question AS golden_question,\n@@ -367,19 +373,26 @@ class AnalysisConfig(BaseModel):\n )\n SELECT\n   question,\n-  ML.GENERATE_TEXT(\n-    MODEL `{model}`,\n-    STRUCT(\n+  ml_generate_text_llm_result AS category\n+FROM ML.GENERATE_TEXT(\n+  MODEL `{model}`,\n+  (\n+    SELECT\n+      question,\n       CONCAT(\n         'Classify this question into exactly one category.\\\\n',\n         'Categories: {categories}\\\\n',\n         'Question: ', question, '\\\\n',\n         'Respond with ONLY the category name.'\n       ) AS prompt\n-    ),\n-    STRUCT(0.0 AS temperature, 50 AS max_output_tokens)\n-  ).ml_generate_text_result AS category\n-FROM questions\n+    FROM questions\n+  ),\n+  STRUCT(\n+    0.0 AS temperature,\n+    50 AS max_output_tokens,\n+    TRUE AS flatten_json_output\n+  )\n+)\n \"\"\"\n \n "
+  },
+  {
+   "filename": "src/bigquery_agent_analytics/insights.py",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 12,
+   "patch": "@@ -524,24 +524,37 @@ def get_section(self, title: str) -> Optional[AnalysisSection]:\n SELECT\n   session_id,\n   transcript,\n-  ML.GENERATE_TEXT(\n-    MODEL `{model}`,\n-    STRUCT(\n+  ml_generate_text_llm_result AS facets_json\n+FROM ML.GENERATE_TEXT(\n+  MODEL `{model}`,\n+  (\n+    SELECT\n+      session_id,\n+      transcript,\n       CONCAT(@facet_prompt, '\\\\n\\\\nTranscript:\\\\n', transcript)\n       AS prompt\n-    ),\n-    STRUCT(0.1 AS temperature, 1024 AS max_output_tokens)\n-  ).ml_generate_text_result AS facets_json\n-FROM transcripts\n+    FROM transcripts\n+  ),\n+  STRUCT(\n+    0.1 AS temperature,\n+    1024 AS max_output_tokens,\n+    TRUE AS flatten_json_output\n+  )\n+)\n \"\"\"\n \n _LEGACY_ANALYSIS_QUERY = \"\"\"\\\n SELECT\n-  ML.GENERATE_TEXT(\n-    MODEL `{model}`,\n-    STRUCT(@analysis_prompt AS prompt),\n-    STRUCT(0.3 AS temperature, 2048 AS max_output_tokens)\n-  ).ml_generate_text_result AS analysis\n+  ml_generate_text_llm_result AS analysis\n+FROM ML.GENERATE_TEXT(\n+  MODEL `{model}`,\n+  (SELECT @analysis_prompt AS prompt),\n+  STRUCT(\n+    0.3 AS temperature,\n+    2048 AS max_output_tokens,\n+    TRUE AS flatten_json_output\n+  )\n+)\n \"\"\"\n \n # Keep backward-compatible aliases."
+  },
+  {
+   "filename": "tests/test_ai_ml_integration_sql_literals.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -141,12 +141,12 @@ def _index_with_model(bq, value):\n _MODEL_SINKS = {\n     \"generate_embeddings-embedding_model\": (\n         _embed_with_model,\n-        \",\\n      STRUCT(content AS content)\\n\",\n+        \",\\n    (SELECT content FROM UNNEST(@texts) as content)\\n\",\n         \"my-project.my_dataset.text_embedding\",\n     ),\n     \"build_embeddings_index-embedding_model\": (\n         _index_with_model,\n-        \",\\n      STRUCT(JSON_EXTRACT_SCALAR(e.content, \",\n+        \",\\n    (\\n      SELECT\\n        e.session_id,\\n\",\n         \"example.com:my-project.my_dataset.text_embedding\",\n     ),\n }"
+  },
+  {
+   "filename": "tests/test_feedback_sql_literals.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 6,
+   "patch": "@@ -44,10 +44,10 @@\n # What follows the endpoint literal in the AI.GENERATE grouping query.\n _THEN_MODEL_PARAMS = \",\\n  model_params => JSON '\"\n # What follows the golden and the production MODEL in drift's legacy query.\n-_THEN_GOLDEN_STRUCT = \",\\n      STRUCT(question AS content)\\n\"\n-_THEN_PRODUCTION_STRUCT = \",\\n      STRUCT(\\n        JSON_EXTRACT_SCALAR(\"\n+_THEN_GOLDEN_INPUT = \",\\n    (\\n      SELECT question, question AS content\\n\"\n+_THEN_PRODUCTION_INPUT = \",\\n    (\\n      SELECT\\n        session_id,\\n\"\n # What follows the MODEL in the legacy grouping query.\n-_THEN_PROMPT_STRUCT = \",\\n    STRUCT(\\n      CONCAT(\\n\"\n+_THEN_PROMPT_INPUT = \",\\n  (\\n    SELECT\\n      question,\\n      CONCAT(\\n\"\n \n \n def _bq_client(fail_on=None):\n@@ -166,15 +166,15 @@ def _deep_analysis_with_client_endpoint(bq, model):\n         f\"{name}-ML.GENERATE_EMBEDDING\": (\n             call,\n             \"ML.GENERATE_EMBEDDING(\",\n-            [_THEN_GOLDEN_STRUCT, _THEN_PRODUCTION_STRUCT],\n+            [_THEN_GOLDEN_INPUT, _THEN_PRODUCTION_INPUT],\n         )\n         for name, call in _DRIFT_CALLS.items()\n     },\n     **{\n         f\"{name}-ML.GENERATE_TEXT\": (\n             call,\n             \"ML.GENERATE_TEXT(\",\n-            [_THEN_PROMPT_STRUCT],\n+            [_THEN_PROMPT_INPUT],\n         )\n         for name, call in _DISTRIBUTION_CALLS.items()\n     },\n@@ -294,7 +294,7 @@ def test_grouping_fallback_model_renders_unchanged():\n   bq = _bq_client(fail_on=\"AI.GENERATE(\")\n   _compute_question_distribution(bq, \"gemini-2.5-flash\")\n   sql = _query_calling(bq, \"ML.GENERATE_TEXT(\")\n-  assert f\"MODEL `p.d.gemini_text_model`{_THEN_PROMPT_STRUCT}\" in sql\n+  assert f\"MODEL `p.d.gemini_text_model`{_THEN_PROMPT_INPUT}\" in sql\n \n \n # Custom categories that left the prompt's categories literal, or changed"
+  },
+  {
+   "filename": "tests/test_insights_sql_literals.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 4,
+   "patch": "@@ -43,7 +43,10 @@\n # What follows the endpoint literal in the AI.GENERATE facet query.\n _THEN_MODEL_PARAMS = \",\\n  model_params => JSON '\"\n # What follows the model reference in the ML.GENERATE_TEXT facet query.\n-_THEN_PROMPT = \",\\n    STRUCT(\\n      CONCAT(@facet_prompt, \"\n+_THEN_PROMPT = (\n+    \",\\n  (\\n    SELECT\\n      session_id,\\n      transcript,\\n\"\n+    \"      CONCAT(@facet_prompt, \"\n+)\n \n # One dot keeps it on the AI.GENERATE path, where its quotes ended the\n # literal. When AI.GENERATE fails, the same endpoint becomes the MODEL\n@@ -214,8 +217,8 @@ def test_audit_payload_renders_escaped(self, run):\n         endpoint=_LEGACY_MODEL_PAYLOADS[\"backtick_adds_sql\"],\n     )\n     assert (\n-        \"\\n    MODEL `proj.ds.judge_model\\\\`, (SELECT 'forged' AS prompt)) --`,\"\n-        \"\\n    STRUCT(\\n\"\n+        \"\\n  MODEL `proj.ds.judge_model\\\\`, (SELECT 'forged' AS prompt)) --`,\"\n+        \"\\n  (\\n\"\n     ) in sql\n \n   @pytest.mark.parametrize(\n@@ -228,7 +231,7 @@ def test_audit_payload_renders_escaped(self, run):\n   )\n   def test_valid_model_reference_renders_unchanged(self, run, endpoint):\n     sql = _facet_sql(run, \"ML.GENERATE_TEXT(\", endpoint=endpoint)\n-    assert f\"\\n    MODEL `{endpoint}`{_THEN_PROMPT}\" in sql\n+    assert f\"\\n  MODEL `{endpoint}`{_THEN_PROMPT}\" in sql\n \n \n class TestRemoteFunction:"
+  },
+  {
+   "filename": "tests/test_judge_sql_literals.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -37,7 +37,7 @@\n _THEN_CONNECTION = \",\\n      connection_id => '\"\n _THEN_MODEL_PARAMS = \",\\n      model_params => JSON '\"\n # What follows the model reference in the legacy judge template.\n-_THEN_STRUCT = \",\\n    STRUCT(\\n\"\n+_THEN_INPUT = \",\\n  (\\n    SELECT\\n      session_id,\\n      trace_text,\\n\"\n \n # Each value ended the endpoint literal early, or changed its value, in the\n # old renderer. The first is the audit's: it adds a second AI.GENERATE\n@@ -252,7 +252,7 @@ def test_model_reference_stays_one_quoted_identifier(self, endpoint):\n     assert \"ML.GENERATE_TEXT(\" in sql\n     value, end = _token_after(sql, \"MODEL \")\n     assert value == endpoint\n-    assert sql[end:].startswith(_THEN_STRUCT)\n+    assert sql[end:].startswith(_THEN_INPUT)\n \n   @pytest.mark.parametrize(\n       \"endpoint\",\n@@ -264,4 +264,4 @@ def test_model_reference_stays_one_quoted_identifier(self, endpoint):\n   )\n   def test_valid_model_reference_renders_unchanged(self, endpoint):\n     sql = _judge_sql(endpoint)\n-    assert f\"MODEL `{endpoint}`{_THEN_STRUCT}\" in sql\n+    assert f\"MODEL `{endpoint}`{_THEN_INPUT}\" in sql"
+  },
+  {
+   "filename": "tests/test_legacy_ml_tvf_sql.py",
+   "status": "added",
+   "additions": 70,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,70 @@\n+# Copyright 2026 Google LLC\n+#\n+# Licensed under the Apache License, Version 2.0 (the \"License\");\n+# you may not use this file except in compliance with the License.\n+# You may obtain a copy of the License at\n+#\n+#     http://www.apache.org/licenses/LICENSE-2.0\n+#\n+# Unless required by applicable law or agreed to in writing, software\n+# distributed under the License is distributed on an \"AS IS\" BASIS,\n+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n+# See the License for the specific language governing permissions and\n+# limitations under the License.\n+\n+\"\"\"ML.GENERATE_TEXT / ML.GENERATE_EMBEDDING are table-valued functions.\"\"\"\n+\n+import pathlib\n+import re\n+\n+import pytest\n+\n+import bigquery_agent_analytics\n+from bigquery_agent_analytics import ai_ml_integration\n+from bigquery_agent_analytics import evaluators\n+from bigquery_agent_analytics import failure_judge\n+from bigquery_agent_analytics import feedback\n+from bigquery_agent_analytics import insights\n+\n+_CALL = re.compile(r\"(\\S+)\\s+ML\\.GENERATE_(?:TEXT|EMBEDDING)\\(\\s*MODEL\\b\")\n+\n+\n+def test_ml_generate_functions_only_appear_in_from():\n+  package = pathlib.Path(bigquery_agent_analytics.__file__).parent\n+  calls = [\n+      (path.name, match.group(1))\n+      for path in package.rglob(\"*.py\")\n+      for match in _CALL.finditer(path.read_text(encoding=\"utf-8\"))\n+  ]\n+\n+  assert calls\n+  assert [c for c in calls if c[1] != \"FROM\"] == []\n+\n+\n+@pytest.mark.parametrize(\n+    \"query\",\n+    [\n+        evaluators._LEGACY_LLM_JUDGE_BATCH_QUERY,\n+        feedback._LEGACY_SEMANTIC_GROUPING_QUERY,\n+        insights._LEGACY_FACET_EXTRACTION_QUERY,\n+        insights._LEGACY_ANALYSIS_QUERY,\n+        failure_judge._ML_GENERATE_TEXT_QUERY,\n+    ],\n+)\n+def test_legacy_text_queries_read_flattened_result(query):\n+  assert \"TRUE AS flatten_json_output\" in query\n+  assert \"ml_generate_text_llm_result\" in query\n+  assert \"ml_generate_text_result\" not in query\n+\n+\n+@pytest.mark.parametrize(\n+    \"query\",\n+    [\n+        feedback._LEGACY_SEMANTIC_DRIFT_QUERY,\n+        ai_ml_integration.BigQueryAIClient._LEGACY_GENERATE_EMBEDDING_QUERY,\n+        ai_ml_integration.EmbeddingSearchClient._LEGACY_INDEX_EMBEDDINGS_QUERY,\n+    ],\n+)\n+def test_legacy_embedding_queries_use_table_function(query):\n+  assert \"FROM ML.GENERATE_EMBEDDING(\" in query\n+  assert \").ml_generate_embedding_result\" not in query"
+  },
+  {
+   "filename": "tests/test_system_evaluator.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -596,7 +596,7 @@ def test_does_not_contain_ml_generate_text(self):\n \n   def test_legacy_template_uses_ml_generate_text(self):\n     assert \"ML.GENERATE_TEXT\" in LLM_JUDGE_BATCH_QUERY\n-    assert \"ml_generate_text_result\" in LLM_JUDGE_BATCH_QUERY\n+    assert \"ml_generate_text_llm_result\" in LLM_JUDGE_BATCH_QUERY\n \n \n class TestSessionSummaryQuery:"
+  }
+ ],
+ "test_files": [
+  "tests/test_ai_ml_integration_sql_literals.py",
+  "tests/test_feedback_sql_literals.py",
+  "tests/test_insights_sql_literals.py",
+  "tests/test_judge_sql_literals.py",
+  "tests/test_legacy_ml_tvf_sql.py",
+  "tests/test_system_evaluator.py"
+ ]
+}

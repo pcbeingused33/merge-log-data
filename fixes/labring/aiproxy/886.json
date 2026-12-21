@@ -1,0 +1,49 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 886,
+ "url": "https://github.com/labring/aiproxy/pull/886",
+ "title": "fix(anthropic,gemini): do not complete a chat stream cut off before its end",
+ "merged_at": "2026-12-13T09:04:37Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/anthropic/openai.go",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 2,
+   "patch": "@@ -2,6 +2,7 @@ package anthropic\n \n import (\n \t\"context\"\n+\t\"errors\"\n \t\"net/http\"\n \t\"strconv\"\n \t\"strings\"\n@@ -789,8 +790,9 @@ func OpenAIStreamHandler(\n \t}\n \n \t// A read failure (e.g. the upstream connection dropped) must not be\n-\t// reported to the client as a completed stream.\n-\tif err := scanner.Err(); err != nil && !failed && !finished {\n+\t// reported to the client as a completed stream, and neither must a clean\n+\t// EOF before the message_stop that ends the answer.\n+\tif err := streamCutError(scanner.Err(), finished); err != nil && !failed {\n \t\tlog.Error(\"error reading stream: \" + err.Error())\n \n \t\t_ = render.OpenaiObjectData(c, relaymodel.WrapperError(\n@@ -886,3 +888,18 @@ func OpenAIHandler(\n \t\tUpstreamID: fullTextResponse.ID,\n \t}, nil\n }\n+\n+// streamCutError reports the read that ended a stream before the marker\n+// closing its answer: the read failure itself, or a clean EOF, which is a\n+// stream the upstream cut.\n+func streamCutError(readErr error, finished bool) error {\n+\tif finished {\n+\t\treturn nil\n+\t}\n+\n+\tif readErr != nil {\n+\t\treturn readErr\n+\t}\n+\n+\treturn errors.New(\"stream ended before message_stop\")\n+}"
+  },
+  {
+   "filename": "core/relay/adaptor/anthropic/stream_cut_test.go",
+   "status": "added",
+   "additions": 73,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,73 @@\n+package anthropic_test\n+\n+import (\n+\t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/gin-gonic/gin\"\n+\t\"github.com/labring/aiproxy/core/relay/adaptor/anthropic\"\n+\t\"github.com/labring/aiproxy/core/relay/meta\"\n+\t\"github.com/labring/aiproxy/core/relay/mode\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestOpenAIStreamHandlerCleanEOF(t *testing.T) {\n+\tconst stopReason = \"event: message_delta\\n\" +\n+\t\t`data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}` +\n+\t\t\"\\n\\n\"\n+\n+\tfor _, tt := range []struct {\n+\t\tname     string\n+\t\tstream   string\n+\t\tcomplete bool\n+\t}{\n+\t\t{name: \"cut mid answer\", stream: claudeStreamPartial},\n+\t\t// message_stop is the end marker of a Claude stream: a stop reason\n+\t\t// or a [DONE] without it is a cut one.\n+\t\t{name: \"stop reason without message_stop\", stream: claudeStreamPartial + stopReason},\n+\t\t{name: \"done without stop reason\", stream: claudeStreamPartial + \"data: [DONE]\\n\\n\"},\n+\t\t{name: \"message_stop\", stream: claudeStreamCompleted, complete: true},\n+\t} {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tgin.SetMode(gin.TestMode)\n+\n+\t\t\trecorder := httptest.NewRecorder()\n+\t\t\tc, _ := gin.CreateTestContext(recorder)\n+\t\t\tc.Request = httptest.NewRequestWithContext(\n+\t\t\t\tt.Context(),\n+\t\t\t\thttp.MethodPost,\n+\t\t\t\t\"/v1/chat/completions\",\n+\t\t\t\tnil,\n+\t\t\t)\n+\n+\t\t\t_, err := anthropic.OpenAIStreamHandler(\n+\t\t\t\t&meta.Meta{\n+\t\t\t\t\tMode:        mode.ChatCompletions,\n+\t\t\t\t\tOriginModel: \"claude\",\n+\t\t\t\t\tActualModel: \"claude\",\n+\t\t\t\t},\n+\t\t\t\tc,\n+\t\t\t\t&http.Response{\n+\t\t\t\t\tStatusCode: http.StatusOK,\n+\t\t\t\t\tBody:       io.NopCloser(strings.NewReader(tt.stream)),\n+\t\t\t\t},\n+\t\t\t)\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tbody := recorder.Body.String()\n+\t\t\tassert.Contains(t, body, \"Hel\")\n+\n+\t\t\tif tt.complete {\n+\t\t\t\tassert.Contains(t, body, \"[DONE]\")\n+\t\t\t\tassert.NotContains(t, body, \"upstream_error\")\n+\t\t\t} else {\n+\t\t\t\tassert.NotContains(t, body, \"[DONE]\")\n+\t\t\t\tassert.Contains(t, body, \"upstream_error\")\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "core/relay/adaptor/anthropic/stream_error_test.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -292,6 +292,8 @@ data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\n \n data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n \n+data: {\"type\":\"message_stop\"}\n+\n `\n \n \trecorder := httptest.NewRecorder()"
+  },
+  {
+   "filename": "core/relay/adaptor/gemini/openai.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 3,
+   "patch": "@@ -4,6 +4,7 @@ import (\n \t\"bytes\"\n \t\"context\"\n \t\"encoding/base64\"\n+\t\"errors\"\n \t\"fmt\"\n \t\"io\"\n \t\"math\"\n@@ -1812,9 +1813,15 @@ func StreamHandler(\n \t\twrited = true\n \t}\n \n-\t// A read failure must not be reported to the client as a completed stream.\n-\t// A stream that already failed or ended has nothing to report.\n-\tif err := scanner.Err(); err != nil && !finished {\n+\t// A read failure must not be reported to the client as a completed stream,\n+\t// and neither must a clean EOF before the finishReason that ends the\n+\t// answer. A stream that already ended has nothing to report.\n+\terr := scanner.Err()\n+\tif err == nil && writed && !finished {\n+\t\terr = errors.New(\"stream ended before finishReason\")\n+\t}\n+\n+\tif err != nil && !finished {\n \t\tlog.Error(\"error reading stream: \" + err.Error())\n \n \t\tstreamErr := readError(meta, err)"
+  },
+  {
+   "filename": "core/relay/adaptor/gemini/stream_cut_test.go",
+   "status": "added",
+   "additions": 58,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,58 @@\n+package gemini_test\n+\n+import (\n+\t\"testing\"\n+\n+\t\"github.com/labring/aiproxy/core/relay/adaptor/gemini\"\n+\t\"github.com/labring/aiproxy/core/relay/mode\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestStreamHandlerCleanEOF(t *testing.T) {\n+\tconst partial = `data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hel\"}]}}]}` +\n+\t\t\"\\n\\n\"\n+\n+\tfor _, tt := range []struct {\n+\t\tname     string\n+\t\tstream   string\n+\t\tcomplete bool\n+\t}{\n+\t\t{name: \"cut mid answer\", stream: partial},\n+\t\t{\n+\t\t\tname: \"finish reason\",\n+\t\t\tstream: partial + `data: {\"candidates\":[{\"index\":0,\"finishReason\":\"STOP\"}]}` +\n+\t\t\t\t\"\\n\\n\",\n+\t\t\tcomplete: true,\n+\t\t},\n+\t\t// finishReason is the end marker of a Gemini stream: a blocked\n+\t\t// prompt or a [DONE] without it is a cut one.\n+\t\t{\n+\t\t\tname: \"prompt blocked\",\n+\t\t\tstream: partial + `data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}` +\n+\t\t\t\t\"\\n\\n\",\n+\t\t},\n+\t\t{name: \"done without finish reason\", stream: partial + \"data: [DONE]\\n\\n\"},\n+\t} {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\trecorder, err := runGeminiStream(\n+\t\t\t\tt,\n+\t\t\t\tgemini.StreamHandler,\n+\t\t\t\tmode.ChatCompletions,\n+\t\t\t\ttt.stream,\n+\t\t\t)\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tbody := recorder.Body.String()\n+\t\t\tassert.Contains(t, body, \"Hel\")\n+\n+\t\t\tif tt.complete {\n+\t\t\t\tassert.Contains(t, body, \"[DONE]\")\n+\t\t\t\tassert.NotContains(t, body, \"upstream_error\")\n+\t\t\t} else {\n+\t\t\t\tassert.NotContains(t, body, \"[DONE]\")\n+\t\t\t\tassert.Contains(t, body, \"upstream_error\")\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/anthropic/stream_cut_test.go",
+  "core/relay/adaptor/anthropic/stream_error_test.go",
+  "core/relay/adaptor/gemini/stream_cut_test.go"
+ ]
+}

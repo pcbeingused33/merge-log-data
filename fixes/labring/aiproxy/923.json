@@ -1,0 +1,33 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 923,
+ "url": "https://github.com/labring/aiproxy/pull/923",
+ "title": "fix(openai): report error on clean EOF before stream end in STT and TTS streams",
+ "merged_at": "2026-12-21T10:12:18Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/openai/audio_stream_test.go",
+   "status": "modified",
+   "additions": 56,
+   "deletions": 0,
+   "patch": "@@ -187,3 +187,59 @@ func TestAudioStreamHandlersIgnoreReadErrorAfterDone(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestAudioStreamHandlersCleanEOF(t *testing.T) {\n+\tfor _, h := range audioStreamHandlers {\n+\t\tfor _, tc := range []struct {\n+\t\t\tname     string\n+\t\t\tbody     string\n+\t\t\tcomplete bool\n+\t\t\twantDone bool\n+\t\t\tusage    model.Usage\n+\t\t}{\n+\t\t\t{\n+\t\t\t\tname:  \"cut mid answer\",\n+\t\t\t\tbody:  h.stream.delta,\n+\t\t\t\tusage: h.stream.cutUsage,\n+\t\t\t},\n+\t\t\t{\n+\t\t\t\tname:     \"done event without [DONE]\",\n+\t\t\t\tbody:     h.stream.delta + h.stream.done,\n+\t\t\t\tcomplete: true,\n+\t\t\t\twantDone: true,\n+\t\t\t\tusage:    h.stream.doneUsage,\n+\t\t\t},\n+\t\t\t{\n+\t\t\t\tname:     \"[DONE] without done event\",\n+\t\t\t\tbody:     h.stream.delta + \"data: [DONE]\\n\\n\",\n+\t\t\t\tcomplete: true,\n+\t\t\t\tusage:    h.stream.cutUsage,\n+\t\t\t},\n+\t\t} {\n+\t\t\tt.Run(h.name+\" \"+tc.name, func(t *testing.T) {\n+\t\t\t\tw, result, err := runAudioStream(t, h.handler, h.m, tc.body, nil)\n+\t\t\t\trequire.NoError(t, err)\n+\n+\t\t\t\tout := w.Body.String()\n+\t\t\t\tassert.Contains(t, out, h.stream.output)\n+\t\t\t\tassert.Equal(t, tc.usage, result.Usage)\n+\n+\t\t\t\tif tc.complete {\n+\t\t\t\t\tassert.Contains(t, out, \"data: [DONE]\")\n+\t\t\t\t\tassert.NotContains(t, out, `\"error\"`)\n+\n+\t\t\t\t\tif tc.wantDone {\n+\t\t\t\t\t\tassert.Contains(t, out, h.stream.sentDone)\n+\t\t\t\t\t}\n+\t\t\t\t} else {\n+\t\t\t\t\t// The stream ends the way the upstream ended it: with no\n+\t\t\t\t\t// completion event, and with no error the upstream did not\n+\t\t\t\t\t// send.\n+\t\t\t\t\tassert.NotContains(t, out, `\"error\"`)\n+\t\t\t\t\tassert.NotContains(t, out, h.stream.sentDone)\n+\t\t\t\t\tassert.NotContains(t, out, \"data: [DONE]\")\n+\t\t\t\t}\n+\t\t\t})\n+\t\t}\n+\t}\n+}"
+  },
+  {
+   "filename": "core/relay/adaptor/openai/stt.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 4,
+   "patch": "@@ -273,18 +273,28 @@ func handleSTTStream(\n \t\treturn adaptor.DoResponseResult{}, relaymodel.UnwrittenStreamError(meta.Mode, scanner.Err())\n \t}\n \n-\t// A read failure must not be reported to the client as a completed stream.\n-\t// A stream whose transcript is done is complete.\n+\t// A read failure must not be reported to the client as a completed stream:\n+\t// the upstream failed mid-stream, so the error is passed on instead of\n+\t// ending the stream as a success. A stream whose transcript is done is\n+\t// complete.\n \tif err := scanner.Err(); err != nil && !finished {\n \t\tcommon.GetLogger(c).Error(\"error reading STT stream: \" + err.Error())\n \n-\t\t// the upstream failed mid-stream: pass the error on instead of ending\n-\t\t// the stream as a success\n \t\t_ = render.OpenaiObjectData(c, streamReadError(meta, err))\n \n \t\treturn adaptor.DoResponseResult{Usage: usage}, nil\n \t}\n \n+\t// A clean EOF before the transcript is done is a stream the upstream cut.\n+\t// The [DONE] that would end it is left out, the way the upstream left it\n+\t// out, and no error the upstream did not send is added either: the cut\n+\t// goes to the log.\n+\tif !finished {\n+\t\tcommon.GetLogger(c).Error(\"STT stream ended before the transcript was done\")\n+\n+\t\treturn adaptor.DoResponseResult{Usage: usage}, nil\n+\t}\n+\n \trender.OpenaiDone(c)\n \n \treturn adaptor.DoResponseResult{Usage: usage}, nil\n@@ -315,6 +325,7 @@ func processSTTStreamChunks(\n \n \t\tdata = render.ExtractSSEData(data)\n \t\tif render.IsSSEDone(data) {\n+\t\t\tfinished = true\n \t\t\tbreak\n \t\t}\n "
+  },
+  {
+   "filename": "core/relay/adaptor/openai/tts.go",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 4,
+   "patch": "@@ -186,6 +186,7 @@ func ttsStreamHandler(\n \n \t\tdata = render.ExtractSSEData(data)\n \t\tif render.IsSSEDone(data) {\n+\t\t\tfinished = true\n \t\t\tbreak\n \t\t}\n \n@@ -235,18 +236,27 @@ func ttsStreamHandler(\n \t\t}\n \t}\n \n-\t// A read failure must not be reported to the client as a completed stream.\n-\t// A stream whose done event arrived is complete.\n+\t// A read failure must not be reported to the client as a completed stream:\n+\t// the upstream failed mid-stream, so the error is passed on instead of\n+\t// ending the stream as a success. A stream whose done event arrived is\n+\t// complete.\n \tif err := scanner.Err(); err != nil && !finished {\n \t\tlog.Error(\"error reading TTS stream: \" + err.Error())\n \n-\t\t// the upstream failed mid-stream: pass the error on instead of ending\n-\t\t// the stream as a success\n \t\t_ = render.OpenaiObjectData(c, streamReadError(meta, err))\n \n \t\treturn adaptor.DoResponseResult{Usage: totalUsage.ToModelUsage()}, nil\n \t}\n \n+\t// A clean EOF before the done event is a stream the upstream cut. Neither\n+\t// the done event nor the [DONE] that would end it is sent, and no error\n+\t// the upstream did not send is added either: the cut goes to the log.\n+\tif !finished {\n+\t\tlog.Error(\"TTS stream ended before the audio was done\")\n+\n+\t\treturn adaptor.DoResponseResult{Usage: totalUsage.ToModelUsage()}, nil\n+\t}\n+\n \t// A stream that reports no usage ends with the count, the way OpenAI\n \t// reports it.\n \tif !doneSent {"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/openai/audio_stream_test.go"
+ ]
+}

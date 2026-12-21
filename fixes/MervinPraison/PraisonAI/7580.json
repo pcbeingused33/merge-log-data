@@ -1,0 +1,26 @@
+{
+ "repo": "MervinPraison/PraisonAI",
+ "number": 7580,
+ "url": "https://github.com/MervinPraison/PraisonAI/pull/7580",
+ "title": "fix(ts): send {} for streamed Anthropic tool calls without arguments",
+ "merged_at": "2026-12-14T09:24:08Z",
+ "files": [
+  {
+   "filename": "src/praisonai-ts/src/llm/providers/anthropic.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -204,6 +204,8 @@ export class AnthropicProvider extends BaseProvider {\n                 }\n               } else if (event.type === 'content_block_stop') {\n                 if (currentToolCall) {\n+                  // A tool without parameters streams no JSON at all.\n+                  currentToolCall.function!.arguments ||= '{}';\n                   toolCalls.push(currentToolCall as ToolCall);\n                   currentToolCall = null;\n                 }"
+  },
+  {
+   "filename": "src/praisonai-ts/tests/unit/llm/anthropic-stream-tool-args.test.ts",
+   "status": "added",
+   "additions": 48,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,48 @@\n+import { describe, it, expect, afterEach, jest } from '@jest/globals';\n+import { AnthropicProvider } from '../../../src/llm/providers/anthropic';\n+import type { StreamChunk } from '../../../src/llm/providers/types';\n+\n+function sseResponse(events: ReadonlyArray<{ type: string } & Record<string, unknown>>): Response {\n+  const body = events.map((e) => `event: ${e.type}\\ndata: ${JSON.stringify(e)}\\n\\n`).join('');\n+  return new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });\n+}\n+\n+async function streamToolCall(partials: string[]) {\n+  jest.spyOn(globalThis, 'fetch').mockResolvedValue(\n+    sseResponse([\n+      { type: 'message_start', message: { usage: { input_tokens: 10, output_tokens: 1 } } },\n+      { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_1', name: 'get_time', input: {} } },\n+      ...partials.map((partial_json) => ({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json } })),\n+      { type: 'content_block_stop', index: 0 },\n+      { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } },\n+      { type: 'message_stop' },\n+    ]),\n+  );\n+\n+  const provider = new AnthropicProvider('claude-test', { apiKey: 'test-key' });\n+  const stream = await provider.streamText({ messages: [{ role: 'user', content: 'what time is it?' }] });\n+  const chunks: StreamChunk[] = [];\n+  for await (const chunk of stream) {\n+    chunks.push(chunk);\n+  }\n+  return chunks[chunks.length - 1].toolCalls?.[0];\n+}\n+\n+describe('AnthropicProvider streamText tool arguments', () => {\n+  afterEach(() => {\n+    jest.restoreAllMocks();\n+  });\n+\n+  it.each([\n+    ['no input_json_delta', []],\n+    ['an empty input_json_delta', ['']],\n+  ])('reports an empty object for a tool without parameters (%s)', async (_label, partials) => {\n+    const call = await streamToolCall(partials);\n+    expect(call?.function.arguments).toBe('{}');\n+  });\n+\n+  it('keeps the accumulated arguments of a tool with parameters', async () => {\n+    const call = await streamToolCall(['', '{\"zone\":', '\"UTC\"}']);\n+    expect(call?.function.arguments).toBe('{\"zone\":\"UTC\"}');\n+  });\n+});"
+  }
+ ],
+ "test_files": [
+  "src/praisonai-ts/tests/unit/llm/anthropic-stream-tool-args.test.ts"
+ ]
+}

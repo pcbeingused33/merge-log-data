@@ -1,0 +1,33 @@
+{
+ "repo": "fim-ai/fim-one",
+ "number": 95,
+ "url": "https://github.com/fim-ai/fim-one/pull/95",
+ "title": "fix(mcp): limit the number of tools/list pages read from a server",
+ "merged_at": "2026-12-13T07:32:29Z",
+ "files": [
+  {
+   "filename": "docs/changelog.mdx",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -149,6 +149,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions corresp\n ### Fixed\n \n - **Plan & Billing shows the token quota your account actually has.** The Current Plan card showed the plan's standard quota even when an administrator had set a different limit for the account, so it could read \"5M\" next to a usage card saying \"Unlimited\". It now shows the enforced quota, the same one the usage card uses, and notes when it differs from the plan.\n+- **An MCP server that never stops paging its tool list no longer hangs the connection.** `tools/list` is read for at most 100 pages; the tools collected by then are kept and a warning is logged.\n - **Exporting a workflow with a non-Latin name no longer fails.** A name in Chinese, Cyrillic or another non-Latin script made the export answer HTTP 500; the download now carries the name.\n - **MCP servers that return their tool list in pages now expose all their tools.** Only the first page of `tools/list` was loaded, so the remaining tools were missing from agents and workflows.\n - **DeepSeek V4 / flash and Kimi K2 agents no longer fail after the first tool call.** The reasoning text these models return next to a tool call was dropped from the history, and DeepSeek answers a request without it with a 400. It is now sent back on later turns for `deepseek-v4*`, `deepseek-flash` and `kimi-k2*` models."
+  },
+  {
+   "filename": "src/fim_one/core/mcp/client.py",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 0,
+   "patch": "@@ -20,6 +20,10 @@\n # MCP server (a web worker, a scheduler, a script) has them stripped.\n install_url_secret_log_filter()\n \n+# Pages of ``tools/list`` read from one server. A server handing out a new\n+# cursor every time would otherwise keep the connect call going for ever.\n+_MAX_TOOL_PAGES = 100\n+\n \n def _loggable_url(url: str) -> str:\n     \"\"\"*url* without what can authenticate: user-info, query string, fragment.\"\"\"\n@@ -53,15 +57,25 @@ async def _list_all_tools(session: Any) -> list[Any]:\n     # By name, so that a server repeating a page does not list a tool twice.\n     tools = {tool.name: tool for tool in result.tools}\n     seen: set[str] = set()\n+    pages = 1\n     # Only an absent cursor ends the listing; an empty string is a cursor.\n     while (cursor := getattr(result, \"next_cursor\", None)) is not None:\n         if cursor in seen:\n             logger.warning(\"MCP server repeated a tools/list cursor; listing stopped there\")\n             break\n+        if pages >= _MAX_TOOL_PAGES:\n+            logger.warning(\n+                \"MCP server still had a tools/list cursor after %d pages; \"\n+                \"listing stopped with %d tools\",\n+                pages,\n+                len(tools),\n+            )\n+            break\n         seen.add(cursor)\n         from mcp.types import PaginatedRequestParams\n \n         result = await session.list_tools(params=PaginatedRequestParams(cursor=cursor))\n+        pages += 1\n         tools.update((tool.name, tool) for tool in result.tools)\n     return list(tools.values())\n "
+  },
+  {
+   "filename": "tests/test_mcp_tool_pagination.py",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 0,
+   "patch": "@@ -116,3 +116,21 @@ async def test_a_repeated_cursor_ends_the_listing(monkeypatch: pytest.MonkeyPatc\n         names = await _connect(client, \"sse\")\n \n     assert names == [\"srv__a\", \"srv__b\"]\n+\n+\n+async def test_a_server_that_never_runs_out_of_cursors_is_cut_off(\n+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture\n+) -> None:\n+    class _Endless(dict[str | None, ListToolsResult]):\n+        def __missing__(self, cursor: str | None) -> ListToolsResult:\n+            number = int(cursor or 0)\n+            assert number < 1000, \"the listing has no page limit\"\n+            return _page(f\"t{number}\", next_cursor=str(number + 1))\n+\n+    _serve(monkeypatch, _Endless())\n+\n+    async with MCPClient() as client:\n+        names = await _connect(client, \"sse\")\n+\n+    assert names == [f\"srv__t{number}\" for number in range(100)]\n+    assert \"after 100 pages\" in caplog.text"
+  }
+ ],
+ "test_files": [
+  "tests/test_mcp_tool_pagination.py"
+ ]
+}

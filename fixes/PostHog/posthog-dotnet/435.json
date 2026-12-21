@@ -1,0 +1,33 @@
+{
+ "repo": "PostHog/posthog-dotnet",
+ "number": 435,
+ "url": "https://github.com/PostHog/posthog-dotnet/pull/435",
+ "title": "fix(ai): capture only model calls in the OpenAI handler",
+ "merged_at": "2026-12-15T18:37:32Z",
+ "files": [
+  {
+   "filename": ".changeset/quiet-pandas-listen.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"PostHog.AI\": patch\n+---\n+\n+The OpenAI handler now only captures events for POST requests that call a model. Requests such as listing models or retrieving a stored response are no longer recorded as `$ai_generation`."
+  },
+  {
+   "filename": "src/PostHog.AI/PostHogOpenAIHandler.cs",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 10,
+   "patch": "@@ -12,6 +12,18 @@ namespace PostHog.AI;\n /// </summary>\n public class PostHogOpenAIHandler : DelegatingHandler\n {\n+    private static readonly string[] GenerationPathSuffixes =\n+    [\n+        \"/completions\",\n+        \"/responses\",\n+        \"/images/generations\",\n+        \"/images/edits\",\n+        \"/images/variations\",\n+        \"/audio/speech\",\n+        \"/audio/transcriptions\",\n+        \"/audio/translations\",\n+    ];\n+\n     private readonly IPostHogClient _postHogClient;\n     private readonly ILogger<PostHogOpenAIHandler> _logger;\n \n@@ -41,6 +53,12 @@ CancellationToken cancellationToken\n         }\n #endif\n \n+        var eventName = DetermineEventName(request);\n+        if (eventName is null)\n+        {\n+            return await base.SendAsync(request, cancellationToken);\n+        }\n+\n         // Capture context eagerly before any async work that might exit the caller's scope\n         var capturedContext = PostHogAIContext.Current;\n \n@@ -73,15 +91,14 @@ CancellationToken cancellationToken\n                 null,\n                 null,\n                 stopwatch.Elapsed.TotalSeconds,\n-                DetermineEventName(request),\n+                eventName,\n                 ex\n             );\n             throw;\n         }\n \n         // Check for streaming\n         var isStreaming = response.Content.Headers.ContentType?.MediaType == \"text/event-stream\";\n-        var eventName = DetermineEventName(request);\n \n         if (isStreaming)\n         {\n@@ -222,19 +239,23 @@ CancellationToken cancellationToken\n         return jsonNode;\n     }\n \n-    private static string DetermineEventName(HttpRequestMessage request)\n+    // Returns null for requests that don't call a model, such as listing models or retrieving a stored response.\n+    private static string? DetermineEventName(HttpRequestMessage request)\n     {\n-        if (\n-            request.RequestUri?.AbsolutePath.Contains(\n-                \"/embeddings\",\n-                StringComparison.OrdinalIgnoreCase\n-            ) == true\n-        )\n+        if (request.Method != HttpMethod.Post || request.RequestUri is null)\n+        {\n+            return null;\n+        }\n+\n+        var path = request.RequestUri.AbsolutePath.TrimEnd('/');\n+        if (path.EndsWith(\"/embeddings\", StringComparison.OrdinalIgnoreCase))\n         {\n             return PostHogAIFieldNames.Embedding;\n         }\n \n-        return PostHogAIFieldNames.Generation;\n+        return GenerationPathSuffixes.Any(suffix => path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))\n+            ? PostHogAIFieldNames.Generation\n+            : null;\n     }\n \n     private static readonly HashSet<string> McpCredentialFields = [\"HEADERS\", \"AUTHORIZATION\"];"
+  },
+  {
+   "filename": "tests/PostHog.AI.Tests/PostHogOpenAIHandlerTests.cs",
+   "status": "modified",
+   "additions": 58,
+   "deletions": 0,
+   "patch": "@@ -108,6 +108,64 @@ public async Task SendAsyncCapturesEventOnSuccess()\n             );\n     }\n \n+    [Theory]\n+    [InlineData(\"GET\", \"/v1/models\")]\n+    [InlineData(\"GET\", \"/v1/responses/resp_123\")]\n+    [InlineData(\"GET\", \"/v1/chat/completions\")]\n+    [InlineData(\"DELETE\", \"/v1/responses/resp_123\")]\n+    [InlineData(\"POST\", \"/v1/responses/resp_123/cancel\")]\n+    [InlineData(\"POST\", \"/v1/files\")]\n+    public async Task SendAsyncDoesNotCaptureNonModelRequests(string method, string path)\n+    {\n+        using var responseContent = new StringContent(\"{}\", Encoding.UTF8, \"application/json\");\n+        _innerHandler.Response = new HttpResponseMessage(HttpStatusCode.OK)\n+        {\n+            Content = responseContent,\n+        };\n+\n+        using var request = new HttpRequestMessage(\n+            new HttpMethod(method),\n+            new Uri(path, UriKind.Relative)\n+        );\n+        using var response = await _client.SendAsync(request);\n+\n+        Assert.True(response.IsSuccessStatusCode);\n+        Assert.Empty(_postHogClient.ReceivedCalls());\n+    }\n+\n+    [Theory]\n+    [InlineData(\"/v1/completions\", PostHogAIFieldNames.Generation)]\n+    [InlineData(\"/openai/deployments/my-deployment/chat/completions?api-version=2024-10-21\", PostHogAIFieldNames.Generation)]\n+    [InlineData(\"/v1/responses/\", PostHogAIFieldNames.Generation)]\n+    [InlineData(\"/v1/images/generations\", PostHogAIFieldNames.Generation)]\n+    [InlineData(\"/v1/audio/transcriptions\", PostHogAIFieldNames.Generation)]\n+    [InlineData(\"/v1/embeddings\", PostHogAIFieldNames.Embedding)]\n+    public async Task SendAsyncCapturesModelRequests(string path, string eventName)\n+    {\n+        using var responseContent = new StringContent(\"{}\", Encoding.UTF8, \"application/json\");\n+        _innerHandler.Response = new HttpResponseMessage(HttpStatusCode.OK)\n+        {\n+            Content = responseContent,\n+        };\n+\n+        using var requestContent = new StringContent(\"{}\", Encoding.UTF8, \"application/json\");\n+        using var response = await _client.PostAsync(\n+            new Uri(path, UriKind.Relative),\n+            requestContent\n+        );\n+\n+        _postHogClient\n+            .Received(1)\n+            .Capture(\n+                Arg.Any<string>(),\n+                eventName,\n+                Arg.Any<Dictionary<string, object>>(),\n+                null,\n+                false,\n+                Arg.Any<DateTimeOffset?>()\n+            );\n+    }\n+\n     private static bool HasResponsesInstructionsPayload(Dictionary<string, object> props)\n     {\n         if (props[PostHogAIFieldNames.Input] is not JsonArray input || input.Count != 2)"
+  }
+ ],
+ "test_files": [
+  "tests/PostHog.AI.Tests/PostHogOpenAIHandlerTests.cs"
+ ]
+}

@@ -1,0 +1,123 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 5159,
+ "url": "https://github.com/dagucloud/dagu/pull/5159",
+ "title": "fix(llm): emit ErrStreamClosed on premature streaming EOF",
+ "merged_at": "2026-12-17T16:09:36Z",
+ "files": [
+  {
+   "filename": "internal/llm/errors.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -186,7 +186,7 @@ func IsRetryable(err error) bool {\n \t}\n \n \t// Check for known retryable sentinel errors\n-\tif errors.Is(err, ErrRateLimited) || errors.Is(err, ErrServerError) || errors.Is(err, ErrTimeout) {\n+\tif errors.Is(err, ErrRateLimited) || errors.Is(err, ErrServerError) || errors.Is(err, ErrTimeout) || errors.Is(err, ErrStreamClosed) {\n \t\treturn true\n \t}\n "
+  },
+  {
+   "filename": "internal/llm/providers/anthropic/anthropic.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 2,
+   "patch": "@@ -547,8 +547,13 @@ func (p *Provider) streamResponse(ctx context.Context, body io.ReadCloser, event\n \t\treturn\n \t}\n \n-\t// If we get here without message_stop, still signal completion\n-\tevents <- done()\n+\t// A stop reason means the message is complete even without\n+\t// message_stop; without one, the stream closed early.\n+\tevent := done()\n+\tif stopReason == \"\" {\n+\t\tevent.Error = llm.WrapError(providerName, llm.ErrStreamClosed)\n+\t}\n+\tevents <- event\n }\n \n // streamErrorStatus returns the HTTP status the API uses for an error type,"
+  },
+  {
+   "filename": "internal/llm/providers/anthropic/anthropic_test.go",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -621,3 +621,36 @@ func TestStreamResponse_ErrorEventType(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+// A stream that ends before a stop reason fails with the usage seen so far;\n+// one that ends after a stop reason but before message_stop is complete.\n+func TestStreamResponse_PrematureEOF(t *testing.T) {\n+\tt.Parallel()\n+\n+\tstart := `data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}` + \"\\n\\n\" +\n+\t\t`data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}` + \"\\n\\n\"\n+\treadDone := func(stream string) llm.StreamEvent {\n+\t\tprovider := &Provider{}\n+\t\tevents := make(chan llm.StreamEvent)\n+\t\tgo provider.streamResponse(context.Background(), io.NopCloser(strings.NewReader(stream)), events)\n+\n+\t\tvar got []llm.StreamEvent\n+\t\tfor event := range events {\n+\t\t\tgot = append(got, event)\n+\t\t}\n+\t\trequire.Len(t, got, 2)\n+\t\tassert.Equal(t, \"partial\", got[0].Delta)\n+\t\tassert.True(t, got[1].Done)\n+\t\treturn got[1]\n+\t}\n+\n+\tclosed := readDone(start)\n+\trequire.ErrorIs(t, closed.Error, llm.ErrStreamClosed)\n+\tassert.True(t, llm.IsRetryable(closed.Error))\n+\trequire.NotNil(t, closed.Usage)\n+\tassert.Equal(t, 10, closed.Usage.PromptTokens)\n+\n+\tstopped := readDone(start + `data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}` + \"\\n\\n\")\n+\trequire.NoError(t, stopped.Error)\n+\tassert.Equal(t, \"end_turn\", stopped.FinishReason)\n+}"
+  },
+  {
+   "filename": "internal/llm/providers/gemini/gemini.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -558,8 +558,8 @@ func (p *Provider) streamResponse(ctx context.Context, body io.ReadCloser, event\n \t\treturn\n \t}\n \n-\t// Signal completion\n-\tevents <- llm.StreamEvent{Done: true, Usage: usage}\n+\t// Stream ended without a finish reason; treat as an unexpected closure.\n+\tevents <- llm.StreamEvent{Error: llm.WrapError(providerName, llm.ErrStreamClosed), Done: true, Usage: usage}\n }\n \n // API request/response types"
+  },
+  {
+   "filename": "internal/llm/providers/gemini/gemini_test.go",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 0,
+   "patch": "@@ -771,3 +771,26 @@ func TestStreamResponse_PreservesFinishReason(t *testing.T) {\n \trequire.NotNil(t, doneEvent)\n \tassert.Equal(t, \"MAX_TOKENS\", doneEvent.FinishReason)\n }\n+\n+func TestStreamResponse_PrematureEOF(t *testing.T) {\n+\tt.Parallel()\n+\n+\tstream := `data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":1,\"totalTokenCount\":11}}` + \"\\n\\n\"\n+\n+\tprovider := &Provider{}\n+\tevents := make(chan llm.StreamEvent)\n+\tgo provider.streamResponse(context.Background(), io.NopCloser(strings.NewReader(stream)), events)\n+\n+\tvar got []llm.StreamEvent\n+\tfor event := range events {\n+\t\tgot = append(got, event)\n+\t}\n+\n+\trequire.Len(t, got, 2)\n+\tassert.Equal(t, \"partial\", got[0].Delta)\n+\tassert.True(t, got[1].Done)\n+\trequire.ErrorIs(t, got[1].Error, llm.ErrStreamClosed)\n+\tassert.True(t, llm.IsRetryable(got[1].Error))\n+\trequire.NotNil(t, got[1].Usage)\n+\tassert.Equal(t, 10, got[1].Usage.PromptTokens)\n+}"
+  },
+  {
+   "filename": "internal/llm/providers/local/local.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -283,7 +283,11 @@ func (p *Provider) streamResponse(ctx context.Context, body io.ReadCloser, event\n \t\treturn\n \t}\n \n-\t// If we get here without [DONE], still signal completion\n+\tif finishReason == \"\" {\n+\t\tevents <- llm.StreamEvent{Error: llm.WrapError(providerName, llm.ErrStreamClosed), Done: true, Usage: usage}\n+\t\treturn\n+\t}\n+\n \tevents <- llm.StreamEvent{Done: true, Usage: usage, FinishReason: finishReason}\n }\n "
+  },
+  {
+   "filename": "internal/llm/providers/local/local_test.go",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 0,
+   "patch": "@@ -144,3 +144,26 @@ func TestStreamResponse_NoSpaceAfterColon(t *testing.T) {\n \tassert.True(t, got[1].Done)\n \tassert.NoError(t, got[1].Error)\n }\n+\n+func TestStreamResponse_PrematureEOF(t *testing.T) {\n+\tt.Parallel()\n+\n+\tstream := `data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}` + \"\\n\\n\"\n+\n+\tprovider := &Provider{}\n+\tevents := make(chan llm.StreamEvent)\n+\tgo provider.streamResponse(context.Background(), io.NopCloser(strings.NewReader(stream)), events)\n+\n+\tvar got []llm.StreamEvent\n+\tfor event := range events {\n+\t\tgot = append(got, event)\n+\t}\n+\n+\trequire.Len(t, got, 2)\n+\tassert.Equal(t, \"partial\", got[0].Delta)\n+\tassert.True(t, got[1].Done)\n+\trequire.ErrorIs(t, got[1].Error, llm.ErrStreamClosed)\n+\tassert.True(t, llm.IsRetryable(got[1].Error))\n+\trequire.NotNil(t, got[1].Usage)\n+\tassert.Equal(t, 10, got[1].Usage.PromptTokens)\n+}"
+  },
+  {
+   "filename": "internal/llm/providers/openai/openai.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -326,7 +326,11 @@ func (p *Provider) streamResponse(ctx context.Context, body io.ReadCloser, event\n \t\treturn\n \t}\n \n-\t// If we get here without [DONE], still signal completion\n+\tif finishReason == \"\" {\n+\t\tevents <- llm.StreamEvent{Error: llm.WrapError(providerName, llm.ErrStreamClosed), Done: true, Usage: usage}\n+\t\treturn\n+\t}\n+\n \tevents <- end()\n }\n "
+  },
+  {
+   "filename": "internal/llm/providers/openai/openai_test.go",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 0,
+   "patch": "@@ -167,6 +167,29 @@ func TestStreamResponse_PreservesFinishReason(t *testing.T) {\n \tassert.Equal(t, \"length\", doneEvent.FinishReason)\n }\n \n+func TestStreamResponse_PrematureEOF(t *testing.T) {\n+\tt.Parallel()\n+\n+\tstream := `data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}` + \"\\n\\n\"\n+\n+\tprovider := &Provider{}\n+\tevents := make(chan llm.StreamEvent)\n+\tgo provider.streamResponse(context.Background(), io.NopCloser(strings.NewReader(stream)), events)\n+\n+\tvar got []llm.StreamEvent\n+\tfor event := range events {\n+\t\tgot = append(got, event)\n+\t}\n+\n+\trequire.Len(t, got, 2)\n+\tassert.Equal(t, \"partial\", got[0].Delta)\n+\tassert.True(t, got[1].Done)\n+\trequire.ErrorIs(t, got[1].Error, llm.ErrStreamClosed)\n+\tassert.True(t, llm.IsRetryable(got[1].Error))\n+\trequire.NotNil(t, got[1].Usage)\n+\tassert.Equal(t, 10, got[1].Usage.PromptTokens)\n+}\n+\n // A refusal is a final, non-retryable error so a step can fall back to its\n // next model; answer text takes precedence over a refusal.\n func TestChat_Refusal(t *testing.T) {"
+  },
+  {
+   "filename": "internal/llm/providers/openrouter/openrouter.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -389,7 +389,11 @@ func (p *Provider) streamResponse(ctx context.Context, body io.ReadCloser, event\n \t\treturn\n \t}\n \n-\t// If we get here without [DONE], still signal completion\n+\tif finishReason == \"\" {\n+\t\tevents <- llm.StreamEvent{Error: llm.WrapError(providerName, llm.ErrStreamClosed), Done: true, Usage: usage}\n+\t\treturn\n+\t}\n+\n \tevents <- end()\n }\n "
+  },
+  {
+   "filename": "internal/llm/providers/openrouter/openrouter_test.go",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 0,
+   "patch": "@@ -49,6 +49,29 @@ func TestStreamFinishReason(t *testing.T) {\n \t}\n }\n \n+func TestStreamResponse_PrematureEOF(t *testing.T) {\n+\tt.Parallel()\n+\n+\tstream := `data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}` + \"\\n\\n\"\n+\n+\tprovider := &Provider{}\n+\tevents := make(chan llm.StreamEvent, 2)\n+\tprovider.streamResponse(context.Background(), io.NopCloser(strings.NewReader(stream)), events)\n+\n+\tvar got []llm.StreamEvent\n+\tfor event := range events {\n+\t\tgot = append(got, event)\n+\t}\n+\n+\trequire.Len(t, got, 2)\n+\tassert.Equal(t, \"partial\", got[0].Delta)\n+\tassert.True(t, got[1].Done)\n+\trequire.ErrorIs(t, got[1].Error, llm.ErrStreamClosed)\n+\tassert.True(t, llm.IsRetryable(got[1].Error))\n+\trequire.NotNil(t, got[1].Usage)\n+\tassert.Equal(t, 10, got[1].Usage.PromptTokens)\n+}\n+\n // A stream's final chunk carries the usage OpenRouter reports, its cost\n // included, which is what a gateway relaying OpenRouter charges.\n func TestStreamUsageCost(t *testing.T) {"
+  },
+  {
+   "filename": "internal/llm/providers/zai/zai.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -305,7 +305,11 @@ func (p *Provider) streamResponse(ctx context.Context, body io.ReadCloser, event\n \t\treturn\n \t}\n \n-\t// If we get here without [DONE], still signal completion\n+\tif finishReason == \"\" {\n+\t\tevents <- llm.StreamEvent{Error: llm.WrapError(providerName, llm.ErrStreamClosed), Done: true, Usage: usage}\n+\t\treturn\n+\t}\n+\n \tevents <- llm.StreamEvent{Done: true, Usage: usage, ToolCalls: toolCalls, FinishReason: finishReason}\n }\n "
+  },
+  {
+   "filename": "internal/llm/providers/zai/zai_test.go",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 0,
+   "patch": "@@ -74,3 +74,26 @@ func TestStreamResponse_Error(t *testing.T) {\n \trequire.ErrorContains(t, got[1].Error, \"upstream overloaded\")\n \tassert.True(t, llm.IsRetryable(got[1].Error))\n }\n+\n+func TestStreamResponse_PrematureEOF(t *testing.T) {\n+\tt.Parallel()\n+\n+\tstream := `data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}` + \"\\n\\n\"\n+\n+\tprovider := &Provider{}\n+\tevents := make(chan llm.StreamEvent)\n+\tgo provider.streamResponse(context.Background(), io.NopCloser(strings.NewReader(stream)), events)\n+\n+\tvar got []llm.StreamEvent\n+\tfor event := range events {\n+\t\tgot = append(got, event)\n+\t}\n+\n+\trequire.Len(t, got, 2)\n+\tassert.Equal(t, \"partial\", got[0].Delta)\n+\tassert.True(t, got[1].Done)\n+\trequire.ErrorIs(t, got[1].Error, llm.ErrStreamClosed)\n+\tassert.True(t, llm.IsRetryable(got[1].Error))\n+\trequire.NotNil(t, got[1].Usage)\n+\tassert.Equal(t, 10, got[1].Usage.PromptTokens)\n+}"
+  },
+  {
+   "filename": "internal/llm/request.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -114,7 +114,9 @@ func (p normalizedProvider) ChatStream(ctx context.Context, req *ChatRequest) (<\n \tgo func() {\n \t\tdefer close(out)\n \t\tfor event := range events {\n-\t\t\tif event.Done && event.Error == nil {\n+\t\t\t// A stream that fails after the provider reported usage still\n+\t\t\t// spent it.\n+\t\t\tif event.Done && (event.Error == nil || event.Usage != nil) {\n \t\t\t\tvar usage Usage\n \t\t\t\tif event.Usage != nil {\n \t\t\t\t\tusage = *event.Usage"
+  },
+  {
+   "filename": "internal/llm/usage_test.go",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 0,
+   "patch": "@@ -98,6 +98,31 @@ func TestChatStreamRecordsUsage(t *testing.T) {\n \tassert.Equal(t, (<-chan StreamEvent)(stream), events, \"no sink, no forwarding\")\n }\n \n+// A stream that fails after the provider reported usage still records it; a\n+// failure without usage records nothing.\n+func TestChatStreamRecordsFailedUsage(t *testing.T) {\n+\tt.Parallel()\n+\n+\tusage := Usage{PromptTokens: 8, TotalTokens: 8}\n+\tsink := &recordingSink{}\n+\tctx := WithUsageSink(context.Background(), sink)\n+\treq := &ChatRequest{Model: \"m1\", Messages: []Message{{Role: RoleUser, Content: \"hi\"}}}\n+\tfor _, final := range []StreamEvent{\n+\t\t{Done: true, Error: ErrStreamClosed, Usage: &usage},\n+\t\t{Done: true, Error: ErrStreamClosed},\n+\t} {\n+\t\tstream := make(chan StreamEvent, 1)\n+\t\tstream <- final\n+\t\tclose(stream)\n+\t\tprovider := normalizedProvider{Provider: &stubProvider{stream: stream}}\n+\t\tevents, err := provider.ChatStream(ctx, req)\n+\t\trequire.NoError(t, err)\n+\t\tfor range events {\n+\t\t}\n+\t}\n+\tassert.Equal(t, []UsageRecord{{Provider: \"stub\", Model: \"m1\", Usage: usage}}, sink.all())\n+}\n+\n // A nil sink hides the one an outer context carries.\n func TestWithUsageSinkNilHides(t *testing.T) {\n \tt.Parallel()"
+  }
+ ],
+ "test_files": [
+  "internal/llm/providers/anthropic/anthropic_test.go",
+  "internal/llm/providers/gemini/gemini_test.go",
+  "internal/llm/providers/local/local_test.go",
+  "internal/llm/providers/openai/openai_test.go",
+  "internal/llm/providers/openrouter/openrouter_test.go",
+  "internal/llm/providers/zai/zai_test.go",
+  "internal/llm/usage_test.go"
+ ]
+}

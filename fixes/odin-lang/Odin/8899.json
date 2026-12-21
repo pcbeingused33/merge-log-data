@@ -1,0 +1,26 @@
+{
+ "repo": "odin-lang/Odin",
+ "number": 8899,
+ "url": "https://github.com/odin-lang/Odin/pull/8899",
+ "title": "core:http/server: close the connection after an announced Connection: close",
+ "merged_at": "2026-12-17T19:13:36Z",
+ "files": [
+  {
+   "filename": "core/http/server/server.odin",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -388,6 +388,7 @@ Response :: struct {\n \t\tError,\n \t},\n \t_content_type:   u8, // 0 = unset, otherwise u8(Mime_Type) + 1\n+\t_close_announced: bool, // `Connection: close` was written in the heading, so the connection must be closed.\n }\n \n #assert(len(Mime_Type) < 255)\n@@ -1435,6 +1436,7 @@ _write_response_heading :: proc(ctx: ^Ctx, extra_cap := 0) -> (err: runtime.Allo\n \n \tif _response_must_close(c) && !headers_has(res.headers, .Connection) {\n \t\tappend_str(&res._buf, \"Connection: close\\r\\n\") or_return\n+\t\tres._close_announced = true\n \t}\n \n \tfor i := 0; header, value in headers_iter(&res.headers, &i) {\n@@ -1613,7 +1615,7 @@ _check_send_done :: proc(c: ^Connection, skip_graceful := false) {\n \t\treturn\n \t}\n \n-\tif c.res._state == .Error || c.res.status == .Switching_Protocols || _response_must_close(c) || _response_has_close(&c.res) {\n+\tif c.res._state == .Error || c.res.status == .Switching_Protocols || _response_must_close(c) || _response_has_close(&c.res) || c.res._close_announced {\n \t\tconnection_close(c)\n \t\treturn\n \t}"
+  },
+  {
+   "filename": "tests/core/http/server/functional_nbio.odin",
+   "status": "modified",
+   "additions": 55,
+   "deletions": 0,
+   "patch": "@@ -1310,3 +1310,58 @@ test_idle_keepalive_timeout_closes_silently :: proc(t: ^testing.T) {\n \t\ttesting.expectf(t, strings.has_prefix(string(buf[:total]), \"HTTP/1.1 408 \"), \"expected 408 Request Timeout on stalled partial request, got %q\", string(buf[:total]))\n \t}\n }\n+\n+@(test)\n+test_announced_close_is_honored_after_body_read :: proc(t: ^testing.T) {\n+\ttesting.set_fail_timeout(t, 5 * time.Second)\n+\n+\t// The handler sends the heading and body before reading the request body, so the heading\n+\t// carries `Connection: close` (unread body). The connection must close even though the body\n+\t// is fully consumed by the time `respond` is called.\n+\thandler :: proc(ctx: ^http.Ctx) {\n+\t\tif ctx.req.line.target == \"/second\" {\n+\t\t\thttp.respond_plain(ctx, \"second\")\n+\t\t\treturn\n+\t\t}\n+\t\thttp.set_content_length_header(ctx, 2)\n+\t\thttp.send(ctx, {transmute([]byte)string(\"ok\")})\n+\t\thttp.body(ctx, proc(ctx: ^http.Ctx, body: []byte, is_partial: bool) {\n+\t\t\tif !is_partial {\n+\t\t\t\thttp.respond(ctx)\n+\t\t\t}\n+\t\t})\n+\t}\n+\n+\tts: Test_Server\n+\tport, ok := start_test_server(t, &ts, {handlers = {handler}})\n+\tif !ok { return }\n+\tdefer stop_test_server(t, &ts)\n+\n+\tsock, derr := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})\n+\tif !testing.expect(t, derr == nil, \"dial failed\") { return }\n+\tdefer net.close(sock)\n+\t_ = net.set_option(sock, .Receive_Timeout, 2 * time.Second)\n+\n+\treq := transmute([]byte)string(\n+\t\t\"POST /upload HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Length: 5\\r\\n\\r\\nhello\" +\n+\t\t\"GET /second HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n\",\n+\t)\n+\tfor sent := 0; sent < len(req); {\n+\t\tsn, serr := test_send_tcp(sock, req[sent:])\n+\t\tif serr != nil || sn <= 0 { break }\n+\t\tsent += sn\n+\t}\n+\n+\tbuf: [2048]byte\n+\tn := 0\n+\tfor n < len(buf) {\n+\t\trn, rerr := test_recv_tcp(sock, buf[n:])\n+\t\tif rn > 0 { n += rn }\n+\t\tif rerr != nil || rn == 0 { break }\n+\t}\n+\tresp := string(buf[:n])\n+\n+\ttesting.expect(t, strings.contains(resp, \"Connection: close\\r\\n\"), \"expected Connection: close in the heading\")\n+\ttesting.expect_value(t, strings.count(resp, \"HTTP/1.1 200 OK\\r\\n\"), 1)\n+\ttesting.expect(t, !strings.contains(resp, \"second\"), \"request after an announced close must not be served\")\n+}"
+  }
+ ],
+ "test_files": [
+  "tests/core/http/server/functional_nbio.odin"
+ ]
+}

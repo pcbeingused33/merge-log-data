@@ -1,0 +1,54 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 4928,
+ "url": "https://github.com/dagucloud/dagu/pull/4928",
+ "title": "fix(agentstep): read JSON that follows a think block",
+ "merged_at": "2026-12-12T06:45:43Z",
+ "files": [
+  {
+   "filename": "internal/runtime/builtin/internal/agentstep/agentstep.go",
+   "status": "modified",
+   "additions": 37,
+   "deletions": 3,
+   "patch": "@@ -106,6 +106,11 @@ func ToolParameters(schema map[string]any) map[string]any {\n \treturn parameters\n }\n \n+// thinkClosePattern matches one closing think tag. FindStringIndex reports\n+// byte offsets of the original text, so the cut stays aligned when a\n+// character's lowercase form has a different length.\n+var thinkClosePattern = regexp.MustCompile(`(?i)</think>`)\n+\n // StructuredAnswer returns the JSON the model produced, preferring the\n // respond tool call and falling back to JSON in the text content.\n func StructuredAnswer(resp *llmpkg.ChatResponse) (json.RawMessage, error) {\n@@ -114,15 +119,44 @@ func StructuredAnswer(resp *llmpkg.ChatResponse) (json.RawMessage, error) {\n \t\t\treturn json.RawMessage(call.Function.Arguments), nil\n \t\t}\n \t}\n-\ttext := strings.TrimSpace(resp.Content)\n+\tif answer, ok := jsonAnswer(resp.Content); ok {\n+\t\treturn answer, nil\n+\t}\n+\tif answer, ok := jsonAnswer(withoutThink(resp.Content)); ok {\n+\t\treturn answer, nil\n+\t}\n+\treturn nil, errors.New(\"model did not return structured output\")\n+}\n+\n+// jsonAnswer returns text when it is JSON, after one markdown fence is removed.\n+func jsonAnswer(content string) (json.RawMessage, bool) {\n+\ttext := strings.TrimSpace(content)\n \ttext = strings.TrimPrefix(text, \"```json\")\n \ttext = strings.TrimPrefix(text, \"```\")\n \ttext = strings.TrimSuffix(text, \"```\")\n \ttext = strings.TrimSpace(text)\n \tif text != \"\" && json.Valid([]byte(text)) {\n-\t\treturn json.RawMessage(text), nil\n+\t\treturn json.RawMessage(text), true\n+\t}\n+\treturn nil, false\n+}\n+\n+// withoutThink drops reasoning that precedes a JSON answer. While the\n+// remainder is not JSON, the prefix through the next closing think tag is\n+// cut. A closed block and a lone closing tag are both covered, and cutting\n+// stops once the remainder is JSON, so a quoted tag inside the answer stays.\n+func withoutThink(content string) string {\n+\ttext := content\n+\tfor {\n+\t\tif _, ok := jsonAnswer(text); ok {\n+\t\t\treturn text\n+\t\t}\n+\t\tloc := thinkClosePattern.FindStringIndex(text)\n+\t\tif loc == nil {\n+\t\t\treturn text\n+\t\t}\n+\t\ttext = text[loc[1]:]\n \t}\n-\treturn nil, errors.New(\"model did not return structured output\")\n }\n \n const ("
+  },
+  {
+   "filename": "internal/runtime/builtin/internal/agentstep/agentstep_test.go",
+   "status": "modified",
+   "additions": 76,
+   "deletions": 0,
+   "patch": "@@ -30,6 +30,82 @@ func TestStructuredAnswer(t *testing.T) {\n \tassert.Error(t, err)\n }\n \n+// A reasoning model can leave the JSON after a think block. A draft object\n+// inside the block is not the answer. Text that is already JSON stays as\n+// written, even when a string quotes the tag or a whole think block after\n+// another block. A character whose lowercase form changes length, before a\n+// lone closing tag, does not hide the JSON. An unclosed block is still\n+// not an answer.\n+func TestStructuredAnswerAfterThinkBlock(t *testing.T) {\n+\tt.Parallel()\n+\n+\tanswer, err := agentstep.StructuredAnswer(&llmpkg.ChatResponse{\n+\t\tContent: \"<think>draft {\\\"no\\\":1}</think>\\n{\\\"ok\\\":true}\",\n+\t})\n+\trequire.NoError(t, err)\n+\tassert.JSONEq(t, `{\"ok\":true}`, string(answer))\n+\n+\tanswer, err = agentstep.StructuredAnswer(&llmpkg.ChatResponse{\n+\t\tContent: \"<think>reason</think>\\n```json\\n{\\\"ok\\\":true}\\n```\",\n+\t})\n+\trequire.NoError(t, err)\n+\tassert.JSONEq(t, `{\"ok\":true}`, string(answer))\n+\n+\tanswer, err = agentstep.StructuredAnswer(&llmpkg.ChatResponse{\n+\t\tContent: \"```json\\n<think>reason</think>\\n{\\\"ok\\\":true}\\n```\",\n+\t})\n+\trequire.NoError(t, err)\n+\tassert.JSONEq(t, `{\"ok\":true}`, string(answer))\n+\n+\tanswer, err = agentstep.StructuredAnswer(&llmpkg.ChatResponse{\n+\t\tContent: \"The total is {\\\"draft\\\":1}.\\n</think>\\n{\\\"ok\\\":true}\",\n+\t})\n+\trequire.NoError(t, err)\n+\tassert.JSONEq(t, `{\"ok\":true}`, string(answer))\n+\n+\tanswer, err = agentstep.StructuredAnswer(&llmpkg.ChatResponse{\n+\t\tContent: \"reason\\n</think>\\n{\\\"note\\\":\\\"</think>\\\"}\",\n+\t})\n+\trequire.NoError(t, err)\n+\tassert.JSONEq(t, `{\"note\":\"</think>\"}`, string(answer))\n+\n+\tanswer, err = agentstep.StructuredAnswer(&llmpkg.ChatResponse{\n+\t\tContent: \"<THINK>reason</THINK>\\n{\\\"ok\\\":true}\",\n+\t})\n+\trequire.NoError(t, err)\n+\tassert.JSONEq(t, `{\"ok\":true}`, string(answer))\n+\n+\tanswer, err = agentstep.StructuredAnswer(&llmpkg.ChatResponse{\n+\t\tContent: \"{\\\"note\\\":\\\"<think>keep</think>\\\"}\",\n+\t})\n+\trequire.NoError(t, err)\n+\tassert.JSONEq(t, `{\"note\":\"<think>keep</think>\"}`, string(answer))\n+\n+\tanswer, err = agentstep.StructuredAnswer(&llmpkg.ChatResponse{\n+\t\tContent: \"<think>plan</think>\\n{\\\"quote\\\":\\\"<think>keep</think>\\\"}\",\n+\t})\n+\trequire.NoError(t, err)\n+\tassert.JSONEq(t, `{\"quote\":\"<think>keep</think>\"}`, string(answer))\n+\n+\tanswer, err = agentstep.StructuredAnswer(&llmpkg.ChatResponse{\n+\t\tContent: \"<think>plan</think>\\n{\\\"note\\\":\\\"see <think>this</think> please\\\"}\",\n+\t})\n+\trequire.NoError(t, err)\n+\tassert.JSONEq(t, `{\"note\":\"see <think>this</think> please\"}`, string(answer))\n+\n+\t// İ (U+0130) is two bytes and its simple lowercase is one byte.\n+\tanswer, err = agentstep.StructuredAnswer(&llmpkg.ChatResponse{\n+\t\tContent: \"\\u0130</think>{\\\"ok\\\":true}\",\n+\t})\n+\trequire.NoError(t, err)\n+\tassert.JSONEq(t, `{\"ok\":true}`, string(answer))\n+\n+\t_, err = agentstep.StructuredAnswer(&llmpkg.ChatResponse{\n+\t\tContent: \"<think>still going {\\\"ok\\\":true}\",\n+\t})\n+\tassert.Error(t, err)\n+}\n+\n // A blank answer is replaced, since providers reject an empty assistant\n // message.\n func TestRejectedAnswer(t *testing.T) {"
+  },
+  {
+   "filename": "specs/059-chat-completion.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -109,7 +109,9 @@ saved session. Structured requests never stream, regardless of\n \n The answer is the arguments of the model's `respond` call. A reply without\n that call is accepted when its text is a JSON object, optionally inside a\n-`json` code fence. Properties the schema does not list are dropped, and the\n+`json` code fence. Text through a closing `</think>` tag, in any letter\n+case, is ignored when the rest is valid JSON; the earliest such tag counts.\n+Properties the schema does not list are dropped, and the\n remaining object is validated against the schema. The step writes the\n object to stdout as one line of JSON with keys in sorted order, and each\n listed property becomes `${steps.<id>.outputs.<name>}`. Because only listed"
+  },
+  {
+   "filename": "specs/072-browser.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -155,6 +155,8 @@ listed, each model request tries them in order.\n \n Every model request asks for a tool call whose parameters are the response\n schema. A reply without a tool call is accepted when its text is valid JSON.\n+Text through a closing `</think>` tag, in any letter case, is ignored when\n+the rest is valid JSON; the earliest such tag counts.\n Any other reply gets one correction: the next request to the same model\n carries the rejected reply as an assistant message, followed by a user message\n stating why it was rejected, and the step log shows the rejected reply. When"
+  },
+  {
+   "filename": "specs/074-computer.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -240,7 +240,9 @@ order for every request.\n \n `extract` and conditions ask for a `respond` tool call whose parameters are\n the answer schema. A reply without a tool call is accepted when its text is\n-valid JSON. Any other reply gets one correction: the next request to the same\n+valid JSON. Text through a closing `</think>` tag, in any letter case, is\n+ignored when the rest is valid JSON; the earliest such tag counts.\n+Any other reply gets one correction: the next request to the same\n model carries the rejected reply as an assistant message, followed by a user\n message stating why it was rejected, and the step log shows the rejected reply\n after `warning: <provider>/<model> answer rejected: <reason>`. When the"
+  },
+  {
+   "filename": "specs/077-xlsx.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -754,7 +754,9 @@ property as an A1 address, with or without a sheet, or `null` for a field\n the sheet lacks, and `labels`, the addresses of the cells that are labels\n or headings rather than values, which the cache watches; a property named\n `labels` is refused at validation. A reply without a `respond` call is\n-accepted when its text is valid JSON. Any other reply without usable\n+accepted when its text is valid JSON. Text through a closing `</think>`\n+tag, in any letter case, is ignored when the rest is valid JSON; the\n+earliest such tag counts. Any other reply without usable\n `respond` arguments gets one correction: the next request to the same model\n carries the rejected reply as an assistant message, followed by a user\n message stating why it was rejected, and the step log shows the rejected"
+  }
+ ],
+ "test_files": [
+  "internal/runtime/builtin/internal/agentstep/agentstep_test.go"
+ ]
+}

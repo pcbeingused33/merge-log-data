@@ -1,0 +1,56 @@
+{
+ "repo": "dimagi/open-chat-studio",
+ "number": 5134,
+ "url": "https://github.com/dimagi/open-chat-studio/pull/5134",
+ "title": "fix: escape CSV export Content-Disposition filenames",
+ "merged_at": "2026-12-14T06:54:59Z",
+ "files": [
+  {
+   "filename": "apps/assessments/tests/test_export.py",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 0,
+   "patch": "@@ -1,9 +1,12 @@\n import csv\n import io\n+from types import SimpleNamespace\n \n import pytest\n from django.urls import reverse\n+from django.utils.http import content_disposition_header  # ty: ignore[missing-module-member]\n \n+from apps.assessments import views as assessment_views\n from apps.assessments.score_writers import write_scores_from_evaluation_result\n from apps.evaluations.models import EvaluationResult\n from apps.human_annotations.models import Annotation, AnnotationStatus\n@@ -156,3 +159,32 @@ def test_concordance_requires_evaluation_and_annotation_permissions(client, url_\n     response = client.get(reverse(url_name, args=[team.slug]))\n \n     assert response.status_code == 403\n+\n+\n+@pytest.mark.parametrize(\n+    (\"eval_name\", \"queue_name\"),\n+    [\n+        pytest.param('eval \"1\"; x', \"queue\\\\name\", id=\"quotes-and-backslash\"),\n+        pytest.param(\"eval\\r\\nname\", \"queue\", id=\"crlf\"),\n+        pytest.param(\"éval\", \"file_d_attente\", id=\"non-ascii\"),\n+    ],\n+)\n+def test_export_concordance_csv_escapes_content_disposition(monkeypatch, eval_name, queue_name):\n+    eval_config = SimpleNamespace(name=eval_name)\n+    queue = SimpleNamespace(name=queue_name)\n+    objects = iter([eval_config, queue])\n+    monkeypatch.setattr(assessment_views, \"get_object_or_404\", lambda *args, **kwargs: next(objects))\n+    monkeypatch.setattr(assessment_views, \"_candidate_categorical_fields\", lambda *args, **kwargs: [\"verdict\"])\n+    monkeypatch.setattr(assessment_views, \"_resolve_field_name\", lambda *args, **kwargs: \"verdict\")\n+    monkeypatch.setattr(\n+        assessment_views,\n+        \"_build_concordance_rows\",\n+        lambda **kwargs: {\"matched\": [], \"eval_only\": [], \"human_only\": []},\n+    )\n+\n+    request = SimpleNamespace(team=SimpleNamespace(), GET={\"eval\": \"1\", \"queue\": \"2\", \"field\": \"verdict\"})\n+    view_func = assessment_views.export_concordance_csv.__wrapped__.__wrapped__\n+    response = view_func(request, team_slug=\"team\")\n+\n+    expected_filename = f\"concordance_{eval_name}_{queue_name}_verdict.csv\".replace(\" \", \"_\")\n+    assert response[\"Content-Disposition\"] == content_disposition_header(True, expected_filename)"
+  },
+  {
+   "filename": "apps/assessments/views.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -7,6 +7,7 @@\n from django.contrib.contenttypes.models import ContentType\n from django.http import Http404, HttpRequest, HttpResponse\n from django.shortcuts import get_object_or_404\n+from django.utils.http import content_disposition_header  # ty: ignore[missing-module-member]\n from django.utils.translation import gettext as _\n from django.views.generic import TemplateView\n \n@@ -342,7 +343,7 @@ def export_concordance_csv(request: HttpRequest, team_slug: str) -> HttpResponse\n \n     filename = f\"concordance_{eval_config.name}_{queue.name}_{field_name}.csv\".replace(\" \", \"_\")\n     response = HttpResponse(content_type=\"text/csv\")\n-    response[\"Content-Disposition\"] = f'attachment; filename=\"{filename}\"'\n+    response[\"Content-Disposition\"] = content_disposition_header(True, filename)\n \n     writer = csv.writer(response)\n     writer.writerow("
+  },
+  {
+   "filename": "apps/evaluations/tests/test_dataset_csv_download.py",
+   "status": "modified",
+   "additions": 42,
+   "deletions": 0,
+   "patch": "@@ -1,11 +1,15 @@\n import csv\n import io\n import json\n+from types import SimpleNamespace\n+from unittest.mock import MagicMock\n \n import pytest\n from django.urls import reverse\n+from django.utils.http import content_disposition_header  # ty: ignore[missing-module-member]\n \n from apps.evaluations.models import EvaluationDataset, EvaluationMessage, EvaluationMessageContent\n+from apps.evaluations.views import dataset_views\n from apps.utils.factories.evaluations import EvaluationMessageFactory\n \n \n@@ -273,3 +277,41 @@ def test_download_dataset_csv_neutralizes_spreadsheet_formulas(client, team_with\n     assert row[\"context.offset\"] == \"'-5\"\n     assert row[\"participant_data.handle\"] == \"'@someone\"\n     assert row[\"session_state.note\"] == \"'+1\"\n+\n+\n+@pytest.mark.parametrize(\n+    \"dataset_name\",\n+    [\n+        pytest.param('my \"quoted\"; dataset', id=\"quotes-and-semicolon\"),\n+        pytest.param(\"line1\\r\\nline2\", id=\"crlf\"),\n+        pytest.param(\"données_éval\", id=\"non-ascii\"),\n+    ],\n+)\n+@pytest.mark.parametrize(\n+    \"has_messages\",\n+    [pytest.param(False, id=\"empty\"), pytest.param(True, id=\"non-empty\")],\n+)\n+def test_download_dataset_csv_escapes_content_disposition(monkeypatch, dataset_name, has_messages):\n+    messages = (\n+        [\n+            SimpleNamespace(\n+                id=1,\n+                input={\"content\": \"hi\"},\n+                output={\"content\": \"hello\"},\n+                context={},\n+                participant_data={},\n+                session_state={},\n+                full_history=\"\",\n+            )\n+        ]\n+        if has_messages\n+        else []\n+    )\n+    dataset = SimpleNamespace(name=dataset_name, messages=MagicMock())\n+    dataset.messages.order_by.return_value.all.return_value = messages\n+    monkeypatch.setattr(dataset_views, \"get_object_or_404\", lambda *args, **kwargs: dataset)\n+\n+    request = SimpleNamespace(team=SimpleNamespace())\n+    response = dataset_views.download_dataset_csv.__wrapped__(request, team_slug=\"team\", pk=1)\n+\n+    assert response[\"Content-Disposition\"] == content_disposition_header(True, f\"{dataset_name}_dataset.csv\")"
+  },
+  {
+   "filename": "apps/evaluations/views/dataset_views.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -16,6 +16,7 @@\n from django.urls import reverse\n from django.utils import timezone\n from django.utils.html import escape\n+from django.utils.http import content_disposition_header  # ty: ignore[missing-module-member]\n from django.utils.translation import gettext as _\n from django.views import View\n from django.views.decorators.http import require_http_methods, require_POST\n@@ -636,11 +637,12 @@ def download_dataset_csv(request, team_slug: str, pk: int):\n     \"\"\"Download dataset as CSV with expanded context and metadata columns.\"\"\"\n     dataset = get_object_or_404(EvaluationDataset, id=pk, team=request.team)\n \n+    filename = f\"{dataset.name}_dataset.csv\"\n     messages = dataset.messages.order_by(\"id\").all()\n     if not messages:\n         # Return empty CSV with headers\n         response = HttpResponse(content_type=\"text/csv\")\n-        response[\"Content-Disposition\"] = f\"attachment; filename={dataset.name}_dataset.csv\"\n+        response[\"Content-Disposition\"] = content_disposition_header(True, filename)\n         writer = csv.writer(response)\n         writer.writerow([\"id\", \"input_content\", \"output_content\", \"history\"])\n         return response\n@@ -661,9 +663,8 @@ def download_dataset_csv(request, team_slug: str, pk: int):\n     headers.extend([f\"session_state.{key}\" for key in session_state_keys])\n     headers.append(\"history\")\n \n-    filename = f\"{dataset.name}_dataset.csv\"\n     response = HttpResponse(content_type=\"text/csv\")\n-    response[\"Content-Disposition\"] = f\"attachment; filename={filename}\"\n+    response[\"Content-Disposition\"] = content_disposition_header(True, filename)\n     writer = csv.writer(response)\n \n     writer.writerow(headers)"
+  },
+  {
+   "filename": "apps/participants/import_export.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -4,6 +4,7 @@\n \n from django.db import transaction\n from django.http import HttpResponse\n+from django.utils.http import content_disposition_header  # ty: ignore[missing-module-member]\n \n from apps.channels.models import ChannelPlatform\n from apps.experiments.models import Participant, ParticipantData\n@@ -108,7 +109,7 @@ def export_participant_data_to_response(team, experiment, participants_query):\n     filename = f\"participants_{team.slug}\"\n     if experiment:\n         filename += f\"_{experiment.name}\"\n-    response[\"Content-Disposition\"] = f'attachment; filename=\"{filename}.csv\"'\n+    response[\"Content-Disposition\"] = content_disposition_header(True, f\"{filename}.csv\")\n \n     # Get all unique data keys for experiment if specified\n     data_keys = set()"
+  },
+  {
+   "filename": "apps/participants/tests/test_import_export.py",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 1,
+   "patch": "@@ -1,13 +1,16 @@\n import csv\n import io\n-from unittest.mock import patch\n+from types import SimpleNamespace\n+from unittest.mock import MagicMock, patch\n \n import pytest\n from django.db import IntegrityError\n from django.http import HttpResponse\n+from django.utils.http import content_disposition_header  # ty: ignore[missing-module-member]\n \n from apps.channels.models import ChannelPlatform\n from apps.experiments.models import Participant, ParticipantData\n+from apps.participants import import_export\n from apps.participants.import_export import export_participant_data_to_response, process_participant_import\n \n \n@@ -400,3 +403,24 @@ def test_filename_generation(self, team_with_users, experiment):\n         response = export_participant_data_to_response(team_with_users, experiment, queryset)\n         expected = f\"participants_{team_with_users.slug}_{experiment.name}.csv\"\n         assert expected in response[\"Content-Disposition\"]\n+\n+\n+@pytest.mark.parametrize(\n+    \"experiment_name\",\n+    [\n+        pytest.param('bot \"v2\"; prod', id=\"quotes-and-semicolon\"),\n+        pytest.param(\"bot\\r\\ninjected\", id=\"crlf\"),\n+        pytest.param(\"bot_café\", id=\"non-ascii\"),\n+    ],\n+)\n+def test_export_participant_data_escapes_content_disposition(monkeypatch, experiment_name):\n+    team = SimpleNamespace(slug=\"my-team\")\n+    experiment = SimpleNamespace(name=experiment_name)\n+    participants_query = MagicMock()\n+    participants_query.order_by.return_value = []\n+    monkeypatch.setattr(import_export.ParticipantData.objects, \"filter\", lambda **kwargs: MagicMock(only=lambda *a: []))\n+\n+    response = export_participant_data_to_response(team, experiment, participants_query)\n+\n+    expected_filename = f\"participants_my-team_{experiment_name}.csv\"\n+    assert response[\"Content-Disposition\"] == content_disposition_header(True, expected_filename)"
+  }
+ ],
+ "test_files": [
+  "apps/assessments/tests/test_export.py",
+  "apps/evaluations/tests/test_dataset_csv_download.py",
+  "apps/participants/tests/test_import_export.py"
+ ]
+}

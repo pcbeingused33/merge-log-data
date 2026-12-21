@@ -1,0 +1,47 @@
+{
+ "repo": "rancher-sandbox/rancher-desktop",
+ "number": 11540,
+ "url": "https://github.com/rancher-sandbox/rancher-desktop/pull/11540",
+ "title": "fix: restrict shell.openExternal and openExternal permission to http/https",
+ "merged_at": "2026-12-17T18:12:04Z",
+ "files": [
+  {
+   "filename": "background.ts",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -45,6 +45,7 @@ import { spawnFile } from '@pkg/utils/childProcess';\n import getCommandLineArgs from '@pkg/utils/commandLine';\n import dockerDirManager from '@pkg/utils/dockerDirManager';\n import { isDevEnv } from '@pkg/utils/environment';\n+import { handlePermissionRequest } from '@pkg/utils/externalUrl';\n import Logging, { clearLoggingDirectory, setLogLevel } from '@pkg/utils/logging';\n import { getAvailablePorts } from '@pkg/utils/networks';\n import { fetchMacOsVersion, getMacOsVersion } from '@pkg/utils/osVersion';\n@@ -141,6 +142,10 @@ process.on('unhandledRejection', (reason: any, promise: any) => {\n   }\n });\n \n+Electron.app.on('session-created', (session) => {\n+  session.setPermissionRequestHandler(handlePermissionRequest);\n+});\n+\n Electron.app.on('second-instance', async() => {\n   await protocolsRegistered;\n   console.warn('A second instance was started');"
+  },
+  {
+   "filename": "pkg/rancher-desktop/main/extensions/manager.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -19,6 +19,7 @@ import { getIpcMainProxy } from '@pkg/main/ipcMain';\n import mainEvents from '@pkg/main/mainEvents';\n import type { IpcMainEvents, IpcMainInvokeEvents, IpcRendererEvents } from '@pkg/typings/electron-ipc';\n import { parseImageReference } from '@pkg/utils/dockerUtils';\n+import { openExternal } from '@pkg/utils/externalUrl';\n import Logging from '@pkg/utils/logging';\n import paths from '@pkg/utils/paths';\n import { executable } from '@pkg/utils/resources';\n@@ -144,7 +145,7 @@ export class ExtensionManagerImpl implements ExtensionManager {\n \n     // Handle events from the renderer process.\n     this.setMainListener('extensions/open-external', (...[, url]) => {\n-      Electron.shell.openExternal(url);\n+      openExternal(url);\n     });\n \n     this.setMainListener('extensions/spawn/kill', (event, execId) => {"
+  },
+  {
+   "filename": "pkg/rancher-desktop/utils/__tests__/externalUrl.spec.ts",
+   "status": "added",
+   "additions": 72,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,72 @@\n+/*\n+Copyright © 2026 SUSE LLC\n+\n+Licensed under the Apache License, Version 2.0 (the \"License\");\n+you may not use this file except in compliance with the License.\n+You may obtain a copy of the License at\n+\n+    http://www.apache.org/licenses/LICENSE-2.0\n+\n+Unless required by applicable law or agreed to in writing, software\n+distributed under the License is distributed on an \"AS IS\" BASIS,\n+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n+See the License for the specific language governing permissions and\n+limitations under the License.\n+*/\n+\n+import { jest } from '@jest/globals';\n+\n+import mockModules from '@pkg/utils/testUtils/mockModules';\n+\n+import type Electron from 'electron';\n+\n+const openExternalMock = jest.fn<(url: string) => Promise<void>>().mockResolvedValue(undefined);\n+\n+mockModules({\n+  electron: {\n+    shell: { openExternal: openExternalMock },\n+  },\n+});\n+\n+const { handlePermissionRequest, openExternal } = await import('../externalUrl');\n+\n+describe('openExternal', () => {\n+  beforeEach(() => {\n+    openExternalMock.mockClear();\n+  });\n+\n+  it.each([\n+    'https://example.com/path',\n+    'http://example.com',\n+  ])('opens allowed URL %p', async(url) => {\n+    await openExternal(url);\n+    expect(openExternalMock).toHaveBeenCalledWith(url);\n+  });\n+\n+  it.each([\n+    'file:///etc/passwd',\n+    'mailto:user@example.com',\n+    'myapp://open?arg=1',\n+    'not a url',\n+  ])('refuses disallowed or invalid URL %p', async(url) => {\n+    await openExternal(url);\n+    expect(openExternalMock).not.toHaveBeenCalled();\n+  });\n+});\n+\n+describe('handlePermissionRequest', () => {\n+  const webContents = {} as Electron.WebContents;\n+\n+  it.each<[Parameters<typeof handlePermissionRequest>[1], Parameters<typeof handlePermissionRequest>[3], boolean]>([\n+    ['openExternal', { externalURL: 'myapp://open' } as Electron.OpenExternalPermissionRequest, false],\n+    ['openExternal', { externalURL: 'file:///etc/passwd' } as Electron.OpenExternalPermissionRequest, false],\n+    ['openExternal', { externalURL: 'https://example.com' } as Electron.OpenExternalPermissionRequest, true],\n+    ['openExternal', {} as Electron.OpenExternalPermissionRequest, false],\n+    ['clipboard-read', {} as Electron.PermissionRequest, true],\n+  ])('permission %p with %j => %p', (permission, details, expected) => {\n+    const callback = jest.fn<(granted: boolean) => void>();\n+\n+    handlePermissionRequest(webContents, permission, callback, details);\n+    expect(callback).toHaveBeenCalledWith(expected);\n+  });\n+});"
+  },
+  {
+   "filename": "pkg/rancher-desktop/utils/externalUrl.ts",
+   "status": "added",
+   "additions": 71,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,71 @@\n+/*\n+Copyright © 2026 SUSE LLC\n+\n+Licensed under the Apache License, Version 2.0 (the \"License\");\n+you may not use this file except in compliance with the License.\n+You may obtain a copy of the License at\n+\n+    http://www.apache.org/licenses/LICENSE-2.0\n+\n+Unless required by applicable law or agreed to in writing, software\n+distributed under the License is distributed on an \"AS IS\" BASIS,\n+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n+See the License for the specific language governing permissions and\n+limitations under the License.\n+*/\n+\n+import Electron from 'electron';\n+\n+import Logging from '@pkg/utils/logging';\n+\n+const console = Logging.background;\n+\n+const ALLOWED_PROTOCOLS = new Set(['http:', 'https:']);\n+\n+/**\n+ * Check whether the given URL uses an allowed external scheme (`http:` or `https:`).\n+ */\n+export function isAllowedExternalUrl(url: string): boolean {\n+  try {\n+    const { protocol } = new URL(url);\n+\n+    return ALLOWED_PROTOCOLS.has(protocol);\n+  } catch {\n+    return false;\n+  }\n+}\n+\n+/**\n+ * Open an external URL in the user's browser if and only if its scheme is `http:` or `https:`.\n+ */\n+export function openExternal(url: string): Promise<void> {\n+  if (!isAllowedExternalUrl(url)) {\n+    console.warn(`Refusing to open external URL with disallowed scheme: ${ url }`);\n+\n+    return Promise.resolve();\n+  }\n+\n+  return Electron.shell.openExternal(url);\n+}\n+\n+type PermissionRequestHandler = NonNullable<Parameters<Electron.Session['setPermissionRequestHandler']>[0]>;\n+\n+/**\n+ * Electron session permission request handler that refuses `openExternal`\n+ * requests unless the target URL uses `http:` or `https:`, and grants all\n+ * other permission requests.\n+ */\n+export const handlePermissionRequest: PermissionRequestHandler = (_webContents, permission, callback, details) => {\n+  if (permission === 'openExternal') {\n+    const url = 'externalURL' in details ? details.externalURL : undefined;\n+\n+    if (!url || !isAllowedExternalUrl(url)) {\n+      console.warn(`Refusing openExternal permission for URL: ${ url ?? '<missing>' }`);\n+      callback(false);\n+\n+      return;\n+    }\n+  }\n+\n+  callback(true);\n+};"
+  },
+  {
+   "filename": "pkg/rancher-desktop/window/index.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -2,7 +2,7 @@ import os from 'os';\n import path from 'path';\n \n import Electron, {\n-  BrowserWindow, app, shell, ipcMain, nativeTheme, screen, WebContentsView,\n+  BrowserWindow, app, ipcMain, nativeTheme, screen, WebContentsView,\n } from 'electron';\n \n import * as K8s from '@pkg/backend/k8s';\n@@ -11,6 +11,7 @@ import { getLocale } from '@pkg/main/i18n';\n import { IpcRendererEvents } from '@pkg/typings/electron-ipc';\n import { removeParenthesizedAccessKey } from '@pkg/utils/accessKeys';\n import { isDevBuild } from '@pkg/utils/environment';\n+import { openExternal } from '@pkg/utils/externalUrl';\n import Logging from '@pkg/utils/logging';\n import paths from '@pkg/utils/paths';\n import { CommandOrControl, Shortcuts } from '@pkg/utils/shortcuts';\n@@ -82,14 +83,14 @@ export function createWindow(name: string, url: string, options: Electron.Browse\n     if (isInternalURL(input)) {\n       return;\n     }\n-    shell.openExternal(input);\n+    openExternal(input);\n     event.preventDefault();\n   });\n   window.webContents.setWindowOpenHandler((details) => {\n     if (isInternalURL(details.url)) {\n       window?.webContents.loadURL(details.url);\n     } else {\n-      shell.openExternal(details.url);\n+      openExternal(details.url);\n     }\n \n     return { action: 'deny' };"
+  }
+ ],
+ "test_files": [
+  "pkg/rancher-desktop/utils/__tests__/externalUrl.spec.ts"
+ ]
+}

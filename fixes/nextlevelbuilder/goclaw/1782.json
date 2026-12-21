@@ -1,0 +1,26 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1782,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1782",
+ "title": "fix(ollama): set tool_name on native chat tool result messages",
+ "merged_at": "2026-12-14T13:08:55Z",
+ "files": [
+  {
+   "filename": "internal/providers/ollama.go",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -293,13 +293,21 @@ func (p *OllamaProvider) buildRequest(ctx context.Context, req ChatRequest, stre\n \t\tmodel = p.defaultModel\n \t}\n \n+\ttoolNameByID := buildToolNameIndex(req.Messages)\n \tmsgs := make([]ollamaapi.Message, 0, len(req.Messages))\n \tfor _, m := range req.Messages {\n \t\tmsg := ollamaapi.Message{\n \t\t\tRole:       m.Role,\n \t\t\tContent:    m.Content,\n \t\t\tToolCallID: m.ToolCallID,\n \t\t}\n+\t\tif m.Role == \"tool\" {\n+\t\t\tname := m.ToolName\n+\t\t\tif name == \"\" {\n+\t\t\t\tname = toolNameByID[m.ToolCallID]\n+\t\t\t}\n+\t\t\tmsg.ToolName = name\n+\t\t}\n \t\t// Native /api/chat takes raw image bytes; URL-only images are not supported.\n \t\tfor _, img := range m.Images {\n \t\t\tif img.Data == \"\" {"
+  },
+  {
+   "filename": "internal/providers/ollama_test.go",
+   "status": "modified",
+   "additions": 41,
+   "deletions": 0,
+   "patch": "@@ -271,3 +271,44 @@ func TestOllamaProvider_WithAPIKeySendsBearerAuth(t *testing.T) {\n \tassert.Empty(t, showAuth, \"/api/show should have no Authorization header without key\")\n \tassert.Empty(t, chatAuth, \"/api/chat should have no Authorization header without key\")\n }\n+\n+// TestOllamaBuildRequest_ToolResultSetsToolName verifies that role=\"tool\"\n+// messages populate ollamaapi.Message.ToolName from Message.ToolName or, when\n+// absent (e.g. legacy history), by resolving ToolCallID against prior assistant\n+// tool calls.\n+func TestOllamaBuildRequest_ToolResultSetsToolName(t *testing.T) {\n+\tp := NewOllamaProvider(\"ollama\", \"http://localhost:11434\", \"llama3.3\", nil, nil)\n+\treq := ChatRequest{\n+\t\tMessages: []Message{\n+\t\t\t{Role: \"user\", Content: \"check weather and time\"},\n+\t\t\t{\n+\t\t\t\tRole: \"assistant\",\n+\t\t\t\tToolCalls: []ToolCall{\n+\t\t\t\t\t{ID: \"call_1\", Name: \"get_weather\", Arguments: map[string]any{\"city\": \"Paris\"}},\n+\t\t\t\t\t{ID: \"call_2\", Name: \"stale_name\", Arguments: map[string]any{}},\n+\t\t\t\t},\n+\t\t\t},\n+\t\t\t// Fallback via ToolCallID when Message.ToolName is empty.\n+\t\t\t{Role: \"tool\", ToolCallID: \"call_1\", Content: `{\"temp\":20}`},\n+\t\t\t// Explicit Message.ToolName takes precedence over index.\n+\t\t\t{Role: \"tool\", ToolCallID: \"call_2\", ToolName: \"get_time\", Content: `{\"time\":\"12:00\"}`},\n+\t\t\t// Explicit Message.ToolName works even without a matching assistant tool_call.\n+\t\t\t{Role: \"tool\", ToolCallID: \"call_pruned\", ToolName: \"lookup\", Content: \"ok\"},\n+\t\t},\n+\t}\n+\n+\tollamaReq := p.buildRequest(context.Background(), req, false)\n+\trequire.Len(t, ollamaReq.Messages, 5)\n+\n+\tassert.Empty(t, ollamaReq.Messages[0].ToolName)\n+\tassert.Empty(t, ollamaReq.Messages[1].ToolName)\n+\n+\tassert.Equal(t, \"get_weather\", ollamaReq.Messages[2].ToolName)\n+\tassert.Equal(t, \"call_1\", ollamaReq.Messages[2].ToolCallID)\n+\n+\tassert.Equal(t, \"get_time\", ollamaReq.Messages[3].ToolName)\n+\tassert.Equal(t, \"call_2\", ollamaReq.Messages[3].ToolCallID)\n+\n+\tassert.Equal(t, \"lookup\", ollamaReq.Messages[4].ToolName)\n+\tassert.Equal(t, \"call_pruned\", ollamaReq.Messages[4].ToolCallID)\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/providers/ollama_test.go"
+ ]
+}

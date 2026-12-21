@@ -1,0 +1,33 @@
+{
+ "repo": "olekukonko/tablewriter",
+ "number": 390,
+ "url": "https://github.com/olekukonko/tablewriter/pull/390",
+ "title": "fix: render the configured caption in streaming mode",
+ "merged_at": "2026-12-13T12:08:27Z",
+ "files": [
+  {
+   "filename": "stream.go",
+   "status": "modified",
+   "additions": 45,
+   "deletions": 1,
+   "patch": "@@ -1,6 +1,9 @@\n package tablewriter\n \n import (\n+\t\"io\"\n+\t\"strings\"\n+\n \t\"github.com/olekukonko/errors\"\n \t\"github.com/olekukonko/tablewriter/pkg/twwidth\"\n \t\"github.com/olekukonko/tablewriter/tw\"\n@@ -48,6 +51,12 @@ func (t *Table) Close() error {\n \t\tt.logger.Errorf(\"Renderer.Close() failed: %v\", err)\n \t}\n \n+\t// Print a bottom caption, or a top one if nothing was written before now.\n+\tif t.streamCaption != nil {\n+\t\tt.streamCaption.close()\n+\t\tt.streamCaption = nil\n+\t}\n+\n \t// Reset streaming state\n \tt.hasPrinted = false\n \tt.headerRendered = false\n@@ -173,7 +182,10 @@ func (t *Table) Start() error {\n \t}\n \n \t// Call the renderer's start method for the stream.\n-\terr := t.renderer.Start(t.writer)\n+\t// The table width is only known once the renderer writes, so the writer is\n+\t// wrapped to place the caption around the streamed output.\n+\tt.streamCaption = &streamCaptionWriter{t: t, w: t.writer}\n+\terr := t.renderer.Start(t.streamCaption)\n \tif err == nil {\n \t\tt.hasPrinted = true // Mark as started successfully only if renderer.Start works\n \t\tt.logger.Debug(\"Renderer.Start() succeeded. Table stream initiated.\")\n@@ -192,6 +204,38 @@ func (t *Table) Start() error {\n \treturn err\n }\n \n+// streamCaptionWriter passes renderer output through to w, printing a top\n+// caption ahead of the first write and tracking the table width for a bottom one.\n+type streamCaptionWriter struct {\n+\tt       *Table\n+\tw       io.Writer\n+\twidth   int\n+\twritten bool\n+}\n+\n+func (c *streamCaptionWriter) Write(p []byte) (int, error) {\n+\tfor _, line := range strings.Split(string(p), tw.NewLine) {\n+\t\tc.width = max(c.width, twwidth.Width(line))\n+\t}\n+\tif !c.written {\n+\t\tc.written = true\n+\t\tif c.isTop() {\n+\t\t\tc.t.printTopBottomCaption(c.w, c.width)\n+\t\t}\n+\t}\n+\treturn c.w.Write(p)\n+}\n+\n+func (c *streamCaptionWriter) isTop() bool {\n+\treturn c.t.caption.Spot >= tw.SpotTopLeft && c.t.caption.Spot <= tw.SpotTopRight\n+}\n+\n+func (c *streamCaptionWriter) close() {\n+\tif !c.written || !c.isTop() {\n+\t\tc.t.printTopBottomCaption(c.w, c.width)\n+\t}\n+}\n+\n // streamAppendRow processes and renders a single row in streaming mode.\n // It calculates/uses fixed stream widths, processes content, renders separators and lines,\n // and updates streaming state."
+  },
+  {
+   "filename": "tablewriter.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -39,7 +39,8 @@ type Table struct {\n \ttrace        *bytes.Buffer       // Debug trace log\n \n \t// Caption fields\n-\tcaption tw.Caption\n+\tcaption       tw.Caption\n+\tstreamCaption *streamCaptionWriter // Tracks the streamed table width for captions\n \n \t// streaming\n \tstreamWidths            tw.Mapper[int, int]           // Fixed column widths for streaming mode, calculated once"
+  },
+  {
+   "filename": "tests/stream_caption_test.go",
+   "status": "added",
+   "additions": 61,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,61 @@\n+package tests\n+\n+import (\n+\t\"bytes\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/olekukonko/tablewriter\"\n+\t\"github.com/olekukonko/tablewriter/tw\"\n+)\n+\n+func TestStreamCaption(t *testing.T) {\n+\trender := func(t *testing.T, spot tw.Spot) string {\n+\t\tt.Helper()\n+\t\tvar buf bytes.Buffer\n+\t\ttable := tablewriter.NewTable(&buf, tablewriter.WithStreaming(tw.StreamConfig{Enable: true}))\n+\t\tif spot != tw.SpotNone {\n+\t\t\ttable.Caption(tw.Caption{Text: \"Users\", Spot: spot})\n+\t\t}\n+\t\tif err := table.Start(); err != nil {\n+\t\t\tt.Fatalf(\"Start: %v\", err)\n+\t\t}\n+\t\ttable.Header([]string{\"Name\", \"Status\"})\n+\t\tif err := table.Append([]string{\"alice\", \"active\"}); err != nil {\n+\t\t\tt.Fatalf(\"Append: %v\", err)\n+\t\t}\n+\t\tif err := table.Close(); err != nil {\n+\t\t\tt.Fatalf(\"Close: %v\", err)\n+\t\t}\n+\t\treturn buf.String()\n+\t}\n+\n+\tplain := render(t, tw.SpotNone)\n+\ttests := []struct {\n+\t\tname string\n+\t\tspot tw.Spot\n+\t\ttop  bool\n+\t}{\n+\t\t{\"Top\", tw.SpotTopCenter, true},\n+\t\t{\"Bottom\", tw.SpotBottomCenter, false},\n+\t}\n+\tfor _, tc := range tests {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tgot := render(t, tc.spot)\n+\t\t\tvar caption string\n+\t\t\tif tc.top && strings.HasSuffix(got, plain) {\n+\t\t\t\tcaption = strings.TrimSuffix(got, plain)\n+\t\t\t} else if !tc.top && strings.HasPrefix(got, plain) {\n+\t\t\t\tcaption = strings.TrimPrefix(got, plain)\n+\t\t\t}\n+\t\t\tif strings.TrimSpace(caption) != \"Users\" || strings.Count(caption, \"\\n\") != 1 {\n+\t\t\t\tt.Fatalf(\"caption missing or misplaced:\\n%s\", got)\n+\t\t\t}\n+\t\t\t// The caption is centered over the full table width.\n+\t\t\twant := len([]rune(strings.SplitN(plain, \"\\n\", 2)[0]))\n+\t\t\tif w := len([]rune(strings.TrimSuffix(caption, \"\\n\"))); w != want {\n+\t\t\t\tt.Errorf(\"caption width = %d, want table width %d:\\n%s\", w, want, got)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "tests/stream_caption_test.go"
+ ]
+}

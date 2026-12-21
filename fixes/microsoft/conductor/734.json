@@ -1,0 +1,33 @@
+{
+ "repo": "microsoft/conductor",
+ "number": 734,
+ "url": "https://github.com/microsoft/conductor/pull/734",
+ "title": "fix(config): reject duplicate step names",
+ "merged_at": "2026-12-16T23:43:01Z",
+ "files": [
+  {
+   "filename": "changelog.d/+duplicate-step-names.fixed.md",
+   "status": "added",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,3 @@\n+**Duplicate step names are rejected**: a workflow that defines two agents,\n+two parallel groups, or two for-each groups with the same `name` now fails to\n+load with an error naming the duplicate."
+  },
+  {
+   "filename": "src/conductor/config/schema.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 0,
+   "patch": "@@ -3921,6 +3921,18 @@ def validate_references(self) -> WorkflowConfig:\n         parallel_names = {p.name for p in self.parallel}\n         for_each_names = {f.name for f in self.for_each}\n \n+        # Steps are looked up by name, so a repeated name would shadow a definition.\n+        for kind, steps in (\n+            (\"agent\", self.agents),\n+            (\"parallel group\", self.parallel),\n+            (\"for-each group\", self.for_each),\n+        ):\n+            seen: set[str] = set()\n+            for step in steps:\n+                if step.name in seen:\n+                    raise ValueError(f\"Duplicate {kind} name '{step.name}'\")\n+                seen.add(step.name)\n+\n         for name in (*agent_names, *parallel_names, *for_each_names):\n             if name in RESERVED_ROUTE_TARGETS:\n                 raise ValueError(f\"'{name}' is a reserved route target and cannot name a step\")"
+  },
+  {
+   "filename": "tests/test_config/test_schema.py",
+   "status": "modified",
+   "additions": 30,
+   "deletions": 0,
+   "patch": "@@ -2695,3 +2695,33 @@ def test_stdin_rejected_on_non_script_types(self, step_class: type, valid_kwargs\n         with pytest.raises(ValidationError) as exc_info:\n             step_class.model_validate({\"name\": \"a\", \"stdin\": \"data\", **valid_kwargs})\n         _assert_extra_forbidden(exc_info, \"stdin\")\n+\n+\n+class TestDuplicateStepNames:\n+    \"\"\"Two steps of the same kind cannot share a name.\"\"\"\n+\n+    @pytest.mark.parametrize(\"kind\", [\"agent\", \"parallel group\", \"for-each group\"])\n+    def test_duplicate_name_is_rejected(self, kind: str) -> None:\n+        data: dict = {\n+            \"workflow\": {\"name\": \"w\", \"entry_point\": \"a\"},\n+            \"agents\": [{\"name\": \"a\", \"prompt\": \"x\"}, {\"name\": \"b\", \"prompt\": \"y\"}],\n+        }\n+        if kind == \"agent\":\n+            data[\"agents\"].append({\"name\": \"a\", \"prompt\": \"z\"})\n+            name = \"a\"\n+        elif kind == \"parallel group\":\n+            data[\"parallel\"] = [{\"name\": \"g\", \"agents\": [\"a\", \"b\"]}] * 2\n+            name = \"g\"\n+        else:\n+            group = {\n+                \"name\": \"g\",\n+                \"type\": \"for_each\",\n+                \"source\": \"a.output.items\",\n+                \"as\": \"item\",\n+                \"agent\": {\"name\": \"worker\", \"prompt\": \"p\"},\n+            }\n+            data[\"for_each\"] = [group, group]\n+            name = \"g\"\n+\n+        with pytest.raises(ValidationError, match=f\"Duplicate {kind} name '{name}'\"):\n+            WorkflowConfig.model_validate(data)"
+  }
+ ],
+ "test_files": [
+  "tests/test_config/test_schema.py"
+ ]
+}

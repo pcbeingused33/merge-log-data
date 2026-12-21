@@ -1,0 +1,40 @@
+{
+ "repo": "1Password/shell-plugins",
+ "number": 740,
+ "url": "https://github.com/1Password/shell-plugins/pull/740",
+ "title": "fix(digitalocean): import named auth-contexts from doctl config",
+ "merged_at": "2026-12-19T17:47:13Z",
+ "files": [
+  {
+   "filename": "plugins/digitalocean/personal_access_token.go",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 12,
+   "patch": "@@ -2,10 +2,10 @@ package digitalocean\n \n import (\n \t\"context\"\n+\t\"sort\"\n \n \t\"github.com/1Password/shell-plugins/sdk\"\n \t\"github.com/1Password/shell-plugins/sdk/importer\"\n-\t\"github.com/1Password/shell-plugins/sdk/provision\"\n \t\"github.com/1Password/shell-plugins/sdk/schema\"\n \t\"github.com/1Password/shell-plugins/sdk/schema/credname\"\n \t\"github.com/1Password/shell-plugins/sdk/schema/fieldname\"\n@@ -31,9 +31,7 @@ func PersonalAccessToken() schema.CredentialType {\n \t\t\t\t},\n \t\t\t},\n \t\t},\n-\t\tDefaultProvisioner: provision.EnvVars(map[string]sdk.FieldName{\n-\t\t\t\"DIGITALOCEAN_ACCESS_TOKEN\": fieldname.Token,\n-\t\t}),\n+\t\tDefaultProvisioner: DoctlProvisioner(),\n \t\tImporter: importer.TryAll(\n \t\t\timporter.TryAllEnvVars(fieldname.Token, \"DIGITALOCEAN_ACCESS_TOKEN\"),\n \t\t\timporter.MacOnly(\n@@ -54,18 +52,40 @@ func TryDigitalOceanConfigFile(path string) sdk.Importer {\n \t\t\treturn\n \t\t}\n \n-\t\tif config.AccessToken == \"\" {\n-\t\t\treturn\n+\t\tif config.AccessToken != \"\" {\n+\t\t\tcandidate := sdk.ImportCandidate{\n+\t\t\t\tFields: map[sdk.FieldName]string{\n+\t\t\t\t\tfieldname.Token: config.AccessToken,\n+\t\t\t\t},\n+\t\t\t}\n+\t\t\tif len(config.AuthContexts) > 0 {\n+\t\t\t\tcandidate.NameHint = \"default\"\n+\t\t\t}\n+\t\t\tout.AddCandidate(candidate)\n \t\t}\n \n-\t\tout.AddCandidate(sdk.ImportCandidate{\n-\t\t\tFields: map[sdk.FieldName]string{\n-\t\t\t\tfieldname.Token: config.AccessToken,\n-\t\t\t},\n-\t\t})\n+\t\tcontextNames := make([]string, 0, len(config.AuthContexts))\n+\t\tfor name := range config.AuthContexts {\n+\t\t\tcontextNames = append(contextNames, name)\n+\t\t}\n+\t\tsort.Strings(contextNames)\n+\n+\t\tfor _, name := range contextNames {\n+\t\t\ttoken := config.AuthContexts[name]\n+\t\t\tif token == \"\" {\n+\t\t\t\tcontinue\n+\t\t\t}\n+\t\t\tout.AddCandidate(sdk.ImportCandidate{\n+\t\t\t\tNameHint: importer.SanitizeNameHint(name),\n+\t\t\t\tFields: map[sdk.FieldName]string{\n+\t\t\t\t\tfieldname.Token: token,\n+\t\t\t\t},\n+\t\t\t})\n+\t\t}\n \t})\n }\n \n type Config struct {\n-\tAccessToken string `yaml:\"access-token\"`\n+\tAccessToken  string            `yaml:\"access-token\"`\n+\tAuthContexts map[string]string `yaml:\"auth-contexts\"`\n }"
+  },
+  {
+   "filename": "plugins/digitalocean/personal_access_token_test.go",
+   "status": "modified",
+   "additions": 41,
+   "deletions": 0,
+   "patch": "@@ -48,6 +48,46 @@ func TestPersonalAccessTokenImporter(t *testing.T) {\n \t\t\t\t},\n \t\t\t},\n \t\t},\n+\t\t\"config file with auth contexts\": {\n+\t\t\tOS: \"linux\",\n+\t\t\tFiles: map[string]string{\n+\t\t\t\t\"~/.config/doctl/config.yaml\": plugintest.LoadFixture(t, \"config-contexts.yaml\"),\n+\t\t\t},\n+\t\t\tExpectedCandidates: []sdk.ImportCandidate{\n+\t\t\t\t{\n+\t\t\t\t\tNameHint: \"default\",\n+\t\t\t\t\tFields: map[sdk.FieldName]string{\n+\t\t\t\t\t\tfieldname.Token: \"dop_v1_tr33mpd5m8q9t3ncisqbceydi8dd2n60pl1yiycg97z25fkqffp8j6ycjexample\",\n+\t\t\t\t\t},\n+\t\t\t\t},\n+\t\t\t\t{\n+\t\t\t\t\tNameHint: \"production\",\n+\t\t\t\t\tFields: map[sdk.FieldName]string{\n+\t\t\t\t\t\tfieldname.Token: \"dop_v1_prod1111111111111111111111111111111111111111111111111111111example\",\n+\t\t\t\t\t},\n+\t\t\t\t},\n+\t\t\t\t{\n+\t\t\t\t\tNameHint: \"staging\",\n+\t\t\t\t\tFields: map[sdk.FieldName]string{\n+\t\t\t\t\t\tfieldname.Token: \"dop_v1_stag2222222222222222222222222222222222222222222222222222222example\",\n+\t\t\t\t\t},\n+\t\t\t\t},\n+\t\t\t},\n+\t\t},\n+\t\t\"config file with auth contexts only\": {\n+\t\t\tOS: \"linux\",\n+\t\t\tFiles: map[string]string{\n+\t\t\t\t\"~/.config/doctl/config.yaml\": \"auth-contexts:\\n  staging: dop_v1_stag2222222222222222222222222222222222222222222222222222222example\\n\",\n+\t\t\t},\n+\t\t\tExpectedCandidates: []sdk.ImportCandidate{\n+\t\t\t\t{\n+\t\t\t\t\tNameHint: \"staging\",\n+\t\t\t\t\tFields: map[sdk.FieldName]string{\n+\t\t\t\t\t\tfieldname.Token: \"dop_v1_stag2222222222222222222222222222222222222222222222222222222example\",\n+\t\t\t\t\t},\n+\t\t\t\t},\n+\t\t\t},\n+\t\t},\n \t})\n }\n \n@@ -60,6 +100,7 @@ func TestPersonalAccessTokenProvisioner(t *testing.T) {\n \t\t\tExpectedOutput: sdk.ProvisionOutput{\n \t\t\t\tEnvironment: map[string]string{\n \t\t\t\t\t\"DIGITALOCEAN_ACCESS_TOKEN\": \"dop_v1_dk98ysntlv1045mdhneztbd4o1r3q8p0tndohkpfii5m6049a8lacaq4iexample\",\n+\t\t\t\t\t\"DIGITALOCEAN_CONTEXT\":      \"default\",\n \t\t\t\t},\n \t\t\t},\n \t\t},"
+  },
+  {
+   "filename": "plugins/digitalocean/provisioner.go",
+   "status": "added",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,33 @@\n+package digitalocean\n+\n+import (\n+\t\"context\"\n+\n+\t\"github.com/1Password/shell-plugins/sdk\"\n+\t\"github.com/1Password/shell-plugins/sdk/provision\"\n+\t\"github.com/1Password/shell-plugins/sdk/schema/fieldname\"\n+)\n+\n+// doctl only reads DIGITALOCEAN_ACCESS_TOKEN for its \"default\" context; for a named context it\n+// reads the token from auth-contexts in config.yaml. Pin the default context so that the\n+// provisioned token is used whichever context is active in the config file.\n+type doctlProvisioner struct {\n+\tsdk.Provisioner\n+}\n+\n+func DoctlProvisioner() sdk.Provisioner {\n+\treturn doctlProvisioner{\n+\t\tProvisioner: provision.EnvVars(map[string]sdk.FieldName{\n+\t\t\t\"DIGITALOCEAN_ACCESS_TOKEN\": fieldname.Token,\n+\t\t}),\n+\t}\n+}\n+\n+func (p doctlProvisioner) Provision(ctx context.Context, in sdk.ProvisionInput, out *sdk.ProvisionOutput) {\n+\tp.Provisioner.Provision(ctx, in, out)\n+\tout.AddEnvVar(\"DIGITALOCEAN_CONTEXT\", \"default\")\n+}\n+\n+func (p doctlProvisioner) Description() string {\n+\treturn \"Provision environment variables: DIGITALOCEAN_ACCESS_TOKEN, DIGITALOCEAN_CONTEXT\"\n+}"
+  },
+  {
+   "filename": "plugins/digitalocean/test-fixtures/config-contexts.yaml",
+   "status": "added",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,8 @@\n+access-token: dop_v1_tr33mpd5m8q9t3ncisqbceydi8dd2n60pl1yiycg97z25fkqffp8j6ycjexample\n+auth-contexts:\n+  staging: dop_v1_stag2222222222222222222222222222222222222222222222222222222example\n+  production: dop_v1_prod1111111111111111111111111111111111111111111111111111111example\n+  empty: \"\"\n+config: ${HOME}/.config/doctl/config.yaml\n+context: staging\n+output: text"
+  }
+ ],
+ "test_files": [
+  "plugins/digitalocean/personal_access_token_test.go"
+ ]
+}

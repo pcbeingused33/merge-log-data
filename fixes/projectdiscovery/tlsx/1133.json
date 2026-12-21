@@ -1,0 +1,26 @@
+{
+ "repo": "projectdiscovery/tlsx",
+ "number": 1133,
+ "url": "https://github.com/projectdiscovery/tlsx/pull/1133",
+ "title": "fix(openssl): probe version without OPENSSL_CONF so LibreSSL is detected",
+ "merged_at": "2026-12-18T01:10:28Z",
+ "files": [
+  {
+   "filename": "pkg/tlsx/openssl/common.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -2,6 +2,7 @@ package openssl\n \n import (\n \t\"context\"\n+\t\"fmt\"\n \t\"os\"\n \t\"os/exec\"\n \t\"path/filepath\"\n@@ -62,13 +63,17 @@ func init() {\n \n // fetch openssl version\n func openSSLSetup() errorutils.Error { //nolint\n+\t// run the version probe without exporting OPENSSL_CONF: the generated\n+\t// config is OpenSSL-only and LibreSSL fails to load it\n+\tIsLibreSSL = true\n \tresult, err := execOpenSSL(context.TODO(), []string{\"version\"})\n+\tIsLibreSSL = false\n \tif err != nil {\n \t\treturn errorutils.NewWithErr(err).WithTag(\"openssl\").Msgf(\"%s\", result.Stderr) //nolint\n \t}\n \tarr := strings.Fields(result.Stdout)\n \tif len(arr) < 2 {\n-\t\treturn errorutils.NewWithTag(\"openssl\", \"failed to parse openssl version got %v\", result.Stdout) //nolint\n+\t\treturn errorutils.NewWithTag(\"openssl\", fmt.Sprintf(\"failed to parse openssl version got %q\", result.Stdout)) //nolint\n \t}\n \tif arr[0] == \"LibreSSL\" {\n \t\tIsLibreSSL = true"
+  },
+  {
+   "filename": "pkg/tlsx/openssl/libressl_binary_test.go",
+   "status": "added",
+   "additions": 73,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,73 @@\n+package openssl\n+\n+import (\n+\t\"os\"\n+\t\"path/filepath\"\n+\t\"runtime\"\n+\t\"testing\"\n+)\n+\n+func setupFakeBinary(t *testing.T, script string) string {\n+\tt.Helper()\n+\tif runtime.GOOS == \"windows\" {\n+\t\tt.Skip(\"shell script based fake binary\")\n+\t}\n+\tt.Setenv(\"OPENSSL_CONF\", \"\")\n+\torigPath, origConf, origLibre, origTag := BinaryPath, OPENSSL_CONF, IsLibreSSL, PkgTag\n+\tt.Cleanup(func() { BinaryPath, OPENSSL_CONF, IsLibreSSL, PkgTag = origPath, origConf, origLibre, origTag })\n+\tbin := filepath.Join(t.TempDir(), \"openssl\")\n+\tif err := os.WriteFile(bin, []byte(\"#!/bin/sh\\n\"+script), 0700); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\treturn bin\n+}\n+\n+// fake OpenSSL: execOpenSSL passes the subcommand as argv[0], which a shell\n+// script cannot observe, so it reports the exported OPENSSL_CONF instead\n+const fakeOpenSSL = `if [ -n \"$OPENSSL_CONF\" ]; then echo \"conf=$OPENSSL_CONF\"; exit 0; fi\n+echo 'OpenSSL 3.0.2 15 Mar 2022'\n+`\n+\n+func assertConfExported(t *testing.T) {\n+\tt.Helper()\n+\tres, err := execOpenSSL(t.Context(), []string{\"s_client\"})\n+\tif err != nil || res.Stdout != \"conf=\"+OPENSSL_CONF+\"\\n\" {\n+\t\tt.Fatalf(\"OPENSSL_CONF not exported on later call: err=%v stdout=%q\", err, res.Stdout)\n+\t}\n+}\n+\n+func TestUseOpenSSLBinaryLibreSSLAfterOpenSSL(t *testing.T) {\n+\t// fake LibreSSL that fails to load the OpenSSL-only config\n+\tbin := setupFakeBinary(t, \"if [ -n \\\"$OPENSSL_CONF\\\" ]; then echo 'Error configuring OpenSSL' >&2; exit 1; fi\\necho 'LibreSSL 3.3.6'\\n\")\n+\t// state as left by init() when OpenSSL was found first on PATH\n+\tIsLibreSSL = false\n+\tOPENSSL_CONF = filepath.Join(t.TempDir(), \"openssl.cnf\")\n+\n+\tUseOpenSSLBinary(bin)\n+\tif !IsLibreSSL || PkgTag != \"LibreSSL3.3.6\" {\n+\t\tt.Fatalf(\"libressl not detected: IsLibreSSL=%v PkgTag=%q\", IsLibreSSL, PkgTag)\n+\t}\n+}\n+\n+func TestUseOpenSSLBinaryOpenSSLKeepsConf(t *testing.T) {\n+\tbin := setupFakeBinary(t, fakeOpenSSL)\n+\t// state as left by init() when LibreSSL was found first on PATH\n+\tIsLibreSSL, OPENSSL_CONF = true, \"\"\n+\tUseOpenSSLBinary(bin)\n+\tif IsLibreSSL || PkgTag != \"OpenSSL3.0.2\" || OPENSSL_CONF == \"\" {\n+\t\tt.Fatalf(\"unexpected state: IsLibreSSL=%v PkgTag=%q OPENSSL_CONF=%q\", IsLibreSSL, PkgTag, OPENSSL_CONF)\n+\t}\n+\tassertConfExported(t)\n+}\n+\n+func TestInitSetupKeepsConf(t *testing.T) {\n+\tBinaryPath = setupFakeBinary(t, fakeOpenSSL)\n+\tIsLibreSSL, OPENSSL_CONF = false, \"\"\n+\tif err := openSSLSetup(); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tif OPENSSL_CONF == \"\" {\n+\t\tt.Fatal(\"OPENSSL_CONF cleared after setup\")\n+\t}\n+\tassertConfExported(t)\n+}"
+  }
+ ],
+ "test_files": [
+  "pkg/tlsx/openssl/libressl_binary_test.go"
+ ]
+}

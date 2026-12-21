@@ -1,0 +1,33 @@
+{
+ "repo": "temporalio/sdk-ruby",
+ "number": 729,
+ "url": "https://github.com/temporalio/sdk-ruby/pull/729",
+ "title": "feat(workflow): attach CanceledError details on cancel completion",
+ "merged_at": "2026-12-15T14:49:55Z",
+ "files": [
+  {
+   "filename": "changelog/added/velvet-cancel-ribbon.md",
+   "status": "added",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1 @@\n+A workflow that completes as canceled can attach the details from its `CanceledError`, and a client waiting on the result receives them."
+  },
+  {
+   "filename": "temporalio/lib/temporalio/internal/worker/workflow_instance.rb",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 1,
+   "patch": "@@ -703,9 +703,20 @@ def on_top_level_exception(err)\n             # a state not an event.\n             @logger.debug('Workflow requested to cancel and properly raised cancel')\n             @logger.debug(err)\n+            # Only details on the CanceledError the workflow itself raised belong on the completion.\n+            # Activity and child cancellations are also Error.canceled?, but their details are not.\n+            cancel_details = err.details if err.is_a?(Error::CanceledError) && err.details && !err.details.empty?\n+            cancel_workflow_execution =\n+              if cancel_details\n+                Bridge::Api::WorkflowCommands::CancelWorkflowExecution.new(\n+                  details: @payload_converter.to_payloads(cancel_details)\n+                )\n+              else\n+                Bridge::Api::WorkflowCommands::CancelWorkflowExecution.new\n+              end\n             add_command(\n               Bridge::Api::WorkflowCommands::WorkflowCommand.new(\n-                cancel_workflow_execution: Bridge::Api::WorkflowCommands::CancelWorkflowExecution.new\n+                cancel_workflow_execution:\n               )\n             )\n           elsif failure_exception?(err)"
+  },
+  {
+   "filename": "temporalio/test/worker_workflow_test.rb",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 0,
+   "patch": "@@ -317,6 +317,7 @@ def test_wait_condition\n       err = assert_raises(Temporalio::Error::WorkflowFailedError) { handle.result }\n       assert_equal 'Workflow execution canceled', err.message\n       assert_instance_of Temporalio::Error::CanceledError, err.cause\n+      assert_empty err.cause.details\n     end\n \n     err = assert_raises(Temporalio::Error::WorkflowFailedError) { execute_workflow(WaitConditionWorkflow, :timeout) }\n@@ -960,6 +961,12 @@ def execute(scenario)\n         rescue Temporalio::Error::CanceledError\n           'done'\n         end\n+      when :with_details\n+        begin\n+          Temporalio::Workflow.wait_condition { false }\n+        rescue Temporalio::Error::CanceledError\n+          raise Temporalio::Error::CanceledError.new('stopped', details: ['user-left'])\n+        end\n       else\n         raise NotImplementedError\n       end\n@@ -974,6 +981,16 @@ def test_cancel\n     end\n   end\n \n+  def test_cancel_with_details\n+    execute_workflow(CancelWorkflow, :with_details) do |handle|\n+      handle.cancel\n+      err = assert_raises(Temporalio::Error::WorkflowFailedError) { handle.result }\n+      assert_equal 'Workflow execution canceled', err.message\n+      assert_instance_of Temporalio::Error::CanceledError, err.cause\n+      assert_equal ['user-left'], err.cause.details\n+    end\n+  end\n+\n   class FutureWorkflowError < StandardError; end\n \n   class FutureWorkflow < Temporalio::Workflow::Definition"
+  }
+ ],
+ "test_files": [
+  "temporalio/test/worker_workflow_test.rb"
+ ]
+}

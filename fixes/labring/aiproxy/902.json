@@ -1,0 +1,26 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 902,
+ "url": "https://github.com/labring/aiproxy/pull/902",
+ "title": "fix(openai): normalize Gemini responseSchema before forwarding",
+ "merged_at": "2026-12-14T14:20:34Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/openai/gemini.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -761,6 +761,8 @@ func convertGeminiResponseFormatToOpenAI(\n \t}\n \n \tif config.ResponseSchema != nil {\n+\t\tNormalizeGeminiSchema(config.ResponseSchema)\n+\n \t\treturn &relaymodel.ResponseFormat{\n \t\t\tType: \"json_schema\",\n \t\t\tJSONSchema: &relaymodel.JSONSchema{"
+  },
+  {
+   "filename": "core/relay/adaptor/openai/gemini_test.go",
+   "status": "modified",
+   "additions": 107,
+   "deletions": 0,
+   "patch": "@@ -1475,3 +1475,110 @@ func TestConvertGeminiRequest_NormalizesGeminiSchemaTypes(t *testing.T) {\n \trequire.True(t, ok)\n \tassert.Equal(t, \"null\", second[\"type\"])\n }\n+\n+func TestConvertGeminiRequest_NormalizesResponseSchema(t *testing.T) {\n+\tt.Parallel()\n+\n+\trequestJSON := `{\n+\t\t\"contents\": [{\"role\":\"user\",\"parts\":[{\"text\":\"Reply in JSON\"}]}],\n+\t\t\"generationConfig\": {\n+\t\t\t\"responseMimeType\": \"application/json\",\n+\t\t\t\"responseSchema\": {\n+\t\t\t\t\"type\": \"OBJECT\",\n+\t\t\t\t\"properties\": {\n+\t\t\t\t\t\"city\": {\"type\": \"STRING\", \"maxLength\": \"64\"},\n+\t\t\t\t\t\"tags\": {\n+\t\t\t\t\t\t\"type\": \"ARRAY\",\n+\t\t\t\t\t\t\"minItems\": \"1\",\n+\t\t\t\t\t\t\"items\": {\"type\": \"STRING\"}\n+\t\t\t\t\t}\n+\t\t\t\t},\n+\t\t\t\t\"required\": [\"city\"]\n+\t\t\t}\n+\t\t}\n+\t}`\n+\n+\tassertNormalized := func(t *testing.T, schema map[string]any) {\n+\t\tt.Helper()\n+\n+\t\tassert.Equal(t, \"object\", schema[\"type\"])\n+\n+\t\tprops, ok := schema[\"properties\"].(map[string]any)\n+\t\trequire.True(t, ok)\n+\n+\t\tcity, ok := props[\"city\"].(map[string]any)\n+\t\trequire.True(t, ok)\n+\t\tassert.Equal(t, \"string\", city[\"type\"])\n+\t\tassert.InDelta(t, float64(64), city[\"maxLength\"], 0)\n+\n+\t\ttags, ok := props[\"tags\"].(map[string]any)\n+\t\trequire.True(t, ok)\n+\t\tassert.Equal(t, \"array\", tags[\"type\"])\n+\t\tassert.InDelta(t, float64(1), tags[\"minItems\"], 0)\n+\n+\t\titems, ok := tags[\"items\"].(map[string]any)\n+\t\trequire.True(t, ok)\n+\t\tassert.Equal(t, \"string\", items[\"type\"])\n+\t}\n+\n+\tt.Run(\"chat completions response_format\", func(t *testing.T) {\n+\t\tt.Parallel()\n+\n+\t\treq, err := http.NewRequestWithContext(\n+\t\t\tcontext.Background(),\n+\t\t\thttp.MethodPost,\n+\t\t\t\"/v1beta/models/gpt-4o:generateContent\",\n+\t\t\tstrings.NewReader(requestJSON),\n+\t\t)\n+\t\trequire.NoError(t, err)\n+\n+\t\tresult, err := openai.ConvertGeminiRequest(&meta.Meta{ActualModel: \"gpt-4o\"}, req)\n+\t\trequire.NoError(t, err)\n+\n+\t\tvar got struct {\n+\t\t\tResponseFormat struct {\n+\t\t\t\tType       string `json:\"type\"`\n+\t\t\t\tJSONSchema struct {\n+\t\t\t\t\tName   string         `json:\"name\"`\n+\t\t\t\t\tSchema map[string]any `json:\"schema\"`\n+\t\t\t\t} `json:\"json_schema\"`\n+\t\t\t} `json:\"response_format\"`\n+\t\t}\n+\t\trequire.NoError(t, json.NewDecoder(result.Body).Decode(&got))\n+\n+\t\tassert.Equal(t, \"json_schema\", got.ResponseFormat.Type)\n+\t\tassertNormalized(t, got.ResponseFormat.JSONSchema.Schema)\n+\t})\n+\n+\tt.Run(\"responses api text.format\", func(t *testing.T) {\n+\t\tt.Parallel()\n+\n+\t\treq, err := http.NewRequestWithContext(\n+\t\t\tcontext.Background(),\n+\t\t\thttp.MethodPost,\n+\t\t\t\"/v1beta/models/gpt-5-codex:generateContent\",\n+\t\t\tstrings.NewReader(requestJSON),\n+\t\t)\n+\t\trequire.NoError(t, err)\n+\n+\t\tresult, err := openai.ConvertGeminiToResponsesRequest(\n+\t\t\t&meta.Meta{ActualModel: \"gpt-5-codex\"},\n+\t\t\treq,\n+\t\t)\n+\t\trequire.NoError(t, err)\n+\n+\t\tvar got struct {\n+\t\t\tText struct {\n+\t\t\t\tFormat struct {\n+\t\t\t\t\tType   string         `json:\"type\"`\n+\t\t\t\t\tName   string         `json:\"name\"`\n+\t\t\t\t\tSchema map[string]any `json:\"schema\"`\n+\t\t\t\t} `json:\"format\"`\n+\t\t\t} `json:\"text\"`\n+\t\t}\n+\t\trequire.NoError(t, json.NewDecoder(result.Body).Decode(&got))\n+\n+\t\tassert.Equal(t, \"json_schema\", got.Text.Format.Type)\n+\t\tassertNormalized(t, got.Text.Format.Schema)\n+\t})\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/openai/gemini_test.go"
+ ]
+}
