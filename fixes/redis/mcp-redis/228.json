@@ -1,0 +1,26 @@
+{
+ "repo": "redis/mcp-redis",
+ "number": 228,
+ "url": "https://github.com/redis/mcp-redis/pull/228",
+ "title": "fix(string): don't fail get on binary values",
+ "merged_at": "2026-12-10T20:52:55Z",
+ "files": [
+  {
+   "filename": "src/tools/string.py",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 2,
+   "patch": "@@ -7,6 +7,7 @@\n from src.common.annotations import READ_ONLY, WRITE_DESTRUCTIVE\n from src.common.connection import RedisConnectionManager\n from src.common.server import mcp\n+from src.tools.hash import _decode_or_describe\n \n \n # Destructive: SET replaces whatever the key already held.\n@@ -58,11 +59,17 @@ async def get(key: str) -> Union[str, bytes]:\n         key (str): The key to retrieve.\n \n     Returns:\n-        str, bytes: The stored value or an error message.\n+        str, bytes: The stored value or an error message. A value that is not\n+        UTF-8 text (such as a stored vector) is described by its size instead.\n     \"\"\"\n     try:\n         r: Redis = RedisConnectionManager.get_connection()\n-        value = r.get(key)\n+        try:\n+            value = r.get(key)\n+        except UnicodeDecodeError:\n+            raw = RedisConnectionManager.get_connection(decode_responses=False)\n+            data = raw.get(key)\n+            value = _decode_or_describe(data) if data is not None else None\n \n         if value is None:\n             return f\"Key {key} does not exist\""
+  },
+  {
+   "filename": "tests/tools/test_string.py",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -88,6 +88,21 @@ async def test_get_key_not_found(self, mock_redis_connection_manager):\n         mock_redis.get.assert_called_once_with(\"nonexistent_key\")\n         assert \"Key nonexistent_key does not exist\" in result\n \n+    @pytest.mark.asyncio\n+    async def test_get_binary_value(self, mock_redis_connection_manager):\n+        \"\"\"Reading a binary value returns a placeholder, not an exception.\"\"\"\n+        mock_redis = mock_redis_connection_manager\n+        blob = b\"\\xcd\\xcc\\xcc\\x3d\"\n+        # First call decodes and fails, second one returns the raw bytes.\n+        mock_redis.get.side_effect = [\n+            UnicodeDecodeError(\"utf-8\", blob, 0, 1, \"invalid continuation byte\"),\n+            blob,\n+        ]\n+\n+        result = await get(\"vector_key\")\n+\n+        assert result == \"<binary value: 4 bytes>\"\n+\n     @pytest.mark.asyncio\n     async def test_get_redis_error(self, mock_redis_connection_manager):\n         \"\"\"Test string get operation with Redis error.\"\"\""
+  }
+ ],
+ "test_files": [
+  "tests/tools/test_string.py"
+ ]
+}

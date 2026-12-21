@@ -1,0 +1,47 @@
+{
+ "repo": "ubicloud/ubicloud",
+ "number": 7011,
+ "url": "https://github.com/ubicloud/ubicloud/pull/7011",
+ "title": "Make Ruby SDK list pagination explicit",
+ "merged_at": "2026-12-16T22:35:23Z",
+ "files": [
+  {
+   "filename": "sdk/ruby/README.md",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 1,
+   "patch": "@@ -65,7 +65,16 @@ keyword argument:\n UBI.vm.list(location: \"eu-central-h1\")\n ```\n \n-`UBI.type.list` returns a array of objects.  For example `UBI.vm.list`\n+For endpoints that support pagination, use the optional `page_size` and\n+`start_after` keywords. Each call returns one page. To request the next page,\n+pass the last object's ID as `start_after`. A non-full page ends the list.\n+\n+```ruby\n+page = UBI.vm.list(page_size: 100)\n+next_page = UBI.vm.list(page_size: 100, start_after: page.last.id) unless page.empty?\n+```\n+\n+`UBI.type.list` returns an array of objects.  For example `UBI.vm.list`\n returns an array of `Ubicloud::Vm` objects.  Each of these objects is partially\n populated.  If you need to fully populate the object, you can call `info`\n on the object:"
+  },
+  {
+   "filename": "sdk/ruby/lib/ubicloud/adapter/net_http.rb",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -37,7 +37,7 @@ def initialize(token:, project_id:, base_uri: \"https://api.ubicloud.com/\")\n     # Use Net::HTTP to submit a request to the Ubicloud API.\n     def call(method, path, params: nil, missing: :raise)\n       Net::HTTP.start(@base_uri.hostname, @base_uri.port, use_ssl: @base_uri.scheme == \"https\") do |http|\n-        path = URI.join(@base_uri, path).path\n+        path = URI.join(@base_uri, path).request_uri\n \n         response = case method\n         when \"GET\""
+  },
+  {
+   "filename": "sdk/ruby/lib/ubicloud/base_model.rb",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 3,
+   "patch": "@@ -27,9 +27,11 @@ def destroy\n   end\n \n   module BaseList\n-    # Return a list of model instances.\n-    def list(adapter)\n-      adapter.get(fragment)[:items].map { new(adapter, it) }\n+    # Return an array of model instances from a single page. For paginated\n+    # endpoints, use +page_size+ to limit the page and +start_after+ to\n+    # continue after the last instance's id.\n+    def list(adapter, page_size: nil, start_after: nil)\n+      _list_page(adapter, fragment, page_size:, start_after:)\n     end\n   end\n \n@@ -55,6 +57,17 @@ def resolve_associations # :nodoc:\n \n       private\n \n+      # Build model instances from a single API request.\n+      def _list_page(adapter, path, page_size:, start_after:)\n+        response = if page_size.nil? && start_after.nil?\n+          adapter.get(path)\n+        else\n+          adapter.get(path, {page_size:, start_after:}.compact)\n+        end\n+\n+        response[:items].map { new(adapter, it) }\n+      end\n+\n       # Used by models to set defaults for parameters.  Overrides the _create_params\n       # method using the given block.  The block should mutate the parameter hash.\n       def set_create_param_defaults"
+  },
+  {
+   "filename": "sdk/ruby/lib/ubicloud/model.rb",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 4,
+   "patch": "@@ -24,9 +24,11 @@ def create(adapter, location:, name:, **params)\n         new(adapter, adapter.post(\"location/#{location}/#{fragment}/#{name}\", _create_params(params)))\n       end\n \n-      # Return an array of all model instances you have access to in Ubicloud. If the\n-      # +location+ keyword argument is given, only return model instances for that location.\n-      def list(adapter, location: nil)\n+      # Return an array of model instances from a single page. If +location+\n+      # is given, only return model instances for that location. For paginated\n+      # endpoints, use +page_size+ to limit the page and +start_after+ to\n+      # continue after the last instance's id.\n+      def list(adapter, location: nil, page_size: nil, start_after: nil)\n         path = if location\n           raise Error, \"invalid location: #{location.inspect}\" if location.include?(\"/\")\n \n@@ -35,7 +37,7 @@ def list(adapter, location: nil)\n           fragment\n         end\n \n-        adapter.get(path)[:items].map { new(adapter, it) }\n+        _list_page(adapter, path, page_size:, start_after:)\n       end\n     end\n "
+  },
+  {
+   "filename": "spec/ruby_sdk_spec.rb",
+   "status": "modified",
+   "additions": 35,
+   "deletions": 0,
+   "patch": "@@ -56,6 +56,35 @@\n     expect(ubi.vm.new(location: \"eu-central-h1\", name: \"test-vm\", firewalls: object).firewalls).to eq object\n   end\n \n+  it \"Model.list retrieves only the first page by default\" do\n+    adapter = instance_double(Ubicloud::Adapter)\n+    expect(adapter).to receive(:get).with(\"vm\").and_return({items: [{id: \"a\"}], count: 2})\n+    expect(Ubicloud::Vm.list(adapter).map(&:id)).to eq([\"a\"])\n+  end\n+\n+  it \"Model.list passes pagination and location to the API for each requested page\" do\n+    adapter = instance_double(Ubicloud::Adapter)\n+    path = \"location/eu-central-h1/vm\"\n+    expect(adapter).to receive(:get).with(path, {page_size: 1}).and_return({items: [{id: \"a\"}], count: 2})\n+    expect(adapter).to receive(:get).with(path, {page_size: 1, start_after: \"a\"}).and_return({items: [{id: \"b\"}], count: 2})\n+\n+    first_page = Ubicloud::Vm.list(adapter, location: \"eu-central-h1\", page_size: 1)\n+    expect(first_page.map(&:id)).to eq([\"a\"])\n+    expect(Ubicloud::Vm.list(adapter, location: \"eu-central-h1\", page_size: 1, start_after: first_page.last.id).map(&:id)).to eq([\"b\"])\n+  end\n+\n+  it \"BaseList.list passes the pagination cursor and returns an empty array at the end\" do\n+    adapter = instance_double(Ubicloud::Adapter)\n+    expect(adapter).to receive(:get).with(\"github\", {start_after: \"b\"}).and_return({items: [], count: 2})\n+    expect(Ubicloud::GithubInstallation.list(adapter, start_after: \"b\")).to eq([])\n+  end\n+\n+  it \"BaseList.list handles responses without count\" do\n+    adapter = instance_double(Ubicloud::Adapter)\n+    expect(adapter).to receive(:get).with(\"ssh-public-key\").and_return({items: [{id: \"a\"}, {id: \"b\"}]})\n+    expect(Ubicloud::SshPublicKey.list(adapter).map(&:id)).to eq(%w[a b])\n+  end\n+\n   it \"Model.list raises for location including /\" do\n     expect { ubi.vm.list(location: \"foo/bar\") }.to raise_error(Ubicloud::Error, \"invalid location: \\\"foo/bar\\\"\")\n   end\n@@ -541,6 +570,12 @@\n   describe Ubicloud::Adapter::NetHttp do\n     let(:adapter) { described_class.new(token: \"foo\", project_id: \"pj\", base_uri: \"http://localhost\") }\n \n+    it \"includes the query string in GET requests\" do\n+      stub_request(:get, \"http://localhost/project/pj/vm?start_after=abc\")\n+        .to_return(status: 200, body: \"{}\", headers: {\"content-type\" => \"application/json\"})\n+      expect(adapter.get(\"vm\", {start_after: \"abc\"})).to eq({})\n+    end\n+\n     it \"sends expected headers for GET requests\" do\n       stub_request(:get, \"http://localhost/project/pj/headers\")\n         .with("
+  }
+ ],
+ "test_files": [
+  "spec/ruby_sdk_spec.rb"
+ ]
+}

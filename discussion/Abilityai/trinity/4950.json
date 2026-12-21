@@ -1,0 +1,28 @@
+{
+ "repo": "Abilityai/trinity",
+ "number": 4950,
+ "url": "https://github.com/Abilityai/trinity/pull/4950",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-07T16:09:25Z",
+   "body": "## Review and validation: #4950, renew the per-name lock while a deleted name is being freed\n\n**Verdict: approve.** The fix closes #4919 as written. The lock is now a 120 s lease. `ApplyLeaseKeeper` renews it every 40 s. A holder that lost the lease removes its own copies and stops before `move_deleted_agent_to`. Nothing found blocks it.\n\n### What was checked\n\n- **Lane B:** one backend service file plus additive tests. No schema change, no new env var, no new package directory, no Dockerfile or compose change.\n- **Tests:** run on the PR head merged locally with current `dev`, which merges without conflicts. `tests/unit/test_4889_reuse_deleted_agent_name.py` passes, 44 tests. The timing test (`test_a_copy_longer_than_the_ttl_keeps_the_name_locked`) passed three runs in a row.\n- **Mutations.** Each change below was made on its own, then the whole file was run:\n\n| Mutation | Result |\n|---|---|\n| `name_claims.py` reverted to `dev` | 3 tests fail |\n| Pre-move `lease.confirm()` check removed | `test_a_holder_that_lost_the_lock_neither_moves_nor_removes` fails |\n| `lease.start()` removed | `test_a_copy_longer_than_the_ttl_keeps_the_name_locked` fails |\n| Pre-remove `lease.confirm()` check forced to `False` | all 44 pass (see I1) |\n\n- **Acceptance criteria on #4919:**\n  - The criterion that a second request cannot take the lock during a copy longer than the TTL is met by `test_a_copy_longer_than_the_ttl_keeps_the_name_locked`.\n  - The criterion that a holder that lost the lock does not move or remove is met by `test_a_holder_that_lost_the_lock_neither_moves_nor_removes`.\n  - The criterion that a dead holder's lock clears in a bounded time is met by `test_a_dead_holders_lock_expires_within_two_minutes`, which pins the TTL at 120 s or less and the renewal at TTL/3 or less.\n- **Callers:** both callers (`crud.py:4516` and `deploy.py:1110`) go through `free_deleted_name`, so the lease covers both paths.\n- **Fail-closed behaviour is unchanged.** With Redis unreachable, `_acquire_name_lock` still answers 503 (`lock.held` is False). A DEGRADED renewal stops the keeper and makes `confirm()` return a state other than OWNED, so the request refuses.\n- **Security greps:** no keys, emails, IPs, host paths or file-mode changes.\n- **Docs:** this is a bug fix, so a commit message is enough. The commit message is descriptive. The body has `Fixes #4919`, so the issue will auto-promote.\n\n### Non-blocking findings\n\n**I1. Tests: the post-move lease check has no test.** The branch at `name_claims.py` ~537 never runs in a test: `keep = lease.confirm() is not LeaseState.OWNED`. Forcing it to `False` leaves all 44 tests green. A test that takes the key from another token during the move (wrap `db.move_deleted_agent_to`) would pin it. Expected result: 503, originals still present, archive copies present.\n\n**I2. Race: the copy loop does not check the lease between volumes.** (Confidence 6/10.)\n- The lease is checked only after every volume has been copied. Suppose the keeper sees one DEGRADED renewal (a Redis blip) during a multi-volume copy. It stops renewing, and the key expires within 120 s. Another request can then take the name, copy, move, and remove `agent-<name>-public`. Meanwhile this holder's next `_copy_volume` mounts that name, and Docker recreates it empty and unlabelled, which is the outcome #4919 describes. The window is narrow and smaller than it was with the fixed 3600 s TTL.\n- Fix: a `lease.ok` check before each `_copy_volume` call, raising the same \"nothing was changed\" 503, closes the window down to a single `cp -a`.\n\n**I3. Async: `confirm()` blocks the event loop.** `lease.confirm()` runs the Redis script on the event loop, while the keeper's own renewals use `asyncio.to_thread`. It is one short call at each of two points, so the cost is small. `await asyncio.to_thread(lease.confirm)` keeps it consistent.\n\n**I4. Docs: the lifecycle doc does not mention the lease.** `docs/memory/architecture/agent-lifecycle.md:163` describes the lock as spanning copy, move and remove. One clause would cover the new behaviour: \"a 120 s lease renewed every 40 s; a holder that lost it stops before the move\".\n\n### Merge gate\n\nNo CI has run on this head. Every workflow run for `a9d12149e` is `action_required`, because this is a fork PR and workflows wait for a maintainer to approve the run. Tier 1 (`pytest (head, seed 12345)` + `regression diff` and the four required contexts) has to be green before merge.\n"
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-19T19:47:28Z",
+   "body": "merge-train: batch validated on the train PR #5345, merge authorized at Gate 2."
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "contributor",
+   "created_at": "2026-12-19T14:42:09Z",
+   "body": "**merge-train:** this PR rides today's train. I pushed one merge commit to your branch (`a006a4cdb`): `dev` merged in, no conflicts, so the checks can run (they had never started on this PR). Nothing else was changed.\n\nNot blocking, from validation, in case you want a follow-up:\n- The second `lease.confirm()` guard in `name_claims.py` and the `await lease.stop()` on the exit path are not pinned by a test: removing either leaves the suite green.\n- The description says a renewal blip is tolerated; as written, one degraded renewal aborts the run. That is the safe direction, the description just overstates it.\n"
+  }
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "rabbitmq/rabbitmq-stream-dotnet-client",
+ "number": 511,
+ "url": "https://github.com/rabbitmq/rabbitmq-stream-dotnet-client/pull/511",
+ "title": "Query super stream routes through the current locator connection",
+ "merged_at": "2026-12-18T13:48:14Z",
+ "files": [
+  {
+   "filename": "RabbitMQ.Stream.Client/RawSuperStreamProducer.cs",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -69,7 +69,7 @@ private RawSuperStreamProducer(\n         _defaultRoutingConfiguration.RoutingStrategy = _config.RoutingStrategyType switch\n         {\n             RoutingStrategyType.Key => new KeyRoutingStrategy(_config.Routing,\n-                _config.Client.QueryRoute, _config.SuperStream),\n+                _config.QueryRoute, _config.SuperStream),\n             RoutingStrategyType.Hash => new HashRoutingMurmurStrategy(_config.Routing),\n             _ => new HashRoutingMurmurStrategy(_config.Routing)\n         };\n@@ -384,7 +384,7 @@ public RawSuperStreamProducerConfig(string superStream)\n \n     public Func<string, string, Task> ConnectionClosedHandler { get; set; }\n \n-    internal Client Client { get; set; }\n+    internal Func<string, string, Task<RouteQueryResponse>> QueryRoute { get; set; }\n }\n \n public interface IRoutingConfiguration"
+  },
+  {
+   "filename": "RabbitMQ.Stream.Client/StreamSystem.cs",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 1,
+   "patch": "@@ -310,6 +310,13 @@ private async Task MayBeReconnectLocator()\n             }\n         }\n \n+        // The producer outlives the locator connection, so it can't keep a reference to the client\n+        private async Task<RouteQueryResponse> QueryRoute(string superStream, string routingKey)\n+        {\n+            await MayBeReconnectLocator().ConfigureAwait(false);\n+            return await _client.QueryRoute(superStream, routingKey).ConfigureAwait(false);\n+        }\n+\n         /// <summary>\n         /// Stores an offset for a consumer on a stream. Used for offset tracking and recovery.\n         /// </summary>\n@@ -375,7 +382,7 @@ public async Task<ISuperStreamProducer> CreateRawSuperStreamProducer(\n                 throw new CreateProducerException(\"Routing Key Extractor must be provided\");\n             }\n \n-            rawSuperStreamProducerConfig.Client = _client;\n+            rawSuperStreamProducerConfig.QueryRoute = QueryRoute;\n             rawSuperStreamProducerConfig.Pool = PoolProducers;\n \n             var partitions = await _client.QueryPartition(rawSuperStreamProducerConfig.SuperStream)"
+  },
+  {
+   "filename": "Tests/SuperStreamProducerTests.cs",
+   "status": "modified",
+   "additions": 30,
+   "deletions": 0,
+   "patch": "@@ -303,6 +303,36 @@ await streamProducer.Send(++id,\n         await system.Close();\n     }\n \n+    [Fact]\n+    public async Task KeyRoutingQueriesNewKeysAfterTheLocatorConnectionIsClosed()\n+    {\n+        var locatorName = $\"locator_{Guid.NewGuid()}\";\n+        var system = await StreamSystem.Create(new StreamSystemConfig() { ClientProvidedName = locatorName });\n+        var superStreamName = $\"KeyRoutingAfterLocatorClosed_super_stream_{Guid.NewGuid()}\";\n+        await system.CreateSuperStream(new PartitionsSuperStreamSpec(superStreamName, 3));\n+        var streamProducer =\n+            await system.CreateRawSuperStreamProducer(new RawSuperStreamProducerConfig(superStreamName)\n+            {\n+                Routing = message => message.Properties.MessageId.ToString(),\n+                RoutingStrategyType = RoutingStrategyType.Key\n+            });\n+\n+        await SystemUtils.WaitUntilAsync(async () => await SystemUtils.HttpKillConnections(locatorName) == 1);\n+        await SystemUtils.WaitAsync();\n+\n+        // the key is not cached yet, so the producer has to query the route through the locator\n+        await streamProducer.Send(1, new Message(Encoding.Default.GetBytes(\"hello\"))\n+        {\n+            Properties = new Properties() { MessageId = \"1\" }\n+        });\n+\n+        await SystemUtils.WaitUntilAsync(() => SystemUtils.HttpGetQMsgCount($\"{superStreamName}-1\") == 1);\n+\n+        Assert.True(await streamProducer.Close() == ResponseCode.Ok);\n+        await system.DeleteSuperStream(superStreamName);\n+        await system.Close();\n+    }\n+\n     [Fact]\n     public async Task SendMessageWithProducerToSuperStreamWithKeyStrategy()\n     {"
+  }
+ ],
+ "test_files": [
+  "Tests/SuperStreamProducerTests.cs"
+ ]
+}

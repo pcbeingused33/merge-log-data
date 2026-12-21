@@ -1,0 +1,41 @@
+{
+ "repo": "heymrun/heym",
+ "number": 1256,
+ "url": "https://github.com/heymrun/heym/pull/1256",
+ "title": "fix(chat): strip <think> blocks when cleaning generated chat titles",
+ "merged_at": "2026-12-10T09:31:24Z",
+ "files": [
+  {
+   "filename": "backend/app/services/chat_next_prompt.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -16,7 +16,7 @@\n from typing import Protocol\n \n from app.db.models import Credential\n-from app.services.chat_title import strip_mode_prefixes, visible_text\n+from app.services.chat_title import strip_mode_prefixes, strip_reasoning, visible_text\n from app.services.encryption import decrypt_config\n from app.services.llm_provider import is_reasoning_model\n from app.services.llm_service import execute_llm\n@@ -117,6 +117,7 @@ def clean_suggestion(answer: str) -> str | None:\n     The model answers inside <next_message> tags. An answer without them counts only when its\n     first line is a message, not the model's own notes about the conversation.\n     \"\"\"\n+    answer = strip_reasoning(answer)\n     tagged = _TAGGED.search(answer)\n     text = tagged.group(1) if tagged else answer\n     line = next((part for part in text.splitlines() if part.strip()), \"\")"
+  },
+  {
+   "filename": "backend/app/services/chat_title.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 1,
+   "patch": "@@ -68,6 +68,20 @@\n _CAPITAL_PREFIX = re.compile(rf\"^\\s*{_MODE_WORDS}\\b[.,]?\\s+(?=\\S)\")\n _QUOTES = \"\\\"'`“”‘’«»\"\n _LABEL = re.compile(r\"^\\s*title\\s*:\\s*\", re.IGNORECASE)\n+# Reasoning blocks emitted inline by local reasoning models (e.g. DeepSeek-R1, Qwen3).\n+_THINK_BLOCK = re.compile(r\"\\A\\s*<think>.*?(?:</think>|\\Z)\", re.DOTALL | re.IGNORECASE)\n+# Chat templates that put `<think>` in the prompt leave only the closing tag on its own line.\n+_UNOPENED_THINK_BLOCK = re.compile(\n+    r\"\\A.*?\\r?\\n[ \\t]*</think>[ \\t]*(?:\\r?\\n|\\Z)\", re.DOTALL | re.IGNORECASE\n+)\n+\n+\n+def strip_reasoning(text: str) -> str:\n+    \"\"\"Drop a leading `<think>...</think>` block or prompt-opened reasoning ending in `</think>`.\"\"\"\n+    stripped, count = _THINK_BLOCK.subn(\"\", text, count=1)\n+    if count:\n+        return stripped\n+    return _UNOPENED_THINK_BLOCK.sub(\"\", text, count=1)\n \n \n def visible_text(content: str) -> str:\n@@ -115,7 +129,8 @@ def fallback_title(content: str) -> str:\n \n def clean_intent_title(answer: str) -> str | None:\n     \"\"\"The model's title on one line, unquoted, at most `INTENT_TITLE_MAX_CHARS` long.\"\"\"\n-    line = next((part for part in answer.splitlines() if part.strip()), \"\")\n+    without_think = strip_reasoning(answer)\n+    line = next((part for part in without_think.splitlines() if part.strip()), \"\")\n     line = _LABEL.sub(\"\", line.replace(\"**\", \"\").replace(\"#\", \"\").strip())\n     line = strip_mode_prefixes(\" \".join(line.split()).strip(_QUOTES).strip())\n     line = line.strip(_QUOTES).rstrip(\".,:;\").strip()"
+  },
+  {
+   "filename": "backend/tests/test_chat_next_prompt.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -112,6 +112,22 @@ def test_a_long_suggestion_is_cut_at_a_word(self) -> None:\n         self.assertLessEqual(len(cleaned), NEXT_PROMPT_MAX_CHARS)\n         self.assertTrue(cleaned.endswith(\"word\"))\n \n+    def test_reasoning_blocks_are_stripped_before_finding_next_message_tag(self) -> None:\n+        self.assertEqual(\n+            clean_suggestion(\n+                \"<think>\\nI should reply with <next_message>example</next_message>.\\n</think>\\n\"\n+                \"<next_message>Show the failed runs</next_message>\"\n+            ),\n+            \"Show the failed runs\",\n+        )\n+        self.assertEqual(\n+            clean_suggestion(\n+                \"Drafting <next_message>ignored example</next_message>\\n</think>\\n\\n\"\n+                \"<next_message>Export the report as CSV</next_message>\"\n+            ),\n+            \"Export the report as CSV\",\n+        )\n+\n \n class GenerateNextPromptTests(IsolatedAsyncioTestCase):\n     def _credential(self) -> SimpleNamespace:"
+  },
+  {
+   "filename": "backend/tests/test_chat_title.py",
+   "status": "modified",
+   "additions": 30,
+   "deletions": 0,
+   "patch": "@@ -85,6 +85,36 @@ def test_a_long_answer_is_cut_at_a_word_within_the_limit(self) -> None:\n         self.assertFalse(title.endswith(\" \"))\n         self.assertEqual(len(clean_intent_title(\"y\" * 400) or \"\"), INTENT_TITLE_MAX_CHARS)\n \n+    def test_reasoning_think_blocks_are_stripped(self) -> None:\n+        self.assertEqual(\n+            clean_intent_title(\n+                \"<think>\\nThe user wants an expense report.\\n</think>\\n\"\n+                \"Create a Berlin trip expense report\"\n+            ),\n+            \"Create a Berlin trip expense report\",\n+        )\n+        self.assertEqual(\n+            clean_intent_title(\"<THINK>brief reasoning</THINK>Show recent runs\"),\n+            \"Show recent runs\",\n+        )\n+        self.assertIsNone(clean_intent_title(\"<think>\\ntruncated reasoning without closing tag\"))\n+        self.assertEqual(\n+            clean_intent_title(\n+                \"The user wants an expense report.\\n</think>\\n\\nCreate a Berlin trip expense report\"\n+            ),\n+            \"Create a Berlin trip expense report\",\n+        )\n+\n+    def test_titles_mentioning_think_tags_stay_unchanged(self) -> None:\n+        self.assertEqual(\n+            clean_intent_title(\"Strip <think> tags from agent replies\"),\n+            \"Strip <think> tags from agent replies\",\n+        )\n+        self.assertEqual(\n+            clean_intent_title(\"Remove <think> and </think> tags from LLM output\"),\n+            \"Remove <think> and </think> tags from LLM output\",\n+        )\n+\n \n class GenerateTitleTests(unittest.IsolatedAsyncioTestCase):\n     async def _generate("
+  }
+ ],
+ "test_files": [
+  "backend/tests/test_chat_next_prompt.py",
+  "backend/tests/test_chat_title.py"
+ ]
+}

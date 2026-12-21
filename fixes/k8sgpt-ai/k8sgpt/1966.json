@@ -1,0 +1,26 @@
+{
+ "repo": "k8sgpt-ai/k8sgpt",
+ "number": 1966,
+ "url": "https://github.com/k8sgpt-ai/k8sgpt/pull/1966",
+ "title": "fix: pass the configured maxtokens to the customrest backend",
+ "merged_at": "2026-12-20T10:55:58Z",
+ "files": [
+  {
+   "filename": "pkg/ai/customrest.go",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 9,
+   "patch": "@@ -23,6 +23,7 @@ type CustomRestClient struct {\n \ttemperature float32\n \ttopP        float32\n \ttopK        int32\n+\tmaxTokens   int\n }\n \n type CustomRestRequest struct {\n@@ -83,6 +84,7 @@ func (c *CustomRestClient) Configure(config IAIConfig) error {\n \tc.temperature = config.GetTemperature()\n \tc.topP = config.GetTopP()\n \tc.topK = config.GetTopK()\n+\tc.maxTokens = config.GetMaxTokens()\n \treturn nil\n }\n \n@@ -112,16 +114,21 @@ func (c *CustomRestClient) GetCompletion(ctx context.Context, prompt string) (st\n \t\tpromptDetail.Message = promptDetail.Prompt\n \t}\n \n+\toptions := map[string]interface{}{\n+\t\t\"temperature\": c.temperature,\n+\t\t\"top_p\":       c.topP,\n+\t\t\"top_k\":       c.topK,\n+\t\t\"message\":     promptDetail.Message,\n+\t\t\"language\":    promptDetail.Language,\n+\t}\n+\t// 0 means maxtokens was omitted. Sending it would ask for an empty completion.\n+\tif c.maxTokens > 0 {\n+\t\toptions[\"num_predict\"] = c.maxTokens\n+\t}\n \tgenerateRequest := &CustomRestRequest{\n-\t\tModel:  c.model,\n-\t\tPrompt: promptDetail.Prompt,\n-\t\tOptions: map[string]interface{}{\n-\t\t\t\"temperature\": c.temperature,\n-\t\t\t\"top_p\":       c.topP,\n-\t\t\t\"top_k\":       c.topK,\n-\t\t\t\"message\":     promptDetail.Message,\n-\t\t\t\"language\":    promptDetail.Language,\n-\t\t},\n+\t\tModel:   c.model,\n+\t\tPrompt:  promptDetail.Prompt,\n+\t\tOptions: options,\n \t}\n \trequestBody, err := json.Marshal(generateRequest)\n \tif err != nil {"
+  },
+  {
+   "filename": "pkg/ai/customrest_test.go",
+   "status": "modified",
+   "additions": 54,
+   "deletions": 1,
+   "patch": "@@ -34,6 +34,7 @@ type customRestMockConfig struct {\n \ttemperature   float32\n \ttopP          float32\n \ttopK          int32\n+\tmaxTokens     int\n }\n \n func (m *customRestMockConfig) GetPassword() string             { return m.password }\n@@ -46,7 +47,7 @@ func (m *customRestMockConfig) GetTemperature() float32         { return m.tempe\n func (m *customRestMockConfig) GetProviderRegion() string       { return \"\" }\n func (m *customRestMockConfig) GetTopP() float32                { return m.topP }\n func (m *customRestMockConfig) GetTopK() int32                  { return m.topK }\n-func (m *customRestMockConfig) GetMaxTokens() int               { return 0 }\n+func (m *customRestMockConfig) GetMaxTokens() int               { return m.maxTokens }\n func (m *customRestMockConfig) GetStopSequences() []string      { return nil }\n func (m *customRestMockConfig) GetProviderId() string           { return \"\" }\n func (m *customRestMockConfig) GetCompartmentId() string        { return \"\" }\n@@ -373,6 +374,58 @@ func TestCustomRestClient_GetCompletion_JSONWithoutMessageOrPrompt(t *testing.T)\n \t}\n }\n \n+func TestCustomRestClient_GetCompletion_SendsMaxTokens(t *testing.T) {\n+\tvar receivedRequest CustomRestRequest\n+\n+\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tbody, err := io.ReadAll(r.Body)\n+\t\trequire.NoError(t, err)\n+\t\trequire.NoError(t, json.Unmarshal(body, &receivedRequest))\n+\n+\t\tresp := CustomRestResponse{Response: \"capped\"}\n+\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\t_ = json.NewEncoder(w).Encode(resp)\n+\t}))\n+\tdefer server.Close()\n+\n+\tc := &CustomRestClient{}\n+\trequire.NoError(t, c.Configure(&customRestMockConfig{\n+\t\tbaseURL:     server.URL,\n+\t\ttemperature: 0.2,\n+\t\ttopP:        0.9,\n+\t\ttopK:        40,\n+\t\tmaxTokens:   512,\n+\t}))\n+\n+\tresp, err := c.GetCompletion(context.Background(), \"why is the pod pending?\")\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, \"capped\", resp)\n+\tassert.EqualValues(t, 512, receivedRequest.Options[\"num_predict\"])\n+}\n+\n+func TestCustomRestClient_GetCompletion_OmitsUnsetMaxTokens(t *testing.T) {\n+\tvar receivedRequest CustomRestRequest\n+\n+\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tbody, err := io.ReadAll(r.Body)\n+\t\trequire.NoError(t, err)\n+\t\trequire.NoError(t, json.Unmarshal(body, &receivedRequest))\n+\n+\t\tresp := CustomRestResponse{Response: \"uncapped\"}\n+\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\t_ = json.NewEncoder(w).Encode(resp)\n+\t}))\n+\tdefer server.Close()\n+\n+\tc := &CustomRestClient{}\n+\trequire.NoError(t, c.Configure(&customRestMockConfig{baseURL: server.URL}))\n+\n+\tresp, err := c.GetCompletion(context.Background(), \"why?\")\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, \"uncapped\", resp)\n+\tassert.NotContains(t, receivedRequest.Options, \"num_predict\")\n+}\n+\n func TestCustomRestClient_GetCompletion_EmptyResponse(t *testing.T) {\n \tfor name, body := range map[string]string{\n \t\t\"blank\":   `{\"model\":\"m\",\"response\":\"   \"}`,"
+  }
+ ],
+ "test_files": [
+  "pkg/ai/customrest_test.go"
+ ]
+}

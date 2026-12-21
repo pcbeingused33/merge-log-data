@@ -1,0 +1,40 @@
+{
+ "repo": "honeycombio/refinery",
+ "number": 1919,
+ "url": "https://github.com/honeycombio/refinery/pull/1919",
+ "title": "fix(logger): give TLS certificate warnings their own log format strings",
+ "merged_at": "2026-12-18T14:02:31Z",
+ "files": [
+  {
+   "filename": "app/app.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -131,12 +131,13 @@ func (a *App) logUpstreamTLS() {\n \tif err1 != nil || err2 != nil || loggerURL.Scheme != \"https\" || hostPort(loggerURL) == hostPort(apiURL) {\n \t\treturn\n \t}\n-\tmsg := \"HoneycombLogger.APIHost is not Network.HoneycombAPI; Honeycomb logger output is verified against UpstreamTLSCAFile and may fail to send\"\n+\t// a constant format string gives this one-off warning its own Honeycomb logger sampler key\n+\tconst msg = \"HoneycombLogger.APIHost is not Network.HoneycombAPI; Honeycomb logger output is verified against UpstreamTLSCAFile and may fail to send\"\n \ta.Logger.Warn().WithFields(map[string]interface{}{\n \t\t\"ca_file\":                  upstreamTLS.CAFile,\n \t\t\"honeycomb_logger_apihost\": loggerHost,\n \t\t\"honeycomb_api\":            a.Config.GetHoneycombAPI(),\n-\t}).Logf(\"%s\", msg)\n+\t}).Logf(msg)\n \t// also print it, since the Honeycomb logger may be unable to deliver it\n \tfmt.Fprintf(os.Stderr, \"WARNING: %s (HoneycombLogger.APIHost=%s, Network.HoneycombAPI=%s)\\n\", msg, loggerHost, a.Config.GetHoneycombAPI())\n }"
+  },
+  {
+   "filename": "cmd/refinery/main.go",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 1,
+   "patch": "@@ -162,7 +162,7 @@ func main() {\n \t\tIdleConnTimeout:     90 * time.Second,\n \t}\n \tupstreamTLS, err := tlsconfig.New(c.GetUpstreamTLSConfig(), func(msg string, fields map[string]any) {\n-\t\tlgr.Warn().WithFields(fields).Logf(\"%s\", msg)\n+\t\tlogTLSWarning(lgr.Warn().WithFields(fields), msg)\n \t\t// the Honeycomb logger sends through these same TLS settings, so it may be unable to deliver this\n \t\tif c.GetLoggerType() == \"honeycomb\" {\n \t\t\tfmt.Fprintf(os.Stderr, \"WARNING: %s %v\\n\", msg, fields)\n@@ -374,3 +374,19 @@ func main() {\n \tclose(monitorDone)\n \tclose(sigsToExit)\n }\n+\n+// logTLSWarning logs a tlsconfig warning with a constant format string per\n+// message. The honeycomb logger samples on level and format string, so sharing\n+// \"%s\" with other warnings would let one of them suppress the others.\n+func logTLSWarning(entry logger.Entry, msg string) {\n+\tswitch msg {\n+\tcase tlsconfig.MsgCertExpired:\n+\t\tentry.Logf(tlsconfig.MsgCertExpired)\n+\tcase tlsconfig.MsgCertExpiresSoon:\n+\t\tentry.Logf(tlsconfig.MsgCertExpiresSoon)\n+\tcase tlsconfig.MsgCertReloadFailed:\n+\t\tentry.Logf(tlsconfig.MsgCertReloadFailed)\n+\tdefault:\n+\t\tentry.Logf(\"upstream TLS warning: %s\", msg)\n+\t}\n+}"
+  },
+  {
+   "filename": "cmd/refinery/main_test.go",
+   "status": "added",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,43 @@\n+package main\n+\n+import (\n+\t\"fmt\"\n+\t\"testing\"\n+\n+\t\"github.com/stretchr/testify/assert\"\n+\n+\t\"github.com/honeycombio/refinery/internal/tlsconfig\"\n+\t\"github.com/honeycombio/refinery/logger\"\n+)\n+\n+type spyEntry struct {\n+\tformats *[]string\n+\tfields  map[string]interface{}\n+\tmsgs    *[]string\n+}\n+\n+func (s spyEntry) WithField(k string, v interface{}) logger.Entry { s.fields[k] = v; return s }\n+func (s spyEntry) WithString(k, v string) logger.Entry            { s.fields[k] = v; return s }\n+func (s spyEntry) WithFields(f map[string]interface{}) logger.Entry {\n+\tfor k, v := range f {\n+\t\ts.fields[k] = v\n+\t}\n+\treturn s\n+}\n+func (s spyEntry) Logf(f string, args ...interface{}) {\n+\t*s.formats = append(*s.formats, f)\n+\t*s.msgs = append(*s.msgs, fmt.Sprintf(f, args...))\n+}\n+\n+func TestLogTLSWarningUsesDistinctFormats(t *testing.T) {\n+\tmsgs := []string{tlsconfig.MsgCertExpired, tlsconfig.MsgCertExpiresSoon, tlsconfig.MsgCertReloadFailed, \"something else\"}\n+\tseen := map[string]bool{\"%s\": true} // the format shared by other warnings\n+\tfor _, m := range msgs {\n+\t\tvar formats, out []string\n+\t\tlogTLSWarning(spyEntry{&formats, map[string]interface{}{}, &out}, m)\n+\t\tassert.Len(t, formats, 1)\n+\t\tassert.False(t, seen[formats[0]], \"format %q for %q collides with another warning\", formats[0], m)\n+\t\tseen[formats[0]] = true\n+\t\tassert.Contains(t, out[0], m)\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/tlsconfig/tlsconfig.go",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 3,
+   "patch": "@@ -16,6 +16,14 @@ type Options struct {\n \tCAFile   string\n }\n \n+// Messages passed to a Warner. They are constants so callers can use each one\n+// as its own log format string.\n+const (\n+\tMsgCertExpired      = \"upstream TLS client certificate has expired\"\n+\tMsgCertExpiresSoon  = \"upstream TLS client certificate expires soon\"\n+\tMsgCertReloadFailed = \"failed to reload upstream TLS client certificate; continuing with the previous certificate\"\n+)\n+\n // Warner reports a problem with the client certificate that doesn't stop\n // Refinery from sending, such as a failed reload or an upcoming expiry.\n type Warner func(msg string, fields map[string]any)\n@@ -103,9 +111,9 @@ func (r *certReloader) checkExpiry() {\n \tvar msg string\n \tswitch {\n \tcase now.After(leaf.NotAfter):\n-\t\tmsg = \"upstream TLS client certificate has expired\"\n+\t\tmsg = MsgCertExpired\n \tcase leaf.NotAfter.Sub(now) < leaf.NotAfter.Sub(leaf.NotBefore)/10:\n-\t\tmsg = \"upstream TLS client certificate expires soon\"\n+\t\tmsg = MsgCertExpiresSoon\n \t}\n \tkey := msg + leaf.NotAfter.String()\n \tif msg != \"\" && key != r.lastExpiryWarn && r.warn != nil {\n@@ -123,7 +131,7 @@ func (r *certReloader) getClientCertificate(*tls.CertificateRequestInfo) (*tls.C\n \tdefer r.mu.Unlock()\n \tif err := r.load(); err != nil {\n \t\tif err.Error() != r.lastReloadErr && r.warn != nil {\n-\t\t\tr.warn(\"failed to reload upstream TLS client certificate; continuing with the previous certificate\", map[string]any{\n+\t\t\tr.warn(MsgCertReloadFailed, map[string]any{\n \t\t\t\t\"error\": err.Error(),\n \t\t\t})\n \t\t}"
+  }
+ ],
+ "test_files": [
+  "cmd/refinery/main_test.go"
+ ]
+}

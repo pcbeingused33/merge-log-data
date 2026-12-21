@@ -1,0 +1,26 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 882,
+ "url": "https://github.com/labring/aiproxy/pull/882",
+ "title": "fix(mistral): map Gemini generationConfig.seed to random_seed",
+ "merged_at": "2026-12-13T09:04:29Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/mistral/adaptor.go",
+   "status": "modified",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -1,8 +1,12 @@\n package mistral\n \n import (\n+\t\"bytes\"\n+\t\"io\"\n \t\"net/http\"\n+\t\"strconv\"\n \n+\t\"github.com/bytedance/sonic\"\n \t\"github.com/bytedance/sonic/ast\"\n \t\"github.com/labring/aiproxy/core/model\"\n \t\"github.com/labring/aiproxy/core/relay/adaptor\"\n@@ -49,11 +53,50 @@ func (a *Adaptor) ConvertRequest(\n \t\t\topenai.PatchOpenAIReasoningEffort(meta),\n \t\t\tnormalizeChatRequestNode,\n \t\t)\n+\tcase mode.Gemini:\n+\t\tresult, err := openai.ConvertGeminiRequest(meta, req)\n+\t\tif err != nil {\n+\t\t\treturn adaptor.ConvertResult{}, err\n+\t\t}\n+\n+\t\treturn normalizeConvertResult(result)\n \tdefault:\n \t\treturn a.Adaptor.ConvertRequest(meta, store, req)\n \t}\n }\n \n+// normalizeConvertResult applies normalizeChatRequestNode to an already\n+// converted OpenAI-format body, e.g. the one built from a Gemini request.\n+func normalizeConvertResult(result adaptor.ConvertResult) (adaptor.ConvertResult, error) {\n+\tdata, err := io.ReadAll(result.Body)\n+\tif err != nil {\n+\t\treturn adaptor.ConvertResult{}, err\n+\t}\n+\n+\tnode, err := sonic.Get(data)\n+\tif err != nil {\n+\t\treturn adaptor.ConvertResult{}, err\n+\t}\n+\n+\tchanged, err := normalizeChatRequestNode(&node)\n+\tif err != nil {\n+\t\treturn adaptor.ConvertResult{}, err\n+\t}\n+\n+\tif changed {\n+\t\tdata, err = node.MarshalJSON()\n+\t\tif err != nil {\n+\t\t\treturn adaptor.ConvertResult{}, err\n+\t\t}\n+\n+\t\tresult.Header.Set(\"Content-Length\", strconv.Itoa(len(data)))\n+\t}\n+\n+\tresult.Body = bytes.NewReader(data)\n+\n+\treturn result, nil\n+}\n+\n // Mistral enforces strict API parameter validation on /v1/chat/completions and\n // rejects OpenAI's max_completion_tokens and seed fields with HTTP 422.\n func normalizeChatRequestNode(node *ast.Node) (bool, error) {"
+  },
+  {
+   "filename": "core/relay/adaptor/mistral/adaptor_test.go",
+   "status": "modified",
+   "additions": 35,
+   "deletions": 0,
+   "patch": "@@ -6,6 +6,7 @@ import (\n \t\"io\"\n \t\"net/http\"\n \t\"net/http/httptest\"\n+\t\"strconv\"\n \t\"testing\"\n \n \t\"github.com/labring/aiproxy/core/relay/adaptor/mistral\"\n@@ -122,3 +123,37 @@ func TestConvertRequestNormalizesChatParams(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestConvertRequestGeminiMapsSeed(t *testing.T) {\n+\tt.Parallel()\n+\n+\tbody := `{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],` +\n+\t\t`\"generationConfig\":{\"seed\":42,\"maxOutputTokens\":64}}`\n+\treq := httptest.NewRequestWithContext(\n+\t\tt.Context(),\n+\t\thttp.MethodPost,\n+\t\t\"/v1beta/models/mistral-large-latest:generateContent\",\n+\t\tbytes.NewReader([]byte(body)),\n+\t)\n+\treq.Header.Set(\"Content-Type\", \"application/json\")\n+\n+\tm := &meta.Meta{\n+\t\tMode:        mode.Gemini,\n+\t\tOriginModel: \"mistral-large-latest\",\n+\t\tActualModel: \"mistral-large-latest\",\n+\t}\n+\n+\tres, err := (&mistral.Adaptor{}).ConvertRequest(m, nil, req)\n+\trequire.NoError(t, err)\n+\n+\toutBytes, err := io.ReadAll(res.Body)\n+\trequire.NoError(t, err)\n+\n+\tvar got map[string]any\n+\trequire.NoError(t, json.Unmarshal(outBytes, &got))\n+\n+\trequire.Equal(t, float64(42), got[\"random_seed\"])\n+\trequire.NotContains(t, got, \"seed\")\n+\trequire.Equal(t, float64(64), got[\"max_tokens\"])\n+\trequire.Equal(t, strconv.Itoa(len(outBytes)), res.Header.Get(\"Content-Length\"))\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/mistral/adaptor_test.go"
+ ]
+}

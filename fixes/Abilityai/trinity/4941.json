@@ -1,0 +1,33 @@
+{
+ "repo": "Abilityai/trinity",
+ "number": 4941,
+ "url": "https://github.com/Abilityai/trinity/pull/4941",
+ "title": "fix(systems): deploy dry run refuses a member with a leftover data volume",
+ "merged_at": "2026-12-19T19:47:57Z",
+ "files": [
+  {
+   "filename": "docs/memory/feature-flows/system-manifest.md",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -673,7 +673,10 @@ and schedule key (reconciled / report-only / create-only / inert), pinned by a c\n   create's 409 text (`crud.leftover_workspace_volume_detail`), so the dry run is `invalid` and the\n   real run is `refused` (409) before any write or lock key. A probe error →\n   `member_reads_unavailable` (503); create itself still proceeds on a probe error. A taken name, a\n-  `deploy: false` member and an unreadable Docker are never probed.\n+  `deploy: false` member and an unreadable Docker are never probed. The deploy preview\n+  (`deploy_manifest(..., dry_run=True)`, `_preview_member_names`) asks the same function for a\n+  free member name (#4918): a refusal fails the member with create's 409 text, a probe error with a\n+  retryable 503; a reused deleted name is not probed (its volumes move to the archive name first).\n - *A `local:` template's schedules.* `_preflight_template` returns them with its verdict, read as\n   create does (`crud._resolve_local_template` on a throwaway config + `normalize_declared_schedules`;\n   no template → `[]`, `github:` → `None`, not probed), so `template.yaml` is read once per member"
+  },
+  {
+   "filename": "src/backend/services/system_service.py",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 1,
+   "patch": "@@ -596,7 +596,7 @@ async def _preview_member_names(\n     \"\"\"#4889: each member name as the real create will see it. A refused name\n     is appended to `preview_failed` with create's own sentence; a deleted\n     agent's name the caller will take back is returned as a warning.\"\"\"\n-    from services.agent_service import name_claims\n+    from services.agent_service import crud, name_claims\n \n     warnings: List[str] = []\n     for short_name, final_name in agent_names.items():\n@@ -619,6 +619,27 @@ async def _preview_member_names(\n                 reason=claim.message, status_code=409))\n         elif claim.reusable:\n             warnings.append(f\"{final_name}: {claim.message}\")\n+        else:\n+            # #4918: create refuses a leftover volume through this function\n+            # (#1667, #4889), as apply's snapshot already asks. A reused\n+            # deleted name is not probed: its volumes move to the archive\n+            # name before create looks.\n+            try:\n+                refusal = await crud.create_volume_refusal(final_name)\n+            except Exception as e:  # noqa: BLE001 — unknown is never \"free\"\n+                logger.warning(\"[#4918] volume check for %s failed: %s\", final_name, e)\n+                preview_failed.append(SystemDeployFailure(\n+                    name=final_name, short_name=short_name,\n+                    template=manifest.agents[short_name].template or \"\",\n+                    reason=(\"Could not check whether the name has a leftover data volume \"\n+                            f\"({type(e).__name__} — details in backend logs). Retry.\"),\n+                    status_code=503))\n+                continue\n+            if refusal is not None:\n+                preview_failed.append(SystemDeployFailure(\n+                    name=final_name, short_name=short_name,\n+                    template=manifest.agents[short_name].template or \"\",\n+                    reason=refusal.detail, status_code=409))\n     return warnings\n \n "
+  },
+  {
+   "filename": "tests/unit/test_4889_reuse_deleted_agent_name.py",
+   "status": "modified",
+   "additions": 41,
+   "deletions": 0,
+   "patch": "@@ -539,6 +539,47 @@ def test_deploy_preview_refuses_a_renamed_agents_former_name(self, world):\n         assert res.status == \"invalid\"\n         assert \"former name of agent\" in res.failed[0].reason\n \n+    def test_4918_deploy_preview_refuses_a_leftover_workspace_volume(self, world):\n+        \"\"\"#4918: a free name with a leftover `agent-<name>-workspace` (#1667):\n+        create answers 409, so the preview is `invalid` with the same text.\"\"\"\n+        world.docker.volumes.add(f\"agent-{NAME}-workspace\")\n+        res = _deploy_preview(world)\n+        assert res.status == \"invalid\"\n+        (failed,) = res.failed\n+        assert (failed.name, failed.status_code) == (NAME, 409)\n+        assert failed.reason == crud.leftover_workspace_volume_detail(NAME)\n+\n+    def test_4918_deploy_preview_refuses_a_leftover_shared_volume_as_create_does(\n+            self, world, monkeypatch):\n+        world.volumes.add(f\"agent-{NAME}-shared\", platform=\"agent-shared\", base=NAME)\n+        monkeypatch.setattr(crud, \"docker_client\", object())\n+        monkeypatch.setattr(crud, \"volume_get\", world.volumes.volume_get)\n+        res = _deploy_preview(world)\n+        assert res.status == \"invalid\"\n+        (failed,) = res.failed\n+        assert (failed.name, failed.status_code) == (NAME, 409)\n+        with pytest.raises(HTTPException) as exc:\n+            _create(world, monkeypatch, W.ALICE)\n+        assert (exc.value.status_code, exc.value.detail) == (409, failed.reason)\n+\n+    def test_4918_deploy_preview_never_reads_an_unanswered_probe_as_free(self, world, monkeypatch):\n+        async def broken(_name):\n+            raise RuntimeError(\"daemon hiccup\")\n+\n+        monkeypatch.setattr(crud, \"docker_client\", object())\n+        monkeypatch.setattr(crud, \"volume_get\", broken)\n+        res = _deploy_preview(world)\n+        assert res.status == \"invalid\"\n+        assert [(f.name, f.status_code) for f in res.failed] == [(NAME, 503)]\n+\n+    def test_4918_deploy_preview_does_not_probe_a_reused_deleted_name(self, world):\n+        \"\"\"A reused deleted name's volumes are the deleted agent's, moved to\n+        its archive name before create probes — never a leftover.\"\"\"\n+        _deleted(world)\n+        res = _deploy_preview(world)\n+        assert res.status == \"valid\", res.failed\n+        assert NAME not in world.docker.volume_probes\n+\n     def test_apply_plans_a_create_over_the_owners_deleted_name(self, world):\n         _deleted(world)\n         snap = world.snapshot(_manifest(\"api\"))"
+  }
+ ],
+ "test_files": [
+  "tests/unit/test_4889_reuse_deleted_agent_name.py"
+ ]
+}

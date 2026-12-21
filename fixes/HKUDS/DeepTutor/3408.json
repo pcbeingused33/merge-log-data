@@ -1,0 +1,41 @@
+{
+ "repo": "HKUDS/DeepTutor",
+ "number": 3408,
+ "url": "https://github.com/HKUDS/DeepTutor/pull/3408",
+ "title": "fix(llm): do not treat \"not installed\" errors as a stalled stream",
+ "merged_at": "2026-12-11T12:45:52Z",
+ "files": [
+  {
+   "filename": "deeptutor/book/blocks/base.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -16,6 +16,7 @@\n import asyncio\n from dataclasses import dataclass, field\n import logging\n+import re\n from typing import Any\n \n from ..models import (\n@@ -53,7 +54,7 @@ def _classify_failure(message: str) -> str:\n         return \"json_parse\"\n     if \"empty\" in lower or \"did not return\" in lower or \"returned no\" in lower:\n         return \"empty_response\"\n-    if \"timeout\" in lower or \"timed out\" in lower or \"stalled\" in lower:\n+    if \"timeout\" in lower or \"timed out\" in lower or re.search(r\"\\bstalled\\b\", lower):\n         return \"timeout\"\n     if \"rate limit\" in lower or \"429\" in lower:\n         return \"rate_limit\""
+  },
+  {
+   "filename": "deeptutor/services/llm/provider_core/base.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 4,
+   "patch": "@@ -79,14 +79,14 @@ class LLMProvider(ABC):\n         \"overloaded\",\n         \"timeout\",\n         \"timed out\",\n-        # An idle stream that never delivered its final message: the wording\n-        # ``chat_stream`` uses for its own stall guard, which is as retryable\n-        # as the timeouts above and was being classified as permanent.\n-        \"stalled\",\n         \"connection\",\n         \"server error\",\n         \"temporarily unavailable\",\n     )\n+    # An idle stream that never delivered its final message: the wording\n+    # ``chat_stream`` uses for its own stall guard, which is as retryable as\n+    # the timeouts above. Matched as a whole word so that \"not installed\" is not.\n+    _STALLED_PATTERN = re.compile(r\"\\bstalled\\b\")\n     _RETRYABLE_HTTP_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})\n     _HTTP_STATUS_PATTERNS = (\n         re.compile(r\"\\bHTTP(?:/\\d+(?:\\.\\d+)?)?\\s+(?P<code>[1-5]\\d{2})\\b\", re.IGNORECASE),\n@@ -329,6 +329,8 @@ def _is_transient_error(\n             return message_status in cls._RETRYABLE_HTTP_STATUS_CODES\n         if isinstance(exception, (TimeoutError, ConnectionError)):\n             return True\n+        if cls._STALLED_PATTERN.search(err):\n+            return True\n         return any(marker in err for marker in cls._TRANSIENT_ERROR_MARKERS)\n \n     async def _call_with_retry("
+  },
+  {
+   "filename": "tests/book/test_failure_classification.py",
+   "status": "added",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,13 @@\n+\"\"\"Bucketing of block generator failures.\"\"\"\n+\n+from __future__ import annotations\n+\n+from deeptutor.book.blocks.base import _classify_failure\n+\n+\n+def test_stalled_stream_is_a_timeout() -> None:\n+    assert _classify_failure(\"stream stalled for more than 90 seconds\") == \"timeout\"\n+\n+\n+def test_not_installed_is_not_a_timeout() -> None:\n+    assert _classify_failure(\"claude-agent-sdk is not installed.\") != \"timeout\""
+  },
+  {
+   "filename": "tests/services/llm/test_provider_retry_classification.py",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -47,6 +47,16 @@ async def test_permanent_error_with_status_digits_is_not_retried(error: str) ->\n     assert provider.calls == 1\n \n \n+@pytest.mark.asyncio\n+async def test_missing_optional_sdk_is_not_retried() -> None:\n+    provider = _FailingProvider(\"claude-agent-sdk is not installed.\")\n+    response = await provider.chat_with_retry(\n+        messages=[{\"role\": \"user\", \"content\": \"hello\"}], retry_delays=(0.001,)\n+    )\n+    assert response.finish_reason == \"error\"\n+    assert provider.calls == 1\n+\n+\n @pytest.mark.asyncio\n @pytest.mark.parametrize(\n     \"error\","
+  }
+ ],
+ "test_files": [
+  "tests/book/test_failure_classification.py",
+  "tests/services/llm/test_provider_retry_classification.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "ankitpokhrel/jira-cli",
+ "number": 1049,
+ "url": "https://github.com/ankitpokhrel/jira-cli/pull/1049",
+ "title": "fix: preserve parent when creating Cloud issues",
+ "merged_at": "2026-12-18T20:10:23Z",
+ "files": [
+  {
+   "filename": "pkg/jira/create.go",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 8,
+   "patch": "@@ -22,8 +22,8 @@ type CreateRequest struct {\n \tProject   string\n \tName      string\n \tIssueType string\n-\t// ParentIssueKey is required when creating a sub-task for classic project.\n-\t// This can also be used to attach epic for next-gen project.\n+\t// ParentIssueKey sets the parent for Cloud issues and sub-tasks.\n+\t// For classic projects on local installations, it sets the epic link.\n \tParentIssueKey   string\n \tSummary          string\n \tBody             interface{} // string in v1/v2 and adf.ADF in v3\n@@ -117,6 +117,15 @@ func (c *Client) create(req *CreateRequest, ver string) (*CreateResponse, error)\n \treturn &out, err\n }\n \n+func (cr *CreateRequest) usesParentField() bool {\n+\tsubtaskField := IssueTypeSubTask\n+\tif cr.SubtaskField != \"\" {\n+\t\tsubtaskField = cr.SubtaskField\n+\t}\n+\n+\treturn cr.installationType == InstallationTypeCloud || cr.projectType == ProjectTypeNextGen || strings.EqualFold(cr.IssueType, subtaskField)\n+}\n+\n func (*Client) getRequestData(req *CreateRequest) *createRequest {\n \tif req.Labels == nil {\n \t\treq.Labels = []string{}\n@@ -148,12 +157,7 @@ func (*Client) getRequestData(req *CreateRequest) *createRequest {\n \t}\n \n \tif req.ParentIssueKey != \"\" {\n-\t\tsubtaskField := IssueTypeSubTask\n-\t\tif req.SubtaskField != \"\" {\n-\t\t\tsubtaskField = req.SubtaskField\n-\t\t}\n-\n-\t\tif req.projectType == ProjectTypeNextGen || strings.EqualFold(data.Fields.M.IssueType.Name, subtaskField) {\n+\t\tif req.usesParentField() {\n \t\t\tdata.Fields.M.Parent = &struct {\n \t\t\t\tKey string `json:\"key\"`\n \t\t\t}{Key: req.ParentIssueKey}"
+  },
+  {
+   "filename": "pkg/jira/create_test.go",
+   "status": "modified",
+   "additions": 41,
+   "deletions": 0,
+   "patch": "@@ -1,6 +1,7 @@\n package jira\n \n import (\n+\t\"encoding/json\"\n \t\"io\"\n \t\"net/http\"\n \t\"net/http/httptest\"\n@@ -178,3 +179,43 @@ func TestCreateEpicNextGen(t *testing.T) {\n \t_, err = client.CreateV2(&requestData)\n \tassert.Error(t, &ErrUnexpectedResponse{}, err)\n }\n+\n+func TestCreateParentFields(t *testing.T) {\n+\tfor _, tt := range []struct {\n+\t\tname, installation, project, issueType, subtaskField, epicField string\n+\t\twantParent                                                      bool\n+\t}{\n+\t\t{\"cloud classic\", InstallationTypeCloud, ProjectTypeClassic, \"Story\", \"\", \"\", true},\n+\t\t{\"cloud unspecified project\", InstallationTypeCloud, \"\", \"Story\", \"\", \"\", true},\n+\t\t{\"cloud legacy epic field\", InstallationTypeCloud, ProjectTypeClassic, \"Story\", \"\", \"customfield_10001\", true},\n+\t\t{\"cloud next gen\", InstallationTypeCloud, ProjectTypeNextGen, \"Story\", \"\", \"\", true},\n+\t\t{\"local epic link\", InstallationTypeLocal, ProjectTypeClassic, \"Story\", \"\", \"customfield_10001\", false},\n+\t\t{\"local subtask\", InstallationTypeLocal, ProjectTypeClassic, \"Sub-task\", \"\", \"\", true},\n+\t\t{\"local custom subtask\", InstallationTypeLocal, ProjectTypeClassic, \"Child\", \"Child\", \"\", true},\n+\t} {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\treq := CreateRequest{Project: \"TEST\", IssueType: tt.issueType, Summary: \"child\", ParentIssueKey: \"PARENT-1\", SubtaskField: tt.subtaskField, EpicField: tt.epicField}\n+\t\t\treq.ForInstallationType(tt.installation)\n+\t\t\treq.ForProjectType(tt.project)\n+\t\t\tdata := new(Client).getRequestData(&req)\n+\t\t\tbody, err := json.Marshal(data)\n+\t\t\tif !assert.NoError(t, err) {\n+\t\t\t\treturn\n+\t\t\t}\n+\t\t\tvar payload struct {\n+\t\t\t\tFields map[string]interface{} `json:\"fields\"`\n+\t\t\t}\n+\t\t\tif !assert.NoError(t, json.Unmarshal(body, &payload)) {\n+\t\t\t\treturn\n+\t\t\t}\n+\t\t\tif tt.wantParent {\n+\t\t\t\tassert.Equal(t, map[string]interface{}{\"key\": \"PARENT-1\"}, payload.Fields[\"parent\"])\n+\t\t\t\tassert.NotContains(t, payload.Fields, \"customfield_10001\")\n+\t\t\t} else {\n+\t\t\t\tassert.Equal(t, \"PARENT-1\", payload.Fields[tt.epicField])\n+\t\t\t\tassert.NotContains(t, payload.Fields, \"parent\")\n+\t\t\t}\n+\t\t\tassert.NotContains(t, payload.Fields, \"name\")\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "pkg/jira/create_test.go"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 452,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/452",
+ "title": "fix(serve): relay model text in streaming /v1/chat/completions",
+ "merged_at": "2026-12-11T23:11:30Z",
+ "files": [
+  {
+   "filename": "npcpy/serve.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -6345,12 +6345,18 @@ def generate_stream():\n                         temperature=temperature,\n                         max_tokens=max_tokens,\n                     )\n+                    if isinstance(response, dict):\n+                        response = response.get(\"response\") or response.get(\"output\") or \"\"\n+                    if isinstance(response, str):\n+                        response = [response]\n                     for chunk in response:\n                         if isinstance(chunk, str):\n                             delta_content = chunk\n                         elif hasattr(chunk, 'choices') and chunk.choices:\n                             delta = chunk.choices[0].delta\n                             delta_content = getattr(delta, 'content', '') or ''\n+                        elif hasattr(chunk, 'message'):\n+                            delta_content = getattr(chunk.message, 'content', '') or ''\n                         else:\n                             delta_content = str(chunk)\n                         if delta_content:"
+  },
+  {
+   "filename": "tests/test_serve_openai_stream.py",
+   "status": "added",
+   "additions": 51,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,51 @@\n+\"\"\"POST /v1/chat/completions with stream=true must relay the model's text.\"\"\"\n+\n+import json\n+from types import SimpleNamespace as NS\n+\n+import pytest\n+\n+from npcpy import serve\n+\n+\n+def _litellm_chunk(text):\n+    return NS(choices=[NS(delta=NS(content=text))])\n+\n+\n+def _ollama_chunk(text):\n+    return NS(message=NS(content=text, role=\"assistant\"))\n+\n+\n+@pytest.mark.parametrize(\n+    \"make_chunk, provider\",\n+    [(_litellm_chunk, \"openai\"), (_ollama_chunk, \"ollama\")],\n+)\n+def test_stream_relays_model_content(monkeypatch, tmp_path, make_chunk, provider):\n+    def fake_llm_response(prompt, **kwargs):\n+        return {\n+            \"response\": iter([make_chunk(\"Hel\"), make_chunk(\"lo\"), make_chunk(None)]),\n+            \"messages\": [],\n+        }\n+\n+    monkeypatch.setattr(serve, \"get_llm_response\", fake_llm_response)\n+\n+    resp = serve.app.test_client().post(\n+        \"/v1/chat/completions\",\n+        json={\n+            \"model\": \"m\",\n+            \"provider\": provider,\n+            \"stream\": True,\n+            \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}],\n+        },\n+        headers={\"X-Current-Path\": str(tmp_path)},\n+    )\n+\n+    events = [\n+        line[len(\"data: \") :]\n+        for line in resp.get_data(as_text=True).splitlines()\n+        if line.startswith(\"data: \")\n+    ]\n+    assert events[-1] == \"[DONE]\"\n+    chunks = [json.loads(e) for e in events[:-1]]\n+    content = [c[\"choices\"][0][\"delta\"].get(\"content\") for c in chunks]\n+    assert content == [\"Hel\", \"lo\", None]"
+  }
+ ],
+ "test_files": [
+  "tests/test_serve_openai_stream.py"
+ ]
+}

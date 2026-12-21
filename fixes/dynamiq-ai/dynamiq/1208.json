@@ -1,0 +1,26 @@
+{
+ "repo": "dynamiq-ai/dynamiq",
+ "number": 1208,
+ "url": "https://github.com/dynamiq-ai/dynamiq/pull/1208",
+ "title": "fix(qdrant): recreate the collection after delete_documents(delete_all=True)",
+ "merged_at": "2026-12-17T17:03:59Z",
+ "files": [
+  {
+   "filename": "dynamiq/storages/vector/qdrant/qdrant.py",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 1,
+   "patch": "@@ -473,6 +473,17 @@ def delete_documents(self, document_ids: list[str] | None = None, delete_all: bo\n         \"\"\"\n         if delete_all:\n             self.client.delete_collection(collection_name=self.index_name)\n+            # Leave an empty collection behind, so the store stays usable without `create_if_not_exist`.\n+            self.recreate_collection(\n+                collection_name=self.index_name,\n+                distance=self.get_distance(self.metric),\n+                embedding_dim=self.dimension,\n+                use_sparse_embeddings=self.use_sparse_embeddings,\n+                sparse_idf=self.sparse_idf,\n+                delete_existing=False,\n+                copy_init_from=False,\n+            )\n+            self._create_payload_index(self.index_name, self.payload_fields_to_index)\n         elif document_ids:\n             ids = [convert_id(_id) for _id in document_ids]\n             try:\n@@ -1086,6 +1097,7 @@ def recreate_collection(\n         use_sparse_embeddings: bool | None = None,\n         sparse_idf: bool = False,\n         delete_existing: bool = True,\n+        copy_init_from: bool = True,\n     ) -> bool:\n         \"\"\"Recreates the Qdrant collection with the specified parameters.\n \n@@ -1099,6 +1111,7 @@ def recreate_collection(\n                 for BM42.\n             delete_existing: Whether to delete the collection first if it exists. When False, a collection that\n                 another writer created in the meantime is kept.\n+            copy_init_from: Whether to fill the new collection from `init_from`. False leaves it empty.\n \n         Returns:\n             bool: Whether this call created the collection.\n@@ -1145,7 +1158,7 @@ def recreate_collection(\n                 wal_config=self.wal_config,\n                 quantization_config=self.quantization_config,\n                 # qdrant-client 1.16 rejects init_from, so it is only sent when set.\n-                **({\"init_from\": self.init_from} if self.init_from is not None else {}),\n+                **({\"init_from\": self.init_from} if copy_init_from and self.init_from is not None else {}),\n             )\n         except UnexpectedResponse as exc:\n             if getattr(exc, \"status_code\", None) == 404:"
+  },
+  {
+   "filename": "tests/unit/storages/vector/qdrant/test_qdrant_storage.py",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 0,
+   "patch": "@@ -217,6 +217,38 @@ def test_write_and_query_against_local_qdrant():\n     assert [document.content for document in store._query_by_embedding([1.0, 0.1, 0.0], top_k=1)] == [\"tea\"]\n \n \n+def test_write_after_delete_all_without_create_if_not_exist():\n+    client = QdrantClient(location=\":memory:\")\n+    client.create_collection(\"docs\", vectors_config=rest.VectorParams(size=3, distance=rest.Distance.COSINE))\n+    store = QdrantVectorStore(client=client, index_name=\"docs\", dimension=3)\n+    store.write_documents([Document(id=\"1\", content=\"tea\", embedding=[1.0, 0.0, 0.0])])\n+\n+    store.delete_documents(delete_all=True)\n+\n+    assert store.count_documents() == 0\n+    assert store.write_documents([Document(id=\"2\", content=\"chess\", embedding=[0.0, 1.0, 0.0])]) == 1\n+\n+\n+def test_delete_all_documents_restores_payload_indexes(mock_qdrant_client):\n+    store = QdrantVectorStore(\n+        client=mock_qdrant_client,\n+        payload_fields_to_index=[{\"field_name\": \"metadata.user_id\", \"field_schema\": \"keyword\"}],\n+    )\n+\n+    store.delete_documents(delete_all=True)\n+\n+    mock_qdrant_client.create_collection.assert_called_once()\n+    mock_qdrant_client.create_payload_index.assert_called_once()\n+\n+\n+def test_delete_all_documents_does_not_copy_init_from(mock_qdrant_client):\n+    store = QdrantVectorStore(client=mock_qdrant_client, init_from={\"collection\": \"source\"})\n+\n+    store.delete_documents(delete_all=True)\n+\n+    assert \"init_from\" not in mock_qdrant_client.create_collection.call_args.kwargs\n+\n+\n FILE_IDS = {\n     \"a\": \"report-2024\",\n     \"b\": \"report-2024-v2\","
+  }
+ ],
+ "test_files": [
+  "tests/unit/storages/vector/qdrant/test_qdrant_storage.py"
+ ]
+}

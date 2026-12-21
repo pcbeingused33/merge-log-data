@@ -1,0 +1,33 @@
+{
+ "repo": "liveblocks/liveblocks",
+ "number": 3804,
+ "url": "https://github.com/liveblocks/liveblocks/pull/3804",
+ "title": "fix: preserve literal text and formatting in Markdown comment code spans",
+ "merged_at": "2026-12-17T12:44:13Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -1,5 +1,12 @@\n ## vNEXT\n \n+## v3.25.3\n+\n+### `@liveblocks/client` and `@liveblocks/node`\n+\n+- Fix inline code spans in `stringifyCommentBody`. (Thanks @pcbeingused33 for\n+  the contribution!)\n+\n ## v3.25.2\n \n ### `@liveblocks/client`"
+  },
+  {
+   "filename": "packages/liveblocks-core/src/comments/__tests__/comment-body.test.ts",
+   "status": "modified",
+   "additions": 59,
+   "deletions": 0,
+   "patch": "@@ -435,6 +435,65 @@ describe(\"stringifyCommentBody\", () => {\n     );\n   });\n \n+  test.each([\n+    [\"hello\", \"`hello`\", {}],\n+    [\n+      \"snake_case * (x)[0] {x} # ! | ~ \\\\\",\n+      \"`snake_case * (x)[0] {x} # ! | ~ \\\\`\",\n+      {},\n+    ],\n+    [\"a`b\", \"``a`b``\", {}],\n+    [\"a``b`c\", \"```a``b`c```\", {}],\n+    [\"`hello`\", \"`` `hello` ``\", {}],\n+    [\" hello \", \"`  hello  `\", {}],\n+    [\"   \", \"`   `\", {}],\n+    [\"a_b\", \"**`a_b`**\", { bold: true }],\n+    [\"a_b\", \"_`a_b`_\", { italic: true }],\n+    [\"a_b\", \"~~`a_b`~~\", { strikethrough: true }],\n+    [\n+      \"a_b\",\n+      \"~~_**`a_b`**_~~\",\n+      { bold: true, italic: true, strikethrough: true },\n+    ],\n+  ])(\"serializes inline code %j as Markdown\", async (text, expected, marks) => {\n+    const body: CommentBody = {\n+      version: 1,\n+      content: [\n+        { type: \"paragraph\", children: [{ text, code: true, ...marks }] },\n+      ],\n+    };\n+\n+    await expect(\n+      stringifyCommentBody(body, { format: \"markdown\" })\n+    ).resolves.toBe(expected);\n+  });\n+\n+  test(\"escapes backslashes in Markdown formatting, links and mentions\", async () => {\n+    const body: CommentBody = {\n+      version: 1,\n+      content: [\n+        {\n+          type: \"paragraph\",\n+          children: [\n+            { text: \"C:\\\\\", bold: true },\n+            { text: \"a\\\\_b\", italic: true },\n+            { type: \"link\", url: \"https://example.com\", text: \"C:\\\\\" },\n+            { type: \"mention\", kind: \"user\", id: \"user\" },\n+          ],\n+        },\n+      ],\n+    };\n+\n+    await expect(\n+      stringifyCommentBody(body, {\n+        format: \"markdown\",\n+        resolveUsers: () => [{ name: \"C:\\\\\" }],\n+      })\n+    ).resolves.toBe(\n+      \"**C:\\\\\\\\**_a\\\\\\\\\\\\_b_[C:\\\\\\\\](https://example.com)@C:\\\\\\\\\"\n+    );\n+  });\n+\n   test(\"escapes Markdown\", async () => {\n     const commentBodyMarkdown: CommentBody = {\n       version: 1,"
+  },
+  {
+   "filename": "packages/liveblocks-core/src/comments/comment-body.ts",
+   "status": "modified",
+   "additions": 30,
+   "deletions": 7,
+   "patch": "@@ -403,6 +403,7 @@ export function html(\n }\n \n const markdownEscapables = {\n+  \"\\\\\": \"\\\\\\\\\",\n   _: \"\\\\_\",\n   \"*\": \"\\\\*\",\n   \"#\": \"\\\\#\",\n@@ -558,12 +559,39 @@ const stringifyCommentBodyMarkdownElements: StringifyCommentBodyElements<BaseUse\n     },\n     text: ({ element }) => {\n       // <code><s><em><strong>text</strong></s></em></code>\n-      let children = element.text;\n+      let children: string | MarkdownSafeString = element.text;\n \n       if (!children) {\n         return children;\n       }\n \n+      if (element.code) {\n+        // Code spans do not interpret backslash escapes. Use a delimiter longer\n+        // than any run of backticks in the text, and pad when CommonMark would\n+        // otherwise merge delimiters or strip surrounding spaces.\n+        let longestRunLength = 0;\n+        for (const [run] of children.matchAll(/`+/g)) {\n+          if (run.length > longestRunLength) {\n+            longestRunLength = run.length;\n+          }\n+        }\n+\n+        const delimiter = \"`\".repeat(longestRunLength + 1);\n+        const padding =\n+          children.startsWith(\"`\") ||\n+          children.endsWith(\"`\") ||\n+          (children.startsWith(\" \") &&\n+            children.endsWith(\" \") &&\n+            /[^ ]/.test(children))\n+            ? \" \"\n+            : \"\";\n+\n+        children = new MarkdownSafeString(\n+          [`${delimiter}${padding}${children}${padding}${delimiter}`],\n+          []\n+        );\n+      }\n+\n       if (element.bold) {\n         // prettier-ignore\n         children = markdown`**${children}**`;\n@@ -579,12 +607,7 @@ const stringifyCommentBodyMarkdownElements: StringifyCommentBodyElements<BaseUse\n         children = markdown`~~${children}~~`;\n       }\n \n-      if (element.code) {\n-        // prettier-ignore\n-        children = markdown`\\`${children}\\``;\n-      }\n-\n-      return children;\n+      return children.toString();\n     },\n     link: ({ element, href }) => {\n       // prettier-ignore"
+  }
+ ],
+ "test_files": [
+  "packages/liveblocks-core/src/comments/__tests__/comment-body.test.ts"
+ ]
+}

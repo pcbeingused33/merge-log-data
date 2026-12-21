@@ -1,0 +1,54 @@
+{
+ "repo": "modelscope/evalscope",
+ "number": 2316,
+ "url": "https://github.com/modelscope/evalscope/pull/2316",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-09T10:20:07Z",
+   "body": "The [JSON error-envelope cases](https://github.com/modelscope/evalscope/pull/2316#issuecomment-7513481869) are covered on this head. There is one remaining hole in the non-streaming path. HTTP 200 with `{}` is still marked successful, then token accounting raises without `--tokenizer-path`. An explicit `status=\"cancelled\"` is also marked successful.\n\nPlease validate that the body can be used as a Responses result before setting `success=True`. Extend the existing local HTTP test to assert that both inputs reach the metrics accumulator as one failed request and zero successes. Keep coverage for completed and token-limited responses, including a valid empty output with usage."
+  },
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-15T03:37:47Z",
+   "body": "The earlier empty-object and cancelled-response cases are covered. I still reproduced two failures with a local HTTP 200 endpoint and no tokenizer. `{\"output\":[]}` passes `_is_usable_response` and then raises ValueError in token accounting. A completed response with `{\"input_tokens\":4,\"output_tokens\":null}` in usage can similarly reach the accumulator and raise TypeError.\n\nPlease check that token counts are usable before marking the request successful. Keep zero valid. If usage is unavailable, use the existing tokenizer fallback when possible, otherwise record a failed request with a useful error. Please extend the HTTP test through `MetricsAccumulator.update` for these cases and a valid zero-output control."
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-17T09:50:48Z",
+   "body": "I reproduced eight failures on main. All 26 local HTTP tests passed here, including tokenizer fallback and a measured zero. Invalid non-streaming Responses usage counts now fail cleanly. The SSE terminal path in #2263 should follow this policy too."
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "bot",
+   "created_at": "2026-12-04T04:07:04Z",
+   "body": "<!-- evalscope-pr-review {\"reviewed\": true, \"result_sha\": \"a0b16d64d640a5ceac90dec3278879e2d0915c36\", \"outcome\": \"ai:limited\"} -->\n> **Review outdated** · Reviewed [`a0b16d64d640`](https://github.com/modelscope/evalscope/pull/2316/commits/a0b16d64d640a5ceac90dec3278879e2d0915c36) · Current [`9aa234e0ad1e`](https://github.com/modelscope/evalscope/pull/2316/commits/9aa234e0ad1e7be23666504a876ec92c86b1c22f)\n\n<!-- evalscope-pr-review-outdated -->\n\n## EvalScope AI review\n\n**Limited review** · [a0b16d64d640](https://github.com/modelscope/evalscope/pull/2316/commits/a0b16d64d640a5ceac90dec3278879e2d0915c36) · 2026-12-04 04:07:03 UTC · [Actions run](https://github.com/modelscope/evalscope/actions/runs/47263547538)\n\nStatic review · [CI Lite passed](https://github.com/modelscope/evalscope/actions/runs/47263276134) · [Lint passed](https://github.com/modelscope/evalscope/actions/runs/47263276125).\n\n1 candidate(s) did not meet publication criteria.\n\n<details>\n<summary>Candidate evidence for human verification</summary>\n\n- **Reject decodable JSON error bodies, not only non-dict bodies** · `evalscope/perf/plugin/api/openai_responses_api.py:177` · 75%\n  `openai_responses_api.py:184` only maps `payload.get(&#x27;status&#x27;) == &#x27;failed&#x27;` to `output.error`; `default_api.py:301-309` already maps an HTTP-200 `payload.get(&#x27;error&#x27;)` or `object == &#x27;error&#x27;` to `output.error` for the non-stream Chat path. `openai_responses_api.py:58-68` shows `parse_responses` raising when no usage is present and `self.tokenizer is None`; `benchmark_util.py:268-270` calls `finaliz\n\n</details>\n"
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-08T09:54:04Z",
+   "body": "The direction is right: a gateway returning HTTP 200 with an HTML error page is a real deployment shape, and on `main` it produced `success=True` followed by an `AttributeError`. This head now records it as a failure.\n\nIt only covers half the cases though. HTTP 200 with `{\"error\": {...}}` or `{\"object\": \"error\"}` is still `success=True` here, and without `--tokenizer-path` `parse_responses` then raises `ValueError`; `metrics_consumer` has no try/except around `accumulator.update(...)`, so the exception kills the consumer and the whole perf run loses its metrics. I reproduced this — it is worse than \"counted as success\".\n\n`default_api.py:305-309` already has the predicate (`payload.get('error') is not None or payload.get('object') == 'error'`, referencing #1906/#1918). Please reuse it for the dict branch of the Responses plugin and add two cases."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-08T10:06:54Z",
+   "body": "\nThanks for the review and repro! Updated the non-streaming dict branch in `openai_responses_api.py` to reuse the `payload.get('error') is not None or payload.get('object') == 'error'` check from `default_api.py`, and added the two regression cases (`{\"error\": {...}}` and `{\"object\": \"error\"}`) in `tests/perf/test_responses_failures.py`.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-09T11:26:07Z",
+   "body": "Validated the non-streaming body before counting success (status must be completed/incomplete, and output list or usage present). Added the {} and cancelled failure cases and an empty-output-with-usage success case to the local HTTP test.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-16T16:49:40Z",
+   "body": "Both cases are fixed. The non-streaming path now accepts `usage` only when both counts are non-negative integers (zero included). Otherwise it falls back to the tokenizer if one is configured, and without one the request is recorded as failed with an error pointing to `--tokenizer-path`.\n\nThe local HTTP test runs through `MetricsAccumulator.update` for `{\"output\":[]}` and `{\"input_tokens\":4,\"output_tokens\":null}`, each with and without a tokenizer, plus a valid zero-output control. Streamed terminal events are unchanged.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

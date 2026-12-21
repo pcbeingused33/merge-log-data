@@ -1,0 +1,17 @@
+{
+ "repo": "run-llama/liteparse",
+ "number": 730,
+ "url": "https://github.com/run-llama/liteparse/pull/730",
+ "title": "fix(image): load system fonts when rasterizing SVG so <text> renders",
+ "merged_at": "2026-12-16T20:05:31Z",
+ "files": [
+  {
+   "filename": "crates/liteparse/src/image_pdf.rs",
+   "status": "modified",
+   "additions": 48,
+   "deletions": 1,
+   "patch": "@@ -210,9 +210,30 @@ fn read_jpeg_dimensions(data: &[u8]) -> Option<(u32, u32, u8)> {\n     None\n }\n \n+/// The system fonts, scanned once per process: the scan reads every installed\n+/// font file's tables (~15 ms on a stock macOS), too much to repeat per SVG.\n+#[cfg(not(target_arch = \"wasm32\"))]\n+fn system_fontdb() -> std::sync::Arc<resvg::usvg::fontdb::Database> {\n+    static DB: std::sync::OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> =\n+        std::sync::OnceLock::new();\n+    DB.get_or_init(|| {\n+        let mut db = resvg::usvg::fontdb::Database::new();\n+        db.load_system_fonts();\n+        std::sync::Arc::new(db)\n+    })\n+    .clone()\n+}\n+\n /// Rasterizes an SVG file to RGBA8 bytes + dimensions using resvg.\n fn rasterize_svg(data: &[u8]) -> Result<(Vec<u8>, u32, u32), LiteParseError> {\n-    let opt = Options::default();\n+    #[allow(unused_mut)]\n+    let mut opt = Options::default();\n+    // `Options::default()` has an empty font database, so `<text>` would be\n+    // silently dropped. wasm32 has no filesystem to scan.\n+    #[cfg(not(target_arch = \"wasm32\"))]\n+    {\n+        opt.fontdb = system_fontdb();\n+    }\n     let tree =\n         Tree::from_data(data, &opt).map_err(|e| LiteParseError::Conversion(e.to_string()))?;\n \n@@ -878,4 +899,30 @@ mod tests {\n         let junk = b\"not a document\".to_vec();\n         assert_eq!(pdf_or_image_to_pdf(junk.clone()).unwrap(), junk);\n     }\n+\n+    #[test]\n+    #[cfg(not(target_arch = \"wasm32\"))]\n+    fn test_rasterize_svg_renders_text() {\n+        // An SVG whose only content is <text>: without system fonts loaded\n+        // resvg drops the text and the page comes out fully transparent.\n+        let mut db = resvg::usvg::fontdb::Database::new();\n+        db.load_system_fonts();\n+        let Some(family) = db\n+            .faces()\n+            .find_map(|f| f.families.first().map(|(name, _)| name.clone()))\n+        else {\n+            eprintln!(\"no system fonts available; skipping\");\n+            return;\n+        };\n+        let svg = format!(\n+            r##\"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"60\">\n+            <text x=\"10\" y=\"40\" font-family=\"{family}\" font-size=\"32\" fill=\"#000000\">Hello</text>\n+        </svg>\"##\n+        );\n+        let (rgba, _w, _h) = rasterize_svg(svg.as_bytes()).expect(\"svg should rasterize\");\n+        assert!(\n+            rgba.chunks_exact(4).any(|px| px[3] != 0),\n+            \"SVG <text> was not rendered (system fonts not loaded?)\"\n+        );\n+    }\n }"
+  }
+ ],
+ "test_files": []
+}

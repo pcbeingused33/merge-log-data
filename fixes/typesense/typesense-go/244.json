@@ -1,0 +1,26 @@
+{
+ "repo": "typesense/typesense-go",
+ "number": 244,
+ "url": "https://github.com/typesense/typesense-go/pull/244",
+ "title": "fix(documents): handle import response lines larger than 64 KiB",
+ "merged_at": "2026-12-21T09:15:13Z",
+ "files": [
+  {
+   "filename": "typesense/documents.go",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 8,
+   "patch": "@@ -232,17 +232,28 @@ func (d *documents) Import(ctx context.Context, documents []interface{}, params\n \tdefer response.Close()\n \n \tvar result []*api.ImportDocumentResponse\n-\tscanner := bufio.NewScanner(response)\n-\tscanner.Split(bufio.ScanLines)\n-\tfor scanner.Scan() {\n-\t\tvar docResult *api.ImportDocumentResponse\n-\t\tif err := json.Unmarshal(scanner.Bytes(), &docResult); err != nil {\n-\t\t\treturn result, fmt.Errorf(\"failed to decode result: %w\", err)\n+\treader := bufio.NewReader(response)\n+\tfor {\n+\t\tline, readErr := reader.ReadBytes('\\n')\n+\t\t// ReadBytes also returns the bytes read before an error, so decode them first.\n+\t\ttrimmed := bytes.TrimSpace(line)\n+\t\tif len(trimmed) > 0 {\n+\t\t\tvar docResult *api.ImportDocumentResponse\n+\t\t\tif err := json.Unmarshal(trimmed, &docResult); err == nil {\n+\t\t\t\tresult = append(result, docResult)\n+\t\t\t} else if readErr == nil || errors.Is(readErr, io.EOF) {\n+\t\t\t\treturn result, fmt.Errorf(\"failed to decode result: %w\", err)\n+\t\t\t}\n+\t\t}\n+\t\tif errors.Is(readErr, io.EOF) {\n+\t\t\tbreak\n+\t\t}\n+\t\tif readErr != nil {\n+\t\t\treturn result, readErr\n \t\t}\n-\t\tresult = append(result, docResult)\n \t}\n \n-\treturn result, scanner.Err()\n+\treturn result, nil\n }\n \n // Import documents into a collection."
+  },
+  {
+   "filename": "typesense/documents_test.go",
+   "status": "modified",
+   "additions": 57,
+   "deletions": 0,
+   "patch": "@@ -385,3 +385,60 @@ func TestSingleCollectionSearchRAG(t *testing.T) {\n \t\t},\n \t}, res)\n }\n+\n+func TestDocumentsImportKeepsResultsReadBeforeError(t *testing.T) {\n+\ttests := []struct {\n+\t\tname    string\n+\t\tbody    string\n+\t\tresults int\n+\t}{\n+\t\t{\"complete last line\", `{\"success\":true,\"id\":\"1\"}` + \"\\n\" + `{\"success\":true,\"id\":\"2\"}`, 2},\n+\t\t{\"truncated last line\", `{\"success\":true,\"id\":\"1\"}` + \"\\n\" + `{\"success\":tr`, 1},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tserver, client := newTestServerAndClient(func(w http.ResponseWriter, r *http.Request) {\n+\t\t\t\t_, _ = w.Write([]byte(tt.body))\n+\t\t\t\tw.(http.Flusher).Flush()\n+\t\t\t\t// Drop the connection before the chunked response is terminated.\n+\t\t\t\tpanic(http.ErrAbortHandler)\n+\t\t\t})\n+\t\t\tdefer server.Close()\n+\n+\t\t\tdocs := []interface{}{createNewDocument(\"1\"), createNewDocument(\"2\")}\n+\t\t\tres, err := client.Collection(\"companies\").Documents().Import(context.Background(), docs, &api.ImportDocumentsParams{})\n+\n+\t\t\tassert.ErrorIs(t, err, io.ErrUnexpectedEOF)\n+\t\t\tassert.Len(t, res, tt.results)\n+\t\t})\n+\t}\n+}\n+\n+func TestDocumentsImportLargeResponseLine(t *testing.T) {\n+\tlargeDoc := strings.Repeat(\"a\", 70*1024)\n+\tserver, client := newTestServerAndClient(func(w http.ResponseWriter, r *http.Request) {\n+\t\tassert.Equal(t, http.MethodPost, r.Method)\n+\t\tassert.Equal(t, \"/collections/companies/documents/import\", r.URL.Path)\n+\t\tw.Header().Set(\"Content-Type\", \"text/plain\")\n+\t\t_, _ = w.Write([]byte(`{\"success\":false,\"error\":\"Field is invalid\",\"document\":\"` + largeDoc + `\"}` + \"\\n\" + `{\"success\":true,\"id\":\"2\"}` + \"\\n\"))\n+\t})\n+\tdefer server.Close()\n+\n+\tdocs := []interface{}{\n+\t\tmap[string]interface{}{\"id\": \"1\", \"body\": largeDoc},\n+\t\tmap[string]interface{}{\"id\": \"2\", \"body\": \"ok\"},\n+\t}\n+\tres, err := client.Collection(\"companies\").Documents().Import(context.Background(), docs, &api.ImportDocumentsParams{\n+\t\tReturnDoc: pointer.True(),\n+\t})\n+\n+\tassert.NoError(t, err)\n+\tif assert.Len(t, res, 2) {\n+\t\tassert.False(t, res[0].Success)\n+\t\tassert.Equal(t, \"Field is invalid\", res[0].Error)\n+\t\tassert.Equal(t, largeDoc, res[0].Document)\n+\t\tassert.True(t, res[1].Success)\n+\t\tassert.Equal(t, \"2\", res[1].Id)\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "typesense/documents_test.go"
+ ]
+}

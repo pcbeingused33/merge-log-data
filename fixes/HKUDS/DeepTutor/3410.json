@@ -1,0 +1,26 @@
+{
+ "repo": "HKUDS/DeepTutor",
+ "number": 3410,
+ "url": "https://github.com/HKUDS/DeepTutor/pull/3410",
+ "title": "fix(embedding): infer the single omitted zero index in provider batches",
+ "merged_at": "2026-12-12T10:56:46Z",
+ "files": [
+  {
+   "filename": "deeptutor/services/embedding/adapters/openai_compatible.py",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 1,
+   "patch": "@@ -141,6 +141,18 @@ def _extract_embeddings_from_response(data: Any) -> list[list[float]]:\n                     # wrong documents. Index-free proxy schemas retain their\n                     # historical positional behavior.\n                     indices = [item.get(\"index\") if isinstance(item, dict) else None for item in c]\n+                    # Google's endpoint is protobuf-backed. proto3 JSON omits a\n+                    # field at its default, so `index: 0` is absent on exactly\n+                    # one row of an otherwise indexed batch. Fill only that\n+                    # missing 0. Do not guess another gap: the check below\n+                    # still requires the indices to cover every input once.\n+                    omitted = [\n+                        position\n+                        for position, item in enumerate(c)\n+                        if isinstance(item, dict) and \"index\" not in item\n+                    ]\n+                    if len(omitted) == 1:\n+                        indices[omitted[0]] = 0\n                     if any(type(index) is not int for index in indices) or set(indices) != set(\n                         range(len(c))\n                     ):\n@@ -149,7 +161,7 @@ def _extract_embeddings_from_response(data: Any) -> list[list[float]]:\n                         )\n                     return [\n                         item.get(\"embedding\") or []\n-                        for item in sorted(c, key=lambda item: item[\"index\"])\n+                        for _, item in sorted(zip(indices, c), key=lambda pair: pair[0])\n                     ]\n                 return [item.get(\"embedding\") or [] for item in c if isinstance(item, dict)]\n             # list of vectors [[...], ...]"
+  },
+  {
+   "filename": "tests/services/embedding/test_response_indices.py",
+   "status": "modified",
+   "additions": 30,
+   "deletions": 0,
+   "patch": "@@ -42,6 +42,36 @@ def test_missing_index_in_otherwise_indexed_response_is_rejected():\n         )\n \n \n+@pytest.mark.parametrize(\"position\", [0, 1, 2])\n+def test_single_omitted_zero_index_is_inferred(position):\n+    rows = [{\"index\": 2, \"embedding\": [3.0]}, {\"index\": 1, \"embedding\": [2.0]}]\n+    rows.insert(position, {\"embedding\": [1.0]})\n+    assert OpenAICompatibleEmbeddingAdapter._extract_embeddings_from_response({\"data\": rows}) == [\n+        [1.0],\n+        [2.0],\n+        [3.0],\n+    ]\n+\n+\n+@pytest.mark.parametrize(\n+    \"rows\",\n+    [\n+        [{\"embedding\": [1.0]}, {\"index\": 0, \"embedding\": [2.0]}],\n+        [{\"embedding\": [1.0]}, {\"embedding\": [2.0]}, {\"index\": 1, \"embedding\": [3.0]}],\n+        # The omitted row is the gap (1), not index 0. Filling 0 duplicates\n+        # the explicit 0; guessing 1 would hide that this is not the proto3 case.\n+        [\n+            {\"index\": 0, \"embedding\": [1.0]},\n+            {\"embedding\": [2.0]},\n+            {\"index\": 2, \"embedding\": [3.0]},\n+        ],\n+    ],\n+)\n+def test_omitted_index_is_not_inferred_when_ambiguous(rows):\n+    with pytest.raises(ValueError, match=\"indices\"):\n+        OpenAICompatibleEmbeddingAdapter._extract_embeddings_from_response({\"data\": rows})\n+\n+\n @pytest.mark.asyncio\n async def test_client_preserves_text_vector_association_across_batches(monkeypatch):\n     original = httpx.AsyncClient"
+  }
+ ],
+ "test_files": [
+  "tests/services/embedding/test_response_indices.py"
+ ]
+}

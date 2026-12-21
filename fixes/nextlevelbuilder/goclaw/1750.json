@@ -1,0 +1,26 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1750,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1750",
+ "title": "fix(updater): stage desktop update next to the app, not in the OS temp dir",
+ "merged_at": "2026-12-10T16:08:51Z",
+ "files": [
+  {
+   "filename": "internal/updater/updater.go",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 5,
+   "patch": "@@ -155,19 +155,26 @@ func DownloadAndApply(info *UpdateInfo, appPath string) error {\n \t\treturn fmt.Errorf(\"download: %s\", resp.Status)\n \t}\n \n-\ttmpDir, err := os.MkdirTemp(\"\", \"goclaw-update-*\")\n+\treturn applyUpdate(runtime.GOOS, resp.Body, appPath)\n+}\n+\n+// applyUpdate stages the downloaded asset and installs it over appPath.\n+func applyUpdate(goos string, r io.Reader, appPath string) error {\n+\t// Stage next to appPath, not in the OS temp dir: os.Rename cannot move\n+\t// files across volumes (e.g. app on D:, %TEMP% on C:).\n+\ttmpDir, err := os.MkdirTemp(filepath.Dir(appPath), \".goclaw-update-*\")\n \tif err != nil {\n \t\treturn fmt.Errorf(\"create temp dir: %w\", err)\n \t}\n \tdefer os.RemoveAll(tmpDir)\n \n-\tswitch runtime.GOOS {\n+\tswitch goos {\n \tcase \"darwin\":\n-\t\treturn applyMacOS(resp.Body, tmpDir, appPath)\n+\t\treturn applyMacOS(r, tmpDir, appPath)\n \tcase \"windows\":\n-\t\treturn applyWindows(resp.Body, tmpDir, appPath)\n+\t\treturn applyWindows(r, tmpDir, appPath)\n \tdefault:\n-\t\treturn fmt.Errorf(\"unsupported OS: %s\", runtime.GOOS)\n+\t\treturn fmt.Errorf(\"unsupported OS: %s\", goos)\n \t}\n }\n "
+  },
+  {
+   "filename": "internal/updater/updater_test.go",
+   "status": "added",
+   "additions": 71,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,71 @@\n+package updater\n+\n+import (\n+\t\"archive/tar\"\n+\t\"archive/zip\"\n+\t\"bytes\"\n+\t\"compress/gzip\"\n+\t\"os\"\n+\t\"path/filepath\"\n+\t\"testing\"\n+)\n+\n+// The update must not depend on the OS temp dir: it may be on another volume\n+// than the app, where os.Rename fails.\n+func TestApplyUpdateStagesNextToApp(t *testing.T) {\n+\tvar winAsset bytes.Buffer\n+\tzw := zip.NewWriter(&winAsset)\n+\tw, err := zw.Create(\"goclaw-lite.exe\")\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tw.Write([]byte(\"new\"))\n+\tzw.Close()\n+\n+\tvar macAsset bytes.Buffer\n+\tgz := gzip.NewWriter(&macAsset)\n+\ttw := tar.NewWriter(gz)\n+\ttw.WriteHeader(&tar.Header{Name: \"goclaw-lite.app/bin\", Typeflag: tar.TypeReg, Mode: 0o755, Size: 3})\n+\ttw.Write([]byte(\"new\"))\n+\ttw.Close()\n+\tgz.Close()\n+\n+\tfor _, tc := range []struct {\n+\t\tgoos, app, binary string\n+\t\tasset             []byte\n+\t}{\n+\t\t{\"windows\", \"goclaw-lite.exe\", \"goclaw-lite.exe\", winAsset.Bytes()},\n+\t\t{\"darwin\", \"GoClaw Lite.app\", \"GoClaw Lite.app/bin\", macAsset.Bytes()},\n+\t} {\n+\t\tt.Run(tc.goos, func(t *testing.T) {\n+\t\t\tdir := t.TempDir()\n+\t\t\tbinary := filepath.Join(dir, tc.binary)\n+\t\t\tif err := os.MkdirAll(filepath.Dir(binary), 0o755); err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\t\t\tif err := os.WriteFile(binary, []byte(\"old\"), 0o755); err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\n+\t\t\t// Make the OS temp dir unusable (TMPDIR on Unix, TMP/TEMP on Windows).\n+\t\t\tmissing := filepath.Join(dir, \"missing\")\n+\t\t\tfor _, env := range []string{\"TMPDIR\", \"TMP\", \"TEMP\"} {\n+\t\t\t\tt.Setenv(env, missing)\n+\t\t\t}\n+\n+\t\t\tif err := applyUpdate(tc.goos, bytes.NewReader(tc.asset), filepath.Join(dir, tc.app)); err != nil {\n+\t\t\t\tt.Fatalf(\"applyUpdate: %v\", err)\n+\t\t\t}\n+\t\t\tgot, err := os.ReadFile(binary)\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\t\t\tif string(got) != \"new\" {\n+\t\t\t\tt.Fatalf(\"binary = %q, want %q\", got, \"new\")\n+\t\t\t}\n+\t\t\tif left, _ := filepath.Glob(filepath.Join(dir, \".goclaw-update-*\")); len(left) != 0 {\n+\t\t\t\tt.Fatalf(\"staging dir left behind: %v\", left)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/updater/updater_test.go"
+ ]
+}

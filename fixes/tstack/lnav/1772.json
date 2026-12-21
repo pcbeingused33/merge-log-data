@@ -1,0 +1,26 @@
+{
+ "repo": "tstack/lnav",
+ "number": 1772,
+ "url": "https://github.com/tstack/lnav/pull/1772",
+ "title": "fix: validate digits in fixed-width timestamp fields",
+ "merged_at": "2026-12-19T15:05:56Z",
+ "files": [
+  {
+   "filename": "src/ptimec.hh",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -445,7 +445,17 @@ ftime_b(char* dst, off_t& off_inout, ssize_t len, const struct exttm& tm)\n     }\n }\n \n+inline bool\n+ptime_is_digit(char ch)\n+{\n+    return ch >= '0' && ch <= '9';\n+}\n+\n #define PTIME_CHECK_S(dst, str, off, fmt_index) \\\n+    if (!ptime_is_digit(str[off]) || !ptime_is_digit(str[off + 1])) { \\\n+        off_inout = off; \\\n+        return fmt_index; \\\n+    } \\\n     dst->et_tm.tm_sec = (str[off] - '0') * 10 + (str[off + 1] - '0'); \\\n     if (dst->et_tm.tm_sec < 0 || dst->et_tm.tm_sec >= 60) { \\\n         off_inout = off; \\\n@@ -619,6 +629,10 @@ ftime_L(char* dst, off_t& off_inout, ssize_t len, const struct exttm& tm)\n }\n \n #define PTIME_CHECK_M(dst, str, off, fmt_index) \\\n+    if (!ptime_is_digit(str[off]) || !ptime_is_digit(str[off + 1])) { \\\n+        off_inout = off; \\\n+        return fmt_index; \\\n+    } \\\n     dst->et_tm.tm_min = (str[off] - '0') * 10 + (str[off + 1] - '0'); \\\n     if (dst->et_tm.tm_min < 0 || dst->et_tm.tm_min >= 60) { \\\n         off_inout = off; \\\n@@ -642,6 +656,11 @@ ftime_M(char* dst, off_t& off_inout, ssize_t len, const struct exttm& tm)\n }\n \n #define PTIME_CHECK_H(dst, str, off, fmt_index) \\\n+    if ((str[off] != ' ' && !ptime_is_digit(str[off])) \\\n+        || !ptime_is_digit(str[off + 1])) { \\\n+        off_inout = off; \\\n+        return fmt_index; \\\n+    } \\\n     if (str[off] == ' ') { \\\n         dst->et_tm.tm_hour = 0; \\\n     } else { \\\n@@ -889,6 +908,11 @@ ftime_I(char* dst, off_t& off_inout, ssize_t len, const struct exttm& tm)\n }\n \n #define PTIME_CHECK_d(dst, str, off, fmt_index) \\\n+    if ((str[off] != ' ' && !ptime_is_digit(str[off])) \\\n+        || !ptime_is_digit(str[off + 1])) { \\\n+        off_inout = off; \\\n+        return fmt_index; \\\n+    } \\\n     dst->et_tm.tm_yday = -1; \\\n     if (str[off] == ' ') { \\\n         dst->et_tm.tm_mday = 0; \\\n@@ -1223,6 +1247,11 @@ ftime_p(char* dst, off_t& off_inout, ssize_t len, const struct exttm& tm)\n }\n \n #define PTIME_CHECK_Y(dst, str, off, fmt_index) \\\n+    if (!ptime_is_digit(str[off]) || !ptime_is_digit(str[off + 1]) \\\n+        || !ptime_is_digit(str[off + 2]) || !ptime_is_digit(str[off + 3])) { \\\n+        off_inout = off; \\\n+        return fmt_index; \\\n+    } \\\n     dst->et_tm.tm_year \\\n         = ((str[off + 0] - '0') * 1000 + (str[off + 1] - '0') * 100 \\\n            + (str[off + 2] - '0') * 10 + (str[off + 3] - '0') * 1) \\"
+  },
+  {
+   "filename": "test/test_date_time_scanner.cc",
+   "status": "modified",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -721,6 +721,49 @@ TEST_CASE(\"date_time_scanner same minute with a different offset\")\n     CHECK(tv2.tv_sec - tv1.tv_sec == 1 - 7 * 60 * 60);\n }\n \n+TEST_CASE(\"date_time_scanner rejects non-digit fields\")\n+{\n+    const char* const formats[] = {\"%Y-%m-%d %H:%M:%S\", nullptr};\n+    date_time_scanner dts;\n+    timeval tv;\n+    exttm tm;\n+\n+    for (const auto* timestamp : {\"2022-03-02 10:0::30\",\n+                                  \"2022-03-02 10:/::30\",\n+                                  \"2022-03-02  ::15:30\",\n+                                  \"2022-03- : 10:15:30\",\n+                                  \"202:-03-02 10:15:30\"}) {\n+        CAPTURE(timestamp);\n+        CHECK(dts.scan(timestamp, strlen(timestamp), formats, &tm, tv, false)\n+              == nullptr);\n+    }\n+\n+    for (const auto* timestamp : {\"2022-03-02 08:15:30\",\n+                                  \"2022-03- 2  8:15:30\"}) {\n+        CAPTURE(timestamp);\n+        REQUIRE(dts.scan(timestamp, strlen(timestamp), formats, &tm, tv, false)\n+                == timestamp + strlen(timestamp));\n+        CHECK(tm.et_tm.tm_year == 122);\n+        CHECK(tm.et_tm.tm_mday == 2);\n+        CHECK(tm.et_tm.tm_hour == 8);\n+        CHECK(tm.et_tm.tm_min == 15);\n+        CHECK(tm.et_tm.tm_sec == 30);\n+    }\n+}\n+\n+TEST_CASE(\"date_time_scanner does not read single-digit seconds as two digits\")\n+{\n+    static const char* const TS = \"2022-03-02 10:15:3 request done\";\n+    date_time_scanner dts;\n+    timeval tv;\n+    exttm tm;\n+\n+    const auto* end = dts.scan(TS, strlen(TS), nullptr, &tm, tv, false);\n+    REQUIRE(end != nullptr);\n+    CHECK(end == TS + strlen(\"2022-03-02 10:15\"));\n+    CHECK(tm.et_tm.tm_sec == 0);\n+}\n+\n TEST_CASE(\"date_time_scanner scan_relocking\")\n {\n     static const char* const TS1 = \"2022-03-02T10:00\";"
+  }
+ ],
+ "test_files": [
+  "test/test_date_time_scanner.cc"
+ ]
+}

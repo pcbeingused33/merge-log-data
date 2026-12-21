@@ -1,0 +1,33 @@
+{
+ "repo": "fim-ai/fim-one",
+ "number": 90,
+ "url": "https://github.com/fim-ai/fim-one/pull/90",
+ "title": "fix(workflow): encode non-Latin workflow names in the export filename",
+ "merged_at": "2026-12-10T16:49:28Z",
+ "files": [
+  {
+   "filename": "docs/changelog.mdx",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -148,6 +148,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions corresp\n \n ### Fixed\n \n+- **Exporting a workflow with a non-Latin name no longer fails.** A name in Chinese, Cyrillic or another non-Latin script made the export answer HTTP 500; the download now carries the name.\n - **DeepSeek V4 / flash and Kimi K2 agents no longer fail after the first tool call.** The reasoning text these models return next to a tool call was dropped from the history, and DeepSeek answers a request without it with a 400. It is now sent back on later turns for `deepseek-v4*`, `deepseek-flash` and `kimi-k2*` models.\n - **\"Test connection\" on a stdio MCP server shows why it was refused.** For a stdio server whose owner is not an administrator the endpoint answered `stdio_mcp_admin_only`, while the server list and every start-time refusal say `stdio_mcp_owner_not_admin`; it now answers `stdio_mcp_owner_not_admin` (and `stdio_mcp_disabled` when stdio is off), and the card shows the refusal on its result line instead of nothing (the error went to the browser console).\n - **Asking for a verification code again within a minute no longer uses up the day's codes.** A request refused by the one-code-a-minute rule was still counted against the address, so four requests within a minute used up the 3 codes a day issued without a wait. Only a code that is issued is counted now, in the same atomic step that applies the one-minute rule; of requests arriving together one gets a code. The answer is the same whether or not the address has an account."
+  },
+  {
+   "filename": "src/fim_one/web/api/workflows.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 4,
+   "patch": "@@ -13,7 +13,7 @@\n from collections.abc import AsyncGenerator\n from datetime import UTC, datetime, timedelta\n from typing import Any, Literal, cast\n-from urllib.parse import urlparse\n+from urllib.parse import quote, urlparse\n \n from fastapi import APIRouter, Depends, Query, Request\n from fastapi.responses import Response, StreamingResponse\n@@ -3321,12 +3321,14 @@ async def export_workflow(\n     content = json.dumps(envelope.model_dump(), ensure_ascii=False, indent=2)\n     # Sanitise filename: replace whitespace/special chars\n     safe_name = \"\".join(c if c.isalnum() or c in \"-_\" else \"-\" for c in wf.name)\n+    filename = f\"workflow-{safe_name}.json\"\n+    # RFC 5987: header values are latin-1 only, so non-ASCII names go in filename*\n+    ascii_filename = filename.encode(\"ascii\", errors=\"ignore\").decode(\"ascii\")\n+    disposition = f\"attachment; filename=\\\"{ascii_filename}\\\"; filename*=UTF-8''{quote(filename)}\"\n     return Response(\n         content=content,\n         media_type=\"application/json\",\n-        headers={\n-            \"Content-Disposition\": f'attachment; filename=\"workflow-{safe_name}.json\"',\n-        },\n+        headers={\"Content-Disposition\": disposition},\n     )\n \n "
+  },
+  {
+   "filename": "tests/test_workflow_export_filename.py",
+   "status": "added",
+   "additions": 44,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,44 @@\n+\"\"\"``Content-Disposition`` of the workflow export for non-Latin names.\"\"\"\n+\n+from __future__ import annotations\n+\n+from types import SimpleNamespace\n+from urllib.parse import unquote\n+\n+import pytest\n+\n+from fim_one.web.api import workflows\n+\n+\n+@pytest.mark.parametrize(\n+    (\"name\", \"fallback\"),\n+    [\n+        (\"Weekly Report\", \"workflow-Weekly-Report.json\"),\n+        (\"周报 流程\", \"workflow--.json\"),\n+        (\"Отчёт\", \"workflow-.json\"),\n+    ],\n+)\n+async def test_export_filename_header(\n+    monkeypatch: pytest.MonkeyPatch, name: str, fallback: str\n+) -> None:\n+    wf = SimpleNamespace(\n+        user_id=\"u1\",\n+        name=name,\n+        icon=None,\n+        description=None,\n+        blueprint=None,\n+        input_schema=None,\n+        output_schema=None,\n+    )\n+\n+    async def _get(*_args: object) -> SimpleNamespace:\n+        return wf\n+\n+    monkeypatch.setattr(workflows, \"_get_accessible_workflow\", _get)\n+\n+    response = await workflows.export_workflow(\"w1\", SimpleNamespace(id=\"u1\"), None)\n+\n+    disposition = response.headers[\"content-disposition\"]\n+    assert f'filename=\"{fallback}\"' in disposition\n+    encoded = disposition.split(\"filename*=UTF-8''\")[1]\n+    assert unquote(encoded) == f\"workflow-{name.replace(' ', '-')}.json\""
+  }
+ ],
+ "test_files": [
+  "tests/test_workflow_export_filename.py"
+ ]
+}

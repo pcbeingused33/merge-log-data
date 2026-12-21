@@ -1,0 +1,99 @@
+{
+ "repo": "Redocly/redocly-cli",
+ "number": 3642,
+ "url": "https://github.com/Redocly/redocly-cli/pull/3642",
+ "title": "fix(respect): keep repeated fields in form-urlencoded request bodies",
+ "merged_at": "2026-12-17T11:40:06Z",
+ "files": [
+  {
+   "filename": ".changeset/respect-form-urlencoded-repeated-fields.md",
+   "status": "added",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,7 @@\n+---\n+'@redocly/respect-core': patch\n+'@redocly/cli': patch\n+---\n+\n+Fixed an issue where Respect lost values in `application/x-www-form-urlencoded` request bodies.\n+All values of a repeated name in a string payload are sent, an array field is sent once per item instead of comma-joined, and a nested object is sent as JSON instead of `[object Object]`."
+  },
+  {
+   "filename": "docs/@v2/commands/respect.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -329,6 +329,7 @@ If the OpenAPI description declares a media type other than `application/x-www-f\n A step without `parameters` takes a required `querystring` parameter from the OpenAPI description.\n The value comes from the examples of the parameter, then from the examples or the schema of its media type.\n For `application/x-www-form-urlencoded`, an array property repeats its name for each item, and an object is sent as JSON.\n+A request body in `application/x-www-form-urlencoded` follows the same rule.\n `respect` does not apply the `encoding` field of a media type, for a `querystring` parameter or for a request body.\n \n The parameters that a workflow or a step sets take priority."
+  },
+  {
+   "filename": "packages/respect-core/src/modules/__tests__/config-parser/parse-request-body.test.ts",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 0,
+   "patch": "@@ -85,6 +85,18 @@ describe('parseRequestBody', () => {\n     });\n   });\n \n+  it('should keep every value of a repeated name in a form-urlencoded string', async () => {\n+    const { payload } = await parseRequestBody(\n+      {\n+        payload: 'tag=a&tag=b&limit=1',\n+        contentType: 'application/x-www-form-urlencoded',\n+      },\n+      ctx\n+    );\n+\n+    expect(payload).toEqual({ tag: ['a', 'b'], limit: '1' });\n+  });\n+\n   it('should return body with string replacement applied', async () => {\n     expect(\n       await parseRequestBody("
+  },
+  {
+   "filename": "packages/respect-core/src/modules/__tests__/flow-runner/context/create-test-context.test.ts",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 0,
+   "patch": "@@ -1046,6 +1046,23 @@ describe('storeSecretValues', () => {\n     expect(ctx.secretsSet).toEqual(new Set(['code-1', 'code-2', 'token-1', 'token-2']));\n   });\n \n+  it('should collect each value of a repeated password field', () => {\n+    const ctx = {\n+      secretsSet: new Set<string>(),\n+    } as unknown as TestContext;\n+\n+    const schema: Oas3_1Schema = {\n+      type: 'object',\n+      properties: {\n+        password: { type: 'string', format: 'password' },\n+      },\n+    };\n+\n+    collectSecretValues(ctx, schema, { password: ['firstSecret1', 'secondSecret2'] });\n+\n+    expect(ctx.secretsSet).toEqual(new Set(['firstSecret1', 'secondSecret2']));\n+  });\n+\n   it('should skip a boolean subschema', () => {\n     const ctx = {\n       secretsSet: new Set<string>(),"
+  },
+  {
+   "filename": "packages/respect-core/src/modules/__tests__/logger-output/mask-secrets.test.ts",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -75,6 +75,13 @@ describe('maskSecrets', () => {\n     expect(result).toEqual('********');\n   });\n \n+  it('should mask a secret that is JSON-escaped and then form-encoded', () => {\n+    const secret = 'quo\"te\\\\back';\n+    const body = new URLSearchParams({ filter: JSON.stringify({ secret }) }).toString();\n+    const result = maskSecrets(body, new Set([secret]));\n+    expect(result).toEqual('filter=%7B%22secret%22%3A%22********%22%7D');\n+  });\n+\n   it('should mask secrets in different casing', () => {\n     const result = maskSecrets('token123456', new Set(['token123456']));\n     expect(result).toEqual('********');"
+  },
+  {
+   "filename": "packages/respect-core/src/modules/context-parser/parse-request-body.ts",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 1,
+   "patch": "@@ -136,9 +136,17 @@ export async function parseRequestBody(\n       contentType: 'application/octet-stream',\n     };\n   } else if (contentType === 'application/x-www-form-urlencoded' && typeof payload === 'string') {\n+    const fields = new URLSearchParams(payload);\n+\n     return {\n       ...stepRequestBody,\n-      payload: Object.fromEntries(new URLSearchParams(payload).entries()),\n+      // A repeated name keeps all its values, as an array\n+      payload: Object.fromEntries(\n+        [...new Set(fields.keys())].map((name) => {\n+          const values = fields.getAll(name);\n+          return [name, values.length > 1 ? values : values[0]];\n+        })\n+      ),\n       contentType: 'application/x-www-form-urlencoded',\n     };\n   }"
+  },
+  {
+   "filename": "packages/respect-core/src/modules/description-parser/get-request-data-from-openapi.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 11,
+   "patch": "@@ -1,7 +1,7 @@\n import { isPlainObject, type LoggerInterface } from '@redocly/openapi-core';\n \n import type { Parameter } from '../../types.js';\n-import { isFormUrlencoded } from '../../utils/url-encoding.js';\n+import { encodeFormFields, isFormUrlencoded } from '../../utils/url-encoding.js';\n import {\n   generateTestDataFromJsonSchema,\n   generateExampleValue,\n@@ -94,16 +94,7 @@ function generateQuerystringValue(parameter: Parameter, logger: LoggerInterface)\n     generateTestDataFromJsonSchema(mediaTypeObject?.schema, logger);\n \n   if (mediaType && isFormUrlencoded(mediaType) && isPlainObject(example)) {\n-    // Without an Encoding Object, OpenAPI repeats the name of an array property for each item,\n-    // and serializes an object, or an array inside an array, as JSON.\n-    return new URLSearchParams(\n-      Object.entries(example).flatMap(([name, value]) =>\n-        (Array.isArray(value) ? value : [value]).map((item) => [\n-          name,\n-          isPlainObject(item) || Array.isArray(item) ? JSON.stringify(item) : String(item),\n-        ])\n-      )\n-    ).toString();\n+    return encodeFormFields(example);\n   }\n \n   // Any other structured example is sent as JSON."
+  },
+  {
+   "filename": "packages/respect-core/src/modules/flow-runner/context/create-test-context.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -138,7 +138,10 @@ export function collectSecretValues(\n   if (inputValue === undefined) return;\n \n   if (schema.format === 'password' && inputValue) {\n-    ctx.secretsSet.add(String(inputValue));\n+    // A repeated form field holds its values in an array.\n+    for (const value of Array.isArray(inputValue) ? inputValue : [inputValue]) {\n+      ctx.secretsSet.add(String(value));\n+    }\n   }\n \n   if (schema.properties) {"
+  },
+  {
+   "filename": "packages/respect-core/src/modules/logger-output/mask-secrets.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -34,6 +34,12 @@ function collectSecretPatterns(secretsSet: Set<string>): string[] {\n     // URLSearchParams serializes to `secret=value`; drop the key to keep\n     // the form-urlencoded variant (spaces become `+`, unlike encodeURIComponent).\n     patterns.add(new URLSearchParams([['secret', secret]]).toString().slice('secret='.length));\n+    // A form-urlencoded body sends a nested object as JSON, so the secret is JSON-escaped first.\n+    patterns.add(\n+      new URLSearchParams([['secret', JSON.stringify(secret).slice(1, -1)]])\n+        .toString()\n+        .slice('secret='.length)\n+    );\n   }\n   // Longest first: a short secret nested in a longer one would otherwise mask\n   // only the prefix and leave the rest of the longer secret visible."
+  },
+  {
+   "filename": "packages/respect-core/src/utils/__tests__/api-fetcher.test.ts",
+   "status": "modified",
+   "additions": 35,
+   "deletions": 0,
+   "patch": "@@ -214,6 +214,41 @@ describe('ApiFetcher', () => {\n       );\n     });\n \n+    it('should repeat the name of an array field in a form-urlencoded request body', async () => {\n+      const apiFetcher = new ApiFetcher({});\n+      const fetch = vi.fn(\n+        async () => new Response('{}', { headers: { 'content-type': 'application/json' } })\n+      );\n+      const ctx = {\n+        options: { logger, fetch, maxFetchTimeout: 1000 },\n+        workflows: [],\n+        noSecretsMasking: false,\n+        secretsSet: new Set(),\n+      } as any;\n+      const requestData = {\n+        serverUrl: { url: 'https://api.example.com' },\n+        path: '/orders',\n+        method: 'post' as OperationMethod,\n+        parameters: [\n+          {\n+            in: 'header' as const,\n+            name: 'content-type',\n+            value: 'application/x-www-form-urlencoded; charset=utf-8',\n+          },\n+        ],\n+        requestBody: { tag: ['a', 'b'], filter: { size: 'large' }, limit: 1 },\n+      };\n+\n+      await apiFetcher.fetchResult({ ctx, step: {} as any, requestData, workflowId: 'test' });\n+\n+      expect(fetch).toHaveBeenCalledWith(\n+        'https://api.example.com/orders',\n+        expect.objectContaining({\n+          body: 'tag=a&tag=b&filter=%7B%22size%22%3A%22large%22%7D&limit=1',\n+        })\n+      );\n+    });\n+\n     it('should resolve path parameters in the host of the response verbose logs', async () => {\n       const apiFetcher = new ApiFetcher({});\n       const ctx = {"
+  },
+  {
+   "filename": "packages/respect-core/src/utils/api-fetcher.ts",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 3,
+   "patch": "@@ -24,7 +24,13 @@ import { isBinaryContentType } from './binary-content-type-checker.js';\n import { generateDigestAuthHeader } from './digest-auth/generate-digest-auth-header.js';\n import { parseWwwAuthenticateHeader } from './digest-auth/parse-www-authenticate-header.js';\n import { isEmpty } from './is-empty.js';\n-import { buildQueryString, encodePathValue, encodeQuerystring } from './url-encoding.js';\n+import {\n+  buildQueryString,\n+  encodeFormFields,\n+  encodePathValue,\n+  encodeQuerystring,\n+  isFormUrlencoded,\n+} from './url-encoding.js';\n \n interface IFetcher {\n   verboseLogs?: VerboseLog;\n@@ -220,8 +226,10 @@ export class ApiFetcher implements IFetcher {\n     }\n \n     let encodedBody;\n-    if (contentType === 'application/x-www-form-urlencoded') {\n-      encodedBody = new URLSearchParams(requestBody).toString();\n+    if (isFormUrlencoded(contentType)) {\n+      encodedBody = isPlainObject(requestBody)\n+        ? encodeFormFields(requestBody)\n+        : new URLSearchParams(requestBody).toString();\n     } else if (isJsonContentType(contentType || '')) {\n       encodedBody = JSON.stringify(requestBody);\n     } else if (isXmlContentType(contentType)) {"
+  },
+  {
+   "filename": "packages/respect-core/src/utils/url-encoding.ts",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -1,3 +1,18 @@\n+import { isPlainObject } from '@redocly/openapi-core';\n+\n+// Without an Encoding Object, OpenAPI repeats the name of an array property for each item,\n+// and serializes an object, or an array inside an array, as JSON.\n+export function encodeFormFields(fields: Record<string, unknown>): string {\n+  return new URLSearchParams(\n+    Object.entries(fields).flatMap(([name, value]) =>\n+      (Array.isArray(value) ? value : [value]).map((item) => [\n+        name,\n+        isPlainObject(item) || Array.isArray(item) ? JSON.stringify(item) : String(item),\n+      ])\n+    )\n+  ).toString();\n+}\n+\n const RESERVED_CHARS = \":/?#[]@!$&'()*+,;=\";\n const EXPLICITLY_ENCODED_CHARS = new Set(['!', \"'\", '(', ')', '*']);\n "
+  }
+ ],
+ "test_files": [
+  "packages/respect-core/src/modules/__tests__/config-parser/parse-request-body.test.ts",
+  "packages/respect-core/src/modules/__tests__/flow-runner/context/create-test-context.test.ts",
+  "packages/respect-core/src/modules/__tests__/logger-output/mask-secrets.test.ts",
+  "packages/respect-core/src/utils/__tests__/api-fetcher.test.ts"
+ ]
+}

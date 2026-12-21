@@ -1,0 +1,33 @@
+{
+ "repo": "dbcli/mycli",
+ "number": 2525,
+ "url": "https://github.com/dbcli/mycli/pull/2525",
+ "title": "fix: keep SQL export valid for empty binary values and empty results",
+ "merged_at": "2026-12-10T13:43:44Z",
+ "files": [
+  {
+   "filename": "changelog.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -8,6 +8,7 @@ Bug Fixes\n * Suggest columns after `GROUP BY`, as after `ORDER BY`.\n * Keep column completions scoped to table aliases after chained JOIN variants.\n * Suggest columns after `ASC,` or `DESC,` in an `ORDER BY` list.\n+* Fix invalid SQL export of empty binary values and of empty results with `sql-insert`.\n \n \n v2.33.1 (2026/12/09)"
+  },
+  {
+   "filename": "mycli/packages/tabular_output/sql_format.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 3,
+   "patch": "@@ -22,7 +22,8 @@\n \n def escape_for_sql_statement(value: Union[bytes, str]) -> str:\n     if isinstance(value, bytes):\n-        return f\"0x{value.hex()}\"\n+        # MySQL rejects \"0x\" with no digits.\n+        return f\"0x{value.hex()}\" if value else \"X''\"\n     else:\n         return formatter.mycli.sql_execute.conn.escape(value)\n \n@@ -43,14 +44,17 @@ def adapter(data: list[str], headers: list[str], table_format: Union[str, None]\n         table_name = \"`DUAL`\"\n     if table_format == \"sql-insert\":\n         h = \", \".join(quote_identifier(header) for header in headers)\n-        yield f'INSERT INTO {table_name} ({h}) VALUES'\n         prefix = \"  \"\n         for d in data:\n+            # Emit the header lazily, as INSERT without any rows is not valid SQL.\n+            if prefix == \"  \":\n+                yield f'INSERT INTO {table_name} ({h}) VALUES'\n             values = \", \".join(escape_for_sql_statement(v) for i, v in enumerate(d))\n             yield f'{prefix}({values})'\n             if prefix == \"  \":\n                 prefix = \", \"\n-        yield \";\"\n+        if prefix == \", \":\n+            yield \";\"\n     if table_format and table_format.startswith(\"sql-update\"):\n         s = table_format.split(\"-\")\n         keys = 1"
+  },
+  {
+   "filename": "mycli_test/pytests/test_sql_format.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -19,7 +19,7 @@ def formatter(monkeypatch: pytest.MonkeyPatch) -> Mock:\n \n @pytest.mark.parametrize(\n     ('value', 'expected'),\n-    [(b'\\x00\\xab\\xff', '0x00abff'), (b'', '0x'), (\"it's\", \"'it\\\\'s'\"), (None, 'NULL'), (42, '42')],\n+    [(b'\\x00\\xab\\xff', '0x00abff'), (b'', \"X''\"), (\"it's\", \"'it\\\\'s'\"), (None, 'NULL'), (42, '42')],\n )\n def test_escape_sql_value(formatter: Mock, value: object, expected: str) -> None:\n     assert sql_format.escape_for_sql_statement(cast(Any, value)) == expected\n@@ -47,6 +47,10 @@ def test_insert_uses_first_query_table(formatter: Mock, query: str, table: str)\n     ]\n \n \n+def test_insert_without_rows_emits_nothing(formatter: Mock) -> None:\n+    assert list(sql_format.adapter(cast(Any, []), ['id'], table_format='sql-insert')) == []\n+\n+\n def test_insert_separates_multiple_rows(formatter: Mock) -> None:\n     rows = [[1, 'first', b'\\xab'], [2, None, b'\\xcd']]\n "
+  }
+ ],
+ "test_files": [
+  "mycli_test/pytests/test_sql_format.py"
+ ]
+}

@@ -1,0 +1,56 @@
+{
+ "repo": "fluree/db",
+ "number": 2623,
+ "url": "https://github.com/fluree/db/pull/2623",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-16T18:49:47Z",
+   "body": "@pcbeingused33 thank you for this, and welcome! This is a clean, well-scoped fix: UNWIND now gets the same per-row resolution BIND already does for an embedded pattern, no other query's placement moves, and Claude confirmed the new test goes red with the resolve disabled. Leaving #2553's step 2 for its own change, the way the body lays out, makes sense to me.\n\nOne thing I'd like folded in: FILTER and BIND each resolve two kinds of async-only reads per row and this brings over one of them, so under a view policy `UNWIND keys(n)` still answers empty (patch inline). And thank you for signing the CLA.\n\nFull review below:\n\n---\n\n**✅ Approve.** The fix is right and minimal: it reuses `contains_exists` and `resolve_row_exists` exactly the way BIND does, the no-pattern path stays synchronous and allocation-free, and the test pins the reported query, its bind-then-unwind twin and the empty case. A couple of fold-in-now notes below.\n\n**Notes:**\n- CI is green on this head (`test`, `clippy`, `fmt`, `testsuite-sparql`, `testsuite-jsonld`, `wasm32`, `wasm-smoke` and the rest). Before it ran, Claude also ran the touched targets on a Linux box: `it_query_cypher` 268 passed, `it_policy_cypher` 8 passed, the `fluree-db-query` lib tests 1940 passed, `cargo fmt --all -- --check` clean, and `cargo clippy -p fluree-db-query -p fluree-db-api --all-targets -- -D warnings` clean (default features: the box couldn't build the `vector` feature's C++ dependency, and nothing here is feature-gated).\n- A pre-existing scope issue that the new test doesn't cover, and that isn't this PR's to fix: a variable local to the comprehension picks up the binding of a later clause that reuses its name. `MATCH (a:Person {role: \"start\"}) UNWIND [(a)-[:KNOWS]->(b) | b.age] AS x MATCH (b:Person {role: \"lonely\"}) RETURN x` returns `[]` on this head, where Cypher expects `[[10],[30]]` (renaming the later `b` to `c` gives exactly that), and `WHERE EXISTS { (a)-[:KNOWS]->(b) }` followed by `MATCH (b …)` drops its row the same way. The Cypher lowering interns both `b`s as one variable (`intern_var`, `fluree-db-cypher/src/lower/context.rs:197-203`), and the planner holds FILTER, BIND and UNWIND until every variable their sub-patterns mention is bound (`deferred_required_vars`, `planner.rs:3811-3821`), so the sub-pattern runs correlated to the later `b`. The lowering already gives loop-local variables their own ids through `scopes`; a variable a sub-pattern introduces could likely get the same treatment. It's worth its own issue; I'm only mentioning it so nobody reads the new test as covering that case.\n- This is the second operator fix of the shape #2553 describes: an operator that evaluates an expression per row without an async pre-resolution its siblings do. #2552 fixed the fused R2RML aggregate's `FILTER(!EXISTS …)`, this PR fixes UNWIND's embedded patterns, and UNWIND's metadata reads (inline) are a third. #2553's step 2 is the structural half for patterns; one per-row \"resolve before evaluating\" step covering both kinds, shared by every operator that evaluates an expression per row, would make the next operator impossible to half-do. Not for this PR.\n\n<details><summary>Adherence: Patterns ✔ · Performance ✔ · Deployment targets ✔ · Testing ✔ · Conventions ✔ · verification</summary>\n\n- **Patterns/abstractions:** ✔ reuses the shared `contains_exists` / `resolve_row_exists` helpers and BIND's `with_planning` shape; nothing new invented. SPARQL never produces `Pattern::Unwind`, and JSON-LD's `unwind` expression parser accepts no `exists`, so only Cypher reaches the new branch and JSON-LD `unwind` runs exactly as before; no parity gap.\n- **Performance (speed first, memory second):** ✔ the planner and every other query's placement are untouched (the planner-side change is one builder call). A list with no embedded pattern adds one predictable branch per row and no allocation. With an embedded pattern, each row runs its sub-pattern the way BIND does, where it used to answer wrong. No performance-degradation risk.\n- **Deployment targets:** ✔ n/a: a query operator with no I/O, threads or clocks of its own; it behaves the same on every host.\n- **Testing:** ✔ the test runs in the `it_query_cypher` target (a `[[test]]` in `fluree-db-api/Cargo.toml`), exercises the new branch, and goes red with the resolve disabled. EXISTS in a list is unpinned (inline).\n- **Conventions:** ✔ the commit body explains the mechanism and links #2553 without closing it; fmt and clippy clean.\n\nVerified at `d6d787f65`: Claude ran `it_query_cypher` (268 passed), `it_policy_cypher` (8 passed), the `fluree-db-query` lib tests (1940 passed), fmt and clippy on a Linux box. With the per-row resolve disabled, the new test fails with `[]`. The scope and metadata cases above were checked with probe queries on this head, and the inline metadata patch was run too (the policy probe and both suites green).\n\n</details>\n\nApproving: this is good to go, though I'd love to see the metadata half folded in first. Thanks again!\n"
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "fluree-db-query/src/unwind.rs",
+   "created_at": "2026-12-10T20:58:26Z",
+   "body": "**Optional: FILTER and BIND each resolve two kinds of async-only reads per row, and UNWIND now does one of them.**\n\nBoth also check `contains_metadata_read` (`bind.rs:112`, and FILTER's `RowPredicate` at `filter.rs:748`) and resolve Cypher metadata reads (`keys(n)`, `labels(n)` and the other dataset-reading calls) through `metadata_resolve::resolve_row_metadata` before evaluating; BIND does it under an active non-root view policy (`!ctx.allow_unfiltered()`, `bind.rs:257-269`). The synchronous readers are fail-closed under a policy and return empty, and UNWIND never takes the async path.\n\nClaude checked it on this head with the deny-`secret` policy from `it_policy_cypher.rs`: `MATCH (n:Person {name: \"Alice\"}) UNWIND keys(n) AS k RETURN k` returns `[]` under the policy, while the same query with no policy returns `[[\"name\"],[\"secret\"]]`, and `WITH n, keys(n) AS ks UNWIND ks AS k` under the policy returns `[[\"name\"]]`. `UNWIND labels(n)` is empty under the policy too.\n\nThis predates your PR, but it's the same per-row block BIND has, right after the one you added:\n\n```rust\nlet list = resolved.as_ref().unwrap_or(&self.list);\n// Under a non-root view policy, a metadata read in the list\n// resolves through the policy-filtered path, as in BIND.\nlet metadata_resolved = if self.has_metadata && !ctx.allow_unfiltered() {\n    Some(\n        crate::eval::metadata_resolve::resolve_row_metadata(list, &row_view, ctx)\n            .await?,\n    )\n} else {\n    None\n};\nlet list = metadata_resolved.as_ref().unwrap_or(list);\n```\n\nwith `has_metadata: crate::eval::metadata_resolve::contains_metadata_read(&list)` set in `new`, and a policy test next to `cypher_keys_under_policy_omits_protected_key`. Claude ran exactly this: the policy query returns `[[\"name\"]]` (matching bind-then-unwind), `UNWIND labels(n)` returns `[[\"Person\"]]`, and `it_policy_cypher` and `it_query_cypher` stay green. I recognize this is minor and non-blocking, but if you agree it's right, I'd rather see it folded in now than lost in the backlog."
+  },
+  {
+   "role": "contributor",
+   "path": "fluree-db-api/tests/it_query_cypher.rs",
+   "created_at": "2026-12-10T20:58:26Z",
+   "body": "**Optional: one more query would pin the EXISTS half.**\n\nThe module doc (`unwind.rs:6-9`) and the body both say the resolve covers EXISTS as well as a comprehension, and it does. Claude checked `MATCH (a:Person) UNWIND [EXISTS { (a)-[:KNOWS]->() }] AS x RETURN a.role AS role, x ORDER BY role`, which answers `true` for `start` on this head and `false` with the per-row resolve disabled. Nothing in this test would notice if that half regressed, so a short fourth query here would cover it. I recognize this is minor, but if you agree, I'd rather see it folded in now than lost in the backlog."
+  },
+  {
+   "role": "contributor",
+   "path": "fluree-db-query/src/unwind.rs",
+   "created_at": "2026-12-10T20:58:26Z",
+   "body": "**Praise:** gating on `has_exists`, computed once in `new`, keeps every UNWIND without an embedded pattern on the synchronous path with no allocation, which is exactly how BIND guards its own per-row loop."
+  }
+ ],
+ "comments": [
+  {
+   "role": "none",
+   "created_at": "2026-12-10T15:25:58Z",
+   "body": "[![CLA assistant check](https://cla-assistant.io/pull/badge/signed)](https://cla-assistant.io/fluree/db?pullRequest=2623) <br/>All committers have signed the CLA."
+  },
+  {
+   "role": "contributor",
+   "created_at": "2026-12-14T19:24:17Z",
+   "body": "Thanks for the contribution, @pcbeingused33. The fix is good and much appreciated. Approval and merge are on hold until the Contributor License Agreement (CLA) is signed; the CLA assistant comment above has the link."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-18T04:08:27Z",
+   "body": "CLA signed, thanks @bplatz!"
+  },
+  {
+   "role": "contributor",
+   "created_at": "2026-12-20T16:06:37Z",
+   "body": "Follow-up: #2646 (`UNWIND keys(n)` / `labels(n)` under a view policy, plus the EXISTS test case)."
+  }
+ ]
+}

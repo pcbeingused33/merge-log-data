@@ -1,0 +1,33 @@
+{
+ "repo": "OpenCSGs/csghub-server",
+ "number": 1674,
+ "url": "https://github.com/OpenCSGs/csghub-server/pull/1674",
+ "title": "fix(aigateway): accept image[] file field in /v1/images/edits",
+ "merged_at": "2026-12-21T03:08:55Z",
+ "files": [
+  {
+   "filename": "aigateway/handler/image_handler.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -126,7 +126,7 @@ func (h *imagePipelineHandler) Extract(c *gin.Context) (*types.RequestMetadata,\n \t\t\t}})\n \t\t\treturn nil, fmt.Errorf(\"model and prompt cannot be empty\")\n \t\t}\n-\t\tif !hasMultipartFile(c.Request.MultipartForm, \"image\") {\n+\t\tif !hasImageEditFile(c.Request.MultipartForm) {\n \t\t\tc.JSON(http.StatusBadRequest, gin.H{\"error\": types.Error{\n \t\t\t\tCode: types.ErrCodeInvalidRequest, Message: \"Image is required\", Type: types.ErrTypeInvalidRequest,\n \t\t\t}})"
+  },
+  {
+   "filename": "aigateway/handler/openai_image_edit.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -16,6 +16,13 @@ func hasMultipartFile(form *multipart.Form, key string) bool {\n \treturn len(form.File[key]) > 0\n }\n \n+// hasImageEditFile reports whether the form carries at least one input image.\n+// OpenAI clients send multiple images as repeated \"image[]\" parts, while a\n+// single image uses \"image\"; both are accepted.\n+func hasImageEditFile(form *multipart.Form) bool {\n+\treturn hasMultipartFile(form, \"image\") || hasMultipartFile(form, \"image[]\")\n+}\n+\n func imageEditResponseFormat(form *multipart.Form) string {\n \tif form != nil {\n \t\tif values := form.Value[\"response_format\"]; len(values) > 0 && strings.TrimSpace(values[0]) != \"\" {"
+  },
+  {
+   "filename": "aigateway/handler/openai_image_edit_test.go",
+   "status": "modified",
+   "additions": 61,
+   "deletions": 0,
+   "patch": "@@ -52,9 +52,70 @@ func TestRebuildImageEditMultipartBody(t *testing.T) {\n \trequire.Equal(t, \"png-bytes\", string(data))\n }\n \n+func TestRebuildImageEditMultipartBodyKeepsImageArrayFiles(t *testing.T) {\n+\tcontents := []string{\"first-png\", \"second-png\"}\n+\tvar original bytes.Buffer\n+\twriter := multipart.NewWriter(&original)\n+\tfor _, content := range contents {\n+\t\tpart, err := writer.CreateFormFile(\"image[]\", content+\".png\")\n+\t\trequire.NoError(t, err)\n+\t\t_, err = part.Write([]byte(content))\n+\t\trequire.NoError(t, err)\n+\t}\n+\trequire.NoError(t, writer.Close())\n+\n+\treq, err := http.NewRequest(http.MethodPost, \"/v1/images/edits\", &original)\n+\trequire.NoError(t, err)\n+\treq.Header.Set(\"Content-Type\", writer.FormDataContentType())\n+\trequire.NoError(t, req.ParseMultipartForm(maxImageEditMultipartMemory))\n+\n+\tbodyReader, contentType, err := rebuildImageEditMultipartBody(req.MultipartForm, \"downstream-model\")\n+\trequire.NoError(t, err)\n+\tdefer bodyReader.Close()\n+\n+\trebuilt, err := http.NewRequest(http.MethodPost, \"/v1/images/edits\", bodyReader)\n+\trequire.NoError(t, err)\n+\trebuilt.Header.Set(\"Content-Type\", contentType)\n+\trequire.NoError(t, rebuilt.ParseMultipartForm(maxImageEditMultipartMemory))\n+\n+\tfiles := rebuilt.MultipartForm.File[\"image[]\"]\n+\trequire.Len(t, files, len(contents))\n+\tfor i, fh := range files {\n+\t\tfile, err := fh.Open()\n+\t\trequire.NoError(t, err)\n+\t\tdata, err := io.ReadAll(file)\n+\t\trequire.NoError(t, file.Close())\n+\t\trequire.NoError(t, err)\n+\t\trequire.Equal(t, contents[i], string(data))\n+\t}\n+}\n+\n func TestImageEditProxyPath(t *testing.T) {\n \trequire.Equal(t, \"\", imageEditProxyPath(\"\"))\n \trequire.Equal(t, \"/\", imageEditProxyPath(\"https://svc.example.com\"))\n \trequire.Equal(t, \"/v1/images/edits\", imageEditProxyPath(\"https://api.example.com/v1/images/edits\"))\n \trequire.Equal(t, \"\", imageEditProxyPath(strings.Repeat(\"%\", 3)))\n }\n+\n+func TestHasImageEditFile(t *testing.T) {\n+\tbuild := func(field string) *multipart.Form {\n+\t\tvar buf bytes.Buffer\n+\t\tw := multipart.NewWriter(&buf)\n+\t\tif field != \"\" {\n+\t\t\tpart, err := w.CreateFormFile(field, \"input.png\")\n+\t\t\trequire.NoError(t, err)\n+\t\t\t_, err = part.Write([]byte(\"png-bytes\"))\n+\t\t\trequire.NoError(t, err)\n+\t\t}\n+\t\trequire.NoError(t, w.Close())\n+\t\treq, err := http.NewRequest(http.MethodPost, \"/v1/images/edits\", &buf)\n+\t\trequire.NoError(t, err)\n+\t\treq.Header.Set(\"Content-Type\", w.FormDataContentType())\n+\t\trequire.NoError(t, req.ParseMultipartForm(maxImageEditMultipartMemory))\n+\t\treturn req.MultipartForm\n+\t}\n+\trequire.True(t, hasImageEditFile(build(\"image\")))\n+\trequire.True(t, hasImageEditFile(build(\"image[]\")))\n+\trequire.False(t, hasImageEditFile(build(\"\")))\n+\trequire.False(t, hasImageEditFile(nil))\n+}"
+  }
+ ],
+ "test_files": [
+  "aigateway/handler/openai_image_edit_test.go"
+ ]
+}

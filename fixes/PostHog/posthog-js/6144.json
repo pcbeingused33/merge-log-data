@@ -1,0 +1,48 @@
+{
+ "repo": "PostHog/posthog-js",
+ "number": 6144,
+ "url": "https://github.com/PostHog/posthog-js/pull/6144",
+ "title": "fix(react-native): clear last seen survey date in memory on reset",
+ "merged_at": "2026-12-16T19:54:53Z",
+ "files": [
+  {
+   "filename": ".changeset/fix-rn-survey-last-seen-date-reset.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+'posthog-react-native': patch\n+---\n+\n+fix: surveys with a wait period can show again after `reset()` without an app restart"
+  },
+  {
+   "filename": "packages/react-native/src/surveys/PostHogSurveyProvider.tsx",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -199,7 +199,8 @@ export function PostHogSurveyProvider(props: PostHogSurveyProviderProps): JSX.El\n     const inProgressSurveys = new Set(surveys.filter((survey) => progressStore.load(survey)).map(getSurveyIterationKey))\n     const activeSurveys = getActiveMatchingSurveys(\n       surveys,\n-      flags ?? {},\n+      // Read from the client: `flags` only changes on a flags load, so it is stale right after reset().\n+      posthog.getFeatureFlagDetails()?.featureFlags ?? {},\n       seenSurveys,\n       activatedSurveys,\n       inProgressSurveys,\n@@ -255,7 +256,7 @@ export function PostHogSurveyProvider(props: PostHogSurveyProviderProps): JSX.El\n \n       const currentActiveSurveys = getActiveMatchingSurveys(\n         surveys,\n-        flags ?? {},\n+        posthog.getFeatureFlagDetails()?.featureFlags ?? {},\n         seenSurveys,\n         activatedSurveys,\n         new Set(surveys.filter((survey) => progressStore.load(survey)).map(getSurveyIterationKey)),"
+  },
+  {
+   "filename": "packages/react-native/src/surveys/useSurveyStorage.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -38,6 +38,8 @@ export function useSurveyStorage(client?: PostHog): SurveyStorage {\n       const lastSeenSurveyDate = posthogStorage.getPersistedProperty(PostHogPersistedProperty.SurveyLastSeenDate)\n       if (typeof lastSeenSurveyDate === 'string') {\n         setLastSeenSurveyDate(new Date(lastSeenSurveyDate))\n+      } else {\n+        setLastSeenSurveyDate(undefined)\n       }\n \n       const serialisedSeenSurveys = posthogStorage.getPersistedProperty(PostHogPersistedProperty.SurveysSeen)"
+  },
+  {
+   "filename": "packages/react-native/test/PostHogSurveyProvider.spec.tsx",
+   "status": "modified",
+   "additions": 45,
+   "deletions": 0,
+   "patch": "@@ -346,6 +346,51 @@ describe('PostHogSurveyProvider — seenSurveyWaitPeriodInDays', () => {\n   })\n })\n \n+describe('PostHogSurveyProvider — flag-gated survey after reset', () => {\n+  beforeEach(() => {\n+    vi.useRealTimers()\n+  })\n+  afterEach(() => {\n+    cleanup()\n+    vi.clearAllMocks()\n+  })\n+\n+  it('waits for the new flags instead of matching against the previous user flags', async () => {\n+    const survey = {\n+      ...popoverSurvey,\n+      id: 's-gated',\n+      targeting_flag_key: 'eligible',\n+      conditions: { seenSurveyWaitPeriodInDays: 7 },\n+    } as unknown as Survey\n+    mockClient = makeClient([survey])\n+    mockClient.setPersistedProperty(PostHogPersistedProperty.SurveyLastSeenDate, new Date().toISOString())\n+    mockClient.getFeatureFlagDetails.mockReturnValue({ featureFlags: { eligible: true } })\n+    const { queryByTestId } = renderProvider(true)\n+    await flush()\n+    expect(queryByTestId('survey-modal')).toBeNull()\n+\n+    // reset() clears persisted state and flags, but no flags load has finished yet\n+    mockClient.setPersistedProperty(PostHogPersistedProperty.SurveyLastSeenDate, null)\n+    mockClient.getFeatureFlagDetails.mockReturnValue(undefined)\n+    await act(async () => {\n+      for (const [event, callback] of mockClient.on.mock.calls) {\n+        if (event === 'surveysReset') callback()\n+      }\n+    })\n+    await flush()\n+    expect(queryByTestId('survey-modal')).toBeNull()\n+    expect(sendSurveyShownEvent).not.toHaveBeenCalled()\n+\n+    mockClient.getFeatureFlagDetails.mockReturnValue({ featureFlags: { eligible: true } })\n+    await act(async () => {\n+      for (const [callback] of mockClient.onFeatureFlags.mock.calls) {\n+        callback({ flags: [], variants: {}, errorsLoading: false })\n+      }\n+    })\n+    await waitFor(() => expect(queryByTestId('survey-modal')).not.toBeNull())\n+  })\n+})\n+\n describe('PostHogSurveyProvider — popup delay', () => {\n   const delayedSurvey = (id: string, delay?: number): Survey => ({\n     ...popoverSurvey,"
+  },
+  {
+   "filename": "packages/react-native/test/useSurveyStorage.spec.ts",
+   "status": "modified",
+   "additions": 44,
+   "deletions": 0,
+   "patch": "@@ -77,4 +77,48 @@ describe('useSurveyStorage', () => {\n       vi.useFakeTimers()\n     }\n   })\n+\n+  it('clears lastSeenSurveyDate in memory when surveysReset fires after reset()', async () => {\n+    vi.useRealTimers()\n+    try {\n+      const ready = Promise.resolve()\n+      const persisted = new Map<string, unknown>([\n+        [PostHogPersistedProperty.SurveyLastSeenDate, '2026-01-15T12:00:00.000Z'],\n+        [PostHogPersistedProperty.SurveysSeen, JSON.stringify(['survey-a'])],\n+      ])\n+      const listeners = new Map<string, () => void>()\n+      const mockPostHog = {\n+        ready: vi.fn(() => ready),\n+        getPersistedProperty: vi.fn((property: string) => persisted.get(property)),\n+        setPersistedProperty: vi.fn(),\n+        on: vi.fn((event: string, cb: () => void) => {\n+          listeners.set(event, cb)\n+          return () => listeners.delete(event)\n+        }),\n+      } as unknown as PostHog\n+      const wrapper = ({ children }: { children: React.ReactNode }) =>\n+        React.createElement(PostHogContext.Provider, { value: { client: mockPostHog } }, children)\n+\n+      const { result } = renderHook(() => useSurveyStorage(), { wrapper })\n+      await act(async () => {\n+        await ready\n+      })\n+\n+      expect(result.current.lastSeenSurveyDate).toEqual(new Date('2026-01-15T12:00:00.000Z'))\n+      expect(result.current.seenSurveys).toEqual(['survey-a'])\n+\n+      persisted.delete(PostHogPersistedProperty.SurveyLastSeenDate)\n+      persisted.delete(PostHogPersistedProperty.SurveysSeen)\n+\n+      await act(async () => {\n+        listeners.get('surveysReset')?.()\n+        await ready\n+      })\n+\n+      expect(result.current.lastSeenSurveyDate).toBeUndefined()\n+      expect(result.current.seenSurveys).toEqual([])\n+    } finally {\n+      vi.useFakeTimers()\n+    }\n+  })\n })"
+  }
+ ],
+ "test_files": [
+  "packages/react-native/test/PostHogSurveyProvider.spec.tsx",
+  "packages/react-native/test/useSurveyStorage.spec.ts"
+ ]
+}

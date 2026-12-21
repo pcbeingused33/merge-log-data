@@ -1,0 +1,26 @@
+{
+ "repo": "dynamiq-ai/dynamiq",
+ "number": 1206,
+ "url": "https://github.com/dynamiq-ai/dynamiq/pull/1206",
+ "title": "fix(connections): resolve Ollama default url from OLLAMA_API_BASE/OLLAMA_HOST",
+ "merged_at": "2026-12-17T12:11:00Z",
+ "files": [
+  {
+   "filename": "dynamiq/connections/connections.py",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 3,
+   "patch": "@@ -14,7 +14,7 @@\n from functools import cache, cached_property, partial\n from pathlib import Path\n from typing import TYPE_CHECKING, Any, ClassVar, Literal\n-from urllib.parse import quote\n+from urllib.parse import quote, urlsplit\n \n from pydantic import (\n     BaseModel,\n@@ -2002,14 +2002,33 @@ def setup_headers(self):\n         return self\n \n \n+DEFAULT_OLLAMA_URL = \"http://localhost:11434\"\n+\n+\n+def _default_ollama_url() -> str:\n+    raw = get_env_var(\"OLLAMA_API_BASE\", \"\").strip() or get_env_var(\"OLLAMA_HOST\", \"\").strip()\n+    if not raw:\n+        return DEFAULT_OLLAMA_URL\n+    if \"://\" in raw:\n+        return raw\n+    parsed = urlsplit(f\"http://{raw}\")\n+    host = parsed.hostname or \"localhost\"\n+    if \":\" in host and not host.startswith(\"[\"):\n+        host = f\"[{host}]\"\n+    port = parsed.port if parsed.port is not None else 11434\n+    return f\"http://{host}:{port}{parsed.path}\"\n+\n+\n class Ollama(BaseConnection):\n     \"\"\"Represents a connection to Ollama API.\n \n     Attributes:\n-        url (str): The URL of the Ollama API, defaults to \"http://localhost:11434\".\n+        url (str): The URL of the Ollama API, resolved from ``OLLAMA_API_BASE`` or\n+            ``OLLAMA_HOST`` environment variables when not provided explicitly,\n+            defaulting to \"http://localhost:11434\".\n     \"\"\"\n \n-    url: str = Field(default=\"http://localhost:11434\")\n+    url: str = Field(default_factory=_default_ollama_url)\n \n     def connect(self):\n         \"\"\"Connects to the Ollama API."
+  },
+  {
+   "filename": "tests/unit/connections/test_connections.py",
+   "status": "modified",
+   "additions": 57,
+   "deletions": 0,
+   "patch": "@@ -13,6 +13,7 @@\n from dynamiq.connections.connections import HTTPMethod\n from dynamiq.connections.connections import Milvus as MilvusConnection\n from dynamiq.connections.connections import MilvusDeploymentType\n+from dynamiq.connections.connections import Ollama as OllamaConnection\n from dynamiq.connections.connections import OpenAI as OpenAIConnection\n from dynamiq.connections.connections import PostgreSQL as PostgreSQLConnection\n from dynamiq.connections.connections import Qdrant as QdrantConnection\n@@ -344,6 +345,62 @@ async def test_openai_clients_load_the_ca_bundle_once(ca_bundle_loads):\n     await async_client.close()\n \n \n+def test_ollama_default_url(monkeypatch):\n+    monkeypatch.delenv(\"OLLAMA_API_BASE\", raising=False)\n+    monkeypatch.delenv(\"OLLAMA_HOST\", raising=False)\n+\n+    conn = OllamaConnection()\n+    assert conn.url == \"http://localhost:11434\"\n+    assert conn.conn_params == {\"api_base\": \"http://localhost:11434\"}\n+\n+\n+def test_ollama_url_from_ollama_api_base(monkeypatch):\n+    monkeypatch.setenv(\"OLLAMA_API_BASE\", \"http://ollama-api:11434\")\n+    monkeypatch.setenv(\"OLLAMA_HOST\", \"http://ollama-host:11434\")\n+\n+    conn = OllamaConnection()\n+    assert conn.url == \"http://ollama-api:11434\"\n+    assert conn.conn_params == {\"api_base\": \"http://ollama-api:11434\"}\n+\n+\n+@pytest.mark.parametrize(\n+    (\"host_value\", \"expected\"),\n+    [\n+        (\"0.0.0.0\", \"http://0.0.0.0:11434\"),\n+        (\":11434\", \"http://localhost:11434\"),\n+        (\":8080\", \"http://localhost:8080\"),\n+        (\"127.0.0.1:11434\", \"http://127.0.0.1:11434\"),\n+        (\"ollama.internal:11434\", \"http://ollama.internal:11434\"),\n+        (\"http://192.168.1.10:11434\", \"http://192.168.1.10:11434\"),\n+        (\"http://ollama.example.com\", \"http://ollama.example.com\"),\n+        (\"https://ollama.example.com\", \"https://ollama.example.com\"),\n+    ],\n+)\n+def test_ollama_url_from_ollama_host(monkeypatch, host_value, expected):\n+    monkeypatch.delenv(\"OLLAMA_API_BASE\", raising=False)\n+    monkeypatch.setenv(\"OLLAMA_HOST\", host_value)\n+\n+    conn = OllamaConnection()\n+    assert conn.url == expected\n+    assert conn.conn_params == {\"api_base\": expected}\n+\n+\n+def test_ollama_explicit_url_overrides_env(monkeypatch):\n+    monkeypatch.setenv(\"OLLAMA_API_BASE\", \"http://ollama-api:11434\")\n+    monkeypatch.setenv(\"OLLAMA_HOST\", \"127.0.0.1:11434\")\n+\n+    conn = OllamaConnection(url=\"http://explicit:11434\")\n+    assert conn.url == \"http://explicit:11434\"\n+\n+\n+def test_ollama_empty_env_falls_back_to_default(monkeypatch):\n+    monkeypatch.setenv(\"OLLAMA_API_BASE\", \"\")\n+    monkeypatch.setenv(\"OLLAMA_HOST\", \"   \")\n+\n+    conn = OllamaConnection()\n+    assert conn.url == \"http://localhost:11434\"\n+\n+\n @pytest.mark.parametrize(\"value\", [\"plain\", \"p#ss\", \"p/ss\", \"p?ss\", \"p@ss\", \"p:ss\", \"p%41ss\", \"p ss\"])\n def test_postgresql_conn_params_keeps_reserved_characters(value):\n     connection = PostgreSQLConnection("
+  }
+ ],
+ "test_files": [
+  "tests/unit/connections/test_connections.py"
+ ]
+}

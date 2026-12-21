@@ -1,0 +1,26 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 4909,
+ "url": "https://github.com/dagucloud/dagu/pull/4909",
+ "title": "fix(cmd): resolve relative paths before the browser session watchdog",
+ "merged_at": "2026-12-12T04:20:11Z",
+ "files": [
+  {
+   "filename": "internal/cmd/browser_session.go",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 4,
+   "patch": "@@ -9,10 +9,12 @@ import (\n \t\"fmt\"\n \t\"io\"\n \t\"os\"\n+\t\"path/filepath\"\n \t\"strconv\"\n \t\"strings\"\n \t\"time\"\n \n+\t\"github.com/dagucloud/dagu/v2/internal/cmn/fileutil\"\n \t\"github.com/dagucloud/dagu/v2/internal/ir\"\n \t\"github.com/dagucloud/dagu/v2/internal/runtime/builtin/browser\"\n \t\"github.com/dagucloud/dagu/v2/internal/spec\"\n@@ -298,11 +300,27 @@ func startSessionWatchdog(ctx *Context, id string) error {\n \t\treturn fmt.Errorf(\"find this executable: %w\", err)\n \t}\n \targs := []string{\"browser\", \"session\", \"reap\", id}\n-\t// The watchdog reads the same configuration as this command.\n-\tfor _, name := range []string{configFlag.name, daguHomeFlag.name} {\n-\t\tif value, _ := ctx.Command.Flags().GetString(name); value != \"\" {\n-\t\t\targs = append(args, \"--\"+name, value)\n+\t// The watchdog reads the same configuration as this command. It runs\n+\t// in the executable's directory, so a path given relative to the\n+\t// caller's directory has to be absolute before the child starts.\n+\tfor _, flag := range []struct {\n+\t\tname    string\n+\t\tresolve func(string) (string, error)\n+\t}{\n+\t\t// The config loader reads --config as written but expands\n+\t\t// --dagu-home, so each keeps the meaning it has here.\n+\t\t{configFlag.name, filepath.Abs},\n+\t\t{daguHomeFlag.name, fileutil.ResolvePath},\n+\t} {\n+\t\tvalue, _ := ctx.Command.Flags().GetString(flag.name)\n+\t\tif value == \"\" {\n+\t\t\tcontinue\n+\t\t}\n+\t\tresolved, err := flag.resolve(value)\n+\t\tif err != nil {\n+\t\t\treturn fmt.Errorf(\"resolve --%s: %w\", flag.name, err)\n \t\t}\n+\t\targs = append(args, \"--\"+flag.name, resolved)\n \t}\n \treturn startDetached(executable, args)\n }"
+  },
+  {
+   "filename": "internal/cmd/browser_session_watchdog_test.go",
+   "status": "added",
+   "additions": 74,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,74 @@\n+// Copyright (C) 2026 Yota Hamada\n+// SPDX-License-Identifier: GPL-3.0-or-later\n+\n+package cmd\n+\n+import (\n+\t\"fmt\"\n+\t\"os\"\n+\t\"path/filepath\"\n+\t\"testing\"\n+\t\"time\"\n+\n+\t\"github.com/dagucloud/dagu/v2/internal/browserhost\"\n+\t\"github.com/spf13/cobra\"\n+)\n+\n+const watchdogResultEnv = \"DAGU_TEST_WATCHDOG_RESULT\"\n+\n+func init() {\n+\tif result := os.Getenv(watchdogResultEnv); result != \"\" && len(os.Args) > 3 && os.Args[1] == \"browser\" && os.Args[3] == \"reap\" {\n+\t\troot := &cobra.Command{Use: \"dagu\"}\n+\t\troot.AddCommand(Browser())\n+\t\tmessage := fmt.Sprint(root.Execute())\n+\t\t// The test polls for the result, so it appears only once complete.\n+\t\tpartial := result + \".partial\"\n+\t\tif os.WriteFile(partial, []byte(message), 0o600) == nil {\n+\t\t\t_ = os.Rename(partial, result)\n+\t\t}\n+\t\tos.Exit(0)\n+\t}\n+}\n+\n+// The watchdog runs in the executable's directory, so it ends the session\n+// only if it finds the config and the home the caller named relative to\n+// its own directory.\n+func TestBrowserWatchdogKeepsRelativePaths(t *testing.T) {\n+\tworkDir := t.TempDir()\n+\tt.Chdir(workDir)\n+\tconfigName := \"watchdog-\" + filepath.Base(workDir) + \".yaml\"\n+\tif err := os.WriteFile(configName, nil, 0o600); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tresultPath := filepath.Join(workDir, \"result\")\n+\tt.Setenv(watchdogResultEnv, resultPath)\n+\tcommand := browserSessionOpenCommand()\n+\tif err := command.ParseFlags([]string{\"--config\", configName, \"--dagu-home\", \"home\"}); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tcfg, _, err := loadCommandConfig(command, nil)\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tstore := browserhost.NewInteractiveStore(filepath.Join(cfg.Paths.DataDir, browserhost.DataDirName))\n+\tconst id = \"ab2cd3ef4g\"\n+\tif err := store.Save(browserhost.Record{ID: id, State: browserhost.StateInteractive, Deadline: time.Now().Add(-time.Second)}); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tif err := startSessionWatchdog(&Context{Command: command, Config: cfg}, id); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tfor deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {\n+\t\tif result, err := os.ReadFile(resultPath); err == nil {\n+\t\t\tif string(result) != \"<nil>\" {\n+\t\t\t\tt.Fatalf(\"watchdog could not load its configuration: %s\", result)\n+\t\t\t}\n+\t\t\trecord, err := store.Load(id)\n+\t\t\tif err != nil || record.State != browserhost.StateEnded {\n+\t\t\t\tt.Fatalf(\"expired session state = %q, load error = %v\", record.State, err)\n+\t\t\t}\n+\t\t\treturn\n+\t\t}\n+\t}\n+\tt.Fatal(\"watchdog did not finish\")\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/cmd/browser_session_watchdog_test.go"
+ ]
+}

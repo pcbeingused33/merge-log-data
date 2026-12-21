@@ -1,0 +1,26 @@
+{
+ "repo": "OpenCSGs/csghub-server",
+ "number": 1666,
+ "url": "https://github.com/OpenCSGs/csghub-server/pull/1666",
+ "title": "fix(aigateway): preserve explicit zero usage in buffered transcriptions",
+ "merged_at": "2026-12-21T02:56:13Z",
+ "files": [
+  {
+   "filename": "aigateway/handler/response_writer_wrapper_audio.go",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 7,
+   "patch": "@@ -94,28 +94,42 @@ func (rw *nonStreamAudioResponseWriter) captureText(data []byte) {\n \t\tUsage    struct {\n \t\t\tPromptTokens     *int64   `json:\"prompt_tokens\"`\n \t\t\tCompletionTokens *int64   `json:\"completion_tokens\"`\n-\t\t\tInputTokens      int64    `json:\"input_tokens\"`\n-\t\t\tOutputTokens     int64    `json:\"output_tokens\"`\n-\t\t\tTotalTokens      int64    `json:\"total_tokens\"`\n+\t\t\tInputTokens      *int64   `json:\"input_tokens\"`\n+\t\t\tOutputTokens     *int64   `json:\"output_tokens\"`\n+\t\t\tTotalTokens      *int64   `json:\"total_tokens\"`\n \t\t\tSeconds          *float64 `json:\"seconds\"`\n \t\t} `json:\"usage\"`\n \t}\n \tif err := json.Unmarshal(body, &resp); err == nil {\n \t\trw.captureDuration(resp.Usage.Seconds, resp.Duration)\n \t\t// OpenAI transcribe models report usage as input_tokens/output_tokens.\n \t\t// Read them only when the prompt/completion fields are absent.\n-\t\tpromptTokens := resp.Usage.InputTokens\n+\t\tvar promptTokens, completionTokens, totalTokens int64\n+\t\tif resp.Usage.InputTokens != nil {\n+\t\t\tpromptTokens = *resp.Usage.InputTokens\n+\t\t}\n \t\tif resp.Usage.PromptTokens != nil {\n \t\t\tpromptTokens = *resp.Usage.PromptTokens\n \t\t}\n-\t\tcompletionTokens := resp.Usage.OutputTokens\n+\t\tif resp.Usage.OutputTokens != nil {\n+\t\t\tcompletionTokens = *resp.Usage.OutputTokens\n+\t\t}\n \t\tif resp.Usage.CompletionTokens != nil {\n \t\t\tcompletionTokens = *resp.Usage.CompletionTokens\n \t\t}\n-\t\tif resp.Usage.TotalTokens > 0 || promptTokens > 0 || completionTokens > 0 {\n+\t\tif resp.Usage.TotalTokens != nil {\n+\t\t\ttotalTokens = *resp.Usage.TotalTokens\n+\t\t}\n+\t\t// A report with any token field present (even all zeros) is authoritative,\n+\t\t// unless it carries negative counts, which are invalid and ignored.\n+\t\thasUsage := resp.Usage.InputTokens != nil || resp.Usage.OutputTokens != nil ||\n+\t\t\tresp.Usage.PromptTokens != nil || resp.Usage.CompletionTokens != nil ||\n+\t\t\tresp.Usage.TotalTokens != nil\n+\t\tvalidUsage := promptTokens >= 0 && completionTokens >= 0 && totalTokens >= 0\n+\t\tif hasUsage && validUsage {\n \t\t\tduration, _ := rw.DurationSeconds()\n \t\t\trw.tokenCounter.SetUsage(token.Usage{\n-\t\t\t\tTotalTokens:      resp.Usage.TotalTokens,\n+\t\t\t\tTotalTokens:      totalTokens,\n \t\t\t\tPromptTokens:     promptTokens,\n \t\t\t\tCompletionTokens: completionTokens,\n \t\t\t\tDataType:         string(commontypes.DataTypeAudio),"
+  },
+  {
+   "filename": "aigateway/handler/response_writer_wrapper_audio_test.go",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -79,6 +79,34 @@ func TestResponseWriterWrapperAudio_KeepsExplicitZeroUsageOverAliases(t *testing\n \trequire.Equal(t, int64(0), usage.CompletionTokens)\n }\n \n+func TestResponseWriterWrapperAudio_KeepsExplicitAllZeroUsage(t *testing.T) {\n+\tcounter := token.NewAudioUsageCounter(nil)\n+\tw := NewResponseWriterWrapperAudio(httptest.NewRecorder(), counter, false, nil)\n+\n+\t_, err := w.Write([]byte(`{\"text\":\"hello world\",\"usage\":{\"type\":\"tokens\",\"input_tokens\":0,\"output_tokens\":0,\"total_tokens\":0}}`))\n+\trequire.NoError(t, err)\n+\n+\tusage, err := counter.Usage(context.Background())\n+\trequire.NoError(t, err)\n+\trequire.Equal(t, int64(0), usage.TotalTokens)\n+\trequire.Equal(t, int64(0), usage.CompletionTokens)\n+\trequire.Equal(t, \"hello world\", usage.CompletionDesc)\n+}\n+\n+func TestResponseWriterWrapperAudio_IgnoresNegativeUsage(t *testing.T) {\n+\tcounter := token.NewAudioUsageCounter(nil)\n+\tw := NewResponseWriterWrapperAudio(httptest.NewRecorder(), counter, false, nil)\n+\n+\t_, err := w.Write([]byte(`{\"text\":\"hello world\",\"usage\":{\"total_tokens\":-1}}`))\n+\trequire.NoError(t, err)\n+\n+\tusage, err := counter.Usage(context.Background())\n+\trequire.NoError(t, err)\n+\trequire.GreaterOrEqual(t, usage.TotalTokens, int64(0))\n+\trequire.GreaterOrEqual(t, usage.CompletionTokens, int64(0))\n+\trequire.Equal(t, \"hello world\", usage.CompletionDesc)\n+}\n+\n func TestResponseWriterWrapperAudio_UsesResponseUsageFromChunkedJSON(t *testing.T) {\n \tcounter := token.NewAudioUsageCounter(nil)\n \trecorder := httptest.NewRecorder()"
+  }
+ ],
+ "test_files": [
+  "aigateway/handler/response_writer_wrapper_audio_test.go"
+ ]
+}

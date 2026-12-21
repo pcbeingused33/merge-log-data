@@ -1,0 +1,26 @@
+{
+ "repo": "docker/docker-agent",
+ "number": 5159,
+ "url": "https://github.com/docker/docker-agent/pull/5159",
+ "title": "fix(mcp): preserve large integer precision in tool call arguments",
+ "merged_at": "2026-12-17T22:09:07Z",
+ "files": [
+  {
+   "filename": "pkg/tools/mcp/mcp.go",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 1,
+   "patch": "@@ -4,6 +4,7 @@ import (\n \t\"cmp\"\n \t\"context\"\n \t\"encoding/base64\"\n+\t\"encoding/json\"\n \t\"errors\"\n \t\"fmt\"\n \t\"io\"\n@@ -877,7 +878,16 @@ func (ts *Toolset) callTool(ctx context.Context, toolCall tools.ToolCall, _ tool\n \n \ttoolCall.Function.Arguments = cmp.Or(toolCall.Function.Arguments, \"{}\")\n \tvar args map[string]any\n-\tif err := tools.UnmarshalToolArguments(ctx, toolCall, &args); err != nil {\n+\tdec := json.NewDecoder(strings.NewReader(toolCall.Function.Arguments))\n+\tdec.UseNumber()\n+\tif err := dec.Decode(&args); err != nil {\n+\t\tslog.ErrorContext(ctx, \"Failed to parse tool arguments\", \"tool\", toolCall.Function.Name, \"error\", err)\n+\t\treturn nil, fmt.Errorf(\"failed to parse tool arguments: %w\", err)\n+\t}\n+\tif err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {\n+\t\tif err == nil {\n+\t\t\terr = errors.New(\"unexpected trailing data after JSON object\")\n+\t\t}\n \t\tslog.ErrorContext(ctx, \"Failed to parse tool arguments\", \"tool\", toolCall.Function.Name, \"error\", err)\n \t\treturn nil, fmt.Errorf(\"failed to parse tool arguments: %w\", err)\n \t}"
+  },
+  {
+   "filename": "pkg/tools/mcp/mcp_test.go",
+   "status": "modified",
+   "additions": 56,
+   "deletions": 0,
+   "patch": "@@ -3,9 +3,11 @@ package mcp\n import (\n \t\"bytes\"\n \t\"context\"\n+\t\"encoding/json\"\n \t\"fmt\"\n \t\"iter\"\n \t\"log/slog\"\n+\t\"slices\"\n \t\"strings\"\n \t\"sync\"\n \t\"sync/atomic\"\n@@ -347,6 +349,60 @@ func TestCallToolStripsNullArguments(t *testing.T) {\n \t}\n }\n \n+func TestCallToolPreservesLargeIntegers(t *testing.T) {\n+\tt.Parallel()\n+\n+\tvar capturedRaw json.RawMessage\n+\n+\tserver := mcp.NewServer(&mcp.Implementation{Name: \"test\", Version: \"1\"}, nil)\n+\tserver.AddTool(&mcp.Tool{\n+\t\tName:        \"lookup\",\n+\t\tInputSchema: map[string]any{\"type\": \"object\"},\n+\t}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {\n+\t\tcapturedRaw = slices.Clone(req.Params.Arguments)\n+\t\treturn &mcp.CallToolResult{\n+\t\t\tContent: []mcp.Content{&mcp.TextContent{Text: \"ok\"}},\n+\t\t}, nil\n+\t})\n+\n+\tclientTransport, serverTransport := mcp.NewInMemoryTransports()\n+\tss, err := server.Connect(t.Context(), serverTransport, nil)\n+\trequire.NoError(t, err)\n+\tdefer func() { require.NoError(t, ss.Close()) }()\n+\n+\tclient := &sessionClient{}\n+\tsdkClient := mcp.NewClient(&mcp.Implementation{Name: \"test-client\", Version: \"1\"}, nil)\n+\tcs, err := sdkClient.Connect(t.Context(), clientTransport, nil)\n+\trequire.NoError(t, err)\n+\tclient.setSession(cs)\n+\tdefer func() { require.NoError(t, cs.Close()) }()\n+\n+\tts := newTestToolset(\"db\", \"test\", &mockMCPClient{callToolFn: client.CallTool})\n+\tts.markStartedForTesting()\n+\n+\tres, err := ts.callTool(t.Context(), tools.ToolCall{\n+\t\tFunction: tools.FunctionCall{\n+\t\t\tName:      \"db_lookup\",\n+\t\t\tArguments: `{\"id\": 9007199254740993, \"nested\": {\"snowflake\": 1234567890123456789, \"ids\": [9007199254740995]}, \"optional\": null}`,\n+\t\t},\n+\t}, tools.NopRuntime{})\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, \"ok\", res.Output)\n+\n+\tvar got map[string]any\n+\tdec := json.NewDecoder(bytes.NewReader(capturedRaw))\n+\tdec.UseNumber()\n+\trequire.NoError(t, dec.Decode(&got))\n+\n+\tassert.Equal(t, json.Number(\"9007199254740993\"), got[\"id\"])\n+\tassert.NotContains(t, got, \"optional\")\n+\n+\tnested, ok := got[\"nested\"].(map[string]any)\n+\trequire.True(t, ok)\n+\tassert.Equal(t, json.Number(\"1234567890123456789\"), nested[\"snowflake\"])\n+\tassert.Equal(t, []any{json.Number(\"9007199254740995\")}, nested[\"ids\"])\n+}\n+\n func TestProcessMCPContent(t *testing.T) {\n \tt.Parallel()\n "
+  }
+ ],
+ "test_files": [
+  "pkg/tools/mcp/mcp_test.go"
+ ]
+}

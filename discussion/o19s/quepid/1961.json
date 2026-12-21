@@ -1,0 +1,52 @@
+{
+ "repo": "o19s/quepid",
+ "number": 1961,
+ "url": "https://github.com/o19s/quepid/pull/1961",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-18T02:45:36Z",
+   "body": "Thanks for this, it's a clean fix. I confirmed the new test fails against `main` and passes with the change, and the importer and import-controller tests pass.\n\nA few notes:\n\n- **Document ids that differ only by case.** The check for repeated rows compares `doc_id` exactly. On MySQL the `ratings.doc_id` column was case-insensitive (latin1 default collation), so `ABC` and `abc` in one file were still both inserted, and an existing `ABC` could be overwritten by an import of `abc`. PostgreSQL and SQLite already compare exactly, so #1963 makes MySQL do the same. Nothing to change here; with #1963 this PR's behavior is correct on all three databases.\n- **Small test gap.** The new test covers `force: true` with `:hash` rows only. A `force: false` case (the existing rating stays, repeated new rows insert once) and a CSV case would lock in the rest. #1963 adds a CSV-path test, so a `force: false` case would be enough here.\n- **A row with a blank rating after a rated one keeps the earlier rating.** That seems right, and the test locks it in.\n\nThese bugs were already there before this PR, so they belong in follow-ups:\n- There's no unique index on `ratings (query_id, doc_id)`, so two imports running at once can still insert duplicates.\n- In `:hash` format, `extract_rating_info` throws away the result of `row.deep_symbolize_keys`, so string-keyed rows import nothing and the import still reports success.\n- A rated row with a blank query (`,doc1,3`) makes `@queries[nil]` nil and fails the whole import.\n- The importer runs one SELECT per row, plus another per rating when syncing, which is slow for large files.\n"
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-07T15:45:53Z",
+   "body": "@epugh a question this PR made me think about, not a blocker for it.\n\nThe fix itself looks right to me: one rating per query and document, last row wins. But it made me look at what the ratings export and import round trip actually carries, and I'm not sure it makes sense as a separate feature next to book judgements.\n\nHow I read the current code:\n\n- **Case ratings** hold one value per query and document. When the case is linked to a book, that value can be the result of merging several judges' judgements.\n- **Ratings export** (CSV `query,docid,rating`, TREC, LTR, RRE JSON) writes only that one number. No judge, no indication that it was merged.\n- **Ratings import** (`RatingsImporter`) sets no user on the rating, then `JudgementSync.from_ratings(current_user, ...)` runs `JudgementFromRatingJob`. For a case linked to a book, that writes each imported value into the book as a judgement **by the importing user** (`pair.judgements.find_or_initialize_by(user: user)`).\n\nSo exporting merged ratings and importing them again into a linked case:\n1. turns the team's merged value into one person's judgement,\n2. overwrites that person's own judgement if they had already rated the pair,\n3. adds that value as an extra \"judge\" on the next merge, which pulls the result toward the old merged value.\n\nFor comparison, the full case JSON export keeps one `user_email` per rating, and the book export keeps every judge's judgement (rating, explanation, confidence). Those two round trip fine. Only the ratings formats lose the judges.\n\nMy questions:\n- Is the ratings import meant only as a way in for grades from outside Quepid (a CSV, LTR or JSON file), with book export and import as the way to move judgements between Quepid instances?\n- If so, should importing into a case that is linked to a book either skip creating judgements, or create them under a clearly marked \"imported\" judge instead of the current user?\n- Or would you rather treat the ratings export as one-way (for RRE, TREC tools, LTR training) and steer Quepid-to-Quepid moves to books?\n\nHappy to open an issue for this if it's worth tracking separately from this PR.\n"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-07T16:21:09Z",
+   "body": "Great question @frutik and it points to the big weakness in Quepid that @binarymax mentioned to me when we chatted on the phone the other week....     Cases and Books are parralel data structures that overlap, and instead should be merged into a single data structure.    Quepid started with a Case to organize some queries when @softwaredoug created it...  Then time went by and we learned more about jdugements, and at some point started thinking \"hey, shouldn't we support multiple judgements form mulitpiple users\", and that classic approach...   @david-fisher contiributed a lot at that point.  Then we scaled up books and there judgemetns with LLMs....   And started thinking these days about hey, a book is used by maybe mulitple Cases for different purposes... Something that @jeffryedvm and I have chatted about...\n\nThis weakness continues to be played out....   If you just use cases and no books, this PR is perfect.  But you are 100% right that if you have Books, this makes much less sense.   \n\nI suspect that what we really need is to ditch the whole \"Book\" concept, and instead allow a case to have a \"view\" over the ratings that are made.   With the typies of rules that we are just starting to add in https://github.com/o19s/quepid/pull/1917 like \"If I make a judgement, use that instead of what the LLMs did\" versus \"I am one of X raters, just merge them\".\n\nThis would be a pretty big change, but also, I think a very doable one, and it would let us get rid of lots of duplication.   "
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-07T16:24:40Z",
+   "body": "> My questions:\n> \n> * Is the ratings import meant only as a way in for grades from outside Quepid (a CSV, LTR or JSON file), with book export and import as the way to move judgements between Quepid instances?\nI think so more and more.  Except if you don't use Books at all, then you can short cut and just export the Quepid Case as JSON.  But if you noticed, https://github.com/o19s/quepid/pull/1955 added to Case the \"force create users\" checkbox that already existed for Books.  because we basically have two \"top level\" enttities.\n\n> * If so, should importing into a case that is linked to a book either skip creating judgements, or create them under a clearly marked \"imported\" judge instead of the current user?\nI think this is not thorugh through at all.  I think that if you export and import books and cases, you should probably treat them totally indepdent, and only after gtting them back into Quepid do you establish a link because yeah, the interaction may be werid.\n\n> * Or would you rather treat the ratings export as one-way (for RRE, TREC tools, LTR training) and steer Quepid-to-Quepid moves to books?\nAgain, I suspect the deeper data structure of Books is what we want.\n\n"
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-07T17:19:23Z",
+   "body": "I don't think we need to rush to deprecate books and cases as separate entities, but we should probably disable the import of ratings."
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-07T18:18:47Z",
+   "body": "yeah...    How about we disable the import of ratings when a case has a book?"
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-08T06:40:57Z",
+   "body": "good idea @epugh "
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-08T07:15:24Z",
+   "body": "\nDisabling ratings import for cases linked to a book sounds like a change of its own, so I'd keep this PR limited to the duplicate rows fix, which still matters for cases without a book. I can open a separate PR for it if neither of you has started: the import would be refused by the API as well as disabled in the UI, with a short note pointing to book import instead.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

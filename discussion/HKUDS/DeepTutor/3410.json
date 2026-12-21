@@ -1,0 +1,22 @@
+{
+ "repo": "HKUDS/DeepTutor",
+ "number": 3410,
+ "url": "https://github.com/HKUDS/DeepTutor/pull/3410",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "none",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-11T10:37:02Z",
+   "body": "The inference is sound. Because of the `set(indices) != set(range(len(c)))` check that follows, `0` is the only value an omitted row could take and still pass, so this can't mis-assign a vector, only rescue a batch that is otherwise consistent. A few suggestions:\n\n1. **Say why it's `0`.** The likely root cause is proto3 JSON serialization: Google's endpoint is protobuf-backed, and proto3 omits fields that hold their default value, so `index: 0` disappears. That explains why it's always exactly one row and always index 0. Writing that in the comment, instead of \"can drop the zero index\", tells the next reader this is deterministic behaviour and not flakiness. It also tells them not to widen the inference to other indices.\n\n2. **The same omission can hit `embedding`.** `item.get(\"embedding\") or []` maps a missing or empty vector to `[]`. Under the same proto3 rule, an empty repeated field is omitted too, and a zero-length vector then goes downstream until something fails on a dimension mismatch far from here. It's pre-existing and out of scope, but if you're touching this branch, raising on an empty embedding in the indexed path would match the \"never silently attach the wrong vector\" intent of the comment above it.\n\n3. Test nit: `test_omitted_index_is_not_inferred_when_ambiguous` covers two omitted rows, and a duplicate 0 via `[{\"embedding\"}, {\"index\": 0}]`. It's worth adding the case where the single omitted row is *not* index 0, e.g. `[{\"index\": 0}, {\"embedding\": ...}, {\"index\": 2}]`. That pins that you only fill in `0` and don't guess the gap.\n"
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-11T19:14:50Z",
+   "body": "The extractor comment now says why the missing index is 0. Google's OpenAI-compatible endpoint is protobuf-backed, and proto3 JSON omits a field at its default, so an otherwise indexed batch drops `index: 0` on exactly one row. Only that missing 0 is filled in. The following cover check still rejects any other gap, so the inference is not widened.\n\nAn empty embedding on the indexed path is unchanged. `validate_embedding_batch` already raises when a vector is empty, and `item.get(\"embedding\") or []` is the existing null-embedding contract. Raising only inside the indexed branch would split that contract; it stays out of this change.\n\n`test_omitted_index_is_not_inferred_when_ambiguous` now includes a batch indexed `0` and `2` with the middle row omitted. Filling 0 duplicates the explicit 0, so the batch is rejected. Guessing the gap at 1 would let it through. `pytest tests/services/embedding/test_response_indices.py tests/services/embedding/test_extract_embeddings.py` reports 41 passed.\n\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

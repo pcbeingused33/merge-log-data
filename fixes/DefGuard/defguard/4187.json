@@ -1,0 +1,84 @@
+{
+ "repo": "DefGuard/defguard",
+ "number": 4187,
+ "url": "https://github.com/DefGuard/defguard/pull/4187",
+ "title": "fix(web): show posture check security update period consistently",
+ "merged_at": "2026-12-11T10:13:13Z",
+ "files": [
+  {
+   "filename": "crates/defguard_core/src/enterprise/handlers/device_posture.rs",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 5,
+   "patch": "@@ -521,11 +521,13 @@ fn apply_os_rule_filters(\n         requirements.contains(&OsRequirementFilter::AdJoined),\n         &format!(\" AND COALESCE({alias}.ad_domain_joined_required, false) = true\"),\n     );\n-    append_bool_filter(\n-        query_builder,\n-        requirements.contains(&OsRequirementFilter::SecurityUpdates),\n-        &format!(\" AND {alias}.windows_security_update_max_age IS NOT NULL\"),\n-    );\n+    if requirements.contains(&OsRequirementFilter::SecurityUpdates) {\n+        let column = match os_type {\n+            OsType::Android => \"android_security_patch_level_max_age\",\n+            _ => \"windows_security_update_max_age\",\n+        };\n+        query_builder.push(format!(\" AND {alias}.{column} IS NOT NULL\"));\n+    }\n     append_bool_filter(\n         query_builder,\n         requirements.contains(&OsRequirementFilter::DeviceIntegrity),"
+  },
+  {
+   "filename": "crates/defguard_core/tests/integration/api/device_posture.rs",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 1,
+   "patch": "@@ -633,7 +633,7 @@ async fn test_device_posture_list_filters_os_and_defguard(\n             ApiOsRule::Android {\n                 min_os_version: Some(android_version),\n                 device_integrity_required: Some(true),\n-                android_security_patch_level_max_age: None,\n+                android_security_patch_level_max_age: Some(90),\n             },\n         ],\n     };\n@@ -697,6 +697,15 @@ async fn test_device_posture_list_filters_os_and_defguard(\n     assert_eq!(page.data.len(), 1);\n     assert_eq!(page.data[0].name, \"Filtered posture\");\n \n+    let response = client\n+        .get(\"/api/v1/device-posture?android=Security%20updates\")\n+        .send()\n+        .await;\n+    assert_eq!(response.status(), StatusCode::OK);\n+    let page: PaginatedApiResponse<ApiDevicePosture> = response.json().await;\n+    assert_eq!(page.data.len(), 1);\n+    assert_eq!(page.data[0].name, \"Filtered posture\");\n+\n     let response = client\n         .get(\"/api/v1/device-posture?defguard_mobile=1.7.0\")\n         .send()"
+  },
+  {
+   "filename": "web/messages/en/postures.json",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -14,7 +14,7 @@\n   \"posture_checks_wizard_operating_systems_windows_security_updates_section_title\": \"Windows security updates\",\n   \"posture_checks_wizard_operating_systems_windows_security_updates_section_description\": \"Evaluates security update compliance for the selected period (excluding general OS updates).\",\n   \"posture_checks_wizard_operating_systems_windows_security_updates_no_requirement\": \"No requirement\",\n-  \"posture_checks_wizard_operating_systems_windows_security_updates_within_days\": \"Within {days} days\",\n+  \"posture_checks_security_updates_within_days\": \"Within {days} days\",\n   \"posture_checks_wizard_operating_systems_android_security_patch_title\": \"Android security patch level\",\n   \"posture_checks_wizard_operating_systems_android_security_patch_description\": \"Evaluates Android security patch level compliance for the selected period.\",\n   \"posture_checks_wizard_operating_systems_security_conditions\": \"Security conditions\","
+  },
+  {
+   "filename": "web/src/pages/AddPostureCheckWizardPage/summary.ts",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 5,
+   "patch": "@@ -79,11 +79,20 @@ export const buildOperatingSystemSummarySection = (\n     details.securityUpdateMaxAge !== null\n   ) {\n     lines.push({\n-      text: m.posture_checks_wizard_operating_systems_windows_security_updates_within_days(\n-        {\n-          days: details.securityUpdateMaxAge,\n-        },\n-      ),\n+      text: m.posture_checks_security_updates_within_days({\n+        days: details.securityUpdateMaxAge,\n+      }),\n+    });\n+  }\n+\n+  if (\n+    operatingSystem === PostureCheckOs.Android &&\n+    details.androidSecurityPatchLevelMaxAge !== null\n+  ) {\n+    lines.push({\n+      text: m.posture_checks_security_updates_within_days({\n+        days: details.androidSecurityPatchLevelMaxAge,\n+      }),\n     });\n   }\n "
+  },
+  {
+   "filename": "web/src/pages/PostureChecksPage/postureChecks.ts",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 1,
+   "patch": "@@ -114,7 +114,10 @@ export const getPostureCheckColumnFilterOptions = (\n   ios: toSelectionOptions(versionValues.ios, (value) => `iOS ${value}+`),\n   android: [\n     ...toSelectionOptions(versionValues.android, (value) => `Android ${value}+`),\n-    ...toRequirementSelectionOptions([PostureCheckRequirement.DeviceIntegrity]),\n+    ...toRequirementSelectionOptions([\n+      PostureCheckRequirement.DeviceIntegrity,\n+      PostureCheckRequirement.SecurityUpdates,\n+    ]),\n   ],\n   defguard_desktop: toSelectionOptions(\n     versionValues.defguardDesktop,\n@@ -226,10 +229,14 @@ const getOsRuleParts = (\n         summaryParts: [\n           mapAnyVersionSummary(rule.min_os_version, (value) => `Android ${value}+`),\n           rule.device_integrity_required && PostureCheckRequirement.DeviceIntegrity,\n+          isPresent(rule.android_security_patch_level_max_age) &&\n+            PostureCheckRequirement.SecurityUpdates,\n         ],\n         filterParts: [\n           mapVersionFilterValue(rule.min_os_version),\n           rule.device_integrity_required && PostureCheckRequirement.DeviceIntegrity,\n+          isPresent(rule.android_security_patch_level_max_age) &&\n+            PostureCheckRequirement.SecurityUpdates,\n         ],\n       };\n     default:"
+  },
+  {
+   "filename": "web/src/shared/components/postureChecksEditor/PostureCheckEditorSections.tsx",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 16,
+   "patch": "@@ -197,34 +197,22 @@ export const PostureCheckOperatingSystemsSection = ({\n           },\n           {\n             key: 30,\n-            label:\n-              m.posture_checks_wizard_operating_systems_windows_security_updates_within_days(\n-                { days: 30 },\n-              ),\n+            label: m.posture_checks_security_updates_within_days({ days: 30 }),\n             value: 30,\n           },\n           {\n             key: 60,\n-            label:\n-              m.posture_checks_wizard_operating_systems_windows_security_updates_within_days(\n-                { days: 60 },\n-              ),\n+            label: m.posture_checks_security_updates_within_days({ days: 60 }),\n             value: 60,\n           },\n           {\n             key: 90,\n-            label:\n-              m.posture_checks_wizard_operating_systems_windows_security_updates_within_days(\n-                { days: 90 },\n-              ),\n+            label: m.posture_checks_security_updates_within_days({ days: 90 }),\n             value: 90,\n           },\n           {\n             key: 180,\n-            label:\n-              m.posture_checks_wizard_operating_systems_windows_security_updates_within_days(\n-                { days: 180 },\n-              ),\n+            label: m.posture_checks_security_updates_within_days({ days: 180 }),\n             value: 180,\n           },\n         ];"
+  },
+  {
+   "filename": "web/src/shared/utils/postureCheckAssignmentSummary.ts",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 3,
+   "patch": "@@ -39,9 +39,9 @@ export const getPostureCheckAssignmentSummarySections = (\n           rule.windows_security_update_max_age !== null\n             ? {\n                 text: String(\n-                  m.posture_checks_wizard_operating_systems_windows_security_updates_within_days(\n-                    { days: rule.windows_security_update_max_age },\n-                  ),\n+                  m.posture_checks_security_updates_within_days({\n+                    days: rule.windows_security_update_max_age,\n+                  }),\n                 ),\n               }\n             : null,\n@@ -137,6 +137,15 @@ export const getPostureCheckAssignmentSummarySections = (\n       case 'android': {\n         const lines = [\n           getOsLine(rule.os_type, rule.min_os_version),\n+          rule.android_security_patch_level_max_age !== null\n+            ? {\n+                text: String(\n+                  m.posture_checks_security_updates_within_days({\n+                    days: rule.android_security_patch_level_max_age,\n+                  }),\n+                ),\n+              }\n+            : null,\n           rule.device_integrity_required\n             ? {\n                 text: String("
+  },
+  {
+   "filename": "web/src/shared/utils/postureInfo.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -32,7 +32,7 @@ export const getWindowsSection = (\n   if (rule.windows_security_update_max_age !== null) {\n     rows.push({\n       label: 'Update',\n-      value: `Minimum ${rule.windows_security_update_max_age} month update`,\n+      value: `Within ${rule.windows_security_update_max_age} days`,\n     });\n   }\n   if (otherItems.length > 0) {"
+  },
+  {
+   "filename": "web/tests/edit-location-posture-checks.test.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 5,
+   "patch": "@@ -10,11 +10,8 @@ vi.mock('../src/paraglide/messages', () => ({\n       `iOS ${version}+`,\n     posture_checks_wizard_summary_android_version: ({ version }: { version: number }) =>\n       `Android ${version}+`,\n-    posture_checks_wizard_operating_systems_windows_security_updates_within_days: ({\n-      days,\n-    }: {\n-      days: number;\n-    }) => `Within ${days} days`,\n+    posture_checks_security_updates_within_days: ({ days }: { days: number }) =>\n+      `Within ${days} days`,\n     posture_checks_wizard_operating_systems_condition_active_directory: () =>\n       'Connected to Active Directory',\n     posture_checks_wizard_operating_systems_condition_antivirus: () =>"
+  },
+  {
+   "filename": "web/tests/posture-check-update-period.test.ts",
+   "status": "added",
+   "additions": 88,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,88 @@\n+import { describe, expect, it } from 'vitest';\n+import { buildOperatingSystemSummarySection } from '../src/pages/AddPostureCheckWizardPage/summary';\n+import type { OperatingSystemFormState } from '../src/pages/AddPostureCheckWizardPage/useAddPostureCheckWizardStore';\n+import {\n+  getPostureCheckColumnFilterOptions,\n+  mapApiDevicePostureToRow,\n+} from '../src/pages/PostureChecksPage/postureChecks';\n+import {\n+  PostureCheckOs,\n+  PostureCheckRequirement,\n+} from '../src/pages/PostureChecksPage/types';\n+import type { ApiDevicePosture } from '../src/shared/api/types';\n+import { getPostureCheckAssignmentSummarySections } from '../src/shared/utils/postureCheckAssignmentSummary';\n+import { buildOsSections } from '../src/shared/utils/postureInfo';\n+\n+const posture: ApiDevicePosture = {\n+  id: 1,\n+  name: 'Update periods',\n+  description: null,\n+  min_desktop_client_version: null,\n+  min_mobile_client_version: null,\n+  allow_prerelease_client: false,\n+  locations: [],\n+  os_rules: [\n+    {\n+      os_type: 'windows',\n+      min_os_version: 11,\n+      disk_encryption_required: false,\n+      antivirus_required: false,\n+      ad_domain_joined_required: false,\n+      windows_security_update_max_age: 60,\n+    },\n+    {\n+      os_type: 'android',\n+      min_os_version: 15,\n+      device_integrity_required: false,\n+      android_security_patch_level_max_age: 90,\n+    },\n+  ],\n+};\n+\n+describe('posture check security update period', () => {\n+  it('shows the Windows period in days in the drawer', () => {\n+    const windows = buildOsSections(posture).find((s) => s.name === 'Windows');\n+\n+    expect(windows?.rows).toContainEqual({ label: 'Update', value: 'Within 60 days' });\n+  });\n+\n+  it('shows the Android patch period in the wizard summary', () => {\n+    const details: OperatingSystemFormState = {\n+      version: 15,\n+      securityUpdateMaxAge: null,\n+      androidSecurityPatchLevelMaxAge: 90,\n+      conditions: [],\n+    };\n+\n+    const section = buildOperatingSystemSummarySection(PostureCheckOs.Android, details);\n+\n+    expect(section.lines.map((line) => line.text)).toContain('Within 90 days');\n+  });\n+\n+  it('shows the Android patch period in the assignment summary', () => {\n+    const android = getPostureCheckAssignmentSummarySections(posture).find(\n+      (s) => s.label === 'Android',\n+    );\n+\n+    expect(android?.lines.map((line) => line.text)).toContain('Within 90 days');\n+  });\n+\n+  it('shows and filters the Android security patch requirement in the table', () => {\n+    const row = mapApiDevicePostureToRow(posture);\n+    const options = getPostureCheckColumnFilterOptions({\n+      windows: [],\n+      macos: [],\n+      linux: [],\n+      ios: [],\n+      android: [],\n+      defguardDesktop: [],\n+      defguardMobile: [],\n+    });\n+\n+    expect(row.android).toContain(PostureCheckRequirement.SecurityUpdates);\n+    expect(row.androidFilters).toContain(PostureCheckRequirement.SecurityUpdates);\n+    expect(options.android.map((o) => o.id)).toContain(\n+      PostureCheckRequirement.SecurityUpdates,\n+    );\n+  });\n+});"
+  }
+ ],
+ "test_files": [
+  "crates/defguard_core/tests/integration/api/device_posture.rs",
+  "web/tests/edit-location-posture-checks.test.ts",
+  "web/tests/posture-check-update-period.test.ts"
+ ]
+}

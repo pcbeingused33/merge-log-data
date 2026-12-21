@@ -1,0 +1,26 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1749,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1749",
+ "title": "fix(providers): verify embeddings for local Ollama without api_base",
+ "merged_at": "2026-12-10T13:08:46Z",
+ "files": [
+  {
+   "filename": "internal/http/provider_verify_embedding.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -63,6 +63,10 @@ func (h *ProvidersHandler) handleVerifyEmbedding(w http.ResponseWriter, r *http.\n \tif es != nil && es.APIBase != \"\" {\n \t\tapiBase = es.APIBase\n \t}\n+\t// Local Ollama may be saved without api_base; don't fall through to the OpenAI default.\n+\tif apiBase == \"\" && p.ProviderType == store.ProviderOllama {\n+\t\tapiBase = \"http://localhost:11434/v1\"\n+\t}\n \n \tep := memory.NewOpenAIEmbeddingProvider(p.Name, p.APIKey, apiBase, model)\n "
+  },
+  {
+   "filename": "internal/http/provider_verify_embedding_test.go",
+   "status": "added",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,52 @@\n+package http\n+\n+import (\n+\t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/google/uuid\"\n+\t\"github.com/nextlevelbuilder/goclaw/internal/config\"\n+\t\"github.com/nextlevelbuilder/goclaw/internal/store\"\n+)\n+\n+type roundTripFunc func(*http.Request) (*http.Response, error)\n+\n+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }\n+\n+// A local Ollama provider may be saved without api_base. Verification must then\n+// target the local Ollama server, not the OpenAI default of the embedding client.\n+func TestVerifyEmbeddingLocalOllamaDefaultAPIBase(t *testing.T) {\n+\tvar gotURL string\n+\torig := http.DefaultTransport\n+\thttp.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {\n+\t\tgotURL = r.URL.String()\n+\t\treturn &http.Response{\n+\t\t\tStatusCode: http.StatusOK,\n+\t\t\tHeader:     http.Header{\"Content-Type\": []string{\"application/json\"}},\n+\t\t\tBody:       io.NopCloser(strings.NewReader(`{\"data\":[{\"embedding\":[0.1,0.2],\"index\":0}]}`)),\n+\t\t\tRequest:    r,\n+\t\t}, nil\n+\t})\n+\tt.Cleanup(func() { http.DefaultTransport = orig })\n+\n+\ts := newMockProviderStore()\n+\tp := &store.LLMProviderData{Name: \"ollama-local\", ProviderType: store.ProviderOllama}\n+\tp.ID = uuid.New()\n+\ts.providers[p.Name] = p\n+\n+\th := NewProvidersHandler(s, nil, nil, \"\")\n+\treq := httptest.NewRequest(http.MethodPost, \"/v1/providers/\"+p.ID.String()+\"/verify-embedding\",\n+\t\tstrings.NewReader(`{\"model\":\"nomic-embed-text\"}`))\n+\treq.SetPathValue(\"id\", p.ID.String())\n+\tw := httptest.NewRecorder()\n+\n+\th.handleVerifyEmbedding(w, req)\n+\n+\twant := config.DockerLocalhost(\"http://localhost:11434/v1\") + \"/embeddings\"\n+\tif gotURL != want {\n+\t\tt.Fatalf(\"embedding request URL = %q, want %q (response: %s)\", gotURL, want, w.Body.String())\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/http/provider_verify_embedding_test.go"
+ ]
+}

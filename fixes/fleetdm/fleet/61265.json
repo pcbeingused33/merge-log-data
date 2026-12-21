@@ -1,0 +1,24 @@
+{
+ "repo": "fleetdm/fleet",
+ "number": 61265,
+ "url": "https://github.com/fleetdm/fleet/pull/61265",
+ "title": "Warn when the fleet-gitops validator falls back to a stale cache",
+ "merged_at": "2026-12-21T16:53:31Z",
+ "files": [
+  {
+   "filename": "changes/61140-gitops-skill-stale-schema",
+   "status": "added",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1 @@\n+- Fixed the fleet-gitops agent skill's `validate.py` silently using an out-of-date cached copy of its reference data when a download fails, and `--table` ignoring `--offline`."
+  },
+  {
+   "filename": "cmd/fleetctl/fleetctl/templates/new/.agents/skills/fleet-gitops/scripts/validate.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 8,
+   "patch": "@@ -3,7 +3,7 @@\n \n Usage:\n   validate.py [ROOT] [--offline] [--ddf-dir DIR]\n-  validate.py --table NAME\n+  validate.py --table NAME [--offline]\n \n ROOT is the directory containing default.yml (default: found from the current\n directory). Exit status is 1 when anything FAILs.\n@@ -108,6 +108,7 @@ def __init__(self, root, offline=False, ddf_dir=None):\n         self.yaml_cache = {}\n         self.yaml_backend = detect_yaml_backend()\n         self._schema = None\n+        self.schema_data = None\n         self._catalog = None\n         self._android = None\n         self._ddf_text = None\n@@ -140,6 +141,7 @@ def info(self, path, msg):\n     def schema(self):\n         if self._schema is None:\n             data = load_reference(self, \"osquery_fleet_schema.json\", [\"schema/osquery_fleet_schema.json\"], OSQUERY_SCHEMA_URL)\n+            self.schema_data = data\n             self._schema = {}\n             for t in data or []:\n                 self._schema[t[\"name\"]] = {\n@@ -207,12 +209,17 @@ def load_reference(ctx, cache_name, local_candidates, url):\n         cache.write_bytes(body)\n         return data\n     except Exception as e:  # noqa: BLE001 - any network or parse failure just disables the check\n-        ctx.info(\"\", f\"couldn't download {url}: {e}\")\n         if cache.is_file():\n             try:\n-                return json.loads(cache.read_text())\n+                data = json.loads(cache.read_text())\n+                mtime = cache.stat().st_mtime\n+                date = time.strftime(\"%Y-%m-%d\", time.localtime(mtime))\n+                days = int((time.time() - mtime) // 86400)\n+                ctx.warn(\"\", f\"using cached {cache_name} from {date} ({days} days old); download failed: {e}\")\n+                return data\n             except ValueError as e2:\n                 ctx.info(\"\", f\"stale cache file {cache} is unreadable too ({e2})\")\n+        ctx.info(\"\", f\"couldn't download {url}: {e}\")\n         return None\n \n \n@@ -1329,17 +1336,18 @@ def regex_only_checks(ctx, src):\n         ctx.fail(src, f\"'{m.group(1)}: {m.group(2)}' must be quoted so YAML keeps it a string\")\n \n \n-def print_table(name):\n-    ctx = Ctx(Path.cwd())\n+def print_table(name, offline=False):\n+    ctx = Ctx(Path.cwd(), offline=offline)\n     schema = ctx.schema()\n+    for level, _, msg in ctx.findings:\n+        print(f\"{level:4} {msg}\", file=sys.stderr)\n     if not schema:\n         sys.exit(\"osquery schema unavailable\")\n     t = schema.get(name)\n     if not t:\n         hint = difflib.get_close_matches(name, schema.keys(), n=5)\n         sys.exit(f\"no table named {name!r}\" + (f\"; close matches: {', '.join(hint)}\" if hint else \"\"))\n-    data = load_reference(ctx, \"osquery_fleet_schema.json\", [\"schema/osquery_fleet_schema.json\"], OSQUERY_SCHEMA_URL)\n-    entry = next(x for x in data if x[\"name\"] == name)\n+    entry = next(x for x in ctx.schema_data if x[\"name\"] == name)\n     print(f\"{name}  platforms: {', '.join(sorted(t['platforms']))}  evented: {t['evented']}\")\n     print(f\"  {entry.get('description', '').strip()}\")\n     print(f\"  https://fleetdm.com/tables/{name}\")\n@@ -1360,7 +1368,7 @@ def main():\n     ap.add_argument(\"--table\", help=\"print an osquery table's platforms and columns, then exit\")\n     args = ap.parse_args()\n     if args.table:\n-        print_table(args.table)\n+        print_table(args.table, offline=args.offline)\n         return 0\n     root = find_root(args.root)\n     ctx = Ctx(root, offline=args.offline, ddf_dir=args.ddf_dir)"
+  }
+ ],
+ "test_files": []
+}

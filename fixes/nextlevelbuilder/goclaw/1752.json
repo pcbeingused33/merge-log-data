@@ -1,0 +1,41 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1752,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1752",
+ "title": "fix(vault,tools): truncate media summary and sync subagent preview on UTF-8 rune boundaries",
+ "merged_at": "2026-12-10T22:08:41Z",
+ "files": [
+  {
+   "filename": "internal/tools/subagent_spawn_test.go",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -7,6 +7,7 @@ import (\n \t\"strings\"\n \t\"testing\"\n \t\"time\"\n+\t\"unicode/utf8\"\n \n \t\"github.com/google/uuid\"\n \t\"github.com/nextlevelbuilder/goclaw/internal/bus\"\n@@ -437,6 +438,34 @@ func TestSpawnToolSyncForwardsGeneratedMedia(t *testing.T) {\n \t}\n }\n \n+func TestSpawnToolSyncTruncatesMultiByteResultOnRuneBoundary(t *testing.T) {\n+\t// 3-byte runes: byte 500 lands inside a rune (500 % 3 == 2).\n+\tlongCJK := strings.Repeat(\"中文测试\", 100)\n+\tprovider := &recordingSubagentProvider{response: longCJK}\n+\tmanager := NewSubagentManager(provider, nil, \"manager-default\", nil, NewRegistry, SubagentConfig{\n+\t\tMaxConcurrent:       4,\n+\t\tMaxSpawnDepth:       3,\n+\t\tMaxChildrenPerAgent: 8,\n+\t})\n+\ttool := NewSpawnTool(manager, \"parent\", 0)\n+\tctx := subagentTestContext(\"parent\")\n+\n+\tresult := tool.Execute(ctx, map[string]any{\n+\t\t\"task\":  \"summarize\",\n+\t\t\"label\": \"cjk-sync\",\n+\t\t\"mode\":  \"sync\",\n+\t})\n+\tif result.IsError {\n+\t\tt.Fatalf(\"SpawnTool.Execute() error = %s\", result.ForLLM)\n+\t}\n+\tif !utf8.ValidString(result.ForUser) {\n+\t\tt.Fatalf(\"ForUser contains invalid UTF-8 after truncation: %q\", result.ForUser)\n+\t}\n+\tif !strings.HasSuffix(result.ForUser, \"...\") {\n+\t\tt.Fatalf(\"ForUser = %q, want ellipsis suffix\", result.ForUser)\n+\t}\n+}\n+\n func subagentTestContext(rootKey string) context.Context {\n \tctx := store.WithTenantID(context.Background(), uuid.New())\n \tctx = store.WithAgentID(ctx, uuid.New())"
+  },
+  {
+   "filename": "internal/tools/subagent_spawn_tool.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 6,
+   "patch": "@@ -244,12 +244,7 @@ func (t *SpawnTool) executeSubagentSync(ctx context.Context, args map[string]any\n \t\treturn ErrorResult(fmt.Sprintf(\"Subagent '%s' failed: %v\", label, err))\n \t}\n \n-\tforUser := fmt.Sprintf(\"Subagent '%s' completed.\", label)\n-\tif len(result) > 500 {\n-\t\tforUser += \"\\n\" + result[:500] + \"...\"\n-\t} else {\n-\t\tforUser += \"\\n\" + result\n-\t}\n+\tforUser := fmt.Sprintf(\"Subagent '%s' completed.\\n%s\", label, truncate(result, 500))\n \n \tforLLM := fmt.Sprintf(\"Subagent '%s' completed in %d iterations.\\n\\nFull result:\\n%s\",\n \t\tlabel, iterations, result)"
+  },
+  {
+   "filename": "internal/vault/media_summary.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -4,6 +4,7 @@ import (\n \t\"path/filepath\"\n \t\"regexp\"\n \t\"strings\"\n+\t\"unicode/utf8\"\n )\n \n // mediaSummaryMaxLen caps the synthesized summary length so embeddings\n@@ -51,7 +52,11 @@ func SynthesizeMediaSummary(relPath, mimeType string) string {\n \t\tout = label + \" file \" + nameNoExt + \" (from \" + parent + \")\"\n \t}\n \tif len(out) > mediaSummaryMaxLen {\n-\t\tout = out[:mediaSummaryMaxLen]\n+\t\tcut := mediaSummaryMaxLen\n+\t\tfor cut > 0 && !utf8.RuneStart(out[cut]) {\n+\t\t\tcut--\n+\t\t}\n+\t\tout = out[:cut]\n \t}\n \treturn out\n }"
+  },
+  {
+   "filename": "internal/vault/media_summary_test.go",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -3,6 +3,7 @@ package vault\n import (\n \t\"strings\"\n \t\"testing\"\n+\t\"unicode/utf8\"\n )\n \n func TestSynthesizeMediaSummary(t *testing.T) {\n@@ -95,3 +96,35 @@ func TestSynthesizeMediaSummary_EmptyMimeFallsBackToExt(t *testing.T) {\n \t\tt.Errorf(\"expected Document label for .pdf with empty mime, got %q\", got)\n \t}\n }\n+\n+func TestSynthesizeMediaSummary_MultiByteTruncation(t *testing.T) {\n+\t// Long Chinese and Vietnamese filenames whose synthesized summary exceeds\n+\t// mediaSummaryMaxLen (200 bytes) with the cutoff landing mid-rune.\n+\tcases := []struct {\n+\t\tname string\n+\t\tpath string\n+\t\tmime string\n+\t}{\n+\t\t{\n+\t\t\tname: \"chinese filename\",\n+\t\t\tpath: \"资料/\" + strings.Repeat(\"项目报告文档\", 20) + \".pdf\",\n+\t\t\tmime: \"application/pdf\",\n+\t\t},\n+\t\t{\n+\t\t\tname: \"vietnamese filename\",\n+\t\t\tpath: \"tài-liệu/\" + strings.Repeat(\"báo-cáo-tổng-hợp-\", 10) + \".pdf\",\n+\t\t\tmime: \"application/pdf\",\n+\t\t},\n+\t}\n+\tfor _, c := range cases {\n+\t\tt.Run(c.name, func(t *testing.T) {\n+\t\t\tgot := SynthesizeMediaSummary(c.path, c.mime)\n+\t\t\tif len(got) > mediaSummaryMaxLen {\n+\t\t\t\tt.Errorf(\"summary too long: %d > %d\", len(got), mediaSummaryMaxLen)\n+\t\t\t}\n+\t\t\tif !utf8.ValidString(got) {\n+\t\t\t\tt.Errorf(\"summary contains invalid UTF-8 after truncation: %q\", got)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/tools/subagent_spawn_test.go",
+  "internal/vault/media_summary_test.go"
+ ]
+}

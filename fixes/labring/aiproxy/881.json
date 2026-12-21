@@ -1,0 +1,33 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 881,
+ "url": "https://github.com/labring/aiproxy/pull/881",
+ "title": "fix(ollama): send tool_name with tool results",
+ "merged_at": "2026-12-13T09:04:25Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/ollama/main.go",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -61,6 +61,10 @@ func ConvertRequest(meta *meta.Meta, req *http.Request) (adaptor.ConvertResult,\n \n \tollamaRequest.Think = thinkFromReasoning(utils.ParseOpenAIReasoning(&request))\n \n+\t// Ollama's native API identifies a tool result by tool_name, while OpenAI\n+\t// only references the call id.\n+\ttoolNames := make(map[string]string)\n+\n \tfor _, message := range request.Messages {\n \t\topenaiContent := message.ParseContent()\n \n@@ -95,7 +99,16 @@ func ConvertRequest(meta *meta.Meta, req *http.Request) (adaptor.ConvertResult,\n \t\t\tToolCallID: message.ToolCallID,\n \t\t\tToolCalls:  make([]*Tool, 0, len(message.ToolCalls)),\n \t\t}\n+\t\tif role == relaymodel.RoleTool {\n+\t\t\tm.ToolName = toolNames[message.ToolCallID]\n+\t\t\tif m.ToolName == \"\" && message.Name != nil {\n+\t\t\t\tm.ToolName = *message.Name\n+\t\t\t}\n+\t\t}\n+\n \t\tfor _, tool := range message.ToolCalls {\n+\t\t\ttoolNames[tool.ID] = tool.Function.Name\n+\n \t\t\tt := &Tool{\n \t\t\t\tID:   tool.ID,\n \t\t\t\tType: tool.Type,"
+  },
+  {
+   "filename": "core/relay/adaptor/ollama/main_test.go",
+   "status": "modified",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -514,3 +514,46 @@ func TestConvertEmbeddingRequest_DimensionsOmittedWhenAbsent(t *testing.T) {\n \t_, sent := got[\"dimensions\"]\n \tassert.False(t, sent, \"dimensions must stay absent, got %v\", got)\n }\n+\n+func TestConvertRequest_ToolResultName(t *testing.T) {\n+\tmeta := meta.NewMeta(\n+\t\t&model.Channel{Type: model.ChannelTypeOllama},\n+\t\t0,\n+\t\t\"llama3.2\",\n+\t\tmodel.ModelConfig{},\n+\t)\n+\tbody := `{\"messages\":[\n+\t\t{\"role\":\"user\",\"content\":\"Weather and time in Paris?\"},\n+\t\t{\"role\":\"assistant\",\"tool_calls\":[\n+\t\t\t{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}},\n+\t\t\t{\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"arguments\":\"{}\"}}\n+\t\t]},\n+\t\t{\"role\":\"tool\",\"tool_call_id\":\"call_2\",\"content\":\"12:00\"},\n+\t\t{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"sunny\"},\n+\t\t{\"role\":\"tool\",\"tool_call_id\":\"call_9\",\"name\":\"get_date\",\"content\":\"today\"}\n+\t]}`\n+\treq := httptest.NewRequestWithContext(\n+\t\tt.Context(),\n+\t\thttp.MethodPost,\n+\t\t\"/api/chat\",\n+\t\tstrings.NewReader(body),\n+\t)\n+\n+\tresult, err := ollama.ConvertRequest(meta, req)\n+\trequire.NoError(t, err)\n+\n+\tdata, err := io.ReadAll(result.Body)\n+\trequire.NoError(t, err)\n+\n+\tvar converted struct {\n+\t\tMessages []struct {\n+\t\t\tToolName string `json:\"tool_name\"`\n+\t\t} `json:\"messages\"`\n+\t}\n+\n+\trequire.NoError(t, json.Unmarshal(data, &converted))\n+\trequire.Len(t, converted.Messages, 5)\n+\tassert.Equal(t, \"get_time\", converted.Messages[2].ToolName)\n+\tassert.Equal(t, \"get_weather\", converted.Messages[3].ToolName)\n+\tassert.Equal(t, \"get_date\", converted.Messages[4].ToolName)\n+}"
+  },
+  {
+   "filename": "core/relay/adaptor/ollama/model.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -16,6 +16,7 @@ type Message struct {\n \tRole       string   `json:\"role,omitempty\"`\n \tContent    string   `json:\"content,omitempty\"`\n \tToolCallID string   `json:\"tool_call_id,omitempty\"`\n+\tToolName   string   `json:\"tool_name,omitempty\"`\n \tToolCalls  []*Tool  `json:\"tool_calls,omitempty\"`\n \tImages     []string `json:\"images,omitempty\"`\n \tThinking   string   `json:\"thinking,omitempty\"`"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/ollama/main_test.go"
+ ]
+}

@@ -1,0 +1,48 @@
+{
+ "repo": "MemMachine/MemMachine",
+ "number": 1888,
+ "url": "https://github.com/MemMachine/MemMachine/pull/1888",
+ "title": "feat(server): make Qdrant client pool_size configurable",
+ "merged_at": "2026-12-18T00:45:23Z",
+ "files": [
+  {
+   "filename": "docs/open_source/configuration.mdx",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -361,6 +361,7 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa\n               prefer_grpc: false\n               https: false\n               request_timeout_seconds: 30\n+              # pool_size: 100\n               # api_key: $QDRANT_API_KEY\n           milvus_vector_store:\n             provider: milvus\n@@ -403,6 +404,7 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa\n               prefer_grpc: false # Use gRPC instead of REST\n               https: false # Use TLS\n               request_timeout_seconds: 30 # Bounds every request to Qdrant\n+              # pool_size: 100 # Most connections per client to a remote Qdrant\n               # api_key: $QDRANT_API_KEY # Required for Qdrant Cloud\n           milvus_vector_store: # VectorStore for event or vector-backed semantic memory\n             provider: milvus # Milvus server or Zilliz Cloud\n@@ -428,6 +430,7 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa\n       | `config.token` | Milvus auth token for Zilliz Cloud or auth-enabled Milvus server.   | `\"\"` |\n       | `config.metrics_factory_id` | ID of the metrics exporter factory the database reports to: operation latencies for Qdrant, Milvus, and Neo4j, and connection pool usage for Postgres and SQLite. | `prometheus` |\n       | `config.request_timeout_seconds` | Qdrant and Milvus: whole seconds a request to the vector store may take before the client gives up; must be positive. | `30` |\n+      | `config.pool_size` | Qdrant: most connections each client opens to a remote Qdrant (requests beyond it wait for a free one); also the gRPC channel count with `prefer_grpc`, on localhost too. Over HTTP, no effect on localhost; must be positive. Unset keeps the client's defaults. | unset |\n       | `config.max_varchar_length` | Milvus: bytes a declared string property can hold, at most the server's `proxy.maxVarCharLength`. A native collection keeps the length it was created with. | `65535` |\n       | `config.purge_batch_size` | Milvus: the most entities one purge round lists and deletes, at most the server's `quotaAndLimits.limits.maxQueryResultWindow`. | `10000` |\n       | `config.path`  | The database file's path. A relative `config.path` or `config.index_directory` is relative to the configuration file's directory. | Depends on provider |"
+  },
+  {
+   "filename": "packages/server/server_tests/memmachine_server/common/configuration/test_database_conf.py",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -484,6 +484,21 @@ def test_sqlite_vec_vector_store_build_config():\n     assert config.path == \"vec.db\"\n \n \n+def test_qdrant_conf_pool_size():\n+    default_conf = QdrantConf()\n+    assert default_conf.pool_size is None\n+\n+    conf = SupportedDB.QDRANT.build_config({\"pool_size\": 64})\n+    assert isinstance(conf, QdrantConf)\n+    assert conf.pool_size == 64\n+\n+\n+@pytest.mark.parametrize(\"value\", [0, -5])\n+def test_qdrant_conf_pool_size_must_be_positive(value):\n+    with pytest.raises(ValueError, match=\"pool_size\"):\n+        SupportedDB.QDRANT.build_config({\"pool_size\": value})\n+\n+\n def test_resolve_paths_takes_relative_sqlite_paths_from_the_directory(tmp_path):\n     databases = DatabasesConf.parse(\n         {"
+  },
+  {
+   "filename": "packages/server/server_tests/memmachine_server/common/resource_manager/test_database_manager.py",
+   "status": "modified",
+   "additions": 48,
+   "deletions": 0,
+   "patch": "@@ -494,6 +494,54 @@ async def test_qdrant_client_kwargs_forwarded(tmp_path):\n     assert call_kwargs[\"api_key\"] == \"secret-key\"\n \n \n+async def _build_qdrant_client_kwargs(qdrant_conf: QdrantConf, tmp_path) -> dict:\n+    conf = _qdrant_only_conf()\n+    conf.qdrant_confs[\"qdrant1\"] = qdrant_conf\n+\n+    mock_client = AsyncMock()\n+    mock_client.get_collections = AsyncMock(return_value=[])\n+    mock_client.close = AsyncMock()\n+\n+    with (\n+        patch(\n+            \"memmachine_server.common.vector_store.qdrant_vector_store.QdrantVectorStoreParams\",\n+        ),\n+        patch(\n+            \"memmachine_server.common.vector_store.qdrant_vector_store.QdrantVectorStore\",\n+        ) as mock_store_cls,\n+        patch(\n+            \"qdrant_client.AsyncQdrantClient\",\n+            return_value=mock_client,\n+        ) as mock_cls,\n+    ):\n+        mock_store_cls.return_value.startup = AsyncMock()\n+        builder = DatabaseManager(conf)\n+        await builder.async_get_qdrant_client(\"qdrant1\")\n+\n+    return dict(mock_cls.call_args.kwargs)\n+\n+\n+@pytest.mark.asyncio\n+async def test_qdrant_pool_size_forwarded(tmp_path):\n+    \"\"\"pool_size is forwarded to AsyncQdrantClient when configured.\"\"\"\n+    call_kwargs = await _build_qdrant_client_kwargs(\n+        QdrantConf(host=\"localhost\", pool_size=64),\n+        tmp_path,\n+    )\n+\n+    assert call_kwargs[\"pool_size\"] == 64\n+\n+\n+@pytest.mark.asyncio\n+async def test_qdrant_pool_size_omitted_by_default(tmp_path):\n+    \"\"\"Unset pool_size keeps the Qdrant client's own default.\"\"\"\n+    call_kwargs = await _build_qdrant_client_kwargs(\n+        QdrantConf(host=\"localhost\"), tmp_path\n+    )\n+\n+    assert \"pool_size\" not in call_kwargs\n+\n+\n @pytest.mark.asyncio\n async def test_qdrant_api_key_omitted_when_empty(tmp_path):\n     \"\"\"api_key is not forwarded when it is the empty default.\"\"\""
+  },
+  {
+   "filename": "packages/server/src/memmachine_server/common/configuration/database_conf.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 0,
+   "patch": "@@ -253,6 +253,18 @@ class QdrantConf(MetricsFactoryIdMixin, YamlSerializableMixin, ApiKeyMixin):\n         default=False,\n         description=\"Whether to use HTTPS/TLS for Qdrant communication\",\n     )\n+    pool_size: int | None = Field(\n+        default=None,\n+        gt=0,\n+        description=(\n+            \"Most connections each client opens to a remote Qdrant; requests \"\n+            \"beyond it wait for a free one. Idle connections are kept up to this \"\n+            \"number instead of 20, so fewer are closed and reopened under load. \"\n+            \"With prefer_grpc, also the number of gRPC channels, on localhost \"\n+            \"too. Over HTTP, no effect on localhost. Unset keeps the client's \"\n+            \"defaults: 100 connections, 20 kept idle, 3 gRPC channels.\"\n+        ),\n+    )\n     request_timeout_seconds: int = Field(\n         default=30,\n         gt=0,"
+  },
+  {
+   "filename": "packages/server/src/memmachine_server/common/resource_manager/database_manager.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -701,6 +701,8 @@ async def async_get_qdrant_client(\n             }\n             if conf.api_key.get_secret_value():\n                 client_kwargs[\"api_key\"] = conf.api_key.get_secret_value()\n+            if conf.pool_size is not None:\n+                client_kwargs[\"pool_size\"] = conf.pool_size\n \n             client = AsyncQdrantClient(**client_kwargs)\n "
+  }
+ ],
+ "test_files": [
+  "packages/server/server_tests/memmachine_server/common/configuration/test_database_conf.py",
+  "packages/server/server_tests/memmachine_server/common/resource_manager/test_database_manager.py"
+ ]
+}

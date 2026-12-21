@@ -1,0 +1,42 @@
+{
+ "repo": "cachix/devenv",
+ "number": 3444,
+ "url": "https://github.com/cachix/devenv/pull/3444",
+ "title": "fix(postgres): stop the temporary server if setup is interrupted",
+ "merged_at": "2026-12-15T11:12:51Z",
+ "files": [
+  {
+   "filename": "src/modules/services/postgres.nix",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 0,
+   "patch": "@@ -173,11 +173,25 @@ let\n       OLDPGHOST=\"$PGHOST\"\n       PGHOST=${q runtimeDir}\n \n+      # pg_ctl daemonizes the temporary server. A signal during initial\n+      # database setup (process-compose gives up on the readiness probe)\n+      # would otherwise leave postmaster.pid behind.\n+      cleanup_temp_server() {\n+        local status=$?\n+        trap - EXIT INT TERM\n+        pg_ctl -D \"$PGDATA\" -m fast -w stop || true\n+        exit \"$status\"\n+      }\n+      trap cleanup_temp_server EXIT\n+      trap 'exit 130' INT\n+      trap 'exit 143' TERM\n+\n       pg_ctl -D \"$PGDATA\" -w start -o \"-c unix_socket_directories=${runtimeDir} -c listen_addresses= -p ${toString allocatedPort}\"\n       ${setupInitialDatabases}\n \n       ${runInitialScript}\n       pg_ctl -D \"$PGDATA\" -m fast -w stop\n+      trap - EXIT INT TERM\n       PGHOST=\"$OLDPGHOST\"\n       unset OLDPGHOST\n     else"
+  },
+  {
+   "filename": "tests/postgres-setup-interrupt/.test-config.yml",
+   "status": "added",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,4 @@\n+# Builds the generated setup script with mocked pg_ctl. No devenv shell.\n+use_shell: false\n+use_tmp_dir: false\n+git_init: false"
+  },
+  {
+   "filename": "tests/postgres-setup-interrupt/.test.sh",
+   "status": "added",
+   "additions": 95,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,95 @@\n+#!/usr/bin/env bash\n+# SIGINT during the initial-database setup must stop the temporary postmaster.\n+# process-compose sends that signal when the readiness probe gives up.\n+set -euo pipefail\n+\n+here=$(cd \"$(dirname \"$0\")\" && pwd)\n+root=$(cd \"$here/../..\" && pwd)\n+postgres_nix=$root/src/modules/services/postgres.nix\n+work=$(mktemp -d)\n+trap 'rm -rf \"$work\"' EXIT\n+\n+if [[ -n ${NIXPKGS:-} && -e ${NIXPKGS}/default.nix ]]; then\n+  nixpkgs=$NIXPKGS\n+elif [[ -e ${HOME}/.nix-defexpr/channels/nixpkgs/default.nix ]]; then\n+  nixpkgs=${HOME}/.nix-defexpr/channels/nixpkgs\n+else\n+  nixpkgs=$(nix eval --raw \\\n+    --extra-experimental-features 'nix-command flakes' \\\n+    --impure \\\n+    --expr \"(builtins.getFlake \\\"$root\\\").inputs.nixpkgs.outPath\")\n+fi\n+export NIX_PATH=\"nixpkgs=$nixpkgs\"\n+\n+out=$(nix-build \"$here/eval.nix\" \\\n+  --arg postgresNix \"$postgres_nix\" \\\n+  --no-out-link)\n+\n+start_bin=$(cat \"$out\")\n+setup=$(grep -o '/nix/store/[^ \"]*/bin/setup-postgres' \"$start_bin\" | head -1)\n+if [[ ! -x ${setup:-} ]]; then\n+  echo \"setup-postgres not found in $start_bin\"\n+  exit 2\n+fi\n+\n+export MOCK_LOG=$work/mock.log\n+export MOCK_PSQL_SLEEP=60\n+export PGDATA=$work/pgdata\n+export PGHOST=$work/sock\n+mkdir -p \"$PGHOST\"\n+\n+set -m\n+\"$setup\" >\"$work/setup.out\" 2>\"$work/setup.err\" &\n+pid=$!\n+\n+deadline=$((SECONDS + 20))\n+ready=0\n+while [[ $SECONDS -lt $deadline ]]; do\n+  if grep -q 'pg_ctl .* start' \"$MOCK_LOG\" 2>/dev/null && grep -q 'psql ' \"$MOCK_LOG\" 2>/dev/null; then\n+    ready=1\n+    break\n+  fi\n+  if ! kill -0 \"$pid\" 2>/dev/null; then\n+    break\n+  fi\n+  sleep 0.1\n+done\n+\n+if [[ $ready -ne 1 ]]; then\n+  echo \"setup never reached the temporary server\"\n+  echo \"--- mock ---\"\n+  cat \"$MOCK_LOG\" 2>/dev/null || true\n+  echo \"--- stderr ---\"\n+  cat \"$work/setup.err\" || true\n+  exit 2\n+fi\n+\n+# shutdown.signal = 2 (SIGINT), the same signal process-compose uses.\n+kill -INT -- \"-$pid\" || true\n+set +m\n+status=0\n+wait \"$pid\" || status=$?\n+\n+echo \"SETUP_STATUS=$status\"\n+cat \"$MOCK_LOG\"\n+\n+fail=0\n+if grep -q 'pg_ctl .* stop' \"$MOCK_LOG\"; then\n+  echo \"STOP=yes\"\n+else\n+  echo \"STOP=no\"\n+  fail=1\n+fi\n+if [[ -f $PGDATA/postmaster.pid ]]; then\n+  echo \"PIDFILE=left\"\n+  fail=1\n+else\n+  echo \"PIDFILE=gone\"\n+fi\n+if [[ -f $PGDATA/.devenv_initialized ]]; then\n+  echo \"MARKER=present\"\n+  fail=1\n+else\n+  echo \"MARKER=absent\"\n+fi\n+exit \"$fail\""
+  },
+  {
+   "filename": "tests/postgres-setup-interrupt/eval.nix",
+   "status": "added",
+   "additions": 87,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,87 @@\n+# Build setup-postgres with stand-in initdb/pg_ctl/psql so the interrupt\n+# path can be tested without a real PostgreSQL server.\n+{ pkgs ? import <nixpkgs> { }\n+, postgresNix\n+}:\n+let\n+  lib = pkgs.lib;\n+  mockInitdb = pkgs.writeShellScriptBin \"initdb\" ''\n+    set -eu\n+    mkdir -p \"$PGDATA\"\n+    touch \"$PGDATA/PG_VERSION\"\n+  '';\n+  mockPgCtl = pkgs.writeShellScriptBin \"pg_ctl\" ''\n+    set -eu\n+    data=\"\"\n+    mode=\"\"\n+    prev=\"\"\n+    for arg in \"$@\"; do\n+      if [ \"$prev\" = \"-D\" ]; then\n+        data=$arg\n+      fi\n+      case \"$arg\" in\n+        start|stop) mode=$arg ;;\n+      esac\n+      prev=$arg\n+    done\n+    printf 'pg_ctl %s\\n' \"$*\" >> \"''${MOCK_LOG:?}\"\n+    if [ \"$mode\" = start ]; then\n+      printf '99999\\n' > \"$data/postmaster.pid\"\n+    elif [ \"$mode\" = stop ]; then\n+      rm -f \"$data/postmaster.pid\"\n+    fi\n+  '';\n+  mockPsql = pkgs.writeShellScriptBin \"psql\" ''\n+    set -eu\n+    printf 'psql %s\\n' \"$*\" >> \"''${MOCK_LOG:?}\"\n+    # Stay inside the window between pg_ctl start and pg_ctl stop.\n+    sleep \"''${MOCK_PSQL_SLEEP:-60}\"\n+  '';\n+  fakePostgres = pkgs.symlinkJoin {\n+    name = \"fake-postgres\";\n+    paths = [\n+      mockInitdb\n+      mockPgCtl\n+      mockPsql\n+    ];\n+  };\n+  eval = lib.evalModules {\n+    specialArgs = { inherit pkgs; };\n+    modules = [\n+      ({ ... }: {\n+        options.changelogs = lib.mkOption {\n+          type = lib.types.listOf lib.types.anything;\n+          default = [ ];\n+        };\n+        options.packages = lib.mkOption {\n+          type = lib.types.listOf lib.types.package;\n+          default = [ ];\n+        };\n+        options.env = lib.mkOption {\n+          type = lib.types.lazyAttrsOf lib.types.anything;\n+          default = { };\n+        };\n+        options.processes = lib.mkOption {\n+          type = lib.types.lazyAttrsOf lib.types.anything;\n+          default = { };\n+        };\n+        options.assertions = lib.mkOption {\n+          type = lib.types.listOf lib.types.unspecified;\n+          default = [ ];\n+        };\n+      })\n+      {\n+        env.DEVENV_RUNTIME = \"/tmp/devenv-runtime\";\n+        env.DEVENV_STATE = \"/tmp/devenv-state\";\n+        services.postgres.enable = true;\n+        services.postgres.package = fakePostgres;\n+        services.postgres.createDatabase = false;\n+        services.postgres.initialDatabases = [\n+          { name = \"appdb\"; }\n+        ];\n+      }\n+      postgresNix\n+    ];\n+  };\n+in\n+pkgs.writeText \"start-postgres-exec\" eval.config.processes.postgres.exec"
+  }
+ ],
+ "test_files": [
+  "tests/postgres-setup-interrupt/.test-config.yml",
+  "tests/postgres-setup-interrupt/.test.sh",
+  "tests/postgres-setup-interrupt/eval.nix"
+ ]
+}

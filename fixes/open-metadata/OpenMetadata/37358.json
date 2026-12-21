@@ -1,0 +1,26 @@
+{
+ "repo": "open-metadata/OpenMetadata",
+ "number": 37358,
+ "url": "https://github.com/open-metadata/OpenMetadata/pull/37358",
+ "title": "fix(search): scope precise entity counts to their index",
+ "merged_at": "2026-12-21T00:30:51Z",
+ "files": [
+  {
+   "filename": "openmetadata-service/src/main/java/org/openmetadata/service/search/SearchEntityTypeCounts.java",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 3,
+   "patch": "@@ -177,7 +177,8 @@ private void addType(\n     ObjectNode bucket = aggregations.putObject(settings.type());\n     bucket.set(\"filter\", indexFilter);\n     if (settings.probe()) {\n-      addPrecisionAggregations(bucket, broad, queries.build(perType, settings.precise()));\n+      addPrecisionAggregations(\n+          bucket, broad, queries.build(perType, settings.precise()), indexFilter);\n     }\n   }\n \n@@ -211,10 +212,13 @@ private JsonNode filteredQuery(ObjectNode prepared) throws IOException {\n     return query;\n   }\n \n-  private void addPrecisionAggregations(ObjectNode bucket, ObjectNode broad, ObjectNode precise)\n+  private void addPrecisionAggregations(\n+      ObjectNode bucket, ObjectNode broad, ObjectNode precise, ObjectNode indexFilter)\n       throws IOException {\n     ObjectNode children = bucket.putObject(\"aggs\");\n-    children.putObject(PRECISE).set(\"filter\", filteredQuery(precise));\n+    ObjectNode scoped = children.putObject(PRECISE).putObject(\"filter\").putObject(\"bool\");\n+    scoped.set(\"must\", filteredQuery(precise));\n+    scoped.set(\"filter\", indexFilter);\n     ObjectNode probe = children.putObject(PROBE).putObject(\"top_hits\");\n     probe.put(\"size\", SearchRankingHelper.identityProbeSize()).put(\"track_scores\", true);\n     probe"
+  },
+  {
+   "filename": "openmetadata-service/src/test/java/org/openmetadata/service/search/SearchEntityTypeCountsTest.java",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 1,
+   "patch": "@@ -134,6 +134,33 @@ void countsMultipleTypesWithOneEngineRequest() throws IOException {\n     assertEquals(3, result.at(\"/_shards/total\").intValue());\n   }\n \n+  @Test\n+  void preciseQueriesAreScopedToEachEntityIndex() throws IOException {\n+    SearchEntityTypeCounts counts =\n+        new SearchEntityTypeCounts(\n+            repository,\n+            (request, settings) -> {\n+              ObjectNode prepared = prepared(request, settings);\n+              prepared\n+                  .putObject(\"query\")\n+                  .putObject(\"match_phrase\")\n+                  .put(\"description\", \"data quality\");\n+              return prepared;\n+            },\n+            (body, index) -> {\n+              for (String type : List.of(\"databaseSchema\", \"table\")) {\n+                JsonNode precise = body.at(\"/aggs/\" + type + \"/aggs/precise/filter/bool\");\n+                assertEquals(\n+                    repository.getIndexOrAliasName(type),\n+                    precise.at(\"/filter/term/_index\").asText());\n+                assertEquals(\"data quality\", precise.at(\"/must/match_phrase/description\").asText());\n+              }\n+              return response(body);\n+            },\n+            this::unexpectedHint);\n+    search(counts, request().withQuery(\"data quality\"), \"table,databaseSchema\", ranked);\n+  }\n+\n   @Test\n   void precisionIsSelectedIndependentlyForEachType() throws IOException {\n     SearchEntityTypeCounts counts =\n@@ -209,7 +236,8 @@ void postFilterAndRequestContextArePreservedWithoutMutatingInput() throws IOExce\n               for (int i = 0; i < types.size(); i++) {\n                 String target = repository.getIndexOrAliasName(types.get(i));\n                 JsonNode broad = body.at(\"/query/bool/should/\" + i + \"/bool/must/bool\");\n-                JsonNode precise = body.at(\"/aggs/\" + types.get(i) + \"/aggs/precise/filter/bool\");\n+                JsonNode precise =\n+                    body.at(\"/aggs/\" + types.get(i) + \"/aggs/precise/filter/bool/must/bool\");\n                 assertEquals(filter, broad.path(\"filter\"));\n                 assertEquals(filter, precise.path(\"filter\"));\n                 assertEquals(target, broad.at(\"/must/term/target\").asText());"
+  }
+ ],
+ "test_files": [
+  "openmetadata-service/src/test/java/org/openmetadata/service/search/SearchEntityTypeCountsTest.java"
+ ]
+}

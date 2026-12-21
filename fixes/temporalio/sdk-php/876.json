@@ -1,0 +1,49 @@
+{
+ "repo": "temporalio/sdk-php",
+ "number": 876,
+ "url": "https://github.com/temporalio/sdk-php/pull/876",
+ "title": "fix(envconfig): normalize underscores to hyphens in gRPC metadata keys",
+ "merged_at": "2026-12-15T16:56:32Z",
+ "files": [
+  {
+   "filename": "src/Common/EnvConfig/Client/ConfigEnv.php",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 18,
+   "patch": "@@ -132,28 +132,12 @@ private static function fetchTlsConfig(array $env): ?ConfigTls\n      * Reads all environment variables with prefix TEMPORAL_GRPC_META_\n      * and converts them to gRPC metadata headers.\n      *\n-     * Header names are transformed:\n-     * - Converted to lowercase\n-     * - Underscores (_) are replaced with hyphens (-)\n-     *\n-     * Example: TEMPORAL_GRPC_META_X_CUSTOM_HEADER=value\n-     * Results in: ['x-custom-header' => 'value']\n-     *\n      * @return array<non-empty-string, string>\n      */\n     private static function fetchGrpcMeta(array $env): array\n     {\n-        $meta = self::getByPrefix($env, 'TEMPORAL_GRPC_META_', stripPrefix: true);\n-        $result = [];\n-\n-        foreach ($meta as $key => $value) {\n-            // Transform header name: lowercase and replace _ with -\n-            /** @var non-empty-string $headerName */\n-            $headerName = \\str_replace('_', '-', $key);\n-            $result[$headerName] = $value;\n-        }\n-\n-        return $result;\n+        /** @var array<non-empty-string, string> */\n+        return self::getByPrefix($env, 'TEMPORAL_GRPC_META_', stripPrefix: true);\n     }\n \n     /**"
+  },
+  {
+   "filename": "src/Common/EnvConfig/Client/ConfigProfile.php",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 8,
+   "patch": "@@ -44,7 +44,7 @@ final class ConfigProfile\n \n     /**\n      * gRPC metadata headers to send with requests.\n-     * Keys are normalized to lowercase.\n+     * Keys are normalized to lowercase with underscores replaced by hyphens.\n      *\n      * @var array<non-empty-lowercase-string, list<string>>\n      */\n@@ -82,10 +82,10 @@ public function __construct(\n         // If TLS config not provided, create default if API key is set\n         $this->tlsConfig = $tlsConfig ?? ($this->apiKey === null ? null : new ConfigTls());\n \n-        // Normalize gRPC metadata keys to lowercase per gRPC spec\n+        // Normalize gRPC metadata keys to lowercase and replace underscores with hyphens\n         $meta = [];\n         foreach ($grpcMeta as $key => $value) {\n-            $meta[\\strtolower($key)] = \\is_array($value) ? $value : [$value];\n+            $meta[self::normalizeGrpcMetaKey($key)] = \\is_array($value) ? $value : [$value];\n         }\n         $this->grpcMeta = $meta;\n \n@@ -190,10 +190,10 @@ private static function mergeTlsConfigs(?ConfigTls $to, ?ConfigTls $from): ?Conf\n     }\n \n     /**\n-     * Merge two gRPC metadata arrays with lowercase key normalization.\n+     * Merge two gRPC metadata arrays with key normalization.\n      *\n-     * Keys are normalized to lowercase per gRPC specification. Values from the second array\n-     * replace values from the first array for duplicate keys (case-insensitive).\n+     * Keys are normalized to lowercase with underscores replaced by hyphens. Values from the second\n+     * array replace values from the first array for duplicate keys.\n      *\n      * @param array<non-empty-string, list<string>> $to Base metadata\n      * @param array<non-empty-string, list<string>> $from Metadata to merge (overrides base)\n@@ -203,16 +203,28 @@ private static function mergeGrpcMeta(array $to, array $from): array\n     {\n         $merged = [];\n         foreach ($to as $key => $values) {\n-            $merged[\\strtolower($key)] = $values;\n+            $merged[self::normalizeGrpcMetaKey($key)] = $values;\n         }\n \n         foreach ($from as $key => $values) {\n-            $merged[\\strtolower($key)] = $values;\n+            $merged[self::normalizeGrpcMetaKey($key)] = $values;\n         }\n \n         return $merged;\n     }\n \n+    /**\n+     * Normalize a gRPC metadata key to lowercase with underscores replaced by hyphens.\n+     *\n+     * @param non-empty-string $key\n+     * @return non-empty-lowercase-string\n+     */\n+    private static function normalizeGrpcMetaKey(string $key): string\n+    {\n+        /** @var non-empty-lowercase-string */\n+        return \\strtolower(\\str_replace('_', '-', $key));\n+    }\n+\n     /**\n      * Merge two codec configurations with the second taking precedence.\n      *"
+  },
+  {
+   "filename": "tests/Unit/Common/EnvConfig/Client/ConfigProfileTestCase.php",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -49,6 +49,10 @@ public static function provideGrpcMetaVariations(): \\Generator\n             ['Authorization' => 'Bearer token', 'X-API-Key' => 'key123'],\n             ['authorization' => ['Bearer token'], 'x-api-key' => ['key123']],\n         ];\n+        yield 'underscore keys normalized to hyphens' => [\n+            ['X_Custom_Header' => 'value', 'my_other_header' => 'value2'],\n+            ['x-custom-header' => ['value'], 'my-other-header' => ['value2']],\n+        ];\n     }\n \n     public function testConstructorInitializesBasicProperties(): void\n@@ -437,6 +441,35 @@ public function testMergeWithMergesGrpcMeta(): void\n         ], $merged->grpcMeta);\n     }\n \n+    public function testMergeWithOverridesUnderscoreGrpcMetaKeyWithHyphenatedKey(): void\n+    {\n+        // Arrange\n+        $base = new ConfigProfile(\n+            address: 'localhost:7233',\n+            namespace: 'default',\n+            apiKey: null,\n+            grpcMeta: [\n+                'X_Custom_Header' => ['toml-value'],\n+            ],\n+        );\n+        $override = new ConfigProfile(\n+            address: null,\n+            namespace: null,\n+            apiKey: null,\n+            grpcMeta: [\n+                'x-custom-header' => ['env-value'],\n+            ],\n+        );\n+\n+        // Act\n+        $merged = $base->mergeWith($override);\n+\n+        // Assert\n+        self::assertSame([\n+            'x-custom-header' => ['env-value'],\n+        ], $merged->grpcMeta);\n+    }\n+\n     public function testMergeWithNullOverrideKeepsBaseValues(): void\n     {\n         // Arrange"
+  },
+  {
+   "filename": "tests/Unit/Common/EnvConfig/Client/ConfigTomlTestCase.php",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -1001,4 +1001,25 @@ public function testToTomlRoundTripPreservesProfileOrder(): void\n         self::assertArrayHasKey('alpha', $roundTrip->profiles);\n         self::assertArrayHasKey('beta', $roundTrip->profiles);\n     }\n+\n+    public function testFromStringNormalizesGrpcMetaUnderscoresToHyphens(): void\n+    {\n+        // Arrange\n+        $toml = <<<'TOML'\n+            [profile.default]\n+            address = \"127.0.0.1:7233\"\n+            [profile.default.grpc_meta]\n+            X_Custom_Header = \"from-toml\"\n+            another_header = \"value2\"\n+            TOML;\n+\n+        // Act\n+        $config = ConfigToml::fromString($toml);\n+\n+        // Assert\n+        self::assertSame([\n+            'x-custom-header' => ['from-toml'],\n+            'another-header' => ['value2'],\n+        ], $config->profiles['default']->grpcMeta);\n+    }\n }"
+  },
+  {
+   "filename": "tests/Unit/Common/EnvConfig/ConfigClientTestCase.php",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 7,
+   "patch": "@@ -541,11 +541,11 @@ public function testGrpcMetadataKeysNormalizedToLowercase(): void\n \n         // Assert\n         self::assertArrayHasKey('temporal-namespace', $profile->grpcMeta);\n-        self::assertArrayHasKey('temporal_client', $profile->grpcMeta);\n-        self::assertArrayHasKey('custom_header', $profile->grpcMeta);\n+        self::assertArrayHasKey('temporal-client', $profile->grpcMeta);\n+        self::assertArrayHasKey('custom-header', $profile->grpcMeta);\n         self::assertSame(['value1'], $profile->grpcMeta['temporal-namespace']);\n-        self::assertSame(['value2'], $profile->grpcMeta['temporal_client']);\n-        self::assertSame(['value3'], $profile->grpcMeta['custom_header']);\n+        self::assertSame(['value2'], $profile->grpcMeta['temporal-client']);\n+        self::assertSame(['value3'], $profile->grpcMeta['custom-header']);\n     }\n \n     public function testGrpcMetadataStringValuesConvertedToArrays(): void\n@@ -593,11 +593,13 @@ public function testGrpcMetadataMergeWithNormalization(): void\n         $merged = $profile1->mergeWith($profile2);\n \n         // Assert\n-        self::assertArrayHasKey('temporal_namespace', $merged->grpcMeta);\n+        self::assertCount(3, $merged->grpcMeta);\n+        self::assertArrayHasKey('temporal-namespace', $merged->grpcMeta);\n+        self::assertArrayNotHasKey('temporal_namespace', $merged->grpcMeta);\n         self::assertArrayHasKey('custom-header', $merged->grpcMeta);\n         self::assertArrayHasKey('new-header', $merged->grpcMeta);\n-        // Values should be replaced for same key (case-insensitive)\n-        self::assertSame(['value2'], $merged->grpcMeta['temporal_namespace']);\n+        // Values should be replaced for same key (case-insensitive and underscore-to-hyphen)\n+        self::assertSame(['value2'], $merged->grpcMeta['temporal-namespace']);\n         self::assertSame(['base'], $merged->grpcMeta['custom-header']);\n         self::assertSame(['new'], $merged->grpcMeta['new-header']);\n     }"
+  }
+ ],
+ "test_files": [
+  "tests/Unit/Common/EnvConfig/Client/ConfigProfileTestCase.php",
+  "tests/Unit/Common/EnvConfig/Client/ConfigTomlTestCase.php",
+  "tests/Unit/Common/EnvConfig/ConfigClientTestCase.php"
+ ]
+}

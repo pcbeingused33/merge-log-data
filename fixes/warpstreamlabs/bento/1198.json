@@ -1,0 +1,33 @@
+{
+ "repo": "warpstreamlabs/bento",
+ "number": 1198,
+ "url": "https://github.com/warpstreamlabs/bento/pull/1198",
+ "title": "fix(file): return the close error for the all-bytes output",
+ "merged_at": "2026-12-17T17:05:51Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.\n \n ### Fixed\n \n+ - The `file` output with the `all-bytes` codec now returns the error from closing the file instead of acknowledging the message when the close fails\n  - `json_schema` processor now accepts `https://` URLs in `schema_path` @Omar1H1\n  - `opensearch` output now cancels in-flight bulk requests triggered mid-batch when the batch context is cancelled @pcbeingused333\n  - `open_telemetry_collector` and `jaeger` tracers now follow an incoming parent span's sampling decision, applying the configured ratio only to root spans @piratecarrot"
+  },
+  {
+   "filename": "internal/impl/io/output_file.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 3,
+   "patch": "@@ -174,10 +174,9 @@ func (w *fileWriter) Write(ctx context.Context, msg *service.Message) error {\n \n \tif w.appendMode {\n \t\tw.handle = handle\n-\t} else {\n-\t\t_ = handle.Close()\n+\t\treturn nil\n \t}\n-\treturn nil\n+\treturn handle.Close()\n }\n \n func (w *fileWriter) Close(ctx context.Context) error {"
+  },
+  {
+   "filename": "internal/impl/io/output_file_test.go",
+   "status": "modified",
+   "additions": 124,
+   "deletions": 0,
+   "patch": "@@ -1,15 +1,139 @@\n package io\n \n import (\n+\t\"context\"\n+\t\"errors\"\n+\t\"fmt\"\n+\t\"io\"\n+\t\"io/fs\"\n \t\"os\"\n \t\"path/filepath\"\n \t\"testing\"\n+\t\"time\"\n \n \t\"github.com/stretchr/testify/require\"\n \n+\t\"github.com/warpstreamlabs/bento/internal/filepath/ifs\"\n \t\"github.com/warpstreamlabs/bento/public/service\"\n )\n \n+var errCloseFailed = errors.New(\"close failed\")\n+\n+// closeFailFS wraps the OS filesystem and returns a file whose Close fails\n+// after a successful write. Network filesystems can report a failed write only\n+// when the file is closed.\n+type closeFailFS struct {\n+\tifs.FS\n+}\n+\n+func (f closeFailFS) OpenFile(name string, flag int, perm fs.FileMode) (fs.File, error) {\n+\tfile, err := f.FS.OpenFile(name, flag, perm)\n+\tif err != nil {\n+\t\treturn nil, err\n+\t}\n+\treturn closeFailFile{File: file}, nil\n+}\n+\n+type closeFailFile struct {\n+\tfs.File\n+}\n+\n+func (f closeFailFile) Write(p []byte) (int, error) {\n+\tw, ok := f.File.(io.Writer)\n+\tif !ok {\n+\t\treturn 0, errors.New(\"file is not writable\")\n+\t}\n+\treturn w.Write(p)\n+}\n+\n+func (f closeFailFile) Close() error {\n+\terr := f.File.Close()\n+\treturn errors.Join(err, errCloseFailed)\n+}\n+\n+func TestFileWriterAllBytesReturnsCloseError(t *testing.T) {\n+\tdir := t.TempDir()\n+\tpath := filepath.Join(dir, \"out.bin\")\n+\n+\tenv := service.NewEnvironment()\n+\tenv.UseFS(service.NewFS(closeFailFS{FS: ifs.OS()}))\n+\tsb := env.NewStreamBuilder()\n+\trequire.NoError(t, sb.AddOutputYAML(fmt.Sprintf(`\n+file:\n+  path: %q\n+  codec: all-bytes\n+`, path)))\n+\tproduce, err := sb.AddProducerFunc()\n+\trequire.NoError(t, err)\n+\tstrm, err := sb.Build()\n+\trequire.NoError(t, err)\n+\n+\tctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)\n+\tdefer cancel()\n+\tt.Cleanup(func() {\n+\t\t_ = strm.StopWithin(5 * time.Second)\n+\t})\n+\n+\tdone := make(chan struct{})\n+\tgo func() {\n+\t\tdefer close(done)\n+\t\t_ = strm.Run(ctx)\n+\t}()\n+\n+\trequire.ErrorIs(t, produce(ctx, service.NewMessage([]byte(\"payload\"))), errCloseFailed)\n+\n+\tgot, err := os.ReadFile(path)\n+\trequire.NoError(t, err)\n+\trequire.Equal(t, \"payload\", string(got))\n+\tcancel()\n+\tselect {\n+\tcase <-done:\n+\tcase <-time.After(5 * time.Second):\n+\t\tt.Fatal(\"stream did not stop\")\n+\t}\n+}\n+\n+func TestFileWriterAllBytesWritesMessage(t *testing.T) {\n+\tdir := t.TempDir()\n+\tpath := filepath.Join(dir, \"out.bin\")\n+\tinterp, err := service.NewInterpolatedString(path)\n+\trequire.NoError(t, err)\n+\n+\twriter, err := newFileWriter(interp, \"all-bytes\", service.MockResources())\n+\trequire.NoError(t, err)\n+\tt.Cleanup(func() {\n+\t\trequire.NoError(t, writer.Close(t.Context()))\n+\t})\n+\n+\trequire.NoError(t, writer.Write(t.Context(), service.NewMessage([]byte(\"payload\"))))\n+\n+\tgot, err := os.ReadFile(path)\n+\trequire.NoError(t, err)\n+\trequire.Equal(t, \"payload\", string(got))\n+}\n+\n+func TestFileWriterLinesKeepsHandleAcrossWrites(t *testing.T) {\n+\tdir := t.TempDir()\n+\tpath := filepath.Join(dir, \"out.txt\")\n+\tinterp, err := service.NewInterpolatedString(path)\n+\trequire.NoError(t, err)\n+\n+\twriter, err := newFileWriter(interp, \"lines\", service.MockResources())\n+\trequire.NoError(t, err)\n+\tt.Cleanup(func() {\n+\t\trequire.NoError(t, writer.Close(t.Context()))\n+\t})\n+\n+\trequire.NoError(t, writer.Write(t.Context(), service.NewMessage([]byte(\"first\"))))\n+\trequire.NotNil(t, writer.handle)\n+\trequire.NoError(t, writer.Write(t.Context(), service.NewMessage([]byte(\"second\"))))\n+\trequire.NotNil(t, writer.handle)\n+\n+\tgot, err := os.ReadFile(path)\n+\trequire.NoError(t, err)\n+\trequire.Equal(t, \"first\\nsecond\\n\", string(got))\n+}\n+\n func TestFileWriterReopensAfterOpenFailure(t *testing.T) {\n \tdir := t.TempDir()\n \tpath := filepath.Join(dir, \"output.txt\")"
+  }
+ ],
+ "test_files": [
+  "internal/impl/io/output_file_test.go"
+ ]
+}

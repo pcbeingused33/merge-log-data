@@ -1,0 +1,33 @@
+{
+ "repo": "MacPaw/OpenAI",
+ "number": 513,
+ "url": "https://github.com/MacPaw/OpenAI/pull/513",
+ "title": "Bug: Decode code interpreter code and audio transcript stream events",
+ "merged_at": "2026-12-18T15:04:20Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -12,6 +12,7 @@ Compatibility promise: the public API is additive-only. Anything `public` is dep\n ### Fixed\n - Iterating `ModerationsResult.Moderation.Categories` or `CategoryScores` crashed at runtime (`CategoryScores` iterated as `(String, Bool)` over `Double` values, through `Mirror` and a forced cast). Both now yield their real values explicitly; `CategoryScores.makeIterator()` is now `IndexingIterator<[(String, Double)]>` (accepted API break, see the API breakage allowlist) ([#505](https://github.com/MacPaw/OpenAI/pull/505)).\n - `APIError` now decodes a numeric `code`, as sent by `llama.cpp` server, as its string form instead of failing to decode the error.\n+- Streamed code interpreter code events (`response.code_interpreter_call_code.delta` / `.done`) and audio transcript events (`response.audio.transcript.delta` / `.done`) failed with `unknownEventType` because the event names were misspelled.\n \n ## [0.6.1] - 2026-11-15\n "
+  },
+  {
+   "filename": "Sources/OpenAI/Private/Streaming/ModelResponseStreamEventType.swift",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 4,
+   "patch": "@@ -82,10 +82,10 @@ enum ModelResponseStreamEventType: String {\n     // The following events are not present in the API Reference at the moment, but they are in generated code, so we also include them just in case\n     case responseAudioDelta = \"response.audio.delta\"\n     case responseAudioDone = \"response.audio.done\"\n-    case responseAudioTranscriptDelta = \"response.audio_transcript.delta\"\n-    case responseAudioTranscriptDone = \"response.audio_transcript.done\"\n-    case responseCodeInterpreterCallCodeDelta = \"response.code_interpreter_call.code.delta\"\n-    case responseCodeInterpreterCallCodeDone = \"response.code_interpreter_call.code.done\"\n+    case responseAudioTranscriptDelta = \"response.audio.transcript.delta\"\n+    case responseAudioTranscriptDone = \"response.audio.transcript.done\"\n+    case responseCodeInterpreterCallCodeDelta = \"response.code_interpreter_call_code.delta\"\n+    case responseCodeInterpreterCallCodeDone = \"response.code_interpreter_call_code.done\"\n     case responseCodeInterpreterCallInProgress = \"response.code_interpreter_call.in_progress\"\n     case responseCodeInterpreterCallInterpreting = \"response.code_interpreter_call.interpreting\"\n     case responseCodeInterpreterCallCompleted = \"response.code_interpreter_call.completed\""
+  },
+  {
+   "filename": "Tests/OpenAITests/ModelResponseEventsStreamInterpreterTests.swift",
+   "status": "modified",
+   "additions": 83,
+   "deletions": 0,
+   "patch": "@@ -480,4 +480,87 @@ final class ModelResponseEventsStreamInterpreterTests: XCTestCase {\n         XCTAssertEqual(outcome.exitCode, 0)\n         XCTAssertEqual(event.sequenceNumber, 5)\n     }\n+\n+    func testParsesCodeInterpreterCallCodeDelta() async throws {\n+        let receivedEvent = try await parseEvent(\n+            type: \"response.code_interpreter_call_code.delta\",\n+            payload: [\"output_index\": 0, \"item_id\": \"ci_1\", \"delta\": \"print(1)\", \"sequence_number\": 1]\n+        )\n+\n+        guard case .codeInterpreterCall(.code(.delta(let event))) = receivedEvent else {\n+            XCTFail(\"Expected .codeInterpreterCall(.code(.delta)), got \\(receivedEvent)\")\n+            return\n+        }\n+        XCTAssertEqual(event.itemId, \"ci_1\")\n+        XCTAssertEqual(event.delta, \"print(1)\")\n+    }\n+\n+    func testParsesCodeInterpreterCallCodeDone() async throws {\n+        let receivedEvent = try await parseEvent(\n+            type: \"response.code_interpreter_call_code.done\",\n+            payload: [\"output_index\": 0, \"item_id\": \"ci_1\", \"code\": \"print(1)\", \"sequence_number\": 1]\n+        )\n+\n+        guard case .codeInterpreterCall(.code(.done(let event))) = receivedEvent else {\n+            XCTFail(\"Expected .codeInterpreterCall(.code(.done)), got \\(receivedEvent)\")\n+            return\n+        }\n+        XCTAssertEqual(event.itemId, \"ci_1\")\n+        XCTAssertEqual(event.code, \"print(1)\")\n+    }\n+\n+    func testParsesAudioTranscriptDelta() async throws {\n+        let receivedEvent = try await parseEvent(\n+            type: \"response.audio.transcript.delta\",\n+            payload: [\"delta\": \"Hi\", \"sequence_number\": 1]\n+        )\n+\n+        guard case .audioTranscript(.delta(let event)) = receivedEvent else {\n+            XCTFail(\"Expected .audioTranscript(.delta), got \\(receivedEvent)\")\n+            return\n+        }\n+        XCTAssertEqual(event.sequenceNumber, 1)\n+    }\n+\n+    func testParsesAudioTranscriptDone() async throws {\n+        let receivedEvent = try await parseEvent(\n+            type: \"response.audio.transcript.done\",\n+            payload: [\"sequence_number\": 1]\n+        )\n+\n+        guard case .audioTranscript(.done(let event)) = receivedEvent else {\n+            XCTFail(\"Expected .audioTranscript(.done), got \\(receivedEvent)\")\n+            return\n+        }\n+        XCTAssertEqual(event.sequenceNumber, 1)\n+    }\n+\n+    private func parseEvent(type: String, payload: [String: Any]) async throws -> ResponseStreamEvent {\n+        let expectation = XCTestExpectation(description: \"\\(type) event received\")\n+        var result: Result<ResponseStreamEvent, Error>?\n+\n+        interpreter.setCallbackClosures { event in\n+            Task {\n+                await MainActor.run {\n+                    result = .success(event)\n+                    expectation.fulfill()\n+                }\n+            }\n+        } onError: { error in\n+            Task {\n+                await MainActor.run {\n+                    result = .failure(error)\n+                    expectation.fulfill()\n+                }\n+            }\n+        }\n+\n+        let body = payload.merging([\"type\": type]) { _, new in new }\n+        let json = String(decoding: try JSONSerialization.data(withJSONObject: body), as: UTF8.self)\n+        interpreter.processData(Data(\"event: \\(type)\\ndata: \\(json)\\n\\n\".utf8))\n+\n+        await fulfillment(of: [expectation], timeout: 1.0)\n+\n+        return try XCTUnwrap(result, \"No event or error received for \\(type)\").get()\n+    }\n }"
+  }
+ ],
+ "test_files": [
+  "Tests/OpenAITests/ModelResponseEventsStreamInterpreterTests.swift"
+ ]
+}

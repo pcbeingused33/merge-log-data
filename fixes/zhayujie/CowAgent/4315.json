@@ -1,0 +1,26 @@
+{
+ "repo": "zhayujie/CowAgent",
+ "number": 4315,
+ "url": "https://github.com/zhayujie/CowAgent/pull/4315",
+ "title": "fix(memory): drop leading <think> blocks from summaries and Deep Dream",
+ "merged_at": "2026-12-10T14:04:24Z",
+ "files": [
+  {
+   "filename": "agent/memory/summarizer.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 2,
+   "patch": "@@ -9,6 +9,7 @@\n - Deep Dream: periodically distills daily memories → refined MEMORY.md + dream diary\n \"\"\"\n \n+import re\n import threading\n from typing import Optional, Callable, Any, List, Dict\n from pathlib import Path\n@@ -205,6 +206,14 @@ def _is_empty_sentinel(text: str) -> bool:\n     return s == \"\" or s == \"无\" or s.lower() == \"none\"\n \n \n+def _strip_leading_think(text: str) -> str:\n+    \"\"\"Drop the ``<think>`` blocks a reasoning model puts before its answer.\n+\n+    Only leading blocks: tags quoted inside the answer are part of it.\n+    \"\"\"\n+    return re.sub(r\"\\A(?:\\s*<think>[\\s\\S]*?</think>)+\", \"\", text or \"\")\n+\n+\n class MemoryFlushManager:\n     \"\"\"\n     Manages memory flush operations.\n@@ -609,7 +618,8 @@ def deep_dream(self, user_id: Optional[str] = None, lookback_days: int = 1, forc\n                     stream=False,\n                     system=_dream_system_prompt(),\n                 )\n-                raw = self._extract_response_text(self.llm_model.call(request)) or \"\"\n+                raw = _strip_leading_think(\n+                    self._extract_response_text(self.llm_model.call(request)))\n                 elapsed = _time.monotonic() - t0\n                 if raw.strip():\n                     logger.info(\n@@ -857,7 +867,7 @@ def _call_llm_for_summary(self, conversation_text: str) -> str:\n         )\n         \n         response = self.llm_model.call(request)\n-        return self._extract_response_text(response)\n+        return _strip_leading_think(self._extract_response_text(response))\n \n     @staticmethod\n     def _extract_first_meaningful_line(text: str, max_len: int = 120) -> str:"
+  },
+  {
+   "filename": "tests/test_summarizer_think_tags.py",
+   "status": "added",
+   "additions": 76,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,76 @@\n+\"\"\"A reasoning model's leading ``<think>`` block must not reach memory.\n+\n+Some OpenAI-compatible servers return the reasoning inline in ``content``.\n+The summary and Deep Dream paths wrote it to the daily file and MEMORY.md.\n+\"\"\"\n+\n+import sys\n+from datetime import datetime\n+from pathlib import Path\n+\n+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))\n+\n+from agent.memory.summarizer import MemoryFlushManager\n+\n+WINDOW = [\n+    {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"should the cache use copy-on-write?\"}]},\n+    {\"role\": \"assistant\", \"content\": [{\"type\": \"text\", \"text\": \"Yes, it keeps readers lock-free.\"}]},\n+]\n+\n+\n+class _FixedModel:\n+    def __init__(self, content):\n+        self.content = content\n+\n+    def call(self, request):\n+        return {\"choices\": [{\"message\": {\"content\": self.content}}]}\n+\n+\n+def _flush(workspace, answer):\n+    manager = MemoryFlushManager(workspace, _FixedModel(answer))\n+    injected = []\n+    if manager.flush_from_messages(WINDOW, context_summary_callback=injected.append):\n+        manager._last_flush_thread.join(timeout=30)\n+    written = \"\".join(p.read_text(encoding=\"utf-8\") for p in workspace.glob(\"memory/*.md\"))\n+    return written, injected\n+\n+\n+def test_flush_drops_the_reasoning_block(tmp_path):\n+    written, injected = _flush(\n+        tmp_path, \"<think>\\nsecret reasoning\\n</think>\\n\\n- the user picked copy-on-write\"\n+    )\n+\n+    assert injected == [\"- the user picked copy-on-write\"]\n+    assert \"secret reasoning\" not in written\n+\n+\n+def test_flush_treats_reasoning_followed_by_none_as_nothing_to_record(tmp_path):\n+    written, injected = _flush(tmp_path, \"<think>small talk only</think>\\n\\nNone\")\n+\n+    assert injected == []\n+    assert written == \"\"\n+\n+\n+def test_flush_keeps_a_think_tag_quoted_inside_the_summary(tmp_path):\n+    answer = \"- the proxy wraps reasoning in <think>...</think> tags\"\n+\n+    _, injected = _flush(tmp_path, answer)\n+\n+    assert injected == [answer]\n+\n+\n+def test_deep_dream_ignores_markers_inside_the_reasoning(tmp_path):\n+    (tmp_path / \"MEMORY.md\").write_text(\"- old fact\\n\", encoding=\"utf-8\")\n+    daily = tmp_path / \"memory\" / f\"{datetime.now():%Y-%m-%d}.md\"\n+    daily.parent.mkdir()\n+    daily.write_text(\"- talked about the cache\\n\", encoding=\"utf-8\")\n+    manager = MemoryFlushManager(\n+        tmp_path,\n+        _FixedModel(\n+            \"<think>I must emit [MEMORY] then [DREAM].</think>\\n\"\n+            \"[MEMORY]\\n- distilled fact\\n[DREAM]\\ndiary\"\n+        ),\n+    )\n+\n+    assert manager.deep_dream(force=True)\n+    assert (tmp_path / \"MEMORY.md\").read_text(encoding=\"utf-8\") == \"- distilled fact\\n\""
+  }
+ ],
+ "test_files": [
+  "tests/test_summarizer_think_tags.py"
+ ]
+}

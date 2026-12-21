@@ -1,0 +1,33 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 4911,
+ "url": "https://github.com/dagucloud/dagu/pull/4911",
+ "title": "fix(cloud): read saved service DAGs between console reports",
+ "merged_at": "2026-12-10T23:15:08Z",
+ "files": [
+  {
+   "filename": "internal/cmd/cloud_report_services.go",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 5,
+   "patch": "@@ -5,6 +5,7 @@ package cmd\n \n import (\n \t\"context\"\n+\t\"time\"\n \n \t\"github.com/dagucloud/dagu/v2/internal/cloudreport\"\n \t\"github.com/dagucloud/dagu/v2/internal/persis\"\n@@ -13,6 +14,11 @@ import (\n \t\"github.com/dagucloud/dagu/v2/internal/service/scheduler\"\n )\n \n+// cloudReportServicesDirectoryReadInterval bounds how long reports go without\n+// reading the DAG directory. It spans several reports at the default interval\n+// of one minute, and a DAG file changed outside Dagu waits this long at most.\n+const cloudReportServicesDirectoryReadInterval = 5 * time.Minute\n+\n // cloudReportServices reads the service DAGs that reports to Dagu Console\n // list as services, as GET /service-dags reads them.\n type cloudReportServices struct {\n@@ -21,14 +27,21 @@ type cloudReportServices struct {\n \thistory runtime.Manager\n \tbackoff schedulerstate.RestartBackoffStore\n \tpause   schedulerstate.PauseStore\n+\n+\t// now stands in for time.Now in tests.\n+\tnow func() time.Time\n+\t// readAt is when List last read the DAG directory. It needs no lock, as\n+\t// the reporter builds one report at a time.\n+\treadAt time.Time\n }\n \n-var _ cloudreport.ServiceDAGs = cloudReportServices{}\n+var _ cloudreport.ServiceDAGs = (*cloudReportServices)(nil)\n \n // List returns the service DAGs by name with their state. What cannot be\n // read of the restart backoff or of a pause only leaves out when the next\n-// restart is.\n-func (s cloudReportServices) List(ctx context.Context) ([]cloudreport.ServiceDAG, error) {\n+// restart is. Between reads of the DAG directory it reads the listing that the\n+// DAG store saved last, which a write through Dagu clears.\n+func (s *cloudReportServices) List(ctx context.Context) ([]cloudreport.ServiceDAG, error) {\n \tvar backoff map[string]schedulerstate.RestartBackoff\n \tif s.backoff != nil {\n \t\tbackoff, _ = s.backoff.Load(ctx)\n@@ -39,12 +52,22 @@ func (s cloudReportServices) List(ctx context.Context) ([]cloudreport.ServiceDAG\n \t\t\theld = true\n \t\t}\n \t}\n+\tnow := time.Now\n+\tif s.now != nil {\n+\t\tnow = s.now\n+\t}\n+\treadAt := now()\n+\tsaved := !s.readAt.IsZero() && readAt.Sub(s.readAt) < cloudReportServicesDirectoryReadInterval\n \tviews, _, err := scheduler.ListServiceDAGs(ctx, scheduler.ServiceDAGSources{\n \t\tDAGs: s.dags, Runs: s.runs, History: s.history, Backoff: backoff, Held: held,\n+\t\tSaved: saved,\n \t})\n \tif err != nil {\n \t\treturn nil, err\n \t}\n+\tif !saved {\n+\t\ts.readAt = readAt\n+\t}\n \tout := make([]cloudreport.ServiceDAG, 0, len(views))\n \tfor _, v := range views {\n \t\tdag := cloudreport.ServiceDAG{\n@@ -61,11 +84,11 @@ func (s cloudReportServices) List(ctx context.Context) ([]cloudreport.ServiceDAG\n }\n \n // Names returns the names of the service DAGs.\n-func (s cloudReportServices) Names(ctx context.Context) ([]string, error) {\n+func (s *cloudReportServices) Names(ctx context.Context) ([]string, error) {\n \treturn s.dags.ServiceDAGNames(ctx)\n }\n \n // HistoryDir returns the directory of a service DAG's run history.\n-func (s cloudReportServices) HistoryDir(name string) (string, bool) {\n+func (s *cloudReportServices) HistoryDir(name string) (string, bool) {\n \treturn s.runs.RunHistoryDir(name)\n }"
+  },
+  {
+   "filename": "internal/cmd/cloud_report_services_test.go",
+   "status": "added",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,52 @@\n+// Copyright (C) 2026 Yota Hamada\n+// SPDX-License-Identifier: GPL-3.0-or-later\n+\n+package cmd\n+\n+import (\n+\t\"testing\"\n+\t\"time\"\n+\n+\t\"github.com/dagucloud/dagu/v2/internal/test\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+// Between reads of the DAG directory, reports take the service DAGs from the\n+// listing that the DAG store saved. A DAG file written outside Dagu shows once\n+// the interval has passed; a DAG saved through Dagu shows in the next report.\n+func TestCloudReportServicesReadDirectoryOncePerInterval(t *testing.T) {\n+\tt.Parallel()\n+\n+\thelper := test.Setup(t, test.WithStatusPersistence())\n+\tdir := helper.Config.Paths.DAGsDir\n+\tspec := []byte(\"restart_policy: always\\nsteps:\\n  - run: echo ok\\n\")\n+\thelper.CreateDAGFile(t, dir, \"svc-a\", spec)\n+\tnow := time.Now()\n+\tsource := cloudReportServices{\n+\t\tdags: helper.DAGRepository, runs: helper.DAGRunRepository, history: helper.DAGRunMgr,\n+\t\tnow: func() time.Time { return now },\n+\t}\n+\tlist := func() []string {\n+\t\tt.Helper()\n+\t\tdags, err := source.List(t.Context())\n+\t\trequire.NoError(t, err)\n+\t\tnames := make([]string, 0, len(dags))\n+\t\tfor _, dag := range dags {\n+\t\t\tnames = append(names, dag.Name)\n+\t\t}\n+\t\treturn names\n+\t}\n+\tassert.Equal(t, []string{\"svc-a\"}, list())\n+\n+\thelper.CreateDAGFile(t, dir, \"svc-b\", spec)\n+\tnow = now.Add(cloudReportServicesDirectoryReadInterval - time.Second)\n+\tassert.Equal(t, []string{\"svc-a\"}, list())\n+\n+\tnow = now.Add(time.Second)\n+\tassert.Equal(t, []string{\"svc-a\", \"svc-b\"}, list())\n+\n+\trequire.NoError(t, helper.DAGRepository.Create(t.Context(), \"svc-c\", spec))\n+\tnow = now.Add(time.Second)\n+\tassert.Equal(t, []string{\"svc-a\", \"svc-b\", \"svc-c\"}, list())\n+}"
+  },
+  {
+   "filename": "internal/cmd/server.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -697,7 +697,7 @@ func cloudReportEvents(ctx *Context) cloudreport.Events {\n \t\tLease:         cloudReportLease(ctx.Config),\n \t\tStatuses:      ctx.Persistence.DAGRunRepository,\n \t\tRuns:          ctx.Persistence.DAGRunRepository,\n-\t\tServices: cloudReportServices{\n+\t\tServices: &cloudReportServices{\n \t\t\tdags: ctx.Persistence.DAGRepository, runs: ctx.Persistence.DAGRunRepository, history: ctx.DAGRunMgr,\n \t\t\tbackoff: ctx.Persistence.RestartBackoffStore, pause: ctx.Persistence.SchedulerPauseStore,\n \t\t},"
+  }
+ ],
+ "test_files": [
+  "internal/cmd/cloud_report_services_test.go"
+ ]
+}

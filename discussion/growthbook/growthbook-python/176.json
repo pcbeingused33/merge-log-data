@@ -1,0 +1,131 @@
+{
+ "repo": "growthbook/growthbook-python",
+ "number": 176,
+ "url": "https://github.com/growthbook/growthbook-python/pull/176",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-05T21:35:23Z",
+   "body": ""
+  },
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-07T10:27:26Z",
+   "body": "Thanks — the regression is real and well explained: since the strict-types change, `_is_numeric` only accepts\n`int`/`float`, so a `Decimal` from a DB driver is `\"unknown\"` and `$gt`/`$lt`/`$eq` silently stop matching. Widening `_is_numeric` to `numbers.Number` (minus `bool`/`complex`) is the right place to fix it.\n\nRequesting changes for two issues: signaling Decimal NaNs now crash feature evaluation (also raised by Greptile), and non-integer `Decimal`/`Fraction` values are compared exactly rather than as the double JS would see, so the fix only works for whole numbers. Details inline.\n\nOn parity with the TS SDK: `mongrule.ts` decides types with `typeof` and compares with native `<`/`>`/`===`, so every number there is an IEEE double. JS has no `Decimal`, so there is no direct counterpart; the closest faithful behaviour is \"compare it as the double it would become in JSON\", which is what `float()` did before 4.0.0."
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-07T10:27:46Z",
+   "body": ""
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-15T10:38:54Z",
+   "body": ""
+  },
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-15T11:50:25Z",
+   "body": "Thanks for the update. Converting at read time is a clean approach, and I re-ran every case from the earlier table: all of them now return a value, the non-integer `Decimal`/`Fraction` cases compare as doubles, and `Decimal` ids hash correctly. One blocking issue is left.\n\n**Signaling NaN still raises for nested arrays**\n\n`getPath` converts only one level (the attribute and its list elements). An array inside an array reaches `_elem_match` unconverted, so the inner `$elemMatch` calls `compare()` on the raw `Decimal`, and `val1 > val2` raises:\n\n```python\nevalCondition({\"a\": [[Decimal(\"sNaN\")]]},\n              {\"a\": {\"$elemMatch\": {\"$elemMatch\": {\"$gt\": 1}}}})\n# main: False    this branch: raises decimal.InvalidOperation\n```\n\nThis is the \"nested signaling NaNs\" Greptile still flags, and it takes down the whole feature evaluation, the same as the original P1. For the same reason, `[[Decimal(\"0.1\")]]` doesn't match `0.1` through a nested `$elemMatch` (JS would match). That one isn't a regression, since main is also `False`.\n\n**Suggestion:** extract the list/scalar conversion from `getPath` into a helper and apply it to each element in `_elem_match` too, so every nesting level converts its own values:\n\n```python\ndef _native_attribute(value: Any) -> Any:\n    if isinstance(value, list):\n        return [_to_native_number(v) for v in value]\n    return _to_native_number(value)\n```\n\nUse it in `getPath`, and in `_elem_match` right after the `None` check:\n\n```python\nfor item in attributeValue:\n    if item is None:\n        continue\n    item = _native_attribute(item)\n    ...\n```\n\nDict items are unaffected, since `_eval_condition` already reads their fields through `getPath`. Please add regression tests:\n\n```python\ndef test_nested_array_values(self):\n    nested = {\"$elemMatch\": {\"$elemMatch\": {\"$gt\": 1}}}\n    self.assertFalse(evalCondition({\"a\": [[Decimal(\"sNaN\")]]}, {\"a\": nested}))\n    self.assertTrue(evalCondition({\"a\": [[Decimal(\"0.1\")]]},\n                                  {\"a\": {\"$elemMatch\": {\"$elemMatch\": {\"$eq\": 0.1}}}}))\n```\n\n**nit: list copy on every lookup** (agree with Greptile's P2): `getPath` now copies and type-checks every list attribute on each rule evaluation, even for `$size`/`$exists`/`$type`. Not blocking, but converting lazily where values are compared, or returning the original list when it has no non-native numbers, would avoid the O(n) cost for large lists.\n\n**nit: numpy test never runs in CI**: numpy isn't in `requirements_dev.txt`, so `test_numpy_scalars` is always skipped. Either install numpy in one CI job, or drop numpy from the PR title."
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-18T11:08:48Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "bot",
+   "path": "growthbook/core.py",
+   "created_at": "2026-12-05T21:35:22Z",
+   "body": "<a href=\"\"><img alt=\"P1\" src=\"https://greptile-static-assets.s3.amazonaws.com/badges/p1.svg?v=9\" align=\"top\"></a> **Signaling NaNs crash feature checks**\n\n`_is_numeric` now accepts `Decimal('sNaN')`, but comparing it raises `decimal.InvalidOperation` under the default decimal settings. For example, `evalCondition({'age': Decimal('sNaN')}, {'age': {'$gt': 3}})` now raises at the self-comparison instead of returning `False`. `$eq` and literal equality also newly reach a comparison that raises.\n\nNeither the ordering operator nor `evalCondition` catches this exception, so a feature check can crash. Handle signaling NaNs before comparing, including the equality paths, and add regression tests.\n\n<details><summary>Prompt To Fix With AI</summary>\n\n`````markdown\nThis is a comment left during a code review.\nPath: growthbook/core.py\nLine: 318\n\nComment:\n**Signaling NaNs crash feature checks**\n\n`_is_numeric` now accepts `Decimal('sNaN')`, but comparing it raises `decimal.InvalidOperation` under the default decimal settings. For example, `evalCondition({'age': Decimal('sNaN')}, {'age': {'$gt': 3}})` now raises at the self-comparison instead of returning `False`. `$eq` and literal equality also newly reach a comparison that raises.\n\nNeither the ordering operator nor `evalCondition` catches this exception, so a feature check can crash. Handle signaling NaNs before comparing, including the equality paths, and add regression tests.\n\n---\n\nFor each issue above, determine whether it is valid and should be fixed. If so, fix it directly.\n`````\n</details>"
+  },
+  {
+   "role": "collaborator",
+   "path": "growthbook/core.py",
+   "created_at": "2026-12-07T10:18:54Z",
+   "body": "`Decimal(\"sNaN\")` raises out of `evalCondition`\n\n(Agree with Greptile's comment on line 318; adding the full scope.)\n\nAny comparison with a signaling NaN — including `val1 != val1` here and `a == b` in the equality helpers — raises `decimal.InvalidOperation`. That is an `ArithmeticError`, not a `ValueError`, so the `except ValueError` around `compare` does not catch it, and nothing above catches it either.\n\nBefore this PR `sNaN` was `\"unknown\"` and simply did not match. On this branch these all raise instead (verified), and `GrowthBook(...).get_feature_value()` raises with them:\n\n| Condition on `Decimal(\"sNaN\")` | `main` | this PR |\n|---|---|---|\n| `{\"$gt\": 3}`, `{\"$lte\": 3}` | `False` | raises |\n| `{\"$eq\": 3}`, literal `3` | `False` | raises |\n| `{\"$ne\": 3}` | `True` | raises |\n| `{\"$ini\": [3]}` | `False` | raises |\n| `[sNaN]` with `{\"$in\": [3]}` / `{\"$nin\": [3]}` | `False` / `True` | raises |\n| `[sNaN]` with `{\"$elemMatch\": {\"$gt\": 1}}` | `False` | raises |\n| feature rule `{\"p\": {\"$gt\": 3}}` | default value | raises |\n\nSuggested fix: detect NaN without comparing, and use it in `compare` and in both equality helpers (`_strict_deep_equal`, `_js_strict_equal`):\n\n```python\ndef _is_nan(v: Any) -> bool:\n    if isinstance(v, Decimal):\n        return v.is_nan()  # covers sNaN without comparing\n    return _is_numeric(v) and v != v\n```\n\nAlso note `paddedVersionString` → `_js_number_to_string` calls `float(value)`, which raises `ValueError` on `sNaN`, so `{\"$veq\": 1}` is another path to cover. Please add regression tests for the scalar and the array-attribute cases plus one feature-evaluation test."
+  },
+  {
+   "role": "collaborator",
+   "path": "growthbook/core.py",
+   "created_at": "2026-12-07T10:19:34Z",
+   "body": "non-integer `Decimal`/`Fraction` don't compare like numbers\n\nPython compares `Decimal`/`Fraction` with `float` exactly, so `Decimal(\"0.1\") != 0.1` (the float is\n`0.1000000000000000055…`). In the TS SDK the same attribute would be the double `0.1` and match. On this\nbranch (verified):\n\n```python\nevalCondition({\"p\": Decimal(\"0.1\")}, {\"p\": 0.1})              # False\nevalCondition({\"p\": Decimal(\"0.1\")}, {\"p\": {\"$gte\": 0.1}})    # False\nevalCondition({\"p\": Decimal(\"0.1\")}, {\"p\": {\"$lte\": 0.1}})    # True\nevalCondition({\"p\": Decimal(\"0.1\")}, {\"p\": {\"$in\": [0.1]}})   # False\nevalCondition({\"p\": Fraction(1, 10)}, {\"p\": {\"$eq\": 0.1}})    # False\n```\n\nOne value gives contradictory answers, and prices/amounts from a DB are exactly the `Decimal` use case the description targets. The tests only use `Decimal(\"5\")`/`Fraction(5)`, which happen to be exact in binary, so they don't catch this.\n\nSuggested fix: compare non-`int`/`float` numerics as `float(v)` (the pre-4.0 behaviour) in `compare`,\n`_js_strict_equal`/`_strict_deep_equal` and `isIn`, and add a non-integer case such as `Decimal(\"0.1\")` and `Decimal(\"19.99\")` to the tests.\n"
+  },
+  {
+   "role": "collaborator",
+   "path": "growthbook/core.py",
+   "created_at": "2026-12-07T10:20:43Z",
+   "body": "`Decimal` ids are still not hashable\n\n`_is_hashable` and `_hash_string` still check `isinstance(value, (int, float))`, so after this PR a\n`Decimal(\"123\")` is a `\"number\"` in conditions but still counts as a missing hash attribute for bucketing\n(the user falls through to the fallback attribute or isn't bucketed). Either extend both helpers the same way\n(formatting via `_js_number_to_string(float(v))`) or mention in the description that hashing is out of scope."
+  },
+  {
+   "role": "collaborator",
+   "path": "tests/test_numeric_types.py",
+   "created_at": "2026-12-07T10:21:38Z",
+   "body": "numpy is claimed but not tested\n\nThe title and description mention numpy scalars, but there is no numpy test (numpy isn't a test dependency).\n`np.float64` already subclasses `float`; the change matters for `np.int64`/`np.float32`. Either add a test\nguarded by `pytest.importorskip(\"numpy\")` or drop numpy from the title."
+  },
+  {
+   "role": "collaborator",
+   "path": "growthbook/core.py",
+   "created_at": "2026-12-07T10:22:35Z",
+   "body": "> Valid — confirmed on the branch. It's broader than `$gt`/`$eq`: `$lte`, `$ne`, `$ini`, array `$in`/`$nin`,\n> `$elemMatch` and the whole feature evaluation raise too, all of which returned a value on `main`. \n> Details and asuggested `_is_nan` helper in the review comment on `core.py:469`."
+  },
+  {
+   "role": "bot",
+   "path": "growthbook/core.py",
+   "created_at": "2026-12-07T10:27:46Z",
+   "body": "Agreed—thanks for confirming the broader regression. My original comment understated the scope: signaling NaNs can escape through the equality and collection paths as well as ordering, and version operators need coverage too. The `_is_nan` approach in your `core.py:469` comment is the right direction; it should be applied consistently in `compare` and both equality helpers, with tests for scalar, array-attribute, and feature-evaluation cases.\n\nTip: You can customize Greptile's behavior for this repo with [`.greptile/rules.md` and `.greptile/config.json`](https://www.greptile.com/docs/code-review/custom-standards)."
+  },
+  {
+   "role": "bot",
+   "path": "growthbook/core.py",
+   "created_at": "2026-12-15T10:38:53Z",
+   "body": "<a href=\"\"><img alt=\"P2\" src=\"https://greptile-static-assets.s3.amazonaws.com/badges/p2.svg?v=9\" align=\"top\"></a> **Simple list checks scan everything**\n\n`getPath` now copies and checks every list element, even when the condition only asks for `$size`, `$exists`, or `$type`. These checks previously took constant time. They now scan the whole list on each rule evaluation, including lists containing only ordinary strings or integers.\n\nThis is a non-blocking performance concern for apps with large list attributes. Convert numbers when comparing individual values instead of copying the list before knowing which operator needs it.\n\n<details><summary>Prompt To Fix With AI</summary>\n\n`````markdown\nThis is a comment left during a code review.\nPath: growthbook/core.py\nLine: 364-365\n\nComment:\n**Simple list checks scan everything**\n\n`getPath` now copies and checks every list element, even when the condition only asks for `$size`, `$exists`, or `$type`. These checks previously took constant time. They now scan the whole list on each rule evaluation, including lists containing only ordinary strings or integers.\n\nThis is a non-blocking performance concern for apps with large list attributes. Convert numbers when comparing individual values instead of copying the list before knowing which operator needs it.\n\n---\n\nFor each issue above, determine whether it is valid and should be fixed. If so, fix it directly.\n`````\n</details>"
+  }
+ ],
+ "comments": [
+  {
+   "role": "bot",
+   "created_at": "2026-12-05T21:35:19Z",
+   "body": "<!-- greptile_summary -->\n\n<h2>Confidence Score: 5/5<a href=\"https://app.greptile.com/api/retrigger?id=131408368&amp;sig=01d90893f167e36c6ab972a73f4e1235cd1762cedafbf35f74983368d485a480\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://greptile-static-assets.s3.amazonaws.com/badges/RetriggerDark.svg?v=2\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://greptile-static-assets.s3.amazonaws.com/badges/Retrigger.svg?v=2\"><img alt=\"Retrigger\" src=\"https://greptile-static-assets.s3.amazonaws.com/badges/Retrigger.svg?v=2\" align=\"right\"></picture></a><a href=\"https://app.greptile.com/-/switch-tenant?tenant=growthbook&amp;next=%2Fgrowthbook%2Fgrowthbook-python%2Fpull%2F176&amp;utm_source=greptile_review&amp;utm_medium=github&amp;utm_campaign=view_in_greptile\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://greptile-static-assets.s3.amazonaws.com/badges/ViewInGreptileDark.svg?v=2\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://greptile-static-assets.s3.amazonaws.com/badges/ViewInGreptile.svg?v=2\"><img alt=\"View in Greptile\" src=\"https://greptile-static-assets.s3.amazonaws.com/badges/ViewInGreptile.svg?v=2\" align=\"right\"></picture></a></h2>\n\n**[Medium impact]** The PR appears safe to merge; the remaining list-copying concern is non-blocking.\n\n<!-- greptile_confidence_score:5 -->\n\n<sub>Reviews (3) · Last reviewed commit: [\"fix: convert non-native numbers in neste...\"](https://github.com/growthbook/growthbook-python/commit/a1712cf6388cdcaf7f75eb5ef3fa3fb2e239e23d) · [Reviewed by Greptile](https://www.greptile.com/?utm_source=greptile_review&utm_medium=github&utm_campaign=review_public&utm_content=growthbook/growthbook-python)</sub>"
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-07T10:28:14Z",
+   "body": "> equality fails while `$in` still matches\r\n\r\nSmall wording nit on the description: this holds only for values that are exactly equal to their float, such as `Decimal(\"5\")`. `Decimal(\"0.1\")` with `{\"$in\": [0.1]}` is `False` both on `main` and on this branch, because `Decimal(\"0.1\") != 0.1` in Python. Worth rewording once the float-comparison issue (inline on `core.py:318`) is addressed."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-07T10:49:08Z",
+   "body": "\nThanks for the detailed review. Addressed in the latest commit:\n\n- **sNaN:** `Decimal`/`Fraction`/numpy values are now converted to `int`/`float` when the attribute is read, so a signaling NaN becomes a float NaN before any comparison. This covers the cases in your table and `$veq`, with a feature-evaluation test. I did this in one place instead of adding `_is_nan` to `compare` and each equality helper, so the `compare` change is reverted.\n- **Non-integer values:** the same conversion makes `Decimal(\"0.1\")`, `Decimal(\"19.99\")` and `Fraction(1, 10)` compare as doubles, including `$in`, arrays and nested literals.\n- **Hashing:** extended rather than left out of scope. `_is_hashable`, `_hash_string` and remote saved group lookups accept these types, and `hashValue` in the result is a native number.\n- **numpy:** added an `importorskip` test. It passes locally with numpy installed, and CI will skip it.\n\nI also reworded the `$in` sentence in the description.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-15T10:35:45Z",
+   "body": "@greptile review"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-16T18:43:58Z",
+   "body": "\nThanks. Applied as suggested in the latest commit:\n\n- **Nested arrays:** the conversion is extracted into `_native_attribute`, used in `getPath` and on each element in `_elem_match`. Added `test_nested_array_values` with both of your cases.\n- **numpy nit:** dropped numpy from the PR title. The `importorskip` test stays.\n- **List copy nit:** not changed here, to keep this update to the blocking issue.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-16T18:44:14Z",
+   "body": "\nThanks. Applied as suggested in the latest commit:\n\n- **Nested arrays:** the conversion is extracted into `_native_attribute`, used in `getPath` and on each element in `_elem_match`. Added `test_nested_array_values` with both of your cases.\n- **numpy nit:** dropped numpy from the PR title. The `importorskip` test stays.\n- **List copy nit:** not changed here, to keep this update to the blocking issue.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-17T07:38:50Z",
+   "body": "@greptile review"
+  }
+ ]
+}

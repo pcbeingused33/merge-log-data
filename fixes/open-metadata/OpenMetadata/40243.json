@@ -1,0 +1,26 @@
+{
+ "repo": "open-metadata/OpenMetadata",
+ "number": 40243,
+ "url": "https://github.com/open-metadata/OpenMetadata/pull/40243",
+ "title": "fix(metrics): record legacy jdbi timers in milliseconds",
+ "merged_at": "2026-12-16T11:52:27Z",
+ "files": [
+  {
+   "filename": "openmetadata-service/src/main/java/org/openmetadata/service/util/jdbi/OMSqlLogger.java",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 3,
+   "patch": "@@ -69,7 +69,6 @@ public void logBeforeExecution(StatementContext context) {\n   @Override\n   public void logAfterExecution(StatementContext context) {\n     long elapsedTimeMillis = context.getElapsedTime(ChronoUnit.MILLIS);\n-    long elapsedTime = context.getElapsedTime(ChronoUnit.SECONDS);\n \n     String queryType = extractQueryType(context.getRenderedSql());\n \n@@ -108,8 +107,8 @@ public void logAfterExecution(StatementContext context) {\n       slowSummary.record(elapsedTimeMillis);\n     }\n \n-    LEGACY_JDBI_TIMER.record(elapsedTime * 1000, TimeUnit.MILLISECONDS);\n-    LEGACY_LATENCY_TIMER.record(elapsedTime * 1000, TimeUnit.MILLISECONDS);\n+    LEGACY_JDBI_TIMER.record(elapsedTimeMillis, TimeUnit.MILLISECONDS);\n+    LEGACY_LATENCY_TIMER.record(elapsedTimeMillis, TimeUnit.MILLISECONDS);\n \n     try {\n       Object timerSample = context.getAttribute(DB_TIMER_CONTEXT_KEY);"
+  },
+  {
+   "filename": "openmetadata-service/src/test/java/org/openmetadata/service/util/jdbi/OMSqlLoggerTest.java",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -17,8 +17,11 @@\n import static org.mockito.Mockito.when;\n \n import io.micrometer.core.instrument.Metrics;\n+import io.micrometer.core.instrument.Timer;\n import io.micrometer.core.instrument.simple.SimpleMeterRegistry;\n import java.sql.SQLException;\n+import java.time.temporal.ChronoUnit;\n+import java.util.concurrent.TimeUnit;\n import org.jdbi.v3.core.statement.StatementContext;\n import org.junit.jupiter.api.AfterEach;\n import org.junit.jupiter.api.BeforeEach;\n@@ -81,4 +84,29 @@ void countsEachDeadlockOnceAgainstTheStatementThatLostIt() {\n       Metrics.removeRegistry(meters);\n     }\n   }\n+\n+  @Test\n+  void recordsSubSecondQueriesOnLegacyJdbiTimers() {\n+    SimpleMeterRegistry meters = new SimpleMeterRegistry();\n+    Metrics.addRegistry(meters);\n+    try {\n+      StatementContext statement = mock(StatementContext.class);\n+      when(statement.getRenderedSql()).thenReturn(\"SELECT 1\");\n+      when(statement.getElapsedTime(ChronoUnit.MILLIS)).thenReturn(250L);\n+      double requestsBefore = totalMillis(meters, \"jdbi_requests_seconds\");\n+      double latencyBefore = totalMillis(meters, \"jdbi_latency_requests_seconds\");\n+\n+      new OMSqlLogger().logAfterExecution(statement);\n+\n+      assertEquals(250.0, totalMillis(meters, \"jdbi_requests_seconds\") - requestsBefore);\n+      assertEquals(250.0, totalMillis(meters, \"jdbi_latency_requests_seconds\") - latencyBefore);\n+    } finally {\n+      Metrics.removeRegistry(meters);\n+    }\n+  }\n+\n+  private static double totalMillis(SimpleMeterRegistry meters, String name) {\n+    Timer timer = meters.find(name).timer();\n+    return timer == null ? 0 : timer.totalTime(TimeUnit.MILLISECONDS);\n+  }\n }"
+  }
+ ],
+ "test_files": [
+  "openmetadata-service/src/test/java/org/openmetadata/service/util/jdbi/OMSqlLoggerTest.java"
+ ]
+}

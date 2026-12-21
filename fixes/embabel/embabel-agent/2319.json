@@ -1,0 +1,41 @@
+{
+ "repo": "embabel/embabel-agent",
+ "number": 2319,
+ "url": "https://github.com/embabel/embabel-agent/pull/2319",
+ "title": "Fix(retry): honour NonRetryable in the data-binding retry template",
+ "merged_at": "2026-12-18T04:14:53Z",
+ "files": [
+  {
+   "filename": "embabel-agent-api/src/main/kotlin/com/embabel/agent/spi/common/LlmRetryDecision.kt",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -103,6 +103,17 @@ internal object LlmRetryDecision {\n     private fun isRejectedRequestParameter(t: Throwable): Boolean =\n         UnsupportedRequestParameterRetry.extractUnsupportedParameters(t).isNotEmpty()\n \n+    /**\n+     * True if the failure, or one of its causes, is marked [NonRetryable].\n+     * If a [Retryable] marker comes first in the cause chain, the [Retryable] marker wins\n+     * and this function returns false.\n+     *\n+     * The data-binding retry has its own retry rules and does not call [isRetryable].\n+     * The data-binding retry calls [isMarkedNonRetryable] instead, so a failure marked\n+     * [NonRetryable] still stops the data-binding retry.\n+     */\n+    fun isMarkedNonRetryable(t: Throwable): Boolean = marker(t) == false\n+\n     /** A [Retryable] or [NonRetryable] marker anywhere in the cause chain overrides every other rule. */\n     private fun marker(t: Throwable): Boolean? {\n         for (cause in TransportFailureDiagnostics.causes(t)) {"
+  },
+  {
+   "filename": "embabel-agent-api/src/main/kotlin/com/embabel/agent/spi/support/LlmDataBindingProperties.kt",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -71,6 +71,8 @@ class LlmDataBindingProperties(\n                     if (hasNonRetryableDatabindException(throwable)) throw throwable\n                     // An interrupted thread is being asked to stop, so another attempt is not wanted\n                     if (Thread.currentThread().isInterrupted) throw throwable\n+                    // Stop if the failure is marked NonRetryable (see LlmRetryDecision.isMarkedNonRetryable)\n+                    if (LlmRetryDecision.isMarkedNonRetryable(throwable)) throw throwable\n                     if (isRateLimitError(throwable)) {\n                         logger.info(\n                             \"LLM invocation {} RATE LIMITED: Retry attempt {} of {}\","
+  },
+  {
+   "filename": "embabel-agent-api/src/test/kotlin/com/embabel/agent/spi/support/LlmDataBindingPropertiesTest.kt",
+   "status": "modified",
+   "additions": 35,
+   "deletions": 0,
+   "patch": "@@ -16,7 +16,9 @@\n package com.embabel.agent.spi.support\n \n import com.embabel.agent.core.Blackboard\n+import com.embabel.agent.core.NonRetryable\n import com.embabel.agent.core.ReplanRequestedException\n+import com.embabel.agent.core.Retryable\n import io.mockk.mockk\n import io.mockk.verify\n import org.junit.jupiter.api.Assertions.assertEquals\n@@ -163,6 +165,39 @@ class LlmDataBindingPropertiesTest {\n             assertEquals(1, attemptCount, \"Wrapped DatabindException must be detected via cause-chain walk and not retried\")\n         }\n \n+        private inner class Refused : RuntimeException(\"refused\"), NonRetryable\n+\n+        private inner class RetryableWrapper(cause: Throwable) : RuntimeException(\"retry me\", cause), Retryable\n+\n+        @Test\n+        fun `retryTemplate aborts immediately on NonRetryable wrapped in RuntimeException`() {\n+            val properties = LlmDataBindingProperties(maxAttempts = 5)\n+            val retryTemplate = properties.retryTemplate(\"test\")\n+            var attemptCount = 0\n+            val thrown = assertThrows<RuntimeException> {\n+                retryTemplate.execute<Unit, Exception> {\n+                    attemptCount++\n+                    throw RuntimeException(\"wrapped\", Refused())\n+                }\n+            }\n+            assertTrue(thrown.cause is Refused)\n+            assertEquals(1, attemptCount, \"NonRetryable anywhere in the cause chain must not be retried\")\n+        }\n+\n+        @Test\n+        fun `retryTemplate retries when a Retryable marker comes before a NonRetryable cause`() {\n+            val properties = LlmDataBindingProperties(maxAttempts = 3, fixedBackoffMillis = 1)\n+            val retryTemplate = properties.retryTemplate(\"test\")\n+            var attemptCount = 0\n+            assertThrows<RetryableWrapper> {\n+                retryTemplate.execute<Unit, Exception> {\n+                    attemptCount++\n+                    throw RetryableWrapper(Refused())\n+                }\n+            }\n+            assertEquals(3, attemptCount, \"The first marker in the cause chain wins, so Retryable is retried\")\n+        }\n+\n         @Test\n         fun `retryTemplate retries on MismatchedInputException (LLM omitted required field)`() {\n             val properties = LlmDataBindingProperties(maxAttempts = 3)"
+  },
+  {
+   "filename": "embabel-agent-api/src/test/kotlin/com/embabel/agent/spi/support/ToolLoopLlmOperationsTest.kt",
+   "status": "modified",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -29,13 +29,15 @@ import com.embabel.agent.api.tool.Tool\n import com.embabel.agent.api.tool.config.ToolLoopConfiguration\n import com.embabel.agent.core.AgentProcess\n import com.embabel.agent.core.Blackboard\n+import com.embabel.agent.core.NonRetryable\n import com.embabel.agent.core.ProcessContext\n import com.embabel.agent.core.ProcessOptions\n import com.embabel.agent.core.ReplanRequestedException\n import com.embabel.agent.core.Usage\n import com.embabel.agent.core.support.LlmInteraction\n import com.embabel.agent.spi.AutoLlmSelectionCriteriaResolver\n import com.embabel.agent.spi.LlmService\n+import com.embabel.agent.spi.OperationScheduler\n import com.embabel.agent.spi.ToolDecorator\n import com.embabel.agent.spi.loop.AutoCorrectionPolicy\n import com.embabel.agent.spi.loop.LlmMessageRequest\n@@ -286,6 +288,44 @@ class ToolLoopLlmOperationsTest {\n     @Nested\n     inner class DoTransformTests {\n \n+        @Test\n+        fun `createObject does not repeat the tool loop when the model call fails with NonRetryable`() {\n+            class Refused : RuntimeException(\"refused\"), NonRetryable\n+\n+            var modelCalls = 0\n+            var toolCalls = 0\n+            val tool = TestTool(name = \"lookup\", description = \"Looks something up\", onCall = {\n+                toolCalls++\n+                Tool.Result.text(\"found\")\n+            })\n+            every { mockAgentProcess.id } returns \"test-process\"\n+            every { mockProcessContext.platformServices.operationScheduler } returns OperationScheduler.PRONTO\n+            val messageSender = object : LlmMessageSender {\n+                override fun call(messages: List<Message>, tools: List<Tool>): LlmMessageResponse {\n+                    modelCalls++\n+                    // Each pass through the tool loop asks for the tool, then fails\n+                    if (messages.last() is UserMessage) {\n+                        return toolCallResponse(\"call_1\", \"lookup\", \"{}\")\n+                    }\n+                    throw Refused()\n+                }\n+            }\n+            val operations = createTestableOperations(messageSender)\n+\n+            assertThrows<Refused> {\n+                operations.createObject(\n+                    messages = listOf(UserMessage(\"Look it up\")),\n+                    interaction = createInteraction(tools = listOf(tool)),\n+                    outputClass = String::class.java,\n+                    agentProcess = mockAgentProcess,\n+                    action = null,\n+                )\n+            }\n+\n+            assertEquals(2, modelCalls)\n+            assertEquals(1, toolCalls)\n+        }\n+\n         @Test\n         fun `doTransform returns parsed result from LLM response`() {\n             val messageSender = TestLlmMessageSender("
+  }
+ ],
+ "test_files": [
+  "embabel-agent-api/src/test/kotlin/com/embabel/agent/spi/support/LlmDataBindingPropertiesTest.kt",
+  "embabel-agent-api/src/test/kotlin/com/embabel/agent/spi/support/ToolLoopLlmOperationsTest.kt"
+ ]
+}

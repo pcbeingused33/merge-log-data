@@ -1,0 +1,26 @@
+{
+ "repo": "getsentry/sentry-laravel",
+ "number": 1288,
+ "url": "https://github.com/getsentry/sentry-laravel/pull/1288",
+ "title": "fix(tracing): finish view.render span and restore parent span on exception",
+ "merged_at": "2026-12-16T13:11:29Z",
+ "files": [
+  {
+   "filename": "src/Sentry/Laravel/Tracing/ViewEngineDecorator.php",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 5,
+   "patch": "@@ -6,6 +6,8 @@\n use Illuminate\\View\\Factory;\n use Sentry\\SentrySdk;\n use Sentry\\Tracing\\SpanContext;\n+use Sentry\\Tracing\\SpanStatus;\n+use Throwable;\n \n final class ViewEngineDecorator implements Engine\n {\n@@ -46,13 +48,20 @@ public function get($path, array $data = []): string\n \n         SentrySdk::getCurrentHub()->setSpan($span);\n \n-        $result = $this->engine->get($path, $data);\n-\n-        $span->finish();\n+        try {\n+            return $this->engine->get($path, $data);\n+        } catch (Throwable $exception) {\n+            // Keep a status that was set explicitly while the view was rendering\n+            if ($span->getStatus() === null) {\n+                $span->setStatus(SpanStatus::internalError());\n+            }\n \n-        SentrySdk::getCurrentHub()->setSpan($parentSpan);\n+            throw $exception;\n+        } finally {\n+            $span->finish();\n \n-        return $result;\n+            SentrySdk::getCurrentHub()->setSpan($parentSpan);\n+        }\n     }\n \n     /**"
+  },
+  {
+   "filename": "test/Sentry/Features/ViewEngineDecoratorTest.php",
+   "status": "modified",
+   "additions": 59,
+   "deletions": 0,
+   "patch": "@@ -2,12 +2,16 @@\n \n namespace Sentry\\Laravel\\Tests\\Features;\n \n+use Illuminate\\Contracts\\View\\Engine;\n use Illuminate\\Contracts\\View\\View;\n use Illuminate\\View\\Engines\\EngineResolver;\n use ReflectionProperty;\n+use RuntimeException;\n use Sentry\\Laravel\\Tests\\TestCase;\n use Sentry\\Laravel\\Tracing\\ServiceProvider;\n use Sentry\\Laravel\\Tracing\\ViewEngineDecorator;\n+use Sentry\\SentrySdk;\n+use Sentry\\Tracing\\SpanStatus;\n \n class ViewEngineDecoratorTest extends TestCase\n {\n@@ -108,6 +112,61 @@ public function testFileViewOutsideBasePathKeepsFullPathAsSpanDescription(): voi\n         $this->assertSame(self::STUBS_PATH . '/views/hello.blade.php', $this->renderAndGetSpanDescription($view));\n     }\n \n+    public function testSpanIsFinishedAndParentSpanIsRestoredWhenViewRenderingThrows(): void\n+    {\n+        $transaction = $this->startTransaction();\n+\n+        $throwingEngine = new class implements Engine {\n+            public function get($path, array $data = []): string\n+            {\n+                throw new RuntimeException('View rendering failed');\n+            }\n+        };\n+\n+        $decorator = new ViewEngineDecorator($throwingEngine, $this->app->make('view'));\n+\n+        try {\n+            $decorator->get(self::STUBS_PATH . '/views/hello.blade.php');\n+            $this->fail('Expected RuntimeException to be thrown.');\n+        } catch (RuntimeException $exception) {\n+            $this->assertSame('View rendering failed', $exception->getMessage());\n+        }\n+\n+        $this->assertSame($transaction, SentrySdk::getCurrentHub()->getSpan());\n+\n+        $spans = $transaction->getSpanRecorder()->getSpans();\n+\n+        $this->assertCount(2, $spans);\n+        $this->assertSame('view.render', $spans[1]->getOp());\n+        $this->assertNotNull($spans[1]->getEndTimestamp());\n+        $this->assertSame(SpanStatus::internalError(), $spans[1]->getStatus());\n+    }\n+\n+    public function testExplicitlySetSpanStatusIsKeptWhenViewRenderingThrows(): void\n+    {\n+        $transaction = $this->startTransaction();\n+\n+        $throwingEngine = new class implements Engine {\n+            public function get($path, array $data = []): string\n+            {\n+                SentrySdk::getCurrentHub()->getSpan()->setStatus(SpanStatus::notFound());\n+\n+                throw new RuntimeException('View rendering failed');\n+            }\n+        };\n+\n+        $decorator = new ViewEngineDecorator($throwingEngine, $this->app->make('view'));\n+\n+        try {\n+            $decorator->get(self::STUBS_PATH . '/views/hello.blade.php');\n+            $this->fail('Expected RuntimeException to be thrown.');\n+        } catch (RuntimeException $exception) {\n+            $this->assertSame('View rendering failed', $exception->getMessage());\n+        }\n+\n+        $this->assertSame(SpanStatus::notFound(), $transaction->getSpanRecorder()->getSpans()[1]->getStatus());\n+    }\n+\n     private function renderAndGetSpanDescription(View $view): ?string\n     {\n         $transaction = $this->startTransaction();"
+  }
+ ],
+ "test_files": [
+  "test/Sentry/Features/ViewEngineDecoratorTest.php"
+ ]
+}

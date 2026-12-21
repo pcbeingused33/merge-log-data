@@ -2,7 +2,7 @@
  "repo": "QuantConnect/lean-cli",
  "number": 725,
  "url": "https://github.com/QuantConnect/lean-cli/pull/725",
- "state": "open",
+ "state": "merged",
  "reviews": [
   {
    "role": "bot",
@@ -18,9 +18,45 @@
   },
   {
    "role": "bot",
-   "state": "CHANGES_REQUESTED",
+   "state": "DISMISSED",
    "submitted_at": "2026-11-27T23:07:59Z",
    "body": "Requesting changes before merging:\n\n- **Keep implicit library sync from changing cloud encryption, and make the comparison read-only.** The comparison should fetch only the library’s own files and recognize byte-identical CRLF files without a final newline.\n- **Keep a library failure from breaking an otherwise valid project push.** I verified that the base resolver uploads the project with the existing library ID when the library is symlinked outside the workspace or has an invalid nested reference. The new path can abort before the project update. I also reproduced a refused library update after a local rename: the directory is moved but the reference still points to the old path, so the project fails too.\n- **Verify removal of the last nested reference.** The new test observes `libraries=[]` at the mock, but that field is missing on the wire. The cloud keeps the removed reference.\n\n@Martin-Molinero **Decision needed:** Should `--push` stop before compiling when a library upload has already modified some cloud files?\n\nThe agreed warning-only behavior works for a refused write that leaves the library intact. The existing file-by-file fallback can also succeed on one file and fail on the next; the new path logs the warning and can continue into a backtest or live deploy with mixed library code.\n\n- **A. Stop on a known partial upload** (recommended): continue after refusals that didn't change the library, but don't run against a known partial upload. Distinguish those outcomes and test both.\n- **B. Continue after either outcome:** keep exact `lean cloud push` parity, but document that a run can use mixed library code and test that behavior explicitly.\n\nReply with the option you choose, or another way to go.\n\n`risk:high`: this can change a library’s encryption or leave a cloud run using a partially uploaded dependency. The end-to-end results in the description cover the normal sync path and a failure before any write; they don't cover these cases. Please include regression tests and report the end-to-end outcome for a write refusal and for the chosen partial-upload behavior."
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-21T13:29:49Z",
+   "body": "Thanks a lot @pcbeingused33 for sticking with this one! `--push` running on stale library code was a real problem. Approving with the follow-ups described above."
+  },
+  {
+   "role": "bot",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-21T13:55:29Z",
+   "body": "Requesting changes. `risk:high`: a failed library update can still send mixed code into a backtest or live deployment.\n\n- Stop before compiling on partial writes outside the 413 fallback. I reproduced a completed backtest reporting library versions `2:1`.\n- Don’t remove a cloud dependency just because a failed pull omitted it locally.\n- Keep malformed nested configs from aborting the parent push or losing local data.\n- Drop the unused list of failed paths and its single-use wrapper.\n- Refresh the description and test evidence. It still describes skipping unchanged libraries and says only project failures stop a run. Please report current end-to-end outcomes for a changed library, a refusal before any write and a partial upload, including whether compilation started."
+  },
+  {
+   "role": "bot",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-21T14:45:41Z",
+   "body": "Requesting changes. `risk:high`: a refused library update can break imports, and a push can remove cloud dependencies without an explicit removal.\n\n- Verify that a collaboration lock leaves the library unchanged before treating it like a read-only refusal.\n- Preserve the last cloud link after a failed pull into an existing workspace, not just a fresh one.\n- Reject malformed `libraries` values without clearing links or aborting the parent push."
+  },
+  {
+   "role": "bot",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-21T15:15:50Z",
+   "body": "Requesting changes. `risk:high`: the next push after an incomplete pull can delete cloud library files.\n\n- Keep failed downloads out of the upload list without turning them into link removals. Test the pull and subsequent push together, checking both cloud files and links.\n- Please report the end-to-end `--push` outcomes for an unchanged lock refusal and a locked rename, including whether compilation started. I reproduced both refusals with one account; a second account isn't required.\n\n<details><summary>Details</summary>\n\nWith the released client, saving a library with `codeSourceId=editor` and then updating it with `codeSourceId=cli` produced the collaboration lock. A files-only refusal left the library unchanged. With a rename, the new name persisted but the file kept its old value.\n</details>"
+  },
+  {
+   "role": "bot",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-21T16:03:35Z",
+   "body": "Approved. `risk:high` because `--push` now writes shared libraries before backtests, optimizations and live deployments, affecting other projects that use them too.\n\nThe separate case where one of two libraries fails to download also reproduces on CLI 1.0.236. Tracked in #812."
+  },
+  {
+   "role": "bot",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-21T16:22:39Z",
+   "body": "Approved: the findings of my earlier review are resolved, and I found nothing new on this commit.\n\nThe two lock cases the description leaves to unit tests match the API: a lock that refuses only the files leaves the project's details as they were, so the run goes on, and one that refuses after a rename has already applied the rename, so the run stops."
   }
  ],
  "review_comments": [
@@ -71,6 +107,54 @@
    "path": "tests/components/cloud/test_cloud_project_manager.py",
    "created_at": "2026-11-27T23:07:59Z",
    "body": "This removes the only nested reference. `ProjectClient.update` puts `libraries=[]` into form data, but `requests` omits empty lists and the API only reconciles libraries when that field is present. So the mock sees a push while the old reference remains. Please make removal of the last reference persist and cover it at the request boundary, not just by asserting the library project ID was updated."
+  },
+  {
+   "role": "bot",
+   "path": "lean/components/cloud/push_manager.py",
+   "created_at": "2026-12-21T13:55:28Z",
+   "body": "`_PartialPushError` only covers the 413 fallback. A normal `projects/update` can write one file and reject the next. This leaves `partial_push_paths` empty, so a successful parent push lets the run proceed. Please stop before compilation for partial library writes on all paths, while still allowing a confirmed pre-write refusal. Cover the ordinary batch and the two-request removal in regression tests.\n\n<details><summary>Details</summary>\n\nI tested the request sequence with the released CLI client. Start with `first.py` and `second.py` each exporting version 1. In one update send version 2 of the first, then version 2 of the second padded with comments to 288,009 characters. The update failed on file size (HTTP 200, not 413). I then updated and backtested the parent: it completed with `2:1`, not `1:1`.\n\nThere are also two cases where the CLI knows a write succeeded: `project_client.py:142–146` saves files before the separate `libraries: []` request, and a first push creates a library and saves its ID before uploading its files. If the next request fails, neither path signals a partial upload. With a new oversized library I verified the parent linked to the newly created project despite the failed upload.\n</details>"
+  },
+  {
+   "role": "bot",
+   "path": "lean/components/cloud/push_manager.py",
+   "created_at": "2026-12-21T13:55:28Z",
+   "body": "A missing local `libraries` key isn't necessarily a request to remove the last library. `PullManager` only records libraries it could pull. Please preserve the cloud link when the reference list is absent after an incomplete pull, while still propagating an explicit removal (`lean library remove` stores `[]`). Test both states.\n\n<details><summary>Details</summary>\n\nI pulled a project referencing `Library/Helpers` into a fresh workspace with a file named `Library`. The parent pulled, the library failed, and the parent's config had no `libraries` key. The released push left one cloud link. Sending the new empty JSON array reduced that to zero. `pull_manager.py:137–152,337–347` also omits libraries the user cannot access.\n</details>"
+  },
+  {
+   "role": "bot",
+   "path": "lean/components/util/project_manager.py",
+   "created_at": "2026-12-21T13:55:28Z",
+   "body": "The guard only handles malformed entries, not the config read or the iteration itself. Please keep recursive discovery non-destructive and isolate invalid nested configs so the parent can still push with its direct library's existing ID. Keep the encryption checks for valid libraries.\n\n<details><summary>Details</summary>\n\nI checked the base resolver and discovery separately. With `App → Helpers` and `\"libraries\": null` in Helpers, the base resolver pushed App; discovery raised `TypeError` before the loop body. With `App → Helpers → Nested` and a trailing comma in Nested's `config.json`, the base resolver left that file intact. Discovery deleted it via `Storage` (`storage.py:64–74`). The new `--push` invokes that read before the warning handler. `ProjectConfigManager.try_read_project_config` already provides a non-mutating read.\n</details>"
+  },
+  {
+   "role": "bot",
+   "path": "lean/components/cloud/push_manager.py",
+   "created_at": "2026-12-21T13:55:28Z",
+   "body": "`_push_projects` now has just this caller, which discards every failed path and checks only the count. Keep the existing `push_projects` loop and boolean result instead. The separate partial-upload result is the only new distinction the run needs."
+  },
+  {
+   "role": "bot",
+   "path": "lean/components/cloud/push_manager.py",
+   "created_at": "2026-12-21T14:45:41Z",
+   "body": "A collaboration lock can return `write permission` **after** a rename. The new check lets the run proceed with the new library name and old code. Please keep warning and continuing for genuine pre-write refusals, but don't run after a partial change. Please include the end-to-end outcome for a locked rename in the description.\n\n<details><summary>Details</summary>\n\nI tested the request sequence with the released client. With another editor holding the lock, I sent a library rename, a description change and `VALUE = 2` in one update. It failed with the collaborator write-permission message. Reading back showed the new name and description but `VALUE = 1`. A parent backtest importing the original module compiled, then failed at initialization with `No module named 'Rev725Locked'`. Changing only the import to the new name worked. The mocked refusal doesn't exercise that state change.\n</details>"
+  },
+  {
+   "role": "bot",
+   "path": "lean/components/cloud/push_manager.py",
+   "created_at": "2026-12-21T14:45:41Z",
+   "body": "A failed **repeat** pull can write `libraries: []` itself. Please keep failed downloads from becoming removals during pull reconciliation, and test a subsequent push as well as an intentional `lean library remove`.\n\n<details><summary>Details</summary>\n\nI pushed a Python project with one library, replaced the local `Library.py` with a directory of the same name and pulled the parent again. The library failed to pull, the parent succeeded, and `pull_manager.py:337–347` removed its existing local reference because only successful pulls contributed paths. The config now contained `[]`, not a missing key. CLI 1.0.236's next push left one cloud link; sending the added JSON request reduced that to zero.\n</details>"
+  },
+  {
+   "role": "bot",
+   "path": "lean/components/util/project_manager.py",
+   "created_at": "2026-12-21T14:45:41Z",
+   "body": "Please distinguish `null` and lists from invalid field types in discovery and push. A malformed library should fail its own push without deleting its cloud dependencies or blocking the parent from pushing with its existing ID.\n\n<details><summary>Details</summary>\n\nFor `App → Helpers → Nested`, set `libraries` in Helpers to `false`. The config reader preserves that value and reports the key present. Both this line and `push_manager.py:221` turn it into `[]`, so line 476 requests removal of Nested. Conversely `true` reaches the `for` on line 381, which raises before the `try`. Please cover both outcomes.\n</details>"
+  },
+  {
+   "role": "bot",
+   "path": "lean/components/cloud/pull_manager.py",
+   "created_at": "2026-12-21T15:15:50Z",
+   "body": "A matching ID doesn't mean the directory is safe to upload. Keeping the reference makes the next project push upload a **partially downloaded library**, deleting cloud files that never made it to disk. Conversely, if pull moved the directory before failing, the old path has no ID, so this still writes `[]` and the next push removes the link. Please reconcile to successful paths only. When the cloud still lists libraries but none could be pulled, leave `libraries` absent rather than writing `[]`, as on a fresh failed pull. Keep explicit removal working.\n\n<details><summary>Details</summary>\n\nI tested the resulting states with CLI 1.0.236 and the API, not the PR code:\n\n1. Pull App → Helpers with `Library.py`. Create a local regular file `Helpers/extras`, add `extras/sizing.py` in the cloud library and pull App again. The library failed on `extras` but its local ID still matched. The released project push left both cloud files. Restoring the reference this check retains and pushing App again succeeded but deleted `extras/sizing.py`.\n2. Rename Helpers in the cloud and replace local `Library.py` with a directory before the repeat pull. Lines 174–191 moved Helpers before the download failed. The ID was present only at the new path; lookup at the old reference returned `None`. The parent got `[]`. The released push left one cloud link; the new JSON removal request reduced it to zero.\n3. The ID check also runs on successful pulls. With a local copy sharing the library ID and App pointing at the copy, pull added the canonical path. The released CLI removed the stale path. Keeping both caused the next push to upload and rename the same library twice, the second upload overwriting the first.\n</details>"
   }
  ],
  "comments": [
@@ -88,6 +172,51 @@
    "role": "member",
    "created_at": "2026-11-27T22:42:57Z",
    "body": "Thanks for the review. Both points are addressed in 5c106f1c and the description.\n\n**1. End-to-end run.** I ran it from this branch against the real API. The full table is in the description's \"End-to-end\" section:\n- Unchanged library: `lean cloud backtest <project> --push` logged `'Library/LeanCli725E2ELib' is already up to date in the cloud, not pushing it`, and the backtest ran with the library's `v1`.\n- Also unchanged, in the pulled form: I rewrote the cloud file the way the web IDE stores it (CRLF, no final newline) and ran `lean cloud pull`. The next push skipped the library, and the cloud file kept its web IDE form.\n- Changed library: the library was pushed `[1/2]` before the project `[2/2]`, and the backtest ran the new `v2`.\n- Changed library whose push fails: the `Cannot push` warning, the project still pushed, exit code 0, and the backtest ran with the library's cloud code (`v2`, not the local `v3`).\n\nOne limit: the account I used has a single user, so I couldn't get a real read-only share. I made the library push fail locally instead, by marking the library `encrypted` without a key, which the CLI refuses before sending any request. The failure goes through the same `except` in `PushManager` as a refused `projects/update`.\n\n**2. Tests for a wrong skip.** New `test_get_cloud_project_push_pushes_library_whose_files_match_when_something_else_changed`. The library's files match the cloud copy, and the library must still be pushed when, in turn:\n- a local file was added\n- a local file was deleted\n- a library reference was removed\n- the description changed\n- the parameters changed\n\nI removed each part of the check in `_is_cloud_project_up_to_date` in turn (metadata, library references, the set of file names), and the cases for that part fail. The warning test now asserts the exact `Cannot push 'Library/Python Library': You do not have write permission on this project.` warning, and fails when the warning isn't logged.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-11-30T15:31:15Z",
+   "body": "\nThanks, @Martin-Molinero, for documenting the end-to-end runs. I’d keep the warning and continue when a library write is refused before any cloud files change, and stop before compiling if the upload is known to have changed only some files. That avoids running a backtest or live deployment with mixed library code. The alternative is to keep exact parity with `lean cloud push`, warn and continue in both cases, and document that the run can use mixed code. Which behavior would you prefer for a known partial upload?\n\nAI assistance was used to draft this reply.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-07T18:02:10Z",
+   "body": "Hi @Martin-Molinero, I've addressed the review feedback above. Could you take another look when you have a moment? Thanks!"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-18T21:38:31Z",
+   "body": "Thanks @pcbeingused33 for sticking with this one, the stale library code on `--push` is a real problem worth fixing. Decisions on the open points:\n\n- **Known partial upload: stop before compiling (option A).** If a library write is refused before anything changed (read-only, locked), warn and continue, since the cloud library is still consistent. If the file-by-file upload changed some files and then failed, stop before compiling, so a backtest or live deployment never runs on half-updated library code. Please test both.\n- **Drop the \"skip unchanged libraries\" comparison.** It's most of the complexity and risk. Without it, a read-only or locked library gets the usual warning and the command continues. That also removes the comparison items from the last review (read-only fetch, CRLF). Library encryption on this path is now handled by #791.\n\nStill needed from the last review:\n- A library failure must not break an otherwise valid project push: a library symlinked outside the workspace, an invalid nested reference, and a refused library update after a local rename that leaves the reference at the old path.\n- Removing the last nested reference must reach the cloud (`libraries=[]` isn't sent on the wire today).\n\nYour Dec 7 comment mentions the feedback is addressed, but the latest commit on the branch is from Nov 27, so I think those changes weren't pushed yet. Could you push them and rebase on master? It now conflicts with #791, #800 and #790 (#790 already makes `push_project` return whether everything was pushed). Thanks!\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-19T09:42:46Z",
+   "body": "Thanks @Martin-Molinero for the clear decisions. Updated the branch and merged `master` (`#790`, `#791`, `#800`):\n\n- **Option A (stop on known partial upload):** `_push_one_by_one` raises a `_PartialPushError` subclass of `RuntimeError` when a failure happens after at least one cloud file has already been modified (`index > 0`), and `PushManager` records those paths in `partial_push_paths`. In `CloudProjectManager.get_cloud_project_and_local_path`, a library refused before any cloud write logs the warning and continues, while a failed project push or any partial library upload raises `PushFailedError` before compiling. `PushManager.push_project` keeps `#790`'s return value (`True` only when the project and all libraries were pushed).\n- **Dropped \"skip unchanged libraries\":** removed `_is_cloud_project_up_to_date`, `skip_if_unchanged`, and the `pull_manager.py` diff.\n- **Library failure isolation:**\n  - Libraries symlinked outside the workspace no longer crash before the `try/except` loop in `_push_projects` (safe display-path formatting); the library logs a warning and the project still pushes with the library's existing cloud ID.\n  - Invalid nested library references inside a referenced library no longer abort `ProjectManager._get_project_libraries` or `_push_projects`; the library warns and the project still pushes with the library's existing cloud ID.\n  - When a library is renamed locally during `_push_project` and its cloud update is then refused, `_renamed_project_paths` records the new path so `_get_local_libraries_cloud_ids` still follows it and pushes the project.\n- **Empty `libraries=[]` on the wire:** `ProjectClient.update` now sets `request_parameters[\"libraries\"] = \"\"` (matching `parameters`), so form encoding sends `libraries=` instead of dropping the field.\n\n### Tests\n- `tests/components/cloud/test_cloud_project_manager.py`: 41 passed (including tests for pre-write library refusal, partial library upload stopping with `PushFailedError`, symlinked library outside workspace, invalid nested reference, refused update after local library rename, and `libraries=[]` wire encoding).\n- `static_analysis.py`: passed with no warnings.\n\nAI assistance (Gemini) was used in preparing this update.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-20T19:44:49Z",
+   "body": "\nFixes Windows CI (`test (windows-latest, 3.14)`) failure in `test_get_cloud_project_push_continues_when_library_is_symlinked_outside_workspace`.\n\n### Root cause\nOn Windows with Python 3.14 and `pyfakefs`, `Path.resolve()` does not follow directory symlinks, so the symlinked library path stayed under `Path.cwd()` instead of resolving outside the workspace and triggering the expected `ValueError` warning path in `PushManager._push_projects`.\n\n### Fix\nUpdated the test (`test_get_cloud_project_push_continues_when_library_is_outside_workspace`) to point the project's `libraries` config directly at `external_lib` (`Path.cwd().parent / \"external-python-library\"`), which resolves outside `Path.cwd()` consistently across Linux, macOS, and Windows while exercising the exact same warning-and-continue code path in `PushManager._push_projects`.\n\n### Verification\n- `tests/components/cloud/test_cloud_project_manager.py` and `tests/components/util/test_push_manager.py`: 119 passed, 3 skipped.\n- `static_analysis.py`: passed with no warnings.\n\nAI assistance (Gemini) was used in preparing this update.\n"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-21T12:55:33Z",
+   "body": "Thanks @pcbeingused33! Three follow-ups pushed:\n\n- **adee469:** the API refuses `libraries=` (`an array is required`), which broke every push of a project without libraries. Removing the last library now sends `{\"libraries\": []}` as JSON, the only encoding the API accepts, and only in that case, so other pushes still make one request.\n- **625d230:** the `--push` check moved into `PushManager.push_project_before_run`, replacing the `isinstance`/`getattr` guards that only existed for test mocks.\n- **d5f6ee0:** `lean cloud backtest` turned any error while finding the project into \"No project … found\", so a refused `--push` (e.g. an unencrypted project using an encrypted library) looked like a missing project. Only a project that can't be found gets that message now.\n\nTested against the real API on throwaway projects: pushes with and without libraries, removing the last library (`master` keeps the stale reference, this branch removes it), `lean cloud backtest --push` pushing an edited library before compiling, and an encrypted library refused before any write with the real reason shown. Full suite passes.\n"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-21T14:26:05Z",
+   "body": "Addressed in d1e3d21:\n\n- **Partial writes outside the 413 fallback:** any failed library push now stops the run before compiling, except a write permission refusal, which the cloud makes before writing. A failed `libraries: []` request after the files were saved raises `PartialPushError`, and a new library whose upload fails stops the run too. Reproduced live with a file over the size limit: the cloud kept the new `first.py` and the old `second.py`, and `cloud backtest --push` stopped before compiling.\n- **Missing `libraries` key:** keeps the cloud links. Only an explicit `[]` or `null` removes them (tested both ways, and live).\n- **Invalid nested configs:** discovery and library cloud ID lookups use `try_read_project_config`/`try_get_cloud_id`, so nothing is deleted. A library with an unreadable config fails its users' push, the parent still pushes with its direct library's ID, and `null` libraries are treated as none. Encryption checks are unchanged for valid libraries.\n- **Cleanup:** `_push_projects` and the failed paths list are gone, `push_projects` is back to its loop and boolean.\n- **Description:** refreshed with the current behavior and end-to-end results.\n"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-21T14:56:22Z",
+   "body": "Addressed in 87befa6:\n\n- **Locked rename:** a write permission refusal now lets the run go on only if reading the cloud project again shows its name, description, parameters, libraries, Lean version, environment and key unchanged. Otherwise it's a `PartialPushError` and the run stops. I can't hold a lock from a second account, so this is unit-tested with a mocked cloud that applies the rename before refusing.\n- **Failed repeat pull:** pull now keeps references to libraries the cloud project still lists when they fail to pull. Reproduced live (library's `Library.py` replaced by a directory, parent pulled again): the reference stayed, the next push kept the cloud link, and `lean library remove` still removed it.\n- **Invalid `libraries` values:** `false`, `true`, numbers, strings and objects fail the push of that project with the reason. Discovery doesn't crash, nothing is removed from the cloud, and the parent pushes with the library's existing ID. Checked live with `false` in a nested library.\n\nThe description is updated.\n"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-21T15:26:18Z",
+   "body": "Addressed in 490f1d7: pull references only the libraries it pulled again, and when none of a project's libraries could be pulled it leaves `libraries` out instead of writing `[]`. Checked live with your first scenario: after the failed pull the next push didn't upload the library, `extras/sizing.py` stayed in the cloud and the link was kept. A test covers the pull and the following push together.\n\nThe lock cases stay unit-tested. We're stopping the scope of this PR here, and remaining corner cases can go to follow-up issues.\n"
   }
  ]
 }

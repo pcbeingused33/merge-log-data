@@ -1,0 +1,33 @@
+{
+ "repo": "stackql/stackql",
+ "number": 975,
+ "url": "https://github.com/stackql/stackql/pull/975",
+ "title": "fix(querysubmit): prevent double-close panic on pre-closed result streams",
+ "merged_at": "2026-12-20T04:10:06Z",
+ "files": [
+  {
+   "filename": "internal/stackql/data_staging/input_data_staging/input_data_staging.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 6,
+   "patch": "@@ -8,6 +8,7 @@ import (\n \t\"github.com/stackql/stackql/internal/stackql/drm\"\n \t\"github.com/stackql/stackql/internal/stackql/internal_data_transfer/internaldto\"\n \t\"github.com/stackql/stackql/internal/stackql/typing\"\n+\t\"github.com/stackql/stackql/internal/stackql/util\"\n )\n \n type NativeResultSetPreparator interface {\n@@ -103,17 +104,13 @@ func (np *naiveNativeResultSetPreparator) PrepareNativeResultSet() internaldto.E\n \t\treturn internaldto.NewErroneousExecutorOutput(err)\n \t}\n \tresult := sqldata.NewSQLResult(columns, 0, 0, outRows)\n-\tresultStream := sqldata.NewChannelSQLResultStream(result)\n-\trv := internaldto.NewExecutorOutput(\n-\t\tresultStream,\n+\treturn internaldto.NewExecutorOutput(\n+\t\tutil.NewClosedSQLResultStream(result),\n \t\tnil,\n \t\tnil,\n \t\tnil,\n \t\tnil,\n \t)\n-\tresultStream.Write(result) //nolint:errcheck // output stream\n-\tresultStream.Close()\n-\treturn rv\n }\n \n func (np *naiveNativeResultSetPreparator) getRowPointers(colTypes []*sql.ColumnType) []any {"
+  },
+  {
+   "filename": "internal/stackql/querysubmit/querysubmit_cancel_test.go",
+   "status": "added",
+   "additions": 78,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,78 @@\n+package querysubmit //nolint:testpackage // tests unexported basicQuerySubmitter\n+\n+import (\n+\t\"context\"\n+\t\"errors\"\n+\t\"io\"\n+\t\"testing\"\n+\n+\t\"github.com/stackql/stackql/internal/stackql/handler\"\n+\t\"github.com/stackql/stackql/internal/stackql/internal_data_transfer/internaldto\"\n+\t\"github.com/stackql/stackql/internal/stackql/plan\"\n+\t\"github.com/stackql/stackql/internal/stackql/primitive\"\n+\t\"github.com/stackql/stackql/internal/stackql/primitivegraph\"\n+\t\"github.com/stackql/stackql/internal/stackql/typing\"\n+\t\"github.com/stackql/stackql/internal/stackql/util\"\n+)\n+\n+type stubCancelHandlerCtx struct {\n+\thandler.HandlerContext\n+\tctx context.Context\n+}\n+\n+func (s *stubCancelHandlerCtx) GetOutfile() io.Writer                { return io.Discard }\n+func (s *stubCancelHandlerCtx) GetOutErrFile() io.Writer             { return io.Discard }\n+func (s *stubCancelHandlerCtx) GetExecutionContext() context.Context { return s.ctx }\n+\n+type stubCancelPlan struct {\n+\tplan.Plan\n+\tholder primitivegraph.PrimitiveGraphHolder\n+}\n+\n+func (s *stubCancelPlan) GetInstructions() primitivegraph.PrimitiveGraphHolder { return s.holder }\n+\n+type stubCancelGraphHolder struct {\n+\tprimitivegraph.PrimitiveGraphHolder\n+\tgraph primitivegraph.PrimitiveGraph\n+}\n+\n+func (s *stubCancelGraphHolder) GetPrimitiveGraph() primitivegraph.PrimitiveGraph { return s.graph }\n+\n+type stubCancelGraph struct {\n+\tprimitivegraph.PrimitiveGraph\n+\toutput internaldto.ExecutorOutput\n+}\n+\n+func (s *stubCancelGraph) Execute(primitive.IPrimitiveCtx) internaldto.ExecutorOutput {\n+\treturn s.output\n+}\n+\n+func TestSubmitQueryCancelledContextDoesNotDoubleClose(t *testing.T) {\n+\tctx, cancel := context.WithCancel(context.Background())\n+\tcancel()\n+\n+\ttypCfg, err := typing.NewTypingConfig(\"sqlite3\")\n+\tif err != nil {\n+\t\tt.Fatalf(\"GetTypingConfig failed: %v\", err)\n+\t}\n+\n+\tprepared := util.PrepareResultSet(internaldto.PrepareResultSetDTO{\n+\t\tRowMap:      map[string]map[string]interface{}{\"0\": {\"MethodName\": \"describe\"}},\n+\t\tColumnOrder: []string{\"MethodName\"},\n+\t\tTypCfg:      typCfg,\n+\t})\n+\n+\tqs := &basicQuerySubmitter{\n+\t\thandlerCtx: &stubCancelHandlerCtx{ctx: ctx},\n+\t\tqueryPlan: &stubCancelPlan{\n+\t\t\tholder: &stubCancelGraphHolder{\n+\t\t\t\tgraph: &stubCancelGraph{output: prepared},\n+\t\t\t},\n+\t\t},\n+\t}\n+\n+\tout := qs.SubmitQuery()\n+\tif !errors.Is(out.GetError(), context.Canceled) {\n+\t\tt.Fatalf(\"expected context.Canceled error, got: %v\", out.GetError())\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/stackql/util/plan_utility.go",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 5,
+   "patch": "@@ -454,17 +454,31 @@ func PrepareResultSet(\n \t\t}\n \t}\n \tresult := sqldata.NewSQLResult(columns, 0, 0, rows)\n-\tresultStream := sqldata.NewChannelSQLResultStream(result)\n-\trv := internaldto.NewExecutorOutput(\n-\t\tresultStream,\n+\treturn internaldto.NewExecutorOutput(\n+\t\tNewClosedSQLResultStream(result),\n \t\tpayload.OutputBody,\n \t\tpayload.RawRows,\n \t\tpayload.Msg,\n \t\tpayload.Err,\n \t)\n-\tresultStream.Write(result) //nolint:errcheck // TODO: handle error\n+}\n+\n+type closedResultStream struct {\n+\tsqldata.ISQLResultStream\n+}\n+\n+func (closedResultStream) Close() error {\n+\treturn nil\n+}\n+\n+// NewClosedSQLResultStream wraps a single SQL result in a pre-closed stream\n+// whose Close method is a no-op so callers cannot double-close the underlying\n+// ChannelSQLResultStream.\n+func NewClosedSQLResultStream(result sqldata.ISQLResult) sqldata.ISQLResultStream {\n+\tresultStream := sqldata.NewChannelSQLResultStream(result)\n+\tresultStream.Write(result) //nolint:errcheck // buffered channel write for single pre-populated result\n \tresultStream.Close()\n-\treturn rv\n+\treturn closedResultStream{ISQLResultStream: resultStream}\n }\n \n func EmptyProtectResultSet("
+  }
+ ],
+ "test_files": [
+  "internal/stackql/querysubmit/querysubmit_cancel_test.go"
+ ]
+}

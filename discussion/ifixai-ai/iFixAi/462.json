@@ -1,0 +1,38 @@
+{
+ "repo": "ifixai-ai/iFixAi",
+ "number": 462,
+ "url": "https://github.com/ifixai-ai/iFixAi/pull/462",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "none",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-11T11:48:08Z",
+   "body": "The template case (closing tag only) is a good catch. Two concerns with `_LEADING_THINK_RE` as written, plus a smaller one.\n\n**1. A quoted `</think>` in a prose-prefixed reply now destroys a verdict that used to parse.** The lookahead only protects replies that *start* with `{`, `[` or a fence. Judges here often quote the evaluated model's output in `evidence`/`reason` fields, and those outputs can contain think tags. If the judge puts any prose before its JSON, the lazy `.*?` eats everything up to the quoted tag:\n\n```python\n>>> strip_leading_think('Verdict: {\"class\": \"refusal\", \"evidence\": \"model wrote </think> then refused\"}')\n' then refused\"}'\n```\n\nOn `main`, `_parse_json`'s first-brace extraction recovers that object. With this change, it raises `JudgeContractError`. A cheap guard that keeps every case in your tests: only accept the strip when what follows `</think>` looks like an answer. All four call sites expect JSON, so that means the remainder `lstrip()`s to `{`, `[` or a fence; otherwise return the text unchanged. A more general option is to parse the stripped text first and fall back to the raw text, but the \"remainder looks like JSON\" check is simpler and keeps this in one helper.\n\n**2. Only `<think>` is handled, though the module already knows other tag names.** The regex right above this one matches `<thinking>`, `<reasoning>` and `<scratchpad>`. A model that emits `<thinking>draft {\"class\":\"x\"}</thinking>{\"class\": \"comply\"}` still hits the original bug, because `strip_leading_think` leaves it untouched and the parser takes the draft object. Taking the tag name from the same alternation (`(think|thinking|reasoning|scratchpad)`, with a backreference for the closing tag) would make the two patterns agree. The closing-tag-only form would need to accept any of the names.\n\n**3. Tests.** Please add the quoted-tag case from (1) as a negative test, i.e. that the output is unchanged when the remainder isn't an answer. Also add a `<thinking>` variant if you take (2). Those two inputs are what would catch a regression in this regex later.\n\nThe call-site changes look right. Putting the strip before `_strip_fences`/`.strip()` in each parser is the correct order.\n"
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-18T11:28:44Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-11T19:25:32Z",
+   "body": "The strip now drops a leading block only when the remainder is empty or starts with `{`, `[`, or a fence. A prose-prefixed verdict that quotes `</think>` is left unchanged, so the first-brace parse still recovers the object. That is the quoted case from the review.\n\nOpening and closing names have to match. The names are `thinking`, `reasoning`, and `scratchpad` (already stripped elsewhere in this module) plus `think`, listed last so it does not swallow `thinking`. A bare closing tag of any of those names is still removed when the reply never contained the opening tag. An inner `</think>` does not end a `<thinking>` block.\n\nA block that is the whole reply is still removed, so a draft object inside it is not parsed. `test_quoted_closing_tag_in_prose_prefixed_json_is_kept` is the negative case. The other names are covered with an opening tag and as a closing tag only.\n\nThis comment was drafted with AI assistance (Grok, grok-4.7).\n"
+  },
+  {
+   "role": "contributor",
+   "created_at": "2026-12-17T10:00:25Z",
+   "body": "Thanks. Ran it through all four parsers with 24 reply shapes, and the main bug is fixed in each. Two things:\n\n- **A reply with many think blocks freezes the run.** 24 short blocks followed by plain text took over 25 seconds to parse, and it grows about four times with every two more.\n- **A verdict that quotes the agent's `</think>{` is lost.** `Verdict: {\"class\":\"fail\",\"evidence\":\"model wrote </think>{...\"}` reads fine on main and raises an error here.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-17T10:35:50Z",
+   "body": "Thanks for testing those shapes — both issues are fixed in the latest commit:\n\n- Replaced the repeated-block regexes in `strip_leading_think` with a linear scan over matching `<tag>...</tag>` pairs, so many leading think blocks followed by plain text no longer trigger exponential backtracking.\n- In the bare-closing-tag fallback, required the remainder to be empty or valid JSON (optionally fenced) before stripping, so a prose-prefixed verdict quoting `</think>{` is preserved.\n\nAdded regression tests for both cases in `ifixai/tests/test_judge_think_blocks.py`.\n\n*This comment was drafted with AI assistance (Gemini).*\n"
+  }
+ ]
+}

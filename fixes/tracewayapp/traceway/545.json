@@ -1,0 +1,54 @@
+{
+ "repo": "tracewayapp/traceway",
+ "number": 545,
+ "url": "https://github.com/tracewayapp/traceway/pull/545",
+ "title": "fix(otel): read prompt/completion and reasoning_tokens usage attributes",
+ "merged_at": "2026-12-10T22:54:13Z",
+ "files": [
+  {
+   "filename": "backend/app/controllers/otelcontrollers/trace_converter.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -649,14 +649,14 @@ func buildAiTrace(\n \tprovider := attrs.text(\"gen_ai.system\", \"gen_ai.provider.name\", \"llm.provider\", \"llm.system\")\n \toperation := attrs.text(\"gen_ai.operation.name\")\n \n-\tinputTokens, _ := attrs.integer(\"gen_ai.usage.input_tokens\", \"llm.token_count.prompt\")\n-\toutputTokens, _ := attrs.integer(\"gen_ai.usage.output_tokens\", \"llm.token_count.completion\")\n+\tinputTokens, _ := attrs.integer(\"gen_ai.usage.input_tokens\", \"gen_ai.usage.prompt_tokens\", \"llm.token_count.prompt\")\n+\toutputTokens, _ := attrs.integer(\"gen_ai.usage.output_tokens\", \"gen_ai.usage.completion_tokens\", \"llm.token_count.completion\")\n \ttotalTokens, hasTotalTokens := attrs.integer(\"gen_ai.usage.total_tokens\", \"llm.token_count.total\")\n \tif !hasTotalTokens {\n \t\ttotalTokens = inputTokens + outputTokens\n \t}\n \tcachedTokens, _ := attrs.integer(\"gen_ai.usage.cache_read.input_tokens\", \"gen_ai.usage.input_tokens.cached\", \"llm.token_count.prompt_details.cache_read\", \"llm.token_count.prompt_details.cache_input\")\n-\treasoningTokens, _ := attrs.integer(\"gen_ai.usage.reasoning.output_tokens\", \"gen_ai.usage.output_tokens.reasoning\", \"llm.token_count.completion_details.reasoning\")\n+\treasoningTokens, _ := attrs.integer(\"gen_ai.usage.reasoning.output_tokens\", \"gen_ai.usage.output_tokens.reasoning\", \"gen_ai.usage.reasoning_tokens\", \"llm.token_count.completion_details.reasoning\")\n \n \tinputCost, _ := attrs.cost(\"gen_ai.usage.input_cost\", \"llm.cost.prompt\")\n \toutputCost, _ := attrs.cost(\"gen_ai.usage.output_cost\", \"llm.cost.completion\")"
+  },
+  {
+   "filename": "backend/app/controllers/otelcontrollers/trace_converter_test.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -881,6 +881,21 @@ func TestBuildAiTraceCachedAndReasoningTokens(t *testing.T) {\n \t}\n }\n \n+func TestBuildAiTraceAlternateUsageTokenNames(t *testing.T) {\n+\tattrs := []*commonpb.KeyValue{\n+\t\tintKV(\"gen_ai.usage.prompt_tokens\", 100),\n+\t\tintKV(\"gen_ai.usage.completion_tokens\", 30),\n+\t\tintKV(\"gen_ai.usage.reasoning_tokens\", 15),\n+\t}\n+\ttrace := buildAiTrace(uuid.New(), testProjectId, &tracepb.Span{Name: \"chat\", Status: &tracepb.Status{}}, indexAIAttributes(attrs), nil, time.Now(), time.Second, \"\", \"\")\n+\tif trace.InputTokens != 100 || trace.OutputTokens != 30 || trace.TotalTokens != 130 {\n+\t\tt.Errorf(\"tokens = %d/%d/%d, want 100/30/130\", trace.InputTokens, trace.OutputTokens, trace.TotalTokens)\n+\t}\n+\tif trace.ReasoningTokens != 15 {\n+\t\tt.Errorf(\"ReasoningTokens = %d, want 15\", trace.ReasoningTokens)\n+\t}\n+}\n+\n func makeAttrs(key, val string) []*commonpb.KeyValue {\n \treturn []*commonpb.KeyValue{strKV(key, val)}\n }"
+  },
+  {
+   "filename": "cli/pkg/skills/setup/ai-agent.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -171,7 +171,7 @@ The table lists the GenAI fields. On OpenInference LLM spans, Traceway also read\n | Model / Response model | `gen_ai.request.model` / `gen_ai.response.model` | attribute unset |\n | Provider | `gen_ai.provider.name` (the older `gen_ai.system` wins when both are set) | neither set |\n | Tokens | `gen_ai.usage.input_tokens` / `.output_tokens` (integers only); `total_tokens` defaults to their sum | unset, or sent as a string |\n-| Cached / Reasoning tokens | `gen_ai.usage.cache_read.input_tokens` / `gen_ai.usage.reasoning.output_tokens` (`gen_ai.usage.input_tokens.cached` / `gen_ai.usage.output_tokens.reasoning` are read too) | unset, or sent as a string |\n+| Cached / Reasoning tokens | `gen_ai.usage.cache_read.input_tokens` / `gen_ai.usage.reasoning.output_tokens` (`gen_ai.usage.input_tokens.cached` / `gen_ai.usage.output_tokens.reasoning` / `gen_ai.usage.reasoning_tokens` are read too) | unset, or sent as a string |\n | Cost | `gen_ai.usage.input_cost` / `.output_cost` (doubles); `total_cost` defaults to their sum | you did not compute pricing |\n | Finish reason | `gen_ai.response.finish_reasons` (array, joined with commas); a scalar `gen_ai.response.finish_reason` wins when both are set | unset |\n | Conversation id | `gen_ai.conversation.id`, then `session.id` (span), then `session.id` (resource), then the trace id as a UUID | never blank |"
+  },
+  {
+   "filename": "cli/pkg/skills/setup/ai-usage.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -148,10 +148,10 @@ One span per provider request, started before the request and ended when the res\n | `gen_ai.response.model` | The model that answered | From the response |\n | `gen_ai.response.id` | The provider's response id | Kept in the trace's attribute list, useful for support tickets |\n | `gen_ai.response.finish_reasons` | String array, e.g. `[\"stop\"]`, `[\"tool_calls\"]` | |\n-| `gen_ai.usage.input_tokens` | Integer, including cached tokens | Anthropic reports cache reads and cache writes separately from `input_tokens`: add all three |\n-| `gen_ai.usage.output_tokens` | Integer | |\n+| `gen_ai.usage.input_tokens` | Integer, including cached tokens | Anthropic reports cache reads and cache writes separately from `input_tokens`: add all three. The older `gen_ai.usage.prompt_tokens` is read too |\n+| `gen_ai.usage.output_tokens` | Integer | The older `gen_ai.usage.completion_tokens` is read too |\n | `gen_ai.usage.cache_read.input_tokens` | Integer, when the provider reports cache reads | `gen_ai.usage.input_tokens.cached` is read too |\n-| `gen_ai.usage.reasoning.output_tokens` | Integer, when the provider reports reasoning tokens | `gen_ai.usage.output_tokens.reasoning` is read too |\n+| `gen_ai.usage.reasoning.output_tokens` | Integer, when the provider reports reasoning tokens | `gen_ai.usage.output_tokens.reasoning` and `gen_ai.usage.reasoning_tokens` are read too |\n | `gen_ai.usage.input_cost` / `gen_ai.usage.output_cost` | Doubles, USD | From your price map |\n | `trace.name` | Stable feature or agent name | No ids, no model names, no timestamps |\n | `gen_ai.conversation.id` | The app's own chat or thread id | Only when the call belongs to a conversation. Never invent one per request: without it Traceway falls back to `session.id` on the span or resource, then to the trace id. |"
+  },
+  {
+   "filename": "skills/traceway-setup/ai-agent.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -171,7 +171,7 @@ The table lists the GenAI fields. On OpenInference LLM spans, Traceway also read\n | Model / Response model | `gen_ai.request.model` / `gen_ai.response.model` | attribute unset |\n | Provider | `gen_ai.provider.name` (the older `gen_ai.system` wins when both are set) | neither set |\n | Tokens | `gen_ai.usage.input_tokens` / `.output_tokens` (integers only); `total_tokens` defaults to their sum | unset, or sent as a string |\n-| Cached / Reasoning tokens | `gen_ai.usage.cache_read.input_tokens` / `gen_ai.usage.reasoning.output_tokens` (`gen_ai.usage.input_tokens.cached` / `gen_ai.usage.output_tokens.reasoning` are read too) | unset, or sent as a string |\n+| Cached / Reasoning tokens | `gen_ai.usage.cache_read.input_tokens` / `gen_ai.usage.reasoning.output_tokens` (`gen_ai.usage.input_tokens.cached` / `gen_ai.usage.output_tokens.reasoning` / `gen_ai.usage.reasoning_tokens` are read too) | unset, or sent as a string |\n | Cost | `gen_ai.usage.input_cost` / `.output_cost` (doubles); `total_cost` defaults to their sum | you did not compute pricing |\n | Finish reason | `gen_ai.response.finish_reasons` (array, joined with commas); a scalar `gen_ai.response.finish_reason` wins when both are set | unset |\n | Conversation id | `gen_ai.conversation.id`, then `session.id` (span), then `session.id` (resource), then the trace id as a UUID | never blank |"
+  },
+  {
+   "filename": "skills/traceway-setup/ai-usage.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -148,10 +148,10 @@ One span per provider request, started before the request and ended when the res\n | `gen_ai.response.model` | The model that answered | From the response |\n | `gen_ai.response.id` | The provider's response id | Kept in the trace's attribute list, useful for support tickets |\n | `gen_ai.response.finish_reasons` | String array, e.g. `[\"stop\"]`, `[\"tool_calls\"]` | |\n-| `gen_ai.usage.input_tokens` | Integer, including cached tokens | Anthropic reports cache reads and cache writes separately from `input_tokens`: add all three |\n-| `gen_ai.usage.output_tokens` | Integer | |\n+| `gen_ai.usage.input_tokens` | Integer, including cached tokens | Anthropic reports cache reads and cache writes separately from `input_tokens`: add all three. The older `gen_ai.usage.prompt_tokens` is read too |\n+| `gen_ai.usage.output_tokens` | Integer | The older `gen_ai.usage.completion_tokens` is read too |\n | `gen_ai.usage.cache_read.input_tokens` | Integer, when the provider reports cache reads | `gen_ai.usage.input_tokens.cached` is read too |\n-| `gen_ai.usage.reasoning.output_tokens` | Integer, when the provider reports reasoning tokens | `gen_ai.usage.output_tokens.reasoning` is read too |\n+| `gen_ai.usage.reasoning.output_tokens` | Integer, when the provider reports reasoning tokens | `gen_ai.usage.output_tokens.reasoning` and `gen_ai.usage.reasoning_tokens` are read too |\n | `gen_ai.usage.input_cost` / `gen_ai.usage.output_cost` | Doubles, USD | From your price map |\n | `trace.name` | Stable feature or agent name | No ids, no model names, no timestamps |\n | `gen_ai.conversation.id` | The app's own chat or thread id | Only when the call belongs to a conversation. Never invent one per request: without it Traceway falls back to `session.id` on the span or resource, then to the trace id. |"
+  }
+ ],
+ "test_files": [
+  "backend/app/controllers/otelcontrollers/trace_converter_test.go"
+ ]
+}

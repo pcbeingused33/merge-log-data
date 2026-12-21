@@ -1,0 +1,26 @@
+{
+ "repo": "ENTERPILOT/GoModel",
+ "number": 1693,
+ "url": "https://github.com/ENTERPILOT/GoModel/pull/1693",
+ "title": "fix(cohere): cap stop_sequences at five entries and omit null",
+ "merged_at": "2026-12-19T17:01:37Z",
+ "files": [
+  {
+   "filename": "internal/providers/cohere/chat.go",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 4,
+   "patch": "@@ -5,6 +5,7 @@ import (\n \t\"context\"\n \t\"fmt\"\n \t\"io\"\n+\t\"log/slog\"\n \t\"maps\"\n \t\"net/http\"\n \t\"strings\"\n@@ -321,9 +322,9 @@ func cohereToolChoice(value any) (choice, selectedName string, disableTools bool\n }\n \n func copyChatExtraFields(out *chatRequest, fields core.UnknownJSONFields) error {\n-\tout.StopSequences = stopSequences(fields.Lookup(\"stop\"))\n+\tout.StopSequences = stopSequences(out.Model, fields.Lookup(\"stop\"))\n \tif len(out.StopSequences) == 0 {\n-\t\tout.StopSequences = fields.Lookup(\"stop_sequences\")\n+\t\tout.StopSequences = stopSequences(out.Model, fields.Lookup(\"stop_sequences\"))\n \t}\n \tout.Seed = fields.Lookup(\"seed\")\n \tout.FrequencyPenalty = fields.Lookup(\"frequency_penalty\")\n@@ -385,15 +386,38 @@ func cohereResponseFormat(raw json.RawMessage) (json.RawMessage, error) {\n \treturn converted, nil\n }\n \n-func stopSequences(raw json.RawMessage) json.RawMessage {\n-\tif len(raw) == 0 {\n+// maxStopSequences is the longest stop_sequences list Cohere's /v2/chat API\n+// accepts; a sixth entry returns HTTP 400, so longer client lists are truncated\n+// rather than failed upstream.\n+const maxStopSequences = 5\n+\n+func stopSequences(model string, raw json.RawMessage) json.RawMessage {\n+\tif len(raw) == 0 || core.IsJSONNull(bytes.TrimSpace(raw)) {\n \t\treturn nil\n \t}\n+\t// An empty stop is no stop: omitting it lets stop_sequences apply.\n \tvar single string\n \tif json.Unmarshal(raw, &single) == nil {\n+\t\tif single == \"\" {\n+\t\t\treturn nil\n+\t\t}\n \t\tencoded, _ := json.Marshal([]string{single})\n \t\treturn encoded\n \t}\n+\tvar many []json.RawMessage\n+\tif json.Unmarshal(raw, &many) != nil {\n+\t\treturn raw\n+\t}\n+\tif len(many) == 0 {\n+\t\treturn nil\n+\t}\n+\tif len(many) > maxStopSequences {\n+\t\tslog.Warn(\"truncated stop sequences to the provider limit\",\n+\t\t\t\"model\", model, \"limit\", maxStopSequences, \"requested\", len(many))\n+\t\tif encoded, err := json.Marshal(many[:maxStopSequences]); err == nil {\n+\t\t\treturn encoded\n+\t\t}\n+\t}\n \treturn raw\n }\n "
+  },
+  {
+   "filename": "internal/providers/cohere/cohere_test.go",
+   "status": "modified",
+   "additions": 77,
+   "deletions": 0,
+   "patch": "@@ -801,3 +801,80 @@ func TestChatCompletionToolResultContent(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestChatCompletion_StopSequences(t *testing.T) {\n+\ttests := []struct {\n+\t\tname     string\n+\t\textra    string\n+\t\twant     any\n+\t\twantOmit bool\n+\t}{\n+\t\t{\n+\t\t\tname:  \"stop within limit is kept\",\n+\t\t\textra: `,\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"]`,\n+\t\t\twant:  []any{\"a\", \"b\", \"c\", \"d\", \"e\"},\n+\t\t},\n+\t\t{\n+\t\t\tname:  \"stop over limit is truncated\",\n+\t\t\textra: `,\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\"]`,\n+\t\t\twant:  []any{\"a\", \"b\", \"c\", \"d\", \"e\"},\n+\t\t},\n+\t\t{\n+\t\t\tname:  \"stop bare string is wrapped\",\n+\t\t\textra: `,\"stop\":\"END\"`,\n+\t\t\twant:  []any{\"END\"},\n+\t\t},\n+\t\t{\n+\t\t\tname:     \"stop null is omitted\",\n+\t\t\textra:    `,\"stop\":null`,\n+\t\t\twantOmit: true,\n+\t\t},\n+\t\t{\n+\t\t\tname:  \"stop_sequences over limit is truncated\",\n+\t\t\textra: `,\"stop_sequences\":[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\"]`,\n+\t\t\twant:  []any{\"1\", \"2\", \"3\", \"4\", \"5\"},\n+\t\t},\n+\t\t{\n+\t\t\tname:     \"stop_sequences null is omitted\",\n+\t\t\textra:    `,\"stop_sequences\":null`,\n+\t\t\twantOmit: true,\n+\t\t},\n+\t\t{\n+\t\t\tname:  \"stop null falls back to stop_sequences\",\n+\t\t\textra: `,\"stop\":null,\"stop_sequences\":[\"x\",\"y\"]`,\n+\t\t\twant:  []any{\"x\", \"y\"},\n+\t\t},\n+\t\t{\n+\t\t\tname:     \"empty stop string is omitted\",\n+\t\t\textra:    `,\"stop\":\"\"`,\n+\t\t\twantOmit: true,\n+\t\t},\n+\t\t{\n+\t\t\tname:  \"empty stop list falls back to stop_sequences\",\n+\t\t\textra: `,\"stop\":[],\"stop_sequences\":[\"x\"]`,\n+\t\t\twant:  []any{\"x\"},\n+\t\t},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tserver, capture := providertest.JSONServer(t, http.StatusOK, `{\"finish_reason\":\"COMPLETE\"}`)\n+\t\t\tprovider := newTestProvider(\"key\", server.URL, server.Client(), llmclient.Hooks{})\n+\n+\t\t\tvar req core.ChatRequest\n+\t\t\tbody := `{\"model\":\"command-a-03-2025\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]` + tt.extra + `}`\n+\t\t\trequire.NoError(t, json.Unmarshal([]byte(body), &req))\n+\n+\t\t\t_, err := provider.ChatCompletion(context.Background(), &req)\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tsent := capture.Last(t).JSON(t)\n+\t\t\tif tt.wantOmit {\n+\t\t\t\t_, exists := sent[\"stop_sequences\"]\n+\t\t\t\tassert.False(t, exists, \"stop_sequences should be omitted when null\")\n+\t\t\t\treturn\n+\t\t\t}\n+\t\t\tassert.Equal(t, tt.want, sent[\"stop_sequences\"])\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/providers/cohere/cohere_test.go"
+ ]
+}

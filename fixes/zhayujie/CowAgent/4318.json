@@ -1,0 +1,33 @@
+{
+ "repo": "zhayujie/CowAgent",
+ "number": 4318,
+ "url": "https://github.com/zhayujie/CowAgent/pull/4318",
+ "title": "fix(image): allow a custom provider without an API key",
+ "merged_at": "2026-12-10T14:04:24Z",
+ "files": [
+  {
+   "filename": "agent/skills/config.py",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 6,
+   "patch": "@@ -21,8 +21,9 @@\n def has_custom_provider(skill_name: str) -> bool:\n     \"\"\"Whether the skill has a usable custom provider configured via env.\n \n-    The provider payload is injected as JSON and is considered usable only\n-    when it carries both an api_key and api_base.\n+    The provider payload is injected as JSON. ``api_base`` is required.\n+    ``api_key`` is optional (local endpoints such as Ollama need no auth);\n+    when present it must be a string.\n     \"\"\"\n     env_name = _CUSTOM_PROVIDER_ENV_BY_SKILL.get(skill_name)\n     if not env_name:\n@@ -36,10 +37,13 @@ def has_custom_provider(skill_name: str) -> bool:\n         return False\n     if not isinstance(payload, dict):\n         return False\n-    return all(\n-        isinstance(payload.get(field), str) and bool(payload[field].strip())\n-        for field in (\"api_key\", \"api_base\")\n-    )\n+    api_key = payload.get(\"api_key\", \"\")\n+    if api_key is None:\n+        api_key = \"\"\n+    if not isinstance(api_key, str):\n+        return False\n+    api_base = payload.get(\"api_base\")\n+    return isinstance(api_base, str) and bool(api_base.strip())\n \n \n def resolve_runtime_platform() -> str:"
+  },
+  {
+   "filename": "skills/image-generation/scripts/generate.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -288,6 +288,9 @@ def __init__(self, api_key: str, api_base: str, model: str):\n         self.model = model or self.DEFAULT_MODEL\n \n     def _headers(self) -> dict:\n+        # api_key is optional: local endpoints (Ollama, LM Studio) need no auth.\n+        if not self.api_key:\n+            return {}\n         return {\n             \"Authorization\": f\"Bearer {self.api_key}\",\n         }\n@@ -1152,7 +1155,8 @@ def _build_custom_provider(\n     api_key = (config.get(\"api_key\") or \"\").strip()\n     api_base = (config.get(\"api_base\") or \"\").strip()\n     selected_model = model or (config.get(\"model\") or \"\").strip()\n-    if not api_key or not api_base or not selected_model:\n+    # api_key is optional: local endpoints (Ollama, LM Studio) need no auth.\n+    if not api_base or not selected_model:\n         return None\n \n     label = (config.get(\"name\") or provider_id).strip()"
+  },
+  {
+   "filename": "tests/test_image_generation_keyless_custom.py",
+   "status": "added",
+   "additions": 104,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,104 @@\n+\"\"\"A custom image provider works without an API key (e.g. Ollama, LM Studio).\"\"\"\n+\n+import importlib.util\n+import json\n+from pathlib import Path\n+from unittest import mock\n+\n+import pytest\n+\n+from agent.skills.config import (\n+    get_missing_requirements,\n+    has_custom_provider,\n+    should_include_skill,\n+)\n+from agent.skills.frontmatter import parse_metadata\n+from agent.skills.types import Skill, SkillEntry\n+\n+SCRIPT_PATH = Path(__file__).parents[1] / \"skills\" / \"image-generation\" / \"scripts\" / \"generate.py\"\n+SPEC = importlib.util.spec_from_file_location(\n+    \"image_generation_keyless\",\n+    SCRIPT_PATH,\n+)\n+image_generation = importlib.util.module_from_spec(SPEC)\n+SPEC.loader.exec_module(image_generation)\n+\n+\n+def _env_payload(entry):\n+    payload = {\"id\": \"local01\", \"model\": \"llava\"}\n+    payload.update(entry)\n+    return json.dumps(payload)\n+\n+\n+def _providers(monkeypatch, entry, model=\"llava\"):\n+    monkeypatch.setenv(\n+        \"SKILL_IMAGE_GENERATION_CUSTOM_PROVIDER\",\n+        _env_payload(entry),\n+    )\n+    return image_generation._build_providers(model, provider_id=\"custom:local01\")\n+\n+\n+def _sent_headers(provider):\n+    with mock.patch.object(image_generation.requests, \"post\") as post:\n+        post.return_value.status_code = 200\n+        post.return_value.json.return_value = {\"data\": []}\n+        provider._post_json(\n+            \"http://localhost:11434/v1/images/generations\",\n+            {\"model\": \"llava\", \"prompt\": \"a cat\"},\n+        )\n+    return post.call_args.kwargs[\"headers\"]\n+\n+\n+def _image_skill_entry():\n+    return SkillEntry(\n+        Skill(\"image-generation\", \"Test\", \"\", \"\", \"custom\", \"\"),\n+        parse_metadata({\"metadata\": {\"requires\": {\"anyEnv\": [\"COW_TEST_MISSING_KEY\"]}}}),\n+    )\n+\n+\n+@pytest.mark.parametrize(\"entry\", [{\"api_key\": \"\"}, {\"api_key\": \"   \"}, {}])\n+def test_keyless_custom_provider_sends_no_authorization(monkeypatch, entry):\n+    providers = _providers(\n+        monkeypatch,\n+        dict(entry, api_base=\"http://localhost:11434/v1\"),\n+    )\n+    assert len(providers) == 1\n+    _, provider = providers[0]\n+    assert \"Authorization\" not in _sent_headers(provider)\n+\n+\n+def test_custom_provider_key_is_still_sent(monkeypatch):\n+    providers = _providers(\n+        monkeypatch,\n+        {\"api_key\": \"sk-test\", \"api_base\": \"http://localhost:11434/v1\"},\n+    )\n+    _, provider = providers[0]\n+    assert _sent_headers(provider)[\"Authorization\"] == \"Bearer sk-test\"\n+\n+\n+def test_custom_provider_without_api_base_stays_disabled(monkeypatch):\n+    assert _providers(monkeypatch, {\"api_key\": \"\"}) == []\n+\n+\n+def test_keyless_custom_provider_satisfies_skill_requirements(monkeypatch):\n+    monkeypatch.setenv(\n+        \"SKILL_IMAGE_GENERATION_CUSTOM_PROVIDER\",\n+        json.dumps({\"api_base\": \" http://localhost:11434/v1 \"}),\n+    )\n+    monkeypatch.delenv(\"COW_TEST_MISSING_KEY\", raising=False)\n+    entry = _image_skill_entry()\n+    assert has_custom_provider(\"image-generation\")\n+    assert should_include_skill(entry)\n+    assert get_missing_requirements(entry) == {}\n+\n+\n+def test_custom_provider_without_api_base_does_not_satisfy_skill(monkeypatch):\n+    monkeypatch.setenv(\n+        \"SKILL_IMAGE_GENERATION_CUSTOM_PROVIDER\",\n+        json.dumps({\"api_key\": \"\"}),\n+    )\n+    monkeypatch.delenv(\"COW_TEST_MISSING_KEY\", raising=False)\n+    entry = _image_skill_entry()\n+    assert not has_custom_provider(\"image-generation\")\n+    assert not should_include_skill(entry)\n+    assert get_missing_requirements(entry) == {\"anyEnv\": [\"COW_TEST_MISSING_KEY\"]}"
+  }
+ ],
+ "test_files": [
+  "tests/test_image_generation_keyless_custom.py"
+ ]
+}

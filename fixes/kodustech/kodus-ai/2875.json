@@ -1,0 +1,33 @@
+{
+ "repo": "kodustech/kodus-ai",
+ "number": 2875,
+ "url": "https://github.com/kodustech/kodus-ai/pull/2875",
+ "title": "fix(web): revoke the API refresh token when signing out",
+ "merged_at": "2026-12-17T19:53:12Z",
+ "files": [
+  {
+   "filename": "apps/web/src/core/config/auth.sign-out.spec.ts",
+   "status": "added",
+   "additions": 91,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,91 @@\n+import type { NextAuthConfig } from \"next-auth\";\n+\n+/**\n+ * Signing out of the web only clears the NextAuth session cookie. The API\n+ * refresh token kept in that session must be revoked too (POST /auth/logout),\n+ * otherwise it can still mint new access tokens after the user signed out.\n+ */\n+let config: NextAuthConfig;\n+\n+jest.mock(\"next-auth\", () => ({\n+    __esModule: true,\n+    default: (c: NextAuthConfig) => {\n+        config = c;\n+        return {\n+            auth: jest.fn(),\n+            handlers: {},\n+            signIn: jest.fn(),\n+            unstable_update: jest.fn(),\n+            signOut: jest.fn(),\n+        };\n+    },\n+}));\n+jest.mock(\"next-auth/providers/credentials\", () => ({\n+    __esModule: true,\n+    default: (p: object) => p,\n+}));\n+jest.mock(\"next-auth/providers/github\", () => ({\n+    __esModule: true,\n+    default: (p: object) => p,\n+}));\n+jest.mock(\"next-auth/providers/gitlab\", () => ({\n+    __esModule: true,\n+    default: (p: object) => p,\n+}));\n+\n+const logout = jest.fn();\n+jest.mock(\"src/lib/auth/fetchers\", () => ({\n+    logout: (...args: unknown[]) => logout(...args),\n+    loginOAuth: jest.fn(),\n+    loginEmailPassword: jest.fn(),\n+    refreshAccessToken: jest.fn(),\n+}));\n+\n+const signOutEvent = (message: unknown) =>\n+    (config.events?.signOut as (m: unknown) => Promise<void>)(message);\n+\n+describe(\"NextAuth signOut event\", () => {\n+    beforeAll(async () => {\n+        // Loaded here, not imported: imports are hoisted above `config`.\n+        await import(\"./auth\");\n+    });\n+\n+    beforeEach(() => {\n+        jest.clearAllMocks();\n+    });\n+\n+    it(\"revokes the session's refresh token in the API\", async () => {\n+        logout.mockResolvedValue({ data: {} });\n+\n+        await signOutEvent({\n+            token: { accessToken: \"access\", refreshToken: \"refresh\" },\n+        });\n+\n+        expect(logout).toHaveBeenCalledWith({\n+            accessToken: \"access\",\n+            refreshToken: \"refresh\",\n+        });\n+    });\n+\n+    it(\"does not call the API when the session has no refresh token\", async () => {\n+        await signOutEvent({ token: null });\n+        await signOutEvent({ token: { accessToken: \"access\" } });\n+\n+        expect(logout).not.toHaveBeenCalled();\n+    });\n+\n+    it(\"still signs out when the revocation request fails\", async () => {\n+        const consoleError = jest\n+            .spyOn(console, \"error\")\n+            .mockImplementation(() => {});\n+        logout.mockRejectedValue(new Error(\"401\"));\n+\n+        await expect(\n+            signOutEvent({\n+                token: { accessToken: \"access\", refreshToken: \"refresh\" },\n+            }),\n+        ).resolves.toBeUndefined();\n+\n+        consoleError.mockRestore();\n+    });\n+});"
+  },
+  {
+   "filename": "apps/web/src/core/config/auth.ts",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 0,
+   "patch": "@@ -11,6 +11,7 @@ import {\n import {\n     loginEmailPassword,\n     loginOAuth,\n+    logout,\n     refreshAccessToken,\n } from \"src/lib/auth/fetchers\";\n import { AuthProviders } from \"src/lib/auth/types\";\n@@ -221,6 +222,23 @@ const authOptions: NextAuthConfig = {\n             }\n         },\n     },\n+    events: {\n+        // Signing out only clears the session cookie. Revoke the API refresh\n+        // token it held too, or it keeps minting access tokens afterwards.\n+        async signOut(message) {\n+            const token = \"token\" in message ? message.token : null;\n+            if (!token?.refreshToken) return;\n+\n+            try {\n+                await logout({\n+                    accessToken: token.accessToken,\n+                    refreshToken: token.refreshToken,\n+                });\n+            } catch {\n+                console.error(\"Failed to revoke refresh token on sign-out\");\n+            }\n+        },\n+    },\n     trustHost: true,\n };\n "
+  },
+  {
+   "filename": "apps/web/src/lib/auth/fetchers.ts",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 2,
+   "patch": "@@ -75,8 +75,15 @@ export const completeUserInvitation = (payload: {\n     return axiosApi.post(authUrl(API_ROUTES.completeUserInvitation), payload);\n };\n \n-export const logout = (payload: TODO): Promise<TODO> => {\n-    return axiosApi.post(authUrl(API_ROUTES.logout), payload);\n+export const logout = (payload: {\n+    accessToken: string;\n+    refreshToken: string;\n+}): Promise<TODO> => {\n+    return axiosApi.post(\n+        authUrl(API_ROUTES.logout),\n+        { refreshToken: payload.refreshToken },\n+        { headers: { Authorization: `Bearer ${payload.accessToken}` } },\n+    );\n };\n \n export const refreshAccessToken = async (payload: { refreshToken: string }) => {"
+  }
+ ],
+ "test_files": [
+  "apps/web/src/core/config/auth.sign-out.spec.ts"
+ ]
+}

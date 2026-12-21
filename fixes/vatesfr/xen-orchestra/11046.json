@@ -1,0 +1,33 @@
+{
+ "repo": "vatesfr/xen-orchestra",
+ "number": 11046,
+ "url": "https://github.com/vatesfr/xen-orchestra/pull/11046",
+ "title": "fix(backups): order vCPU updates when replicating onto an existing VM",
+ "merged_at": "2026-12-17T16:34:26Z",
+ "files": [
+  {
+   "filename": "@xen-orchestra/backups/_incrementalVm.mjs",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 2,
+   "patch": "@@ -28,6 +28,22 @@ export async function updateMemoryFields(xapi, targetVm, vmRecord) {\n   await xapi.call('VM.set_memory_limits', targetVm.$ref, staticMin, staticMax, dynamicMin, dynamicMax)\n }\n \n+// VCPUs_at_startup <= VCPUs_max MUST hold at any moment, and the two fields are set by separate calls:\n+// when raising, set the max first, when lowering, set the value at startup first\n+export async function updateVcpuFields(xapi, targetVm, vmRecord) {\n+  const fields = ['VCPUs_at_startup', 'VCPUs_max']\n+  // XAPI int64 values may be strings: compare them as numbers\n+  if (Number(vmRecord.VCPUs_max) > Number(targetVm.VCPUs_max)) {\n+    fields.reverse()\n+  }\n+\n+  for (const field of fields) {\n+    if (vmRecord[field] !== undefined) {\n+      await xapi.setField('VM', targetVm.$ref, field, vmRecord[field])\n+    }\n+  }\n+}\n+\n export async function exportIncrementalVm(vm, baseVdis = {}, { signal, nbdConcurrency = 1, preferNbd } = {}) {\n   // refs of VM's VDIs → base's VDIs.\n \n@@ -182,6 +198,7 @@ export const importIncrementalVm = defer(async function importIncrementalVm(\n     vmRef = targetRef\n \n     await updateMemoryFields(xapi, targetVm, vmRecord)\n+    await updateVcpuFields(xapi, targetVm, vmRecord)\n \n     await Promise.all([\n       xapi.setFields('VM', vmRef, {\n@@ -211,8 +228,6 @@ export const importIncrementalVm = defer(async function importIncrementalVm(\n         suspend_SR: vmRecord.suspend_SR,\n         tags: vmRecord.tags,\n         user_version: vmRecord.user_version,\n-        VCPUs_at_startup: vmRecord.VCPUs_at_startup,\n-        VCPUs_max: vmRecord.VCPUs_max,\n         VCPUs_params: vmRecord.VCPUs_params,\n         xenstore_data: vmRecord.xenstore_data,\n       }),"
+  },
+  {
+   "filename": "@xen-orchestra/backups/_incrementalVm.test.mjs",
+   "status": "added",
+   "additions": 74,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,74 @@\n+import assert from 'node:assert/strict'\n+import { describe, it } from 'node:test'\n+\n+import { importIncrementalVm } from './_incrementalVm.mjs'\n+\n+// minimal XAPI which, like the real one, rejects a vCPU write breaking VCPUs_at_startup <= VCPUs_max\n+function makeXapi(targetVm) {\n+  const xapi = {\n+    objects: { all: {} },\n+    call: async () => {},\n+    callAsync: async () => {},\n+    getField: async () => [],\n+    getObject: () => undefined,\n+    getRecord: async () => targetVm,\n+    getObjectByRef: () => targetVm,\n+    async setField(type, ref, field, value) {\n+      const next = { ...targetVm, [field]: value }\n+      if (Number(next.VCPUs_at_startup) > Number(next.VCPUs_max)) {\n+        throw new Error('INVALID_VALUE(VCPU values must satisfy: 0 < VCPUs_at_startup ≤ VCPUs_max)')\n+      }\n+      targetVm[field] = value\n+    },\n+    async setFields(type, ref, fields) {\n+      await Promise.all(\n+        Object.entries(fields)\n+          .filter(([, value]) => value !== undefined)\n+          .map(([field, value]) => xapi.setField(type, ref, field, value))\n+      )\n+    },\n+  }\n+  return xapi\n+}\n+\n+async function updateVcpus(from, to) {\n+  const targetVm = {\n+    $ref: 'OpaqueRef:target',\n+    VCPUs_at_startup: from[0],\n+    VCPUs_max: from[1],\n+    update_blocked_operations: async () => {},\n+  }\n+  await importIncrementalVm(\n+    {\n+      version: '1.0.0',\n+      vm: { VCPUs_at_startup: to[0], VCPUs_max: to[1] },\n+      vbds: {},\n+      vdis: {},\n+      vifs: {},\n+      vtpms: [],\n+      disks: {},\n+    },\n+    { $xapi: makeXapi(targetVm) },\n+    { targetRef: targetVm.$ref }\n+  )\n+  return [targetVm.VCPUs_at_startup, targetVm.VCPUs_max]\n+}\n+\n+describe('importIncrementalVm() updating an existing VM', () => {\n+  it('raises VCPUs_at_startup above the previous VCPUs_max', async () => {\n+    assert.deepEqual(await updateVcpus([1, 1], [2, 2]), [2, 2])\n+  })\n+\n+  it('lowers VCPUs_max below the previous VCPUs_at_startup', async () => {\n+    assert.deepEqual(await updateVcpus([4, 4], [2, 2]), [2, 2])\n+  })\n+\n+  // XAPI int64 values may be strings, which do not order like numbers\n+  it('raises string values from 8 to 16', async () => {\n+    assert.deepEqual(await updateVcpus(['8', '8'], ['16', '16']), ['16', '16'])\n+  })\n+\n+  it('lowers string values from 10 to 8', async () => {\n+    assert.deepEqual(await updateVcpus(['10', '10'], ['8', '8']), ['8', '8'])\n+  })\n+})"
+  },
+  {
+   "filename": "CHANGELOG.unreleased.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -16,6 +16,7 @@\n > Users must be able to say: \"I had this issue, happy to know it's fixed\"\n \n - [Remotes] Disabling and re-enabling an NFS remote no longer leaks file descriptors, contribution by [@pcbeingused33](https://github.com/pcbeingused33), fixes issue [#11064](https://github.com/vatesfr/xen-orchestra/issues/11064) (PR [#11076](https://github.com/vatesfr/xen-orchestra/pull/11076))\n+- [Backups/Replication] Fix the replication failing with `INVALID_VALUE` after raising the number of vCPUs of the source VM above its previous maximum (Issue [#10585](https://github.com/vatesfr/xen-orchestra/issues/10585), PR [#11046](https://github.com/vatesfr/xen-orchestra/pull/11046))\n \n ### Packages to release\n \n@@ -33,6 +34,7 @@\n \n <!--packages-start-->\n \n+- @xen-orchestra/backups patch\n - complex-matcher minor\n - xo-server patch\n - xo-web minor"
+  }
+ ],
+ "test_files": [
+  "@xen-orchestra/backups/_incrementalVm.test.mjs"
+ ]
+}

@@ -1,0 +1,45 @@
+{
+ "repo": "OpenCSGs/csghub-server",
+ "number": 1670,
+ "url": "https://github.com/OpenCSGs/csghub-server/pull/1670",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-15T07:44:49Z",
+   "body": "## Review\n\n**Intent**：`/v1/messages` 路由到 Chat Completions 上游时，上游在流中途以没有 `event:` 行的 `data: {\"error\":...}` 返回失败。当前该 chunk 会被当成没有 choices 的正常 chunk，最终以 `end_turn` 正常结束，客户端看到的是被截断但“成功”的回答。本 PR 将这类 chunk 识别为流错误，并通过已有的 Anthropic `error` 事件路径结束流。行为修复方向正确，新增测试覆盖了该路径。\n\n**Hot-path exposure**：`toChatResponseWriter.Write` 位于流式 SSE 转发热路径（Messages → Chat 适配器）。\n\n### AIGateway 5-Gate 核查结论\n\n| 维度 | 状态 | 关键证据与量化影响 |\n|---|---|---|\n| 1. 性能（Performance） | BLOCK | 正常 SSE chunk 由 1 次完整 `json.Unmarshal` 变为 2 次：先 `isChatStreamErrorChunk`，再 `handleChatStreamChunk`。Chat 流通常每个 token 一个 chunk，长输出下每请求新增成百上千次完整解码，流式热路径 CPU/分配上升 |\n| 2. 延迟（Latency / TTFT） | WARN | 同步路径净增 0 次 DB/Redis/HTTP RTT，Trace 透传无变化；但每个 chunk 多一次 JSON 解码，长流式响应及高并发下会增加转发处理耗时 |\n| 3. 并发（Concurrency） | PASS | 无 goroutine、锁或共享状态变更；无 `*gin.Context` 逃逸 |\n| 4. 安全（Security） | PASS | 复用现有 `writeAnthropicStreamError` / `extractUpstreamErrorMessage`，只输出上游 error message（raw fallback 截断到 512B），无凭据或大对象泄漏；错误路径不再被伪装成成功完成 |\n| 5. 数据量与缓存压力（Cache & Data） | PASS | 未新增本地缓存、Redis Key 或 Prometheus 指标 |\n\n**Blocking**\n- `aigateway/handler/anthropic/to_chat_adapter.go:252`：正常 chunk 被完整 JSON 解码两次，详见行内评论。\n\n**CI / 验证**\n- 本地：`go test ./aigateway/handler/anthropic/ -run TestStreamDataOnlyErrorChunkBecomesErrorEvent -v` → PASS；CI 的 `aigateway/handler/anthropic` 包也通过。\n- CI `test (1.27)` 失败来自本 PR head 所基于的旧 main（`97eac2f230`）已有失败：`aigateway/handler` 的 3 个 `TestChatResponseToResponses*`（#1656/#1658 重复 assistant item，当前 main 已由 #1657 修复）以及 `builder/store/database.TestSubscriptionLicenseRenewalAndCancellation`。这些与本次改动无关；分支落后 main，update/rebase 后应可恢复绿色。\n"
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-21T03:07:29Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "collaborator",
+   "path": "aigateway/handler/anthropic/to_chat_adapter.go",
+   "created_at": "2026-12-15T07:44:49Z",
+   "body": "**[性能] [P2] 正常 chunk 现在会被完整 JSON 解码两次**\n\n对 `event.Type != \"error\"` 的每一个 SSE chunk，这里都会先调用 `isChatStreamErrorChunk`，在第 487 行对 `event.Data` 做一次完整 `json.Unmarshal`；随后第 263 行 `handleChatStreamChunk` 又在第 514 行把同一份字节完整解码一次。Chat 流通常每个 token 一个 chunk，长输出下等于每请求新增成百上千次完整解码，直接增加流式热路径的 CPU 与分配，命中 AIGateway Gate 1 红线（流式 SSE 每 chunk 新增全量解码）。\n\n修复方向本身是对的（把 `data: {\"error\":...}` 当作流错误），但建议合并为单次解析：把 `Error json.RawMessage` 加入 `handleChatStreamChunk` 现有的 chunk 结构体，解析一次后先判断 error 并返回是否失败（当前 `handleChatStreamChunk` 只有 `Write` 这一个调用点）；或者至少在 `json.Unmarshal` 前用廉价的字节检查过滤掉绝大多数正常 chunk。这样既能识别 data-only error chunk，又不会让正常流多付一次解码成本。\n"
+  }
+ ],
+ "comments": [
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-15T07:36:03Z",
+   "body": "The CI pipeline is failing. Could you please check and fix the issues? Thanks!"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-16T18:38:27Z",
+   "body": "Thanks for the review. 504fe196 folds the check into the decode that was already there: `error` is a `json.RawMessage` on the chunk struct in `handleChatStreamChunk`, which reports back to `Write` when it is an upstream error. Regular chunks are unmarshalled once again, as before this PR.\n\nI also merged current main (183e4628) for the CI failures that came from the old base. `go test ./aigateway/handler/anthropic/...` passes locally.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-16T18:38:44Z",
+   "body": "Thanks for the review. 504fe196 folds the check into the decode that was already there: `error` is a `json.RawMessage` on the chunk struct in `handleChatStreamChunk`, which reports back to `Write` when it is an upstream error. Regular chunks are unmarshalled once again, as before this PR.\n\nI also merged current main (183e4628) for the CI failures that came from the old base. `go test ./aigateway/handler/anthropic/...` passes locally.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

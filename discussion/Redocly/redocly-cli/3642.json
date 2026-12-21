@@ -1,0 +1,99 @@
+{
+ "repo": "Redocly/redocly-cli",
+ "number": 3642,
+ "url": "https://github.com/Redocly/redocly-cli/pull/3642",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-10T09:10:39Z",
+   "body": "<!-- BUGBOT_REVIEW -->\nCursor Bugbot has reviewed your changes using default effort and found 2 potential issues.\n\n\n\n<!-- BUGBOT_FIX_ALL -->\n<a href=\"https://cursor.com/open?link=eyJ2ZXJzaW9uIjoxLCJ0eXBlIjoiQlVHQk9UX0ZJWF9BTExfSU5fQ1VSU09SIiwiZGF0YSI6eyJyZWRpc0tleSI6ImJ1Z2JvdC1tdWx0aTpjZjk3ZTRiOS1lZTJhLTQ4N2ItOTJjMC1hMDhiOTYwNjQ4N2IiLCJlbmNyeXB0aW9uS2V5IjoiZVFTSFFQTmpJRXd5VXc0ZFhEdlJKNlMyM0NEX2NobklVYmQ0b29zYXJ2WSIsImJyYW5jaCI6ImZpeC9yZXNwZWN0LXVybGVuY29kZWQtcmVwZWF0ZWQtZmllbGRzIiwicmVwb093bmVyIjoiUmVkb2NseSIsInJlcG9OYW1lIjoicmVkb2NseS1jbGkiLCJwcm92aWRlciI6ImdpdGh1YiJ9fQ\" target=\"_blank\" rel=\"noopener noreferrer\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://cursor.com/assets/images/fix-in-cursor-dark.png\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://cursor.com/assets/images/fix-in-cursor-light.png\"><img alt=\"Fix All in Cursor\" width=\"115\" height=\"28\" src=\"https://cursor.com/assets/images/fix-in-cursor-dark.png\"></picture></a>\n<!-- /BUGBOT_FIX_ALL -->\n\n<!-- BUGBOT_AUTOFIX_REVIEW_FOOTNOTE_BEGIN -->\n<sup>❌ Bugbot Autofix is OFF. To automatically fix reported issues with cloud agents, enable autofix in the [Cursor dashboard](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- BUGBOT_AUTOFIX_REVIEW_FOOTNOTE_END -->\n\nWant higher recall? **High effort** reviews run extra passes and find more bugs. A team admin can switch effort levels in the [Cursor dashboard](https://www.cursor.com/dashboard/bugbot).\n\n_Comment `@cursor review` or `bugbot run` to trigger another review on this PR_\n\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit 1993d7c18b63853996058a8f658f8a4f4160872c. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>"
+  },
+  {
+   "role": "contributor",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-16T16:57:01Z",
+   "body": "Thanks for the fix. I checked it by running the built CLI against a local server that records each request body. It fixes real data loss:\n\n| Payload | `main` sends | This PR sends |\n| --- | --- | --- |\n| `tag=a&tag=b&limit=1` (string) | `tag=b&limit=1` | `tag=a&tag=b&limit=1` |\n| `{ tag: [a, b] }` | `tag=a%2Cb` | `tag=a&tag=b` |\n| `{ filter: { size: large } }` | `filter=%5Bobject+Object%5D` | `filter=%7B%22size%22%3A%22large%22%7D` |\n| `tag: $inputs.tags` | `tag=x%2Cy` | `tag=x&tag=y` |\n\nThis matches the OpenAPI defaults when there is no Encoding Object: an array property gets one name-value pair per item (OAS 3.2.0, Encoding By Name), and an object property defaults to `application/json` (OAS 3.1.2 and 3.2.0, Encoding Object). A replacement `target` such as `/tag/1` also works against the parsed array now.\n\nTwo masking problems need a fix before this is merged. They are what the two open Bugbot threads report; see the inline comments for the details and a tested fix for each. The third inline comment is a gap that was already on `main`, in the same lines.\n\nNon-blocking:\n\n- `docs/@v2/commands/respect.md` describes this form encoding only for a `querystring` parameter (line 331). One line saying a request body follows the same rule would help.\n- Two behavior changes that are fine, but worth knowing: interleaved names are regrouped (`a=1&b=2&a=3` is sent as `a=1&a=3&b=2`), and an empty array field is left out (`main` sent `empty=`).\n- The new `ApiFetcher` test casts its fixtures with `as any`, as the other tests in that file do. A typed fixture would be better.\n\nThe respect-core unit tests (701) and the respect e2e tests (77) pass at bef06ffb5, and they still pass with the three fixes below applied."
+  },
+  {
+   "role": "contributor",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-17T11:33:21Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-17T11:33:36Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-17T11:39:36Z",
+   "body": "Thanks for the quick fixes. I re-checked them at df6a4cb7f by running the built CLI against a local server:\n\n- Repeated names and array fields are sent in full (`tag=a&tag=b`), and a nested object is sent as JSON.\n- A repeated password field and a secret with `\"` or `\\` inside a nested object are both masked in the verbose log.\n- An object body with `; charset=utf-8` is encoded instead of sent as `[object Object]`.\n\nThe respect-core unit tests and the respect e2e tests pass."
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "bot",
+   "path": "packages/respect-core/src/modules/context-parser/parse-request-body.ts",
+   "created_at": "2026-12-10T09:10:39Z",
+   "body": "### Repeated password fields crash masking\n\n**High Severity**\n\n<!-- DESCRIPTION START -->\nA repeated form name is now stored as an array. When that property is `format: password`, `collectSecretValues` adds the array to `secretsSet`. `maskSecrets` then calls `trim` on every entry, which throws, so the request is never sent and later masking in the same run fails.\n<!-- DESCRIPTION END -->\n\n<!-- BUGBOT_BUG_ID: a7810304-8745-4ae0-a38d-89c1c8c017a9 -->\n\n<!-- LOCATIONS START\npackages/respect-core/src/modules/context-parser/parse-request-body.ts#L143-L148\nLOCATIONS END -->\n<div><a href=\"https://cursor.com/open?link=eyJ2ZXJzaW9uIjoxLCJ0eXBlIjoiQlVHQk9UX0ZJWF9JTl9DVVJTT1IiLCJkYXRhIjp7InJlZGlzS2V5IjoiYnVnYm90OmE1MGUxNThiLWVhNGItNDQ0Ni1iNjE1LTc4N2JmMTBjZDFjYSIsImVuY3J5cHRpb25LZXkiOiI4WVZpRmxZeS1OdFZvNnh5SFloSFVDZkZpeUFkTE1HZWlGYkpZNGZyOHlRIiwiYnJhbmNoIjoiZml4L3Jlc3BlY3QtdXJsZW5jb2RlZC1yZXBlYXRlZC1maWVsZHMiLCJyZXBvT3duZXIiOiJSZWRvY2x5IiwicmVwb05hbWUiOiJyZWRvY2x5LWNsaSIsInByb3ZpZGVyIjoiZ2l0aHViIn19\" target=\"_blank\" rel=\"noopener noreferrer\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://cursor.com/assets/images/fix-in-cursor-dark.png\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://cursor.com/assets/images/fix-in-cursor-light.png\"><img alt=\"Fix in Cursor\" width=\"115\" height=\"28\" src=\"https://cursor.com/assets/images/fix-in-cursor-dark.png\"></picture></a>&nbsp;<a href=\"https://cursor.com/agents?link=eyJ2ZXJzaW9uIjoxLCJ0eXBlIjoiQlVHQk9UX0ZJWF9JTl9XRUIiLCJkYXRhIjp7InJlZGlzS2V5IjoiYnVnYm90OmE1MGUxNThiLWVhNGItNDQ0Ni1iNjE1LTc4N2JmMTBjZDFjYSIsImVuY3J5cHRpb25LZXkiOiI4WVZpRmxZeS1OdFZvNnh5SFloSFVDZkZpeUFkTE1HZWlGYkpZNGZyOHlRIiwiYnJhbmNoIjoiZml4L3Jlc3BlY3QtdXJsZW5jb2RlZC1yZXBlYXRlZC1maWVsZHMiLCJyZXBvT3duZXIiOiJSZWRvY2x5IiwicmVwb05hbWUiOiJyZWRvY2x5LWNsaSIsInByTnVtYmVyIjozNjQyLCJjb21taXRTaGEiOiIxOTkzZDdjMThiNjM4NTM5OTYwNThhOGY2NThmOGE0ZjQxNjA4NzJjIiwicHJvdmlkZXIiOiJnaXRodWIifX0\" target=\"_blank\" rel=\"noopener noreferrer\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://cursor.com/assets/images/fix-in-web-dark.png\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://cursor.com/assets/images/fix-in-web-light.png\"><img alt=\"Fix in Web\" width=\"99\" height=\"28\" src=\"https://cursor.com/assets/images/fix-in-web-dark.png\"></picture></a></div>\n\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit 1993d7c18b63853996058a8f658f8a4f4160872c. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n"
+  },
+  {
+   "role": "bot",
+   "path": "packages/respect-core/src/utils/api-fetcher.ts",
+   "created_at": "2026-12-10T09:10:39Z",
+   "body": "### Nested form secrets bypass masking\n\n**Medium Severity**\n\n<!-- DESCRIPTION START -->\nNested objects in a form-urlencoded body go through `JSON.stringify` and are then percent-encoded. Secret masking looks for the raw value, its JSON escape, or its form encoding separately, so a secret that contains a quote or backslash stays visible in the verbose body log.\n<!-- DESCRIPTION END -->\n\n<!-- BUGBOT_BUG_ID: f9acd741-0078-433f-8be1-a3b321c91395 -->\n\n<!-- LOCATIONS START\npackages/respect-core/src/utils/api-fetcher.ts#L219-L223\npackages/respect-core/src/utils/url-encoding.ts#L7-L11\nLOCATIONS END -->\n<details>\n<summary>Additional Locations (1)</summary>\n\n- [`packages/respect-core/src/utils/url-encoding.ts#L7-L11`](https://github.com/Redocly/redocly-cli/blob/1993d7c18b63853996058a8f658f8a4f4160872c/packages/respect-core/src/utils/url-encoding.ts#L7-L11)\n\n</details>\n\n<div><a href=\"https://cursor.com/open?link=eyJ2ZXJzaW9uIjoxLCJ0eXBlIjoiQlVHQk9UX0ZJWF9JTl9DVVJTT1IiLCJkYXRhIjp7InJlZGlzS2V5IjoiYnVnYm90OmM0NWQxNjhmLWU2ZGMtNDc4MS04OTc4LTQxZGEwM2Q1Yjc5NiIsImVuY3J5cHRpb25LZXkiOiJRSW1NVmJFWl9GdEV6TlAtVGQyNDk0Ym1MQUxwQU53ZHpHMW5hZi1qMVc0IiwiYnJhbmNoIjoiZml4L3Jlc3BlY3QtdXJsZW5jb2RlZC1yZXBlYXRlZC1maWVsZHMiLCJyZXBvT3duZXIiOiJSZWRvY2x5IiwicmVwb05hbWUiOiJyZWRvY2x5LWNsaSIsInByb3ZpZGVyIjoiZ2l0aHViIn19\" target=\"_blank\" rel=\"noopener noreferrer\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://cursor.com/assets/images/fix-in-cursor-dark.png\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://cursor.com/assets/images/fix-in-cursor-light.png\"><img alt=\"Fix in Cursor\" width=\"115\" height=\"28\" src=\"https://cursor.com/assets/images/fix-in-cursor-dark.png\"></picture></a>&nbsp;<a href=\"https://cursor.com/agents?link=eyJ2ZXJzaW9uIjoxLCJ0eXBlIjoiQlVHQk9UX0ZJWF9JTl9XRUIiLCJkYXRhIjp7InJlZGlzS2V5IjoiYnVnYm90OmM0NWQxNjhmLWU2ZGMtNDc4MS04OTc4LTQxZGEwM2Q1Yjc5NiIsImVuY3J5cHRpb25LZXkiOiJRSW1NVmJFWl9GdEV6TlAtVGQyNDk0Ym1MQUxwQU53ZHpHMW5hZi1qMVc0IiwiYnJhbmNoIjoiZml4L3Jlc3BlY3QtdXJsZW5jb2RlZC1yZXBlYXRlZC1maWVsZHMiLCJyZXBvT3duZXIiOiJSZWRvY2x5IiwicmVwb05hbWUiOiJyZWRvY2x5LWNsaSIsInByTnVtYmVyIjozNjQyLCJjb21taXRTaGEiOiIxOTkzZDdjMThiNjM4NTM5OTYwNThhOGY2NThmOGE0ZjQxNjA4NzJjIiwicHJvdmlkZXIiOiJnaXRodWIifX0\" target=\"_blank\" rel=\"noopener noreferrer\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://cursor.com/assets/images/fix-in-web-dark.png\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://cursor.com/assets/images/fix-in-web-light.png\"><img alt=\"Fix in Web\" width=\"99\" height=\"28\" src=\"https://cursor.com/assets/images/fix-in-web-dark.png\"></picture></a></div>\n\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit 1993d7c18b63853996058a8f658f8a4f4160872c. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n"
+  },
+  {
+   "role": "contributor",
+   "path": "packages/respect-core/src/modules/context-parser/parse-request-body.ts",
+   "created_at": "2026-12-16T16:57:01Z",
+   "body": "A repeated password field is now logged unmasked. The Bugbot thread above reports a crash here; the crash went away when `main` was merged in, but the values still leak.\n\nWith `password: { type: string, format: password }` in the request body schema and the payload `password=firstSecret1&password=secondSecret2`, the verbose log shows:\n\n```\npassword=firstSecret1&password=secondSecret2\n```\n\n`collectSecretValues` receives the array and adds `String(inputValue)`, so the secret set gets `\"firstSecret1,secondSecret2\"`, which matches neither value. On `main`, only the last value was sent, and the log showed `password=********`.\n\nAdding each item fixes it (`packages/respect-core/src/modules/flow-runner/context/create-test-context.ts`, line 140):\n\n```ts\n  if (schema.format === 'password' && inputValue) {\n    // A repeated form field holds its values in an array.\n    for (const value of Array.isArray(inputValue) ? inputValue : [inputValue]) {\n      ctx.secretsSet.add(String(value));\n    }\n  }\n```\n\nThe log then shows `password=********&password=********`."
+  },
+  {
+   "role": "contributor",
+   "path": "packages/respect-core/src/utils/url-encoding.ts",
+   "created_at": "2026-12-16T16:57:01Z",
+   "body": "A secret inside a nested object is not masked when it contains `\"` or `\\`. This is the other Bugbot thread.\n\nThe value is JSON-escaped and then form-encoded, and the masking patterns cover each of those encodings only on its own. With `filter: { type: object, properties: { secret: { type: string, format: password } } }` and the secret `quo\"te\\back`, the verbose log shows:\n\n```\nfilter=%7B%22secret%22%3A%22quo%5C%22te%5C%5Cback%22%7D\n```\n\nOn `main` the nested object was sent as `[object Object]`, so this path is new for request bodies. One more pattern in `collectSecretPatterns` (`packages/respect-core/src/modules/logger-output/mask-secrets.ts`, after the `URLSearchParams` pattern) fixes it:\n\n```ts\n    // A form-urlencoded body sends a nested object as JSON, so the secret is JSON-escaped first.\n    patterns.add(\n      new URLSearchParams([['secret', JSON.stringify(secret).slice(1, -1)]])\n        .toString()\n        .slice('secret='.length)\n    );\n```\n\nThe log then shows `filter=%7B%22secret%22%3A%22********%22%7D`."
+  },
+  {
+   "role": "contributor",
+   "path": "packages/respect-core/src/utils/api-fetcher.ts",
+   "created_at": "2026-12-16T16:57:01Z",
+   "body": "Not caused by this PR, but in the same lines: this comparison is exact, so a step with `contentType: application/x-www-form-urlencoded; charset=utf-8` skips the new encoding, and an object payload is sent as `[object Object]`. `isFormUrlencoded` from `url-encoding.ts` ignores the media type parameters:\n\n```diff\n-    if (contentType === 'application/x-www-form-urlencoded') {\n+    if (isFormUrlencoded(contentType)) {\n```\n\nIt also needs `isFormUrlencoded` in the import above. With the change, `{ tag: [a, b] }` is sent as `tag=a&tag=b`."
+  },
+  {
+   "role": "contributor",
+   "path": ".changeset/respect-form-urlencoded-repeated-fields.md",
+   "created_at": "2026-12-16T16:57:01Z",
+   "body": "The changeset leaves out the nested-object fix that the PR description mentions. Recent changelog entries also write the feature name as Respect:\n\n```suggestion\nFixed an issue where Respect lost values in `application/x-www-form-urlencoded` request bodies: all values of a repeated name in a string payload are sent, an array field is sent once per item instead of comma-joined, and a nested object is sent as JSON instead of `[object Object]`.\n```"
+  },
+  {
+   "role": "contributor",
+   "path": ".changeset/respect-form-urlencoded-repeated-fields.md",
+   "created_at": "2026-12-17T11:33:21Z",
+   "body": "```suggestion\nFixed an issue where Respect lost values in `application/x-www-form-urlencoded` request bodies.\nAll values of a repeated name in a string payload are sent, an array field is sent once per item instead of comma-joined, and a nested object is sent as JSON instead of `[object Object]`.\n```"
+  }
+ ],
+ "comments": [
+  {
+   "role": "bot",
+   "created_at": "2026-12-10T09:02:55Z",
+   "body": "### 🦋 Changeset detected\n\nLatest commit: df6a4cb7f5d0e48b8e7be6ffbc3b73491dec6aa5\n\n**The changes in this PR will be included in the next version bump.**\n\n<details><summary>This PR includes changesets to release 6 packages</summary>\n\n  | Name                          | Type  |\n| ----------------------------- | ----- |\n| @redocly/respect-core         | Patch |\n| @redocly/cli                  | Patch |\n| @redocly/openapi-core         | Patch |\n| @redocly/platform-integration | Patch |\n| @redocly/recheck              | Patch |\n| @redocly/client-generator     | Patch |\n\n</details>\n\nNot sure what this means? [Click here to learn what changesets are](https://changesets.dev/faq).\n\n[Click here if you're a maintainer who wants to add another changeset to this PR](https://github.com/pcbeingused33/redocly-cli/new/fix/respect-urlencoded-repeated-fields?filename=.changeset/brave-lines-fry.md&value=---%0A%22%40redocly%2Frespect-core%22%3A%20patch%0A---%0A%0Afix(respect)%3A%20keep%20repeated%20fields%20in%20form-urlencoded%20request%20bodies%0A)\n\n"
+  },
+  {
+   "role": "bot",
+   "created_at": "2026-12-10T09:04:13Z",
+   "body": "## Lint output comparison\n\n✅ **No changes.**\n\n| API description | Config | Problems |\n| :-- | :-- | --: |\n| GitHub | `recommended` | 3,916 |\n| Okta | `recommended` | 1,080 |\n| Rebilly | `custom` | 0 |\n| Rebilly | `recommended` | 40 |\n\n<!-- thollander/actions-comment-pull-request \"lint-output\" -->"
+  },
+  {
+   "role": "bot",
+   "created_at": "2026-12-10T09:04:47Z",
+   "body": "## Performance Benchmark (Lower is Faster)\n\n| CLI Version | Bundle | Lint | Check Config |\n|---|---|---|---|\n| latest | ▓░░░░░░░░░░ 1.00x ± 0.01 | ▓░░░░░░░░░░ 1.01x ± 0.01 | ▓░░░░░░░░░░ **1.00x** |\n| next | ▓░░░░░░░░░░ **1.00x** | ▓░░░░░░░░░░ **1.00x** | ▓░░░░░░░░░░ 1.00x ± 0.01 |\n<!-- thollander/actions-comment-pull-request \"historical-versions-comparison\" -->"
+  }
+ ]
+}

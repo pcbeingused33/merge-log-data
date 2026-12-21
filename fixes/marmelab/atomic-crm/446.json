@@ -1,0 +1,41 @@
+{
+ "repo": "marmelab/atomic-crm",
+ "number": 446,
+ "url": "https://github.com/marmelab/atomic-crm/pull/446",
+ "title": "fix(contacts): drop an invalid date on contact import instead of failing the rows",
+ "merged_at": "2026-12-18T08:36:55Z",
+ "files": [
+  {
+   "filename": "src/components/atomic-crm/contacts/useContactImport.test.tsx",
+   "status": "added",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,43 @@\n+import type { CreateParams, DataProvider } from \"ra-core\";\n+import { renderHook } from \"vitest-browser-react\";\n+import type { ReactNode } from \"react\";\n+import { describe, expect, it, vi } from \"vitest\";\n+\n+import { StoryWrapper } from \"@/test/StoryWrapper\";\n+import { useContactImport, type ContactImportSchema } from \"./useContactImport\";\n+\n+const contact = (first_name: string, dates: Partial<ContactImportSchema>) =>\n+  ({ first_name, last_name: \"Lovelace\", ...dates }) as ContactImportSchema;\n+\n+describe(\"useContactImport\", () => {\n+  it.each([\"first_seen\", \"last_seen\"] as const)(\n+    \"fails only the row with an invalid %s\",\n+    async (field) => {\n+      const create = vi.fn(async (_resource: string, params: CreateParams) => ({\n+        data: { ...params.data, id: 1 },\n+      }));\n+      const { result } = await renderHook(() => useContactImport(), {\n+        wrapper: ({ children }: { children: ReactNode }) => (\n+          <StoryWrapper\n+            dataProvider={{ create: create as DataProvider[\"create\"] }}\n+          >\n+            {children}\n+          </StoryWrapper>\n+        ),\n+      });\n+      await expect.poll(() => result.current).toBeTruthy();\n+\n+      const imported = await result.current([\n+        contact(\"Ada\", { [field]: \"2024-01-15\" }),\n+        contact(\"Grace\", { [field]: \"not a date\" }),\n+        contact(\"Alan\", { [field]: \"2024-01-16\" }),\n+      ]);\n+\n+      expect(imported).toBe(2);\n+      expect(create.mock.calls.map(([, { data }]) => data.first_name)).toEqual([\n+        \"Ada\",\n+        \"Alan\",\n+      ]);\n+    },\n+  );\n+});"
+  },
+  {
+   "filename": "src/components/atomic-crm/contacts/useContactImport.tsx",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -67,7 +67,7 @@ export function useContactImport() {\n \n       return createEachRow(\n         batch.map(\n-          ({\n+          async ({\n             first_name,\n             last_name,\n             gender,"
+  },
+  {
+   "filename": "src/components/atomic-crm/dataImport/DataImportButton.test.tsx",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 13,
+   "patch": "@@ -229,19 +229,23 @@ describe(\"DataImportButton\", () => {\n     expect(deals[1].stage).toBe(\"opportunity\");\n   });\n \n-  it(\"imports a deal whose closing date the database would refuse, without that date\", async () => {\n-    const { dataProvider, screen } = await renderImport(useDealImport, [\n-      { name: \"Typo\", expected_closing_date: \"0226-09-30\" },\n-    ]);\n-\n-    await screen.getByRole(\"button\", { name: \"run import\" }).click();\n-    await expect.element(screen.getByText(\"imported\")).toBeVisible();\n-\n-    const { data: deals } = await listAll(dataProvider, \"deals\");\n-    expect(deals).toHaveLength(1);\n-    expect(deals[0].name).toBe(\"Typo\");\n-    expect(deals[0].expected_closing_date).toBeUndefined();\n-  });\n+  it.each([\"0226-09-30\", \"2026-02-31\", \"not a date\"])(\n+    \"fails only the deal row whose closing date is %s\",\n+    async (closingDate) => {\n+      const { dataProvider, screen } = await renderImport(useDealImport, [\n+        { name: \"Typo\", expected_closing_date: closingDate },\n+        { name: \"Valid\", expected_closing_date: \"2026-09-30\" },\n+      ]);\n+\n+      await screen.getByRole(\"button\", { name: \"run import\" }).click();\n+      await expect.element(screen.getByText(\"imported\")).toBeVisible();\n+\n+      const { data: deals } = await listAll(dataProvider, \"deals\");\n+      expect(deals).toHaveLength(1);\n+      expect(deals[0].name).toBe(\"Valid\");\n+      expect(deals[0].expected_closing_date).toBe(\"2026-09-30\");\n+    },\n+  );\n \n   it(\"appends imported deals below the deals already in their stage\", async () => {\n     const { dataProvider, screen } = await renderImport("
+  },
+  {
+   "filename": "src/components/atomic-crm/dataImport/useDealImport.ts",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 5,
+   "patch": "@@ -15,14 +15,19 @@ import type { ImportCell, ImportRow, ProcessImportBatch } from \"./types\";\n import { validateClosingDate } from \"../deals/dealUtils\";\n \n /**\n- * The database refuses closing dates outside the range the deal form allows, so\n- * an out-of-range date is dropped rather than failing the whole deal.\n+ * An empty cell means no closing date. Anything else must be a date the deal\n+ * form accepts, otherwise the row fails.\n  * Kept as a plain YYYY-MM-DD date: FakeRest stores the value as is, and the deal\n  * page only displays that format.\n  */\n const toClosingDate = (cell: ImportCell): string | undefined => {\n-  const date = toIsoDate(cell)?.slice(0, 10);\n-  return date && !validateClosingDate(date) ? date : undefined;\n+  const text = toText(cell);\n+  if (text === undefined) return undefined;\n+  const date = toIsoDate(text)?.slice(0, 10);\n+  if (!date || validateClosingDate(date)) {\n+    throw new Error(`Invalid expected_closing_date: \"${text}\"`);\n+  }\n+  return date;\n };\n \n /** One CSV row, with the values needed before its deal can be created. */\n@@ -65,7 +70,7 @@ export function useDealImport(): ProcessImportBatch {\n \n       const now = new Date().toISOString();\n       return createEachRow(\n-        rows.map(({ row, companyName, stage }) =>\n+        rows.map(async ({ row, companyName, stage }) =>\n           dataProvider.create(\"deals\", {\n             data: {\n               name: toText(row.name),"
+  }
+ ],
+ "test_files": [
+  "src/components/atomic-crm/contacts/useContactImport.test.tsx",
+  "src/components/atomic-crm/dataImport/DataImportButton.test.tsx"
+ ]
+}

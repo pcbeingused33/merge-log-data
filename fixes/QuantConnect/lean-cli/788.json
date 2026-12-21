@@ -1,0 +1,26 @@
+{
+ "repo": "QuantConnect/lean-cli",
+ "number": 788,
+ "url": "https://github.com/QuantConnect/lean-cli/pull/788",
+ "title": "fix: retry a live command result that is still being written",
+ "merged_at": "2026-12-18T20:26:06Z",
+ "files": [
+  {
+   "filename": "lean/components/docker/docker_manager.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -542,6 +542,9 @@ def read_from_file(self, docker_container_name: str, docker_file: Path, interval\n                 p = Popen(command, stdin=PIPE, stdout=PIPE, stderr=PIPE)\n                 output = p.stdout.read().decode('utf-8')\n                 if output is not None and output != \"\":\n+                    # Lean may still be writing the file, incomplete JSON raises and is read again\n+                    result = loads(output)\n+                    error_message = None\n                     success = True\n                     break\n                 sleep(interval)\n@@ -553,7 +556,6 @@ def read_from_file(self, docker_container_name: str, docker_file: Path, interval\n                 sleep(interval)\n \n         if success:\n-            result = loads(output)\n             success = result[\"Success\"]\n             if success is False:\n                 error_message = \"Rejected by Lean. Possible arguments error. Please check your logs and try again.\""
+  },
+  {
+   "filename": "tests/components/docker/test_docker_manager.py",
+   "status": "modified",
+   "additions": 35,
+   "deletions": 0,
+   "patch": "@@ -147,6 +147,41 @@ def test_read_from_file_sleeps_for_the_interval_while_the_result_file_does_not_e\n     sleep_mock.assert_called_with(1)\n \n \n+def test_read_from_file_retries_when_the_result_is_partially_written() -> None:\n+    docker_manager = _create_docker_manager()\n+\n+    container = mock.Mock()\n+    container.status = \"running\"\n+\n+    with mock.patch.object(docker_manager, \"get_container_by_name\", return_value=container), \\\n+            mock.patch(\"subprocess.Popen\") as popen_mock, \\\n+            mock.patch(\"time.sleep\") as sleep_mock:\n+        popen_mock.return_value.stdout.read.side_effect = [b'{\"Success\":', b'{\"Success\": true}']\n+        popen_mock.return_value.stderr.read.return_value = b\"\"\n+        result = docker_manager.read_from_file(\"my-container\", Path(\"command-result.json\"), interval=1, timeout=5)\n+\n+    assert result[\"success\"] is True\n+    assert result[\"error\"] is None\n+    sleep_mock.assert_called_once_with(1)\n+\n+\n+def test_read_from_file_fails_when_the_result_stays_incomplete() -> None:\n+    docker_manager = _create_docker_manager()\n+\n+    container = mock.Mock()\n+    container.status = \"running\"\n+\n+    with mock.patch.object(docker_manager, \"get_container_by_name\", return_value=container), \\\n+            mock.patch(\"subprocess.Popen\") as popen_mock, \\\n+            mock.patch(\"time.sleep\"):\n+        popen_mock.return_value.stdout.read.return_value = b'{\"Success\":'\n+        popen_mock.return_value.stderr.read.return_value = b\"\"\n+        result = docker_manager.read_from_file(\"my-container\", Path(\"command-result.json\"), interval=1, timeout=0.05)\n+\n+    assert result[\"success\"] is False\n+    assert \"command-result.json\" in result[\"error\"]\n+\n+\n def test_read_from_file_returns_without_sleeping_when_the_result_is_available() -> None:\n     docker_manager = _create_docker_manager()\n "
+  }
+ ],
+ "test_files": [
+  "tests/components/docker/test_docker_manager.py"
+ ]
+}

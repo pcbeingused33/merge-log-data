@@ -1,0 +1,26 @@
+{
+ "repo": "o19s/quepid",
+ "number": 1961,
+ "url": "https://github.com/o19s/quepid/pull/1961",
+ "title": "fix: import one rating per query and document when rows repeat",
+ "merged_at": "2026-12-17T21:34:22Z",
+ "files": [
+  {
+   "filename": "app/services/ratings_importer.rb",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 12,
+   "patch": "@@ -109,24 +109,29 @@ def build_rating_changes normalized_rows\n     ratings_to_update = []\n     print_step 'Importing ratings'\n \n-    block_with_progress_bar(normalized_rows.length) do |i|\n-      row         = normalized_rows[i]\n+    # insert_all skips the existence check below for rows repeated within one import,\n+    # so keep only the last rated row for each query and document.\n+    rated_rows = normalized_rows\n+      .select { |row| row[:doc_id].present? && row[:rating].present? } # queries are always created.\n+      .index_by { |row| [ row[:query_text], row[:doc_id].to_s ] }\n+      .values\n+\n+    block_with_progress_bar(rated_rows.length) do |i|\n+      row         = rated_rows[i]\n       query_text  = row[:query_text]\n       doc_id      = row[:doc_id]\n       rating      = row[:rating]\n \n-      if doc_id.present? && rating.present? # queries are always created.\n-        print_step \"Importing rating: #{rating} for query: #{query_text} and doc: #{doc_id}\"\n+      print_step \"Importing rating: #{rating} for query: #{query_text} and doc: #{doc_id}\"\n \n-        query   = @queries[query_text]\n-        exists  = query.ratings.where(doc_id: doc_id).first\n+      query   = @queries[query_text]\n+      exists  = query.ratings.where(doc_id: doc_id).first\n \n-        if exists.present? && @options[:force]\n-          exists.rating = rating\n-          ratings_to_update << exists\n-        elsif exists.blank?\n-          ratings_to_import << query.ratings.build(doc_id: doc_id, rating: rating)\n-        end\n+      if exists.present? && @options[:force]\n+        exists.rating = rating\n+        ratings_to_update << exists\n+      elsif exists.blank?\n+        ratings_to_import << query.ratings.build(doc_id: doc_id, rating: rating)\n       end\n     end\n "
+  },
+  {
+   "filename": "test/services/ratings_importer_test.rb",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 0,
+   "patch": "@@ -30,6 +30,25 @@ class RatingsImporterTest < ActiveSupport::TestCase\n       assert_equal 'Mexican Food', rating.query.query_text\n     end\n \n+    test 'keeps only the last row when a query and document are repeated' do\n+      query = queries(:import_ratings_query)\n+      existing = ratings(:import_rating_1)\n+      rows = [\n+        { query_text: query.query_text, doc_id: existing.doc_id, rating: '3' },\n+        { query_text: query.query_text, doc_id: existing.doc_id, rating: existing.rating.to_i.to_s },\n+        { query_text: 'repeated', doc_id: 'dup-doc', rating: '1' },\n+        { query_text: 'repeated', doc_id: ' dup-doc ', rating: '4' },\n+        { query_text: 'repeated', doc_id: 'dup-doc', rating: '' }\n+      ]\n+      original_rating = existing.rating\n+\n+      RatingsImporter.new(query.case, rows, format: :hash, force: true).import\n+\n+      assert_equal original_rating, existing.reload.rating\n+      imported = query.case.queries.find_by(query_text: 'repeated').ratings\n+      assert_equal [ 4 ], imported.map(&:rating)\n+    end\n+\n     test 'strips header row when configured with :drop_header true' do\n       ratings = [\n         { query_text: 'query_text', doc_id: 'doc_id', rating: 'rating' },"
+  }
+ ],
+ "test_files": [
+  "test/services/ratings_importer_test.rb"
+ ]
+}

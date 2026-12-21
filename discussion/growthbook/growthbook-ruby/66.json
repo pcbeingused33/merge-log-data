@@ -1,0 +1,47 @@
+{
+ "repo": "growthbook/growthbook-ruby",
+ "number": 66,
+ "url": "https://github.com/growthbook/growthbook-ruby/pull/66",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-09T13:44:15Z",
+   "body": "Thanks for the fix! The crash is real and the spec reproduces it: it fails with `URI::InvalidURIError` on `main`. The full suite and rubocop are green on this branch.\n\nI'm requesting changes for one reason. With the `rescue`, the querystring override silently disappears on any URL that `URI()` can't parse, while the JS SDK still applies it in that case. Details, a suggested implementation and tests are inline. I ran the suggestion locally:\n- the 3 new override specs fail on this branch and pass with the change;\n- full suite: 1138 examples, 0 failures, 4 pending (including the 16 `getQueryStringOverride` cases from `cases.json`);\n- rubocop and `steep check`: clean."
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-17T11:06:08Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "collaborator",
+   "path": "lib/growthbook/util.rb",
+   "created_at": "2026-12-09T13:34:39Z",
+   "body": "**Blocking:** this stops the crash, but it also silently drops a valid override whenever *any* part of the URL is something `URI()` rejects, not only raw non-ASCII bytes:\n\n| URL | JS SDK | this branch |\n|---|---|---|\n| `http://example.com/search?q=café&my-test=0` | `0` | `nil` |\n| `http://example.com/?q=%zz&my-test=0` | `0` | `nil` |\n| `http://example.com/?my-test=0#ä` | `0` | `nil` |\n\nThe JS SDK's [`getQueryStringOverride`](https://github.com/growthbook/growthbook/blob/23f25e9dce6ba18259670ed8eec7599b61635158/packages/sdk-js/src/util.ts#L235-L260) doesn't parse the URL at all. It splits the string on `?`, `#`, `&` and `=`, so it can't raise and still finds the param. Could we do the same here? Tested locally:\n\n```ruby\n# Parse out the query string without URI parsing (mirrors the JS SDK)\nquery = url.split('?', 2)[1]\nreturn nil if query.nil?\n\nquery = query.sub(/#.*/, '')\npair = query.split('&').map { |kv| kv.split('=', 2) }.find { |k, _| k == id }\nreturn nil if pair.nil?\n\nval = pair[1]\nreturn nil unless val\n```\n\nThis replaces everything from `# Parse out the query string` down to `return nil unless val`. The existing `Integer(val)` and range checks stay as they are. No `URI` call and no `rescue` are needed.\n\nOne behaviour change to be aware of: keys and values are no longer percent-decoded. For example, `?my%2Dtest=1` used to match `my-test` and now doesn't. This matches the JS SDK, and none of the `cases.json` cases rely on decoding."
+  },
+  {
+   "role": "collaborator",
+   "path": "lib/growthbook/util.rb",
+   "created_at": "2026-12-09T13:35:07Z",
+   "body": "**FYI:** keeping `URI.decode_www_form` as a fallback on the raw query string won't work. It raises `ArgumentError` on non-ASCII input too:\n\n```ruby\nURI.decode_www_form(\"q=café\") # => ArgumentError\n```\n\nSo the manual split suggested above is the safer route."
+  },
+  {
+   "role": "collaborator",
+   "path": "spec/growthbook/context_spec.rb",
+   "created_at": "2026-12-09T13:35:35Z",
+   "body": "**suggestion:** please add cases where the override param sits next to the unparseable part, and assert that the forced variation is returned. The current spec only checks that nothing raises.\n\nNote: use `feature=0`. A user with `id: '1'` is bucketed into the second variation (value `2`) anyway, so a test with `feature=1` would pass even when the override is dropped.\n\n```ruby\n[\n  'http://example.com/search?q=café&feature=0',\n  'http://example.com/search?q=%zz&feature=0',\n  'http://example.com/search?feature=0#ä'\n].each do |url|\n  it \"still applies the querystring override for #{url}\" do\n    gb = described_class.new(\n      url: url,\n      attributes: { id: '1' },\n      features: { feature: { defaultValue: 0, rules: [{ variations: [1, 2] }] } }\n    )\n\n    expect(gb.feature_value(:feature)).to eq(1)\n  end\nend\n```\n\nAll three fail on this branch (`expected: 1, got: 2`) and pass with the `split`-based approach suggested above."
+  },
+  {
+   "role": "collaborator",
+   "path": "spec/growthbook/context_spec.rb",
+   "created_at": "2026-12-09T13:35:48Z",
+   "body": "**nit:** bucketing is deterministic for `id: '1'` (it always gets `2` here), so `eq(2)` would be a stronger assertion than `eq(1).or eq(2)`."
+  }
+ ],
+ "comments": []
+}

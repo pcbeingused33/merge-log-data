@@ -1,0 +1,26 @@
+{
+ "repo": "zhayujie/CowAgent",
+ "number": 4317,
+ "url": "https://github.com/zhayujie/CowAgent/pull/4317",
+ "title": "fix(voice): return MP3 from OpenAI Realtime speech",
+ "merged_at": "2026-12-10T13:49:58Z",
+ "files": [
+  {
+   "filename": "tests/test_openai_realtime_voice.py",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 1,
+   "patch": "@@ -62,6 +62,16 @@ def post(url, **kwargs):\n \n     monkeypatch.setattr(module.requests, \"post\", post)\n     monkeypatch.setattr(module, \"TmpDir\", lambda: SimpleNamespace(path=lambda: str(tmp_path) + \"/\"))\n+\n+    # ffmpeg is not required to run the tests: stand in for the encoder.\n+    def any_to_mp3(src, dst):\n+        with wave.open(src, \"rb\") as wav:\n+            state.encoded = (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(),\n+                             wav.readframes(wav.getnframes()))\n+        with open(dst, \"wb\") as f:\n+            f.write(b\"mp3\")\n+\n+    monkeypatch.setattr(module, \"any_to_mp3\", any_to_mp3, raising=False)\n     return state\n \n \n@@ -82,8 +92,28 @@ def test_default_speech_uses_the_realtime_api(env):\n     assert response[\"response\"][\"conversation\"] == \"none\"\n     assert \"<text>\\n你好，世界\\n</text>\" in response[\"response\"][\"instructions\"]\n     assert env.socket.closed\n+    assert reply.content.endswith(\".mp3\")\n+    assert env.encoded == (1, 2, 24000, PCM)\n+\n+\n+def test_realtime_speech_leaves_only_the_mp3(env, tmp_path):\n+    reply = module.OpenaiVoice().textToVoice(\"hi\")\n+    assert [str(p) for p in tmp_path.iterdir()] == [reply.content]\n+\n+\n+def test_realtime_speech_keeps_the_wav_when_it_cannot_be_encoded(env, monkeypatch, tmp_path):\n+    def broken(src, dst):\n+        with open(dst, \"wb\") as f:\n+            f.write(b\"partial\")\n+        raise FileNotFoundError(\"ffmpeg\")\n+\n+    monkeypatch.setattr(module, \"any_to_mp3\", broken, raising=False)\n+    reply = module.OpenaiVoice().textToVoice(\"hi\")\n+\n+    assert reply.type == ReplyType.VOICE\n+    assert env.posts == []\n+    assert [str(p) for p in tmp_path.iterdir()] == [reply.content]\n     with wave.open(reply.content, \"rb\") as wav:\n-        assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, 24000)\n         assert wav.readframes(wav.getnframes()) == PCM\n \n "
+  },
+  {
+   "filename": "voice/openai/openai_voice.py",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 1,
+   "patch": "@@ -5,13 +5,15 @@\n \n import base64\n import json\n+import os\n import time\n import wave\n from urllib.parse import quote\n \n from bridge.reply import Reply, ReplyType\n from common.log import logger\n from config import conf\n+from voice.audio_convert import any_to_mp3\n from voice.voice import Voice\n import requests\n from common import const\n@@ -132,7 +134,7 @@ def textToVoice(self, text):\n \n     def _realtime_speech(self, text, model):\n         \"\"\"Synthesize ``text`` through one out-of-band Realtime response and\n-        save the PCM it streams back as a WAV file.\"\"\"\n+        save the PCM it streams back as an MP3 file (WAV if it can't be encoded).\"\"\"\n         import websocket\n \n         api_base = (conf().get(\"open_ai_api_base\") or \"https://api.openai.com/v1\").rstrip(\"/\")\n@@ -193,6 +195,18 @@ def _realtime_speech(self, text, model):\n             wav.setsampwidth(2)\n             wav.setframerate(REALTIME_SAMPLE_RATE)\n             wav.writeframes(bytes(audio))\n+        # Channels expect the MP3 that /audio/speech returns: Telegram voice notes\n+        # don't take WAV, and WeChat MP uploads are capped at 2 MB.\n+        mp3_name = os.path.splitext(file_name)[0] + \".mp3\"\n+        try:\n+            any_to_mp3(file_name, mp3_name)\n+        except Exception as e:\n+            logger.warning(f\"[OPENAI] mp3 encoding failed, replying with WAV (needs pydub and ffmpeg): {e}\")\n+            if os.path.exists(mp3_name):\n+                os.remove(mp3_name)\n+        else:\n+            os.remove(file_name)\n+            file_name = mp3_name\n         logger.info(f\"[OPENAI] text_to_Voice success via {model}\")\n         return Reply(ReplyType.VOICE, file_name)\n "
+  }
+ ],
+ "test_files": [
+  "tests/test_openai_realtime_voice.py"
+ ]
+}

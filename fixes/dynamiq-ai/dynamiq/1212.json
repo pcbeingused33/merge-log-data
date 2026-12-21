@@ -1,0 +1,26 @@
+{
+ "repo": "dynamiq-ai/dynamiq",
+ "number": 1212,
+ "url": "https://github.com/dynamiq-ai/dynamiq/pull/1212",
+ "title": "fix(pgvector): support the NOT logical operator in metadata filters",
+ "merged_at": "2026-12-17T16:36:10Z",
+ "files": [
+  {
+   "filename": "dynamiq/storages/vector/pgvector/filters.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -126,6 +126,10 @@ def _parse_logical_condition(condition: dict[str, Any]) -> tuple[str, list[Any]]\n         sql_query = f\"({' AND '.join(query_parts)})\"\n     elif operator == \"OR\":\n         sql_query = f\"({' OR '.join(query_parts)})\"\n+    elif operator == \"NOT\":\n+        # IS NOT TRUE, not NOT: a row whose field is missing makes the group NULL, and NOT NULL would drop it, unlike\n+        # `!=` and `not in` here, which keep such rows.\n+        sql_query = f\"(({' AND '.join(query_parts)}) IS NOT TRUE)\"\n     else:\n         msg = f\"Unknown logical operator '{operator}'\"\n         raise VectorStoreFilterException(msg)\n@@ -484,7 +488,7 @@ def _contains_any(field: str, value: Any) -> tuple[str, list]:\n     return query, [field_name, field_name, text_values]\n \n \n-LOGICAL_OPERATORS = [\"AND\", \"OR\"]\n+LOGICAL_OPERATORS = [\"AND\", \"OR\", \"NOT\"]\n \n COMPARISON_OPERATORS = {\n     \"==\": _equal,"
+  },
+  {
+   "filename": "tests/unit/storages/vector/pgvector/test_pgvector_filters.py",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 0,
+   "patch": "@@ -110,6 +110,37 @@ def test_non_string_field_is_rejected():\n         _convert_filters_to_query({\"field\": 1, \"operator\": \"==\", \"value\": \"v\"})\n \n \n+def test_convert_filters_to_query_supports_not_group():\n+    filters = {\n+        \"operator\": \"NOT\",\n+        \"conditions\": [\n+            {\"field\": \"status\", \"operator\": \"==\", \"value\": \"x\"},\n+            {\"field\": \"lang\", \"operator\": \"==\", \"value\": \"en\"},\n+        ],\n+    }\n+    where_clause, params = _convert_filters_to_query(filters)\n+    assert (\n+        where_clause.as_string(None)\n+        == \" WHERE (((metadata->>'status')::text = %s AND (metadata->>'lang')::text = %s) IS NOT TRUE)\"\n+    )\n+    assert params == (\"x\", \"en\")\n+\n+\n+def test_convert_filters_to_query_not_nested_inside_and():\n+    filters = {\n+        \"operator\": \"AND\",\n+        \"conditions\": [\n+            {\"field\": \"file_id\", \"operator\": \"==\", \"value\": \"a\"},\n+            {\"operator\": \"NOT\", \"conditions\": [{\"field\": \"status\", \"operator\": \"==\", \"value\": \"x\"}]},\n+        ],\n+    }\n+    where_clause, params = _convert_filters_to_query(filters)\n+    assert where_clause.as_string(None) == (\n+        \" WHERE ((metadata->>'file_id')::text = %s AND (((metadata->>'status')::text = %s) IS NOT TRUE))\"\n+    )\n+    assert params == (\"a\", \"x\")\n+\n+\n @pytest.mark.parametrize(\"operator\", [\"==\", \"!=\", \">\", \">=\", \"<\", \"<=\"])\n def test_numeric_filter_compares_stored_numbers_the_same_for_int_and_float_values(operator):\n     int_query, int_params = _convert_filters_to_query({\"field\": \"rating\", \"operator\": operator, \"value\": 3})"
+  }
+ ],
+ "test_files": [
+  "tests/unit/storages/vector/pgvector/test_pgvector_filters.py"
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "warpstreamlabs/bento",
+ "number": 1161,
+ "url": "https://github.com/warpstreamlabs/bento/pull/1161",
+ "title": "fix(aws_dynamodb_partiql): avoid panics on deleted args_mapping root and statement errors without message",
+ "merged_at": "2026-12-17T16:59:13Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -22,6 +22,7 @@ All notable changes to this project will be documented in this file.\n  - `elasticsearch_v2` output no longer acks a batch whose whole `_bulk` request failed (unreachable cluster, non-2xx response): `github.com/elastic/go-elasticsearch/v9` is bumped to v9.3.6, which reports such failures per document, so they reach `fallback`/nacks like any other write error\n  - `elasticsearch_v2` output now aborts the in-flight `_bulk` request when the write context is cancelled, instead of leaving it running in the background until `timeout`\n  - `http` processor now sends its requests with the processing context, so a forced stop of the stream ends their rate limit waits instead of leaving them to retry forever @weird-oecophylla\n+ - `aws_dynamodb_partiql` processor no longer panics when `args_mapping` deletes the message or when a statement fails without an error message; the former now returns an error\n \n ## 1.22.0 - 2026-10-09\n "
+  },
+  {
+   "filename": "internal/impl/aws/processor_dynamodb_partiql.go",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 1,
+   "patch": "@@ -123,6 +123,10 @@ func (d *dynamoDBPartiQL) ProcessBatch(ctx context.Context, batch service.Messag\n \t\t\treturn nil, fmt.Errorf(\"error evaluating arg mapping at index %d: %v\", i, err)\n \t\t}\n \n+\t\tif argMsg == nil {\n+\t\t\treturn nil, fmt.Errorf(\"arg mapping deleted the message at index %d, expected an array\", i)\n+\t\t}\n+\n \t\targStructured, err := argMsg.AsStructured()\n \t\tif err != nil {\n \t\t\treturn nil, fmt.Errorf(\"error evaluating arg mapping as structured at index %d: %v\", i, err)\n@@ -154,7 +158,11 @@ func (d *dynamoDBPartiQL) ProcessBatch(ctx context.Context, batch service.Messag\n \tfor i, res := range batchResult.Responses {\n \t\tif res.Error != nil {\n \t\t\tcode := fmt.Sprintf(\" (%v)\", res.Error.Code)\n-\t\t\tbatch[i].SetError(fmt.Errorf(\"failed to process statement%v: %v\", code, *res.Error.Message))\n+\t\t\terrMsg := \"no error message returned\"\n+\t\t\tif res.Error.Message != nil {\n+\t\t\t\terrMsg = *res.Error.Message\n+\t\t\t}\n+\t\t\tbatch[i].SetError(fmt.Errorf(\"failed to process statement%v: %v\", code, errMsg))\n \t\t\tcontinue\n \t\t}\n \t\tif res.Item != nil {"
+  },
+  {
+   "filename": "internal/impl/aws/processor_dynamodb_partiql_test.go",
+   "status": "modified",
+   "additions": 56,
+   "deletions": 0,
+   "patch": "@@ -240,3 +240,59 @@ root.\"-\".S = json(\"content\")\n \n \tassert.Equal(t, expected, requests)\n }\n+\n+func TestDynamoDBPartiqlArgsMappingDeletesRoot(t *testing.T) {\n+\tmapping, err := bloblang.Parse(`root = deleted()`)\n+\trequire.NoError(t, err)\n+\n+\tcalled := false\n+\tclient := &mockProcDynamoDB{\n+\t\tpbatchFn: func(_ context.Context, _ *dynamodb.BatchExecuteStatementInput) (*dynamodb.BatchExecuteStatementOutput, error) {\n+\t\t\tcalled = true\n+\t\t\treturn &dynamodb.BatchExecuteStatementOutput{}, nil\n+\t\t},\n+\t}\n+\n+\tdb := newDynamoDBPartiQL(nil, client, `SELECT * FROM \"FooTable\"`, nil, mapping)\n+\n+\treqBatch := service.MessageBatch{\n+\t\tservice.NewMessage([]byte(`{\"id\":\"foo\"}`)),\n+\t}\n+\n+\trequire.NotPanics(t, func() {\n+\t\t_, err = db.ProcessBatch(context.Background(), reqBatch)\n+\t})\n+\trequire.Error(t, err)\n+\tassert.Contains(t, err.Error(), \"deleted\")\n+\tassert.False(t, called)\n+}\n+\n+func TestDynamoDBPartiqlStatementErrorWithoutMessage(t *testing.T) {\n+\tmapping, err := bloblang.Parse(`root = []`)\n+\trequire.NoError(t, err)\n+\n+\tclient := &mockProcDynamoDB{\n+\t\tpbatchFn: func(_ context.Context, _ *dynamodb.BatchExecuteStatementInput) (*dynamodb.BatchExecuteStatementOutput, error) {\n+\t\t\treturn &dynamodb.BatchExecuteStatementOutput{\n+\t\t\t\tResponses: []types.BatchStatementResponse{\n+\t\t\t\t\t{Error: &types.BatchStatementError{Code: types.BatchStatementErrorCodeEnumThrottlingError}},\n+\t\t\t\t},\n+\t\t\t}, nil\n+\t\t},\n+\t}\n+\n+\tdb := newDynamoDBPartiQL(nil, client, `SELECT * FROM \"FooTable\"`, nil, mapping)\n+\n+\treqBatch := service.MessageBatch{\n+\t\tservice.NewMessage([]byte(`{\"id\":\"foo\"}`)),\n+\t}\n+\n+\tvar resBatch []service.MessageBatch\n+\trequire.NotPanics(t, func() {\n+\t\tresBatch, err = db.ProcessBatch(context.Background(), reqBatch)\n+\t})\n+\trequire.NoError(t, err)\n+\trequire.Len(t, resBatch, 1)\n+\trequire.Len(t, resBatch[0], 1)\n+\tassert.Error(t, resBatch[0][0].GetError())\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/impl/aws/processor_dynamodb_partiql_test.go"
+ ]
+}

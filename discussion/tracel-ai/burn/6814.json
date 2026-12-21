@@ -1,0 +1,40 @@
+{
+ "repo": "tracel-ai/burn",
+ "number": 6814,
+ "url": "https://github.com/tracel-ai/burn/pull/6814",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-10T14:53:45Z",
+   "body": "<!-- ccr-overview-v2 -->\n\n### 🟡 Changes recommended\n\nThe serial FFT branches allocate two vectors per fiber and retain every result instead of reusing workspace. Transforming a `[1_000_000, 2]` spectrum along dimension 1 with `n = Some(2)` therefore creates two million live heap allocations before allocating the output, even with Rayon enabled.\n\n<details open>\n<summary><strong>1 open issue</strong></summary>\n\n- <picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://github.githubassets.com/static/images/icons/copilot-code-review/medium-v2-dark.svg\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://github.githubassets.com/static/images/icons/copilot-code-review/medium-v2-light.svg\"><img src=\"https://github.githubassets.com/static/images/icons/copilot-code-review/medium-v2-light.png\" alt=\"Medium severity\" width=\"62\" height=\"18\" align=\"texttop\"></picture> [Avoid per-fiber allocations in serial transform branches](https://github.com/tracel-ai/burn/pull/6814#discussion_r4874253012) · New\n</details>\n\n<details>\n<summary><strong>What changed in this PR</strong></summary>\n\nRestores full `f64` precision for Flex real FFTs, addressing #6810.\n\n**Changes:**\n- Uses `f64` twiddle tables and keeps inverse FFT calculations in `f64`.\n- Adds precision and batched-transform regression tests.\n- Documents the precision fix in the changelog.\n\nAgent-generated review; builds and tests were not run.\n\n| File | Description |\r\n| ---- | ----------- |\r\n| crates/​burn-flex/​src/​ops/​fft.rs | Implements full-precision transforms and regression tests. |\r\n| burn-book/​src/​changelog.md | Documents corrected Flex `f64` FFT accuracy. |\n</details>\n\n<sub>Review effort: Balanced</sub>"
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-18T18:56:44Z",
+   "body": "Thanks for the fix! I pushed a follow-up commit to consolidate the twiddle tables into one per dtype, saving redundant f32 data and extending f64 precomputation to 65,536 points. Larger transforms now generate only the missing stages directly in the target dtype.\n\nLocal benchmarks showed over 3x faster f64 transforms at 65,536 points compared with the previous implementation in this PR, with identical numerical results."
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "bot",
+   "path": "crates/burn-flex/src/ops/fft.rs",
+   "created_at": "2026-12-10T14:53:44Z",
+   "body": "Both serial branches allocate two vectors per fiber and retain every result before allocating the output, unlike the previous serial path's reusable workspace. A `[1_000_000, 2]` spectrum transformed along dim 1 with `n = Some(2)` therefore creates two million live heap allocations, even with Rayon enabled. Reuse f64 scratch buffers and scatter each completed fiber directly into `signal_out` in both serial branches (also line 1663), reserving collection for parallel execution."
+  }
+ ],
+ "comments": [
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-10T14:53:56Z",
+   "body": "Thanks for taking up this issue; can you please re-run  performance benchmark for before and after? The changes would impact f32 rfft and irfft. "
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-13T06:05:55Z",
+   "body": "\nThe benchmark was re-run, comparing the PR base (`b6dc1c5a4`) with the new head. The first run showed a regression in this PR: small `f64` transforms were up to about 5x slower (1024-point rfft: about 6 µs to 33 µs) because the twiddles were generated on every call. The new commit borrows them from a 64 KiB static table for sizes up to 4096. It also reuses the scratch buffers in the serial `irfft_f64` path, as the Copilot review pointed out.\n\nTime per call in µs, release build, Ryzen 5 7600, minimum of 9 alternating runs (the machine was not idle, so treat differences of about 20% as noise). Shape `[a, b]` is transformed along dim 1.\n\n| shape | f32 rfft | f32 irfft | f64 rfft | f64 irfft |\n|---|---|---|---|---|\n| [64] | 0.66 → 0.52 | 0.56 → 0.54 | 0.66 → 0.65 | 1.04 → 0.64 |\n| [1024] | 3.18 → 2.96 | 3.79 → 3.74 | 6.16 → 6.39 | 6.46 → 6.73 |\n| [65536] | 537 → 534 | 544 → 527 | **1100 → 2926** | **889 → 2062** |\n| [131072] | 4532 → 4545 | 4271 → 4816 | 5907 → 6013 | 4945 → 4232 |\n| [256, 1024] | 530 → 533 | 608 → 660 | **843 → 1645** | 1136 → 878 |\n| [64, 16384] | 1683 → 1727 | 1923 → 2080 | 3426 → 3443 | 4476 → 4079 |\n| [100000, 2] | 1332 → 1287 | 1205 → 1314 | 1198 → 1449 | 1886 → 1627 |\n\n- `f32` rfft/irfft are within noise.\n- `f64` at 65536 is 2-3x slower: it is above the table size. Raising the table to 65536 would cost about 1 MiB of static data; that can be done if preferred.\n- `f64` rfft `[256, 1024]` was slower with 6 rayon threads, but not with `RAYON_NUM_THREADS=1` (3620 → 2632), so it does not look like kernel cost. The cause has not been found.\n\nThe benchmark was a temporary ignored test and is not part of the PR.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

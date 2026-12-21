@@ -1,0 +1,47 @@
+{
+ "repo": "OpenCSGs/csglite",
+ "number": 405,
+ "url": "https://github.com/OpenCSGs/csglite/pull/405",
+ "title": "fix(server): forward output_config.format from /v1/messages as response_format",
+ "merged_at": "2026-12-17T00:08:56Z",
+ "files": [
+  {
+   "filename": "internal/server/handlers_anthropic.go",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 0,
+   "patch": "@@ -938,9 +938,32 @@ func anthropicRequestToProxyBody(req api.AnthropicMessageRequest, opts inference\n \tif toolChoice := anthropicToolChoiceToOpenAI(req.ToolChoice); toolChoice != nil {\n \t\tbody[\"tool_choice\"] = toolChoice\n \t}\n+\tif format := anthropicOutputFormatToOpenAI(req.OutputConfig); format != nil {\n+\t\tbody[\"response_format\"] = format\n+\t}\n \treturn body, nil\n }\n \n+// anthropicOutputFormatToOpenAI maps output_config.format to the Chat\n+// Completions response_format, which requires a schema name that the Anthropic\n+// request does not carry. A format whose schema is not a JSON object is ignored.\n+func anthropicOutputFormatToOpenAI(config *api.AnthropicOutputConfig) map[string]interface{} {\n+\tif config == nil || config.Format == nil || config.Format.Type != \"json_schema\" {\n+\t\treturn nil\n+\t}\n+\tschema, ok := config.Format.Schema.(map[string]interface{})\n+\tif !ok {\n+\t\treturn nil\n+\t}\n+\treturn map[string]interface{}{\n+\t\t\"type\": \"json_schema\",\n+\t\t\"json_schema\": map[string]interface{}{\n+\t\t\t\"name\":   \"response\",\n+\t\t\t\"schema\": schema,\n+\t\t},\n+\t}\n+}\n+\n func anthropicMessagesToOpenAI(req api.AnthropicMessageRequest) ([]map[string]interface{}, error) {\n \tout := make([]map[string]interface{}, 0, len(req.Messages)+1)\n \tif system := anthropicContentText(req.System); system != \"\" {"
+  },
+  {
+   "filename": "internal/server/handlers_anthropic_format_test.go",
+   "status": "added",
+   "additions": 60,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,60 @@\n+package server\n+\n+import (\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"reflect\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/opencsgs/csglite/pkg/api\"\n+)\n+\n+func TestHandleAnthropicMessagesForwardsOutputFormat(t *testing.T) {\n+\tschema := map[string]interface{}{\"type\": \"object\"}\n+\twant := map[string]interface{}{\n+\t\t\"type\": \"json_schema\",\n+\t\t\"json_schema\": map[string]interface{}{\n+\t\t\t\"name\":   \"response\",\n+\t\t\t\"schema\": schema,\n+\t\t},\n+\t}\n+\tformat := `\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\"}}}`\n+\ttools := `\"tools\":[{\"name\":\"lookup\",\"input_schema\":{\"type\":\"object\"}}]`\n+\n+\tfor name, tc := range map[string]struct {\n+\t\textra string\n+\t\twant  interface{}\n+\t}{\n+\t\t\"json_schema\":      {extra: \",\" + format, want: want},\n+\t\t\"with tools\":       {extra: \",\" + format + \",\" + tools, want: want},\n+\t\t\"stream\":           {extra: \",\" + format + `,\"stream\":true`, want: want},\n+\t\t\"effort only\":      {extra: `,\"output_config\":{\"effort\":\"low\"}`},\n+\t\t\"no output_config\": {},\n+\t\t\"missing schema\":   {extra: `,\"output_config\":{\"format\":{\"type\":\"json_schema\"}}`},\n+\t\t\"null schema\":      {extra: `,\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":null}}`},\n+\t\t\"string schema\":    {extra: `,\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":\"object\"}}`},\n+\t\t\"number schema\":    {extra: `,\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":1}}`},\n+\t} {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\tengine := &fakeChatCompletionEngine{\n+\t\t\t\tresp: api.OpenAIChatResponse{\n+\t\t\t\t\tChoices: []api.OpenAIChoice{{Message: &api.Message{Role: \"assistant\", Content: \"{}\"}}},\n+\t\t\t\t},\n+\t\t\t}\n+\t\t\ts := newAnthropicProxyTestServer(t, engine)\n+\t\t\tbody := `{\"model\":\"test/model\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]` + tc.extra + `}`\n+\t\t\treq := httptest.NewRequest(http.MethodPost, \"/v1/messages\", strings.NewReader(body))\n+\t\t\trec := httptest.NewRecorder()\n+\n+\t\t\ts.handleAnthropicMessages(rec, req)\n+\n+\t\t\tif rec.Code != http.StatusOK {\n+\t\t\t\tt.Fatalf(\"status = %d, body = %s\", rec.Code, rec.Body.String())\n+\t\t\t}\n+\t\t\tif got := engine.lastReq[\"response_format\"]; !reflect.DeepEqual(got, tc.want) {\n+\t\t\t\tt.Fatalf(\"response_format = %#v, want %#v\", got, tc.want)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/server/static/openapi/local-api.json",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 0,
+   "patch": "@@ -20049,6 +20049,26 @@\n             \"items\": {\n               \"type\": \"string\"\n             }\n+          },\n+          \"output_config\": {\n+            \"type\": \"object\",\n+            \"properties\": {\n+              \"format\": {\n+                \"type\": \"object\",\n+                \"description\": \"Structured output format. A json_schema format is forwarded to the backend as response_format.\",\n+                \"properties\": {\n+                  \"type\": {\n+                    \"type\": \"string\",\n+                    \"enum\": [\n+                      \"json_schema\"\n+                    ]\n+                  },\n+                  \"schema\": {\n+                    \"type\": \"object\"\n+                  }\n+                }\n+              }\n+            }\n           }\n         }\n       },"
+  },
+  {
+   "filename": "openapi/local-api.json",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 0,
+   "patch": "@@ -20049,6 +20049,26 @@\n             \"items\": {\n               \"type\": \"string\"\n             }\n+          },\n+          \"output_config\": {\n+            \"type\": \"object\",\n+            \"properties\": {\n+              \"format\": {\n+                \"type\": \"object\",\n+                \"description\": \"Structured output format. A json_schema format is forwarded to the backend as response_format.\",\n+                \"properties\": {\n+                  \"type\": {\n+                    \"type\": \"string\",\n+                    \"enum\": [\n+                      \"json_schema\"\n+                    ]\n+                  },\n+                  \"schema\": {\n+                    \"type\": \"object\"\n+                  }\n+                }\n+              }\n+            }\n           }\n         }\n       },"
+  },
+  {
+   "filename": "pkg/api/anthropic.go",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 11,
+   "patch": "@@ -1,17 +1,27 @@\n package api\n \n type AnthropicMessageRequest struct {\n-\tModel         string             `json:\"model\"`\n-\tSource        string             `json:\"source,omitempty\"`\n-\tMessages      []AnthropicMessage `json:\"messages\"`\n-\tSystem        interface{}        `json:\"system,omitempty\"`\n-\tTools         []AnthropicTool    `json:\"tools,omitempty\"`\n-\tToolChoice    interface{}        `json:\"tool_choice,omitempty\"`\n-\tMaxTokens     int                `json:\"max_tokens,omitempty\"`\n-\tStream        bool               `json:\"stream,omitempty\"`\n-\tTemperature   *float64           `json:\"temperature,omitempty\"`\n-\tTopP          *float64           `json:\"top_p,omitempty\"`\n-\tStopSequences []string           `json:\"stop_sequences,omitempty\"`\n+\tModel         string                 `json:\"model\"`\n+\tSource        string                 `json:\"source,omitempty\"`\n+\tMessages      []AnthropicMessage     `json:\"messages\"`\n+\tSystem        interface{}            `json:\"system,omitempty\"`\n+\tTools         []AnthropicTool        `json:\"tools,omitempty\"`\n+\tToolChoice    interface{}            `json:\"tool_choice,omitempty\"`\n+\tMaxTokens     int                    `json:\"max_tokens,omitempty\"`\n+\tStream        bool                   `json:\"stream,omitempty\"`\n+\tTemperature   *float64               `json:\"temperature,omitempty\"`\n+\tTopP          *float64               `json:\"top_p,omitempty\"`\n+\tStopSequences []string               `json:\"stop_sequences,omitempty\"`\n+\tOutputConfig  *AnthropicOutputConfig `json:\"output_config,omitempty\"`\n+}\n+\n+type AnthropicOutputConfig struct {\n+\tFormat *AnthropicOutputFormat `json:\"format,omitempty\"`\n+}\n+\n+type AnthropicOutputFormat struct {\n+\tType   string      `json:\"type\"`\n+\tSchema interface{} `json:\"schema,omitempty\"`\n }\n \n type AnthropicMessage struct {"
+  }
+ ],
+ "test_files": [
+  "internal/server/handlers_anthropic_format_test.go"
+ ]
+}

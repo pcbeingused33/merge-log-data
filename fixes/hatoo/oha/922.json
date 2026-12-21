@@ -1,0 +1,24 @@
+{
+ "repo": "hatoo/oha",
+ "number": 922,
+ "url": "https://github.com/hatoo/oha/pull/922",
+ "title": "fix: keep non-default port in Host header with --aws-sigv4",
+ "merged_at": "2026-12-11T04:29:53Z",
+ "files": [
+  {
+   "filename": "src/aws_auth.rs",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 4,
+   "patch": "@@ -6,7 +6,7 @@ use hyper::{\n     header::{self, HeaderName},\n };\n use thiserror::Error;\n-use url::Url;\n+use url::{Position, Url};\n \n pub struct AwsSignatureConfig {\n     pub access_key: String,\n@@ -55,9 +55,11 @@ impl AwsSignatureConfig {\n             .unwrap();\n \n         if !headers.contains_key(header::HOST) {\n-            let host = url\n-                .host_str()\n-                .ok_or_else(|| AwsSignatureError::NoHost(url.clone()))?;\n+            if !url.has_host() {\n+                return Err(AwsSignatureError::NoHost(url.clone()));\n+            }\n+            // Keep a non-default port, as in the unsigned request\n+            let host = &url[Position::BeforeHost..Position::AfterPort];\n             headers.insert(\n                 header::HOST,\n                 host.parse()"
+  },
+  {
+   "filename": "src/request_generator.rs",
+   "status": "modified",
+   "additions": 57,
+   "deletions": 0,
+   "patch": "@@ -103,3 +103,60 @@ impl RequestGenerator {\n         Ok((url, req))\n     }\n }\n+\n+#[cfg(test)]\n+mod tests {\n+    use rand::{SeedableRng, rngs::StdRng};\n+\n+    use super::*;\n+\n+    #[test]\n+    fn aws_sigv4_signs_host_with_port() {\n+        for version in [Version::HTTP_11, Version::HTTP_2] {\n+            for (url, host) in [\n+                (\"http://localhost:9000/bucket\", \"localhost:9000\"),\n+                (\"http://user:pass@[::1]:9000/bucket\", \"[::1]:9000\"),\n+                (\"https://example.com:443/bucket\", \"example.com\"),\n+            ] {\n+                let generator = RequestGenerator {\n+                    url_generator: url_generator::UrlGenerator::new_static(url.parse().unwrap()),\n+                    https: url.starts_with(\"https\"),\n+                    http_proxy: None,\n+                    method: Method::GET,\n+                    version,\n+                    headers: HeaderMap::new(),\n+                    body_generator: BodyGenerator::Static(Bytes::new()),\n+                    aws_config: Some(\n+                        AwsSignatureConfig::new(\"key\", \"secret\", \"aws:amz:us-east-1:s3\", None)\n+                            .unwrap(),\n+                    ),\n+                };\n+                let (url, req) = generator.generate(&mut StdRng::seed_from_u64(0)).unwrap();\n+                let mut headers = req.headers().clone();\n+                assert_eq!(headers[http::header::HOST], host);\n+\n+                // The signature must cover the same Host value that is sent\n+                let authorization = headers.remove(http::header::AUTHORIZATION).unwrap();\n+                let datetime = chrono::NaiveDateTime::parse_from_str(\n+                    headers[\"x-amz-date\"].to_str().unwrap(),\n+                    \"%Y%m%dT%H%M%SZ\",\n+                )\n+                .unwrap()\n+                .and_utc();\n+                let expected = aws_sign_v4::AwsSign::new(\n+                    \"GET\",\n+                    url.as_str(),\n+                    &datetime,\n+                    &headers,\n+                    \"us-east-1\",\n+                    \"key\",\n+                    \"secret\",\n+                    \"s3\",\n+                    b\"\",\n+                )\n+                .sign();\n+                assert_eq!(authorization.to_str().unwrap(), expected);\n+            }\n+        }\n+    }\n+}"
+  }
+ ],
+ "test_files": []
+}

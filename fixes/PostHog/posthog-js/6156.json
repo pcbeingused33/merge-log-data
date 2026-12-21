@@ -1,0 +1,56 @@
+{
+ "repo": "PostHog/posthog-js",
+ "number": 6156,
+ "url": "https://github.com/PostHog/posthog-js/pull/6156",
+ "title": "fix(react-native): load flags and keep cached surveys when remote config fails",
+ "merged_at": "2026-12-16T08:51:22Z",
+ "files": [
+  {
+   "filename": ".changeset/rn-remote-config-failure-flags-surveys.md",
+   "status": "added",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,6 @@\n+---\n+'@posthog/core': patch\n+'posthog-react-native': patch\n+---\n+\n+Load feature flags and keep cached surveys when the startup remote config request fails."
+  },
+  {
+   "filename": "packages/core/src/__tests__/posthog.remoteconfig.spec.ts",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -36,6 +36,34 @@ describe('PostHog onRemoteConfig', () => {\n     await posthog.shutdown()\n   })\n \n+  describe('when the remote config request fails', () => {\n+    it.each([\n+      ['loads feature flags', {}, 1],\n+      ['does not load feature flags with preloadFeatureFlags off', { preloadFeatureFlags: false }, 0],\n+      ['does not load feature flags with disableRemoteFeatureFlags on', { disableRemoteFeatureFlags: true }, 0],\n+    ])('%s', async (_name, options, flagsRequests) => {\n+      ;[posthog, mocks] = createTestClientWithRemoteConfig(\n+        'TEST_API_KEY',\n+        { flushAt: 1, fetchRetryCount: 0, ...options },\n+        (_mocks) => {\n+          _mocks.fetch.mockImplementation((url) =>\n+            Promise.resolve({\n+              status: url.includes('/flags/') ? 200 : 503,\n+              text: () => Promise.resolve('ok'),\n+              json: () => Promise.resolve({ flags: {}, sessionRecording: false }),\n+            })\n+          )\n+        }\n+      )\n+\n+      await posthog.reloadRemoteConfigAsync()\n+      await vi.runAllTimersAsync()\n+\n+      expect(mocks.fetch.mock.calls.filter(([url]) => url.includes('/flags/'))).toHaveLength(flagsRequests)\n+      expect(posthog.onRemoteConfigCalls).toHaveLength(flagsRequests)\n+    })\n+  })\n+\n   describe('user-triggered reloadFeatureFlags', () => {\n     it('does not fire onRemoteConfig on user-triggered reloadFeatureFlagsAsync', async () => {\n       const flagsResponse = {"
+  },
+  {
+   "filename": "packages/core/src/posthog-core.ts",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -1162,6 +1162,9 @@ export abstract class PostHogCoreBase extends PostHogCoreStateless {\n             this.maybeNotifyRemoteConfig(!willLoadFlags, response)\n \n             remoteConfig = response\n+          } else if (this.preloadFeatureFlags !== false && !this.disableRemoteFeatureFlags) {\n+            // A failed config fetch must not skip the startup flags load. The flags request also asks for the config.\n+            this.flagsAsync({ sendAnonDistinctId: true, fetchConfig: true, triggerOnRemoteConfig: true })\n           }\n \n           return remoteConfig"
+  },
+  {
+   "filename": "packages/react-native/src/posthog-rn.ts",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -4365,6 +4365,13 @@ export class PostHog extends PostHogCoreBase {\n \n     const surveys = response.surveys\n \n+    // The cached config returned after a failed fetch has no surveys field, so keep the cached surveys.\n+    // After a successful fetch core has already written the survey cache.\n+    if (surveys === undefined) {\n+      this._logger.info('No surveys in remote config, keeping cached surveys.')\n+      return\n+    }\n+\n     // Keep an authoritative empty list distinct from an unavailable survey cache.\n     if (Array.isArray(surveys)) {\n       this._cacheSurveys(surveys as Survey[], 'remote config')"
+  },
+  {
+   "filename": "packages/react-native/test/session-replay-event-triggers.spec.ts",
+   "status": "modified",
+   "additions": 46,
+   "deletions": 0,
+   "patch": "@@ -111,6 +111,52 @@ describe('PostHog RN session replay event triggers', () => {\n     replay.stopRecording.mockClear()\n   }\n \n+  describe('when the remote config request fails at startup', () => {\n+    const failRemoteConfig = (): void => {\n+      const fetch = (globalThis as any).window.fetch\n+      ;(globalThis as any).window.fetch = vi.fn(async (url: string) =>\n+        url.includes('/config?') || url.endsWith('/config')\n+          ? { status: 503, json: () => Promise.resolve({}) }\n+          : fetch(url)\n+      )\n+    }\n+\n+    it('loads feature flags and keeps the cached surveys', async () => {\n+      await warmup()\n+      const w = newPostHog()\n+      await w.ready()\n+      await wait(50)\n+      w.setPersistedProperty(PostHogPersistedProperty.Surveys, [{ id: 'survey-1' }])\n+      await wait(50)\n+      await w.shutdown()\n+      expect(JSON.stringify(cache)).toContain('survey-1')\n+\n+      currentFlags = { 'new-flag': true }\n+      failRemoteConfig()\n+      posthog = newPostHog()\n+      await posthog.ready()\n+\n+      await waitForExpect(2000, () => expect(posthog.getFeatureFlag('new-flag')).toBe(true))\n+      expect(posthog.getPersistedProperty(PostHogPersistedProperty.Surveys)).toEqual([{ id: 'survey-1' }])\n+    })\n+\n+    it('keeps replay off when the flags response disables session recording', async () => {\n+      currentSessionRecording = { eventTriggers: ['checkout'], endpoint: '/s/' }\n+      await warmup()\n+\n+      currentFlags = { 'new-flag': true }\n+      currentSessionRecording = false\n+      failRemoteConfig()\n+      posthog = newPostHog()\n+      await posthog.ready()\n+      await waitForExpect(2000, () => expect(posthog.getFeatureFlag('new-flag')).toBe(true))\n+      await wait(50)\n+\n+      expect(replay.setup).not.toHaveBeenCalled()\n+      expect(replay.startRecording).not.toHaveBeenCalled()\n+    })\n+  })\n+\n   it('does not start recording until a matching event is captured', async () => {\n     currentSessionRecording = { eventTriggers: ['$pageview'], endpoint: '/s/' }\n     await warmup()"
+  },
+  {
+   "filename": "packages/react-native/test/session-replay-trigger-groups-recording.spec.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -3043,7 +3043,7 @@ describe('PostHog RN session replay v2 trigger groups', () => {\n         let configFails = true\n         const respond = (window.fetch as any).getMockImplementation() as (url: string) => Promise<unknown>\n         ;(globalThis as any).window.fetch = vi.fn(async (url: string) => {\n-          if (configFails && url.includes('/config')) {\n+          if (configFails && (url.includes('/config') || url.includes('/flags'))) {\n             throw new Error('offline')\n           }\n           return respond(url)\n@@ -3064,7 +3064,7 @@ describe('PostHog RN session replay v2 trigger groups', () => {\n         let configFails = true\n         const respond = (window.fetch as any).getMockImplementation() as (url: string) => Promise<unknown>\n         ;(globalThis as any).window.fetch = vi.fn(async (url: string) => {\n-          if (configFails && url.includes('/config')) {\n+          if (configFails && (url.includes('/config') || url.includes('/flags'))) {\n             throw new Error('offline')\n           }\n           return respond(url)"
+  }
+ ],
+ "test_files": [
+  "packages/core/src/__tests__/posthog.remoteconfig.spec.ts",
+  "packages/react-native/test/session-replay-event-triggers.spec.ts",
+  "packages/react-native/test/session-replay-trigger-groups-recording.spec.ts"
+ ]
+}

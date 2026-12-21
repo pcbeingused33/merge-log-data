@@ -1,0 +1,40 @@
+{
+ "repo": "PostHog/posthog-js",
+ "number": 6145,
+ "url": "https://github.com/PostHog/posthog-js/pull/6145",
+ "title": "fix(web-vitals): stop capturing when set_config disables capture_performance",
+ "merged_at": "2026-12-15T22:27:57Z",
+ "files": [
+  {
+   "filename": ".changeset/calm-vitals-stop.md",
+   "status": "added",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,6 @@\n+---\n+'posthog-js': patch\n+'@posthog/browser-common': patch\n+---\n+\n+Stop capturing web vitals when `set_config` disables `capture_performance`, and start them when it enables it."
+  },
+  {
+   "filename": "packages/browser-common/src/web-vitals.ts",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 1,
+   "patch": "@@ -240,6 +240,14 @@ export class WebVitalsAutocapture implements Extension {\n         }\n     }\n \n+    public startIfEnabledOrStop(): void {\n+        if (this.isEnabled) {\n+            this.startIfEnabled()\n+        } else {\n+            this._clearBuffer()\n+        }\n+    }\n+\n     public onRemoteConfig(result: DeepReadonly<RemoteConfigResult>): void {\n         if (!this._client || this._disposed || !result.ok) {\n             // Failure behaves like a response without a capturePerformance key.\n@@ -330,7 +338,8 @@ export class WebVitalsAutocapture implements Extension {\n     }\n \n     private _addToBuffer = (metric: any) => {\n-        if (!this._client || this._disposed) return\n+        // web-vitals observers can't be disconnected, so ignore their reports while capture is off\n+        if (!this._client || this._disposed || !this.isEnabled) return\n         this._buffer = this._buffer || {\n             navigationKey: undefined,\n             url: undefined,"
+  },
+  {
+   "filename": "packages/browser/src/__tests__/extensions/web-vitals.test.ts",
+   "status": "modified",
+   "additions": 62,
+   "deletions": 0,
+   "patch": "@@ -194,6 +194,68 @@ describe('web vitals', () => {\n         expect(capture.mock.calls.some(([event]) => event === '$web_vitals')).toBe(false)\n     })\n \n+    describe.each([\n+        ['capture_performance: false', false],\n+        ['capture_performance.web_vitals: false', { web_vitals: false }],\n+    ])('when set_config turns web vitals off with %s', (_name, disabled) => {\n+        const start = async (capturePerformance: PostHogConfig['capture_performance']) => {\n+            const onCLS = vi.fn()\n+            assignableWindow.__PosthogExtensions__ = {\n+                postHogWebVitalsCallbacks: { onCLS, onLCP: vi.fn(), onFCP: vi.fn(), onINP: vi.fn() },\n+            }\n+            const instance = await createPosthogInstance(uuidv7(), {\n+                capture_performance: capturePerformance,\n+                capture_pageview: false,\n+            })\n+            const capture = vi.spyOn(instance, 'capture')\n+            const webVitalsEvents = () => capture.mock.calls.filter(([event]) => event === '$web_vitals')\n+            return { instance, onCLS, webVitalsEvents }\n+        }\n+\n+        const flush = () => vi.advanceTimersByTime(DEFAULT_FLUSH_TO_CAPTURE_TIMEOUT_MILLISECONDS + 1)\n+\n+        it('drops buffered metrics and ignores later reports', async () => {\n+            const { instance, onCLS, webVitalsEvents } = await start({\n+                web_vitals: true,\n+                web_vitals_attribution: false,\n+            })\n+            const report = onCLS.mock.calls[0][0]\n+            report({ name: 'CLS', value: 0.1 })\n+\n+            instance.set_config({ capture_performance: disabled })\n+            flush()\n+            report({ name: 'CLS', value: 0.2 })\n+            window.dispatchEvent(new Event('pagehide'))\n+            flush()\n+\n+            expect(webVitalsEvents()).toHaveLength(0)\n+        })\n+\n+        it('captures again once re-enabled, without registering the observers twice', async () => {\n+            const { instance, onCLS, webVitalsEvents } = await start({\n+                web_vitals: true,\n+                web_vitals_attribution: false,\n+            })\n+\n+            instance.set_config({ capture_performance: disabled })\n+            instance.set_config({ capture_performance: { web_vitals: true, web_vitals_attribution: false } })\n+            onCLS.mock.calls[0][0]({ name: 'CLS', value: 0.3 })\n+            flush()\n+\n+            expect(onCLS).toHaveBeenCalledOnce()\n+            expect(webVitalsEvents()).toHaveLength(1)\n+        })\n+\n+        it('starts when set_config enables web vitals after init', async () => {\n+            const { instance, onCLS } = await start(disabled)\n+            expect(onCLS).not.toHaveBeenCalled()\n+\n+            instance.set_config({ capture_performance: { web_vitals: true, web_vitals_attribution: false } })\n+\n+            expect(onCLS).toHaveBeenCalledOnce()\n+        })\n+    })\n+\n     describe.each([\n         [\n             undefined,"
+  },
+  {
+   "filename": "packages/browser/src/posthog-core.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -4610,6 +4610,7 @@ export class PostHog implements PostHogInterface {\n             this.tracingHeaders?.startIfEnabledOrStop()\n             this.autocapture?.startIfEnabled()\n             this.heatmaps?.startIfEnabled()\n+            this.webVitalsAutocapture?.startIfEnabledOrStop()\n             if ('capture_pageview' in config || 'disable_capture_url_hashes' in config) {\n                 this.historyAutocapture?.startIfEnabledOrStop()\n             }"
+  }
+ ],
+ "test_files": [
+  "packages/browser/src/__tests__/extensions/web-vitals.test.ts"
+ ]
+}

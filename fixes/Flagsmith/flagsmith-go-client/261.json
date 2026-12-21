@@ -1,0 +1,26 @@
+{
+ "repo": "Flagsmith/flagsmith-go-client",
+ "number": 261,
+ "url": "https://github.com/Flagsmith/flagsmith-go-client/pull/261",
+ "title": "fix: use the configured HTTP client for the realtime stream",
+ "merged_at": "2026-12-18T18:28:25Z",
+ "files": [
+  {
+   "filename": "realtime.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -60,7 +60,10 @@ func (r *realtime) start() {\n \n // connect establishes and maintains the SSE connection.\n func (r *realtime) connect() error {\n-\tresp, err := http.Get(r.streamURL)\n+\t// Share the client's transport (proxy, TLS), but not its timeout: the stream is long-lived.\n+\tstreamClient := *r.client.client.GetClient()\n+\tstreamClient.Timeout = 0\n+\tresp, err := streamClient.Get(r.streamURL)\n \tif err != nil {\n \t\treturn err\n \t}"
+  },
+  {
+   "filename": "realtime_client_test.go",
+   "status": "added",
+   "additions": 81,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,81 @@\n+package flagsmith\n+\n+import (\n+\t\"context\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"testing\"\n+\t\"time\"\n+\n+\t\"github.com/go-resty/resty/v2\"\n+\t\"github.com/stretchr/testify/assert\"\n+)\n+\n+type countingTransport struct{ requests int }\n+\n+func (t *countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {\n+\tt.requests++\n+\treturn &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil\n+}\n+\n+func connectStream(client *Client, url string) error {\n+\treturn newRealtime(client, context.Background(), url, time.Time{}).connect()\n+}\n+\n+func TestRealtimeUsesProxy(t *testing.T) {\n+\t// Given\n+\tvar proxied []string\n+\tproxy := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {\n+\t\tproxied = append(proxied, req.URL.String())\n+\t}))\n+\tdefer proxy.Close()\n+\tclient := NewClient(\"key\", WithProxy(proxy.URL))\n+\n+\t// When\n+\terr := connectStream(client, \"http://realtime.invalid/stream\")\n+\n+\t// Then\n+\tassert.NoError(t, err)\n+\tassert.Equal(t, []string{\"http://realtime.invalid/stream\"}, proxied)\n+}\n+\n+func TestRealtimeUsesCustomClient(t *testing.T) {\n+\toptions := map[string]func(*countingTransport) Option{\n+\t\t\"WithHTTPClient\": func(transport *countingTransport) Option {\n+\t\t\treturn WithHTTPClient(&http.Client{Transport: transport})\n+\t\t},\n+\t\t\"WithRestyClient\": func(transport *countingTransport) Option {\n+\t\t\treturn WithRestyClient(resty.New().SetTransport(transport))\n+\t\t},\n+\t}\n+\tfor name, option := range options {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\t// Given\n+\t\t\ttransport := &countingTransport{}\n+\t\t\tclient := NewClient(\"key\", option(transport))\n+\n+\t\t\t// When\n+\t\t\terr := connectStream(client, \"http://realtime.invalid/stream\")\n+\n+\t\t\t// Then\n+\t\t\tassert.NoError(t, err)\n+\t\t\tassert.Equal(t, 1, transport.requests)\n+\t\t})\n+\t}\n+}\n+\n+func TestRealtimeStreamIgnoresRequestTimeout(t *testing.T) {\n+\t// Given\n+\tserver := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {\n+\t\trw.(http.Flusher).Flush()\n+\t\ttime.Sleep(200 * time.Millisecond)\n+\t}))\n+\tdefer server.Close()\n+\tclient := NewClient(\"key\", WithRequestTimeout(50*time.Millisecond))\n+\n+\t// When\n+\terr := connectStream(client, server.URL)\n+\n+\t// Then\n+\tassert.NoError(t, err)\n+}"
+  }
+ ],
+ "test_files": [
+  "realtime_client_test.go"
+ ]
+}

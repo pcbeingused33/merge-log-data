@@ -1,0 +1,33 @@
+{
+ "repo": "PostHog/posthog-js",
+ "number": 6146,
+ "url": "https://github.com/PostHog/posthog-js/pull/6146",
+ "title": "fix(core): drop group flag properties when the group key changes",
+ "merged_at": "2026-12-15T22:34:04Z",
+ "files": [
+  {
+   "filename": ".changeset/quiet-owls-switch-groups.md",
+   "status": "added",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,6 @@\n+---\n+'@posthog/core': patch\n+'posthog-react-native': patch\n+---\n+\n+Drop a group type's cached flag properties when `group()` replaces its key, so flags are not evaluated for the new group with the old group's properties."
+  },
+  {
+   "filename": "packages/core/src/__tests__/posthog.groups.spec.ts",
+   "status": "modified",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -5,6 +5,7 @@ import {\n   parseBody,\n   waitForPromises,\n } from '@/testing'\n+import { PostHogPersistedProperty } from '@/types'\n \n describe('PostHog Core', () => {\n   let posthog: PostHogCoreTestClient\n@@ -42,6 +43,48 @@ describe('PostHog Core', () => {\n       })\n     })\n \n+    it('should drop flag group properties only for groups whose key is replaced', async () => {\n+      posthog.group('company', 'company-a')\n+      posthog.setGroupPropertiesForFlags({\n+        company: { plan: 'enterprise' },\n+        project: { tier: 'pro' },\n+        team: { size: 'small' },\n+      })\n+      posthog.group('project', 'project-a')\n+      posthog.group('company', 'company-b')\n+      await waitForPromises()\n+\n+      expect(posthog.getPersistedProperty(PostHogPersistedProperty.GroupProperties)).toEqual({\n+        project: { tier: 'pro' },\n+        team: { size: 'small' },\n+      })\n+    })\n+\n+    it('should keep flag group properties when the same key changes type', async () => {\n+      posthog.group('company', 42)\n+      posthog.setGroupPropertiesForFlags({ company: { plan: 'enterprise' } })\n+      posthog.group('company', '42')\n+      await waitForPromises()\n+\n+      expect(posthog.getPersistedProperty(PostHogPersistedProperty.GroupProperties)).toEqual({\n+        company: { plan: 'enterprise' },\n+      })\n+    })\n+\n+    it.each([\n+      ['capture', (client: PostHogCoreTestClient) => client.capture('view', { $groups: { company: 'company-b' } })],\n+      ['identify', (client: PostHogCoreTestClient) => client.identify('id-1', { $groups: { company: 'company-b' } })],\n+    ])('should keep flag group properties when %s() carries $groups in the legacy order', async (_, call) => {\n+      posthog.group('company', 'company-a')\n+      posthog.setGroupPropertiesForFlags({ company: { plan: 'enterprise' } })\n+      call(posthog)\n+      await waitForPromises()\n+\n+      expect(posthog.getPersistedProperty(PostHogPersistedProperty.GroupProperties)).toEqual({\n+        company: { plan: 'enterprise' },\n+      })\n+    })\n+\n     it('should call groupIdentify if including props', async () => {\n       posthog.group('other', 'team', { foo: 'bar' })\n       await waitForPromises()"
+  },
+  {
+   "filename": "packages/core/src/posthog-core.ts",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 0,
+   "patch": "@@ -837,6 +837,17 @@ export abstract class PostHogCoreBase extends PostHogCoreStateless {\n     })\n   }\n \n+  private removeGroupPropertiesForFlags(groupType: string): void {\n+    const properties = this.getPersistedProperty<Record<string, JsonType>>(PostHogPersistedProperty.GroupProperties)\n+    if (!properties || !(groupType in properties)) {\n+      return\n+    }\n+\n+    const remaining = { ...properties }\n+    delete remaining[groupType]\n+    this.setPersistedProperty(PostHogPersistedProperty.GroupProperties, remaining)\n+  }\n+\n   group(\n     groupType: string,\n     groupKey: string | number,\n@@ -847,6 +858,13 @@ export abstract class PostHogCoreBase extends PostHogCoreStateless {\n       const existingGroups = (this.props.$groups as PostHogGroupProperties) || {}\n       const isNewGroup = existingGroups[groupType] !== groupKey\n \n+      // Flag properties describe the previous key, so drop them before groups() reloads flags. This lives here and\n+      // not in groups(), which `$groups` on a single event also goes through. 42 and '42' are the same group.\n+      const previousKey = existingGroups[groupType]\n+      if (previousKey !== undefined && String(previousKey) !== String(groupKey) && this._personProfiles !== 'never') {\n+        this.removeGroupPropertiesForFlags(groupType)\n+      }\n+\n       this.groups({\n         [groupType]: groupKey,\n       })"
+  }
+ ],
+ "test_files": [
+  "packages/core/src/__tests__/posthog.groups.spec.ts"
+ ]
+}

@@ -1,0 +1,47 @@
+{
+ "repo": "yWorks/svg2pdf.js",
+ "number": 395,
+ "url": "https://github.com/yWorks/svg2pdf.js/pull/395",
+ "title": "fix: add package.json exports map so Node, Vitest and SSR can import the package",
+ "merged_at": "2026-12-21T10:02:00Z",
+ "files": [
+  {
+   "filename": ".github/workflows/continous-integration.yml",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -16,6 +16,8 @@ jobs:\n     - run: npm ci\n     - run: npm run playwright:install\n     - run: npm run test:ci\n+    - run: npm run build\n+    - run: npm run test:node\n     - name: Archive reference files\n       if: ${{ failure() }}\n       uses: actions/upload-artifact@v6"
+  },
+  {
+   "filename": "package.json",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 1,
+   "patch": "@@ -28,15 +28,24 @@\n     \"LICENSE\"\n   ],\n   \"type\": \"module\",\n-  \"main\": \"dist/svg2pdf.umd.min.js\",\n+  \"main\": \"dist/svg2pdf.umd.min.cjs\",\n   \"module\": \"dist/svg2pdf.es.min.js\",\n   \"browser\": \"dist/svg2pdf.es.min.js\",\n   \"types\": \"types.d.ts\",\n+  \"exports\": {\n+    \".\": {\n+      \"types\": \"./types.d.ts\",\n+      \"import\": \"./dist/svg2pdf.es.min.js\",\n+      \"require\": \"./dist/svg2pdf.umd.min.cjs\"\n+    },\n+    \"./dist/*\": \"./dist/*\"\n+  },\n   \"scripts\": {\n     \"version\": \"npm run build && git add -A dist\",\n     \"build\": \"rollup -c rollup.config.mjs\",\n     \"typecheck\": \"tsc --noEmit\",\n     \"test\": \"vitest run\",\n+    \"test:node\": \"node --test test/node-entry/node-entry.test.mjs\",\n     \"test:watch\": \"vitest\",\n     \"test:ui\": \"vitest --ui\",\n     \"test:update\": \"vitest run -u\","
+  },
+  {
+   "filename": "rollup.config.mjs",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -47,6 +47,14 @@ const umd = {\n       sourcemap: true,\n       globals,\n       plugins: [terser({})]\n+    },\n+    {\n+      // \"type\": \"module\" makes Node treat *.js as ESM, so require() needs a .cjs file\n+      file: pkg.browser.replace('.es.min.js', '.umd.min.cjs'),\n+      format: 'cjs',\n+      exports: 'named',\n+      sourcemap: true,\n+      plugins: [terser({})]\n     }\n   ],\n   external: umdExternals,"
+  },
+  {
+   "filename": "test/node-entry/node-entry.test.mjs",
+   "status": "added",
+   "additions": 117,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,117 @@\n+import { test } from 'node:test'\n+import assert from 'node:assert/strict'\n+import { execFileSync } from 'node:child_process'\n+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'\n+import { tmpdir } from 'node:os'\n+import { dirname, join, resolve } from 'node:path'\n+import { fileURLToPath } from 'node:url'\n+\n+// Simulate a consumer project: a temp dir whose node_modules contains this\n+// package (symlinked to the repo root, built files in dist/) and jspdf, then\n+// run plain `node` against it like the issue's repro does.\n+const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')\n+\n+function withConsumer(files, fn) {\n+  const dir = mkdtempSync(join(tmpdir(), 'svg2pdf-consumer-'))\n+  try {\n+    mkdirSync(join(dir, 'node_modules'))\n+    symlinkSync(root, join(dir, 'node_modules', 'svg2pdf.js'), 'junction')\n+    symlinkSync(join(root, 'node_modules', 'jspdf'), join(dir, 'node_modules', 'jspdf'), 'junction')\n+    for (const [name, source] of Object.entries(files)) writeFileSync(join(dir, name), source)\n+    return fn(dir)\n+  } finally {\n+    rmSync(dir, { recursive: true, force: true })\n+  }\n+}\n+\n+const run = (dir, file) =>\n+  execFileSync(process.execPath, [file], { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim()\n+\n+test('ESM consumer: import registers jsPDF.API.svg (issue #394 repro)', () => {\n+  const out = withConsumer(\n+    {\n+      'repro.mjs': `\n+import { jsPDF } from 'jspdf'\n+import 'svg2pdf.js'\n+console.log(typeof jsPDF.API.svg)\n+`\n+    },\n+    dir => run(dir, 'repro.mjs')\n+  )\n+  assert.equal(out, 'function')\n+})\n+\n+test('ESM consumer: named export svg2pdf is available', () => {\n+  const out = withConsumer(\n+    {\n+      'repro.mjs': `\n+import { svg2pdf } from 'svg2pdf.js'\n+console.log(typeof svg2pdf)\n+`\n+    },\n+    dir => run(dir, 'repro.mjs')\n+  )\n+  assert.equal(out, 'function')\n+})\n+\n+test('CommonJS consumer: require() loads the package', () => {\n+  const out = withConsumer(\n+    {\n+      'repro.cjs': `\n+const { jsPDF } = require('jspdf')\n+const { svg2pdf } = require('svg2pdf.js')\n+console.log(typeof svg2pdf, typeof jsPDF.API.svg)\n+`\n+    },\n+    dir => run(dir, 'repro.cjs')\n+  )\n+  assert.equal(out, 'function function')\n+})\n+\n+for (const [module, moduleResolution] of [\n+  ['Node16', 'Node16'],\n+  ['NodeNext', 'NodeNext'],\n+  ['ESNext', 'Bundler']\n+]) {\n+  test(`TypeScript consumer: tsc --noEmit (${moduleResolution})`, () => {\n+    withConsumer(\n+      {\n+        'package.json': JSON.stringify({ type: 'module' }),\n+        'consumer.ts': `\n+import { jsPDF } from 'jspdf'\n+import { svg2pdf, type Svg2pdfOptions } from 'svg2pdf.js'\n+import 'svg2pdf.js'\n+\n+const pdf = new jsPDF()\n+const element = document.createElementNS('http://www.w3.org/2000/svg', 'svg')\n+const options: Svg2pdfOptions = { width: 100, loadImages: false }\n+const rendered: Promise<jsPDF> = svg2pdf(element, pdf, options)\n+const augmented: Promise<jsPDF> = pdf.svg(element, options)\n+// @ts-expect-error width must be numeric (also guards against untyped exports)\n+svg2pdf(element, pdf, { width: '100' })\n+`,\n+        'tsconfig.json': JSON.stringify({\n+          compilerOptions: {\n+            strict: true,\n+            noEmit: true,\n+            module,\n+            moduleResolution,\n+            target: 'ES2020',\n+            types: []\n+          },\n+          files: ['consumer.ts']\n+        })\n+      },\n+      dir =>\n+        execFileSync(\n+          process.execPath,\n+          [join(root, 'node_modules/typescript/bin/tsc'), '--noEmit'],\n+          {\n+            cwd: dir,\n+            encoding: 'utf8',\n+            stdio: 'pipe'\n+          }\n+        )\n+    )\n+  })\n+}"
+  },
+  {
+   "filename": "vitest.config.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -1,11 +1,12 @@\n-import { defineConfig } from 'vitest/config'\n+import { configDefaults, defineConfig } from 'vitest/config'\n import { playwright } from '@vitest/browser-playwright'\n import pdfSnapshotPlugin from './test/utils/browser-command.js'\n import { serveTestAssets } from './test/utils/serveTestAssets.js'\n \n export default defineConfig({\n   plugins: [serveTestAssets(), pdfSnapshotPlugin()],\n   test: {\n+    exclude: [...configDefaults.exclude, 'test/node-entry/**'],\n     setupFiles: ['./test/utils/setup.ts'],\n     browser: {\n       enabled: true,"
+  }
+ ],
+ "test_files": [
+  "test/node-entry/node-entry.test.mjs"
+ ]
+}

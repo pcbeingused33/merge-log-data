@@ -1,0 +1,33 @@
+{
+ "repo": "craftcms/commerce",
+ "number": 4516,
+ "url": "https://github.com/craftcms/commerce/pull/4516",
+ "title": "[5.x] Fix payment modal conversion for orders from another store",
+ "merged_at": "2026-12-14T15:39:11Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -1,5 +1,9 @@\n # Release Notes for Craft Commerce\n \n+## Unreleased\n+\n+- Fixed a bug where the payment modal used the wrong store’s payment currencies. ([#4516](https://github.com/craftcms/commerce/pull/4516))\n+\n ## 5.7.10 - 2026-12-10\n \n - Added the “Require customer to be logged in” setting to catalog pricing rules."
+  },
+  {
+   "filename": "src/controllers/OrdersController.php",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 1,
+   "patch": "@@ -1436,7 +1436,15 @@ public function actionPaymentAmountData(): Response\n         $paymentAmount = MoneyHelper::toMoney(['value' => $paymentAmount, 'currency' => $baseCurrency, 'locale' => $locale]);\n         $paymentAmount = MoneyHelper::toDecimal($paymentAmount);\n \n-        $baseCurrencyPaymentAmount = $paymentCurrencies->convertCurrency((float)$paymentAmount, $paymentCurrency, $baseCurrency);\n+        $baseCurrencyPaymentAmount = (float)$paymentAmount;\n+\n+        // Only convert if we have differing currencies\n+        if ($paymentCurrency !== $baseCurrency) {\n+            $paymentCurrencyTeller = Plugin::getInstance()->getCurrencies()->getTeller($paymentCurrency);\n+            $baseCurrencyMoney = $paymentCurrencies->convertAmount($paymentCurrencyTeller->convertToMoney($paymentAmount), $baseCurrency, $order->getStore()->id);\n+            $baseCurrencyPaymentAmount = (float)$order->getTeller()->convertToString($baseCurrencyMoney);\n+        }\n+\n         $baseCurrencyPaymentAmountAsCurrency = Craft::t('commerce', 'Pay {amount} of {currency} on the order.', ['amount' => Currency::formatAsCurrency($baseCurrencyPaymentAmount, $baseCurrency), 'currency' => $baseCurrency]);\n \n         $outstandingBalance = $order->outstandingBalance;"
+  },
+  {
+   "filename": "tests/unit/controllers/OrdersControllerTest.php",
+   "status": "modified",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -16,14 +16,17 @@\n use craft\\commerce\\elements\\Order;\n use craft\\commerce\\events\\RegisterAvailableShippingMethodsEvent;\n use craft\\commerce\\models\\InventoryFulfillmentLevel;\n+use craft\\commerce\\models\\Store;\n use craft\\commerce\\Plugin;\n use craft\\commerce\\services\\Inventory;\n use craft\\commerce\\services\\ShippingMethods;\n+use craft\\commerce\\services\\Stores;\n use craft\\elements\\User;\n use craft\\helpers\\Json;\n use craft\\web\\Request;\n use craftcommercetests\\fixtures\\CustomerFixture;\n use craftcommercetests\\fixtures\\OrdersFixture;\n+use craftcommercetests\\fixtures\\PaymentCurrenciesFixture;\n use Illuminate\\Support\\Collection;\n use UnitTester;\n use yii\\base\\Event;\n@@ -68,6 +71,9 @@ public function _fixtures(): array\n             'customer' => [\n                 'class' => CustomerFixture::class,\n             ],\n+            'payment-currencies' => [\n+                'class' => PaymentCurrenciesFixture::class,\n+            ],\n             'orders' => [\n                 'class' => OrdersFixture::class,\n             ],\n@@ -228,6 +234,52 @@ public function testGetIndexSourcesBadgeCounts(): void\n         }\n     }\n \n+    /**\n+     * @dataProvider paymentAmountDataUsesOrderStoreDataProvider\n+     */\n+    public function testPaymentAmountDataUsesOrderStore(string $paymentCurrency, string $paymentAmount, float $expected): void\n+    {\n+        $plugin = Plugin::getInstance();\n+        $stores = $plugin->getStores();\n+        $order = $this->tester->grabFixture('orders')->getElement('completed-new');\n+\n+        // The current site belongs to a JPY store without the order's payment currencies.\n+        $currentStore = new Store();\n+        $currentStore->id = 999;\n+        $currentStore->setCurrency('JPY');\n+\n+        $this->request->getHeaders()->set('Accept', 'application/json');\n+        $_SERVER['REQUEST_METHOD'] = 'POST';\n+        Craft::$app->getRequest()->setBodyParams([\n+            'orderId' => $order->id,\n+            'paymentCurrency' => $paymentCurrency,\n+            'paymentAmount' => $paymentAmount,\n+            'locale' => 'en-US',\n+        ]);\n+\n+        try {\n+            $plugin->set('stores', $this->make(Stores::class, [\n+                'getCurrentStore' => $currentStore,\n+            ]));\n+\n+            $response = $this->controller->runAction('payment-amount-data');\n+        } finally {\n+            $plugin->set('stores', $stores);\n+            unset($_SERVER['REQUEST_METHOD']);\n+        }\n+\n+        self::assertSame(200, $response->statusCode);\n+        self::assertSame($expected, $response->data['baseCurrencyPaymentAmount']);\n+    }\n+\n+    public function paymentAmountDataUsesOrderStoreDataProvider(): array\n+    {\n+        return [\n+            'other payment currency' => ['AUD', '13.00', 10.0],\n+            'order currency' => ['USD', '7.50', 7.5],\n+        ];\n+    }\n+\n     public function testUpdateOrderAddressRejectsInvalidAddressType(): void\n     {\n         $ordersFixture = $this->tester->grabFixture('orders');"
+  }
+ ],
+ "test_files": [
+  "tests/unit/controllers/OrdersControllerTest.php"
+ ]
+}

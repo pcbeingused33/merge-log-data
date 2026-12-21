@@ -1,0 +1,48 @@
+{
+ "repo": "rapidsai/quent",
+ "number": 1063,
+ "url": "https://github.com/rapidsai/quent/pull/1063",
+ "title": "fix(ui): keep the hash route in shared view-state links",
+ "merged_at": "2026-12-14T21:20:41Z",
+ "files": [
+  {
+   "filename": "ui/src/features/view-state/CopyLinkButton.tsx",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -37,7 +37,9 @@ export function CopyLinkButton() {\n     let result: { ok: true } | { ok: false; message: string; messages: readonly string[] } =\n       captured;\n     if (captured.ok) {\n-      const canonicalPageUrl = `${window.location.origin}${window.location.pathname}`;\n+      const { origin, pathname, hash } = window.location;\n+      // A `#/` fragment is the route itself under hash history; other anchors are dropped.\n+      const canonicalPageUrl = `${origin}${pathname}${hash.startsWith('#/') ? hash : ''}`;\n       const link = buildViewStateUrlFromEncodedState(canonicalPageUrl, captured.value);\n       if (!link.ok) {\n         result = link;"
+  },
+  {
+   "filename": "ui/src/features/view-state/UrlViewState.tsx",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -3,7 +3,7 @@\n \n import { useEffect, useLayoutEffect } from 'react';\n import { toast } from '@quent/components';\n-import { VIEW_STATE_SEARCH_KEY } from './viewState.codec';\n+import { editRouteSearchParams, VIEW_STATE_SEARCH_KEY } from './viewState.codec';\n import { useViewState } from './viewState.context';\n import { showViewStateErrorToasts } from './viewState.toasts';\n \n@@ -15,7 +15,7 @@ export function UrlViewState({ active }: { active: boolean }) {\n       return;\n     }\n     const url = new URL(window.location.href);\n-    url.searchParams.delete(VIEW_STATE_SEARCH_KEY);\n+    editRouteSearchParams(url, params => params.delete(VIEW_STATE_SEARCH_KEY));\n     window.history.replaceState(\n       window.history.state,\n       '',"
+  },
+  {
+   "filename": "ui/src/features/view-state/ViewStateBoundary.test.tsx",
+   "status": "modified",
+   "additions": 53,
+   "deletions": 0,
+   "patch": "@@ -759,6 +759,59 @@ describe('ViewStateBoundary', () => {\n     expect(window.location.href).toBe(originalUrl);\n   });\n \n+  it('keeps the hash route when copying a link under hash history', async () => {\n+    const writeText = vi.fn().mockResolvedValue(undefined);\n+    Object.defineProperty(navigator, 'clipboard', {\n+      configurable: true,\n+      value: { writeText },\n+    });\n+    window.history.replaceState(null, '', '/simulator/#/profile/engine/e/query/q/timeline');\n+\n+    render(\n+      <JotaiProvider>\n+        <ViewStateBoundary {...BOUNDARY_PROPS}>\n+          <CopyLinkButton />\n+        </ViewStateBoundary>\n+      </JotaiProvider>\n+    );\n+\n+    await userEvent.click(await screen.findByRole('button', { name: 'Copy Link' }));\n+    await waitFor(() => expect(writeText).toHaveBeenCalledOnce());\n+\n+    const copiedUrl = new URL(writeText.mock.calls[0][0] as string);\n+    expect(copiedUrl.pathname).toBe('/simulator/');\n+    expect(copiedUrl.search).toBe('');\n+    expect(copiedUrl.hash).toMatch(/^#\\/profile\\/engine\\/e\\/query\\/q\\/timeline\\?s=v3\\./);\n+    window.history.replaceState(null, '', '/');\n+  });\n+\n+  it('removes a restored state from the hash route', () => {\n+    const encoded = encodeViewState({\n+      route: { engineId: 'e', queryId: 'q', tab: 'timeline' },\n+      timeline: { zoomRange: { start: 10, end: 40 } },\n+    });\n+    expect(encoded.ok).toBe(true);\n+    if (!encoded.ok) {\n+      return;\n+    }\n+    window.history.replaceState(\n+      null,\n+      '',\n+      `/simulator/#/profile/engine/e/query/q/timeline?s=${encodeURIComponent(encoded.value)}`\n+    );\n+\n+    render(\n+      <JotaiProvider>\n+        <ViewStateBoundary {...BOUNDARY_PROPS} encodedState={encoded.value}>\n+          <UrlViewState active />\n+        </ViewStateBoundary>\n+      </JotaiProvider>\n+    );\n+\n+    expect(window.location.hash).toBe('#/profile/engine/e/query/q/timeline');\n+    window.history.replaceState(null, '', '/');\n+  });\n+\n   it('includes Show All when copying an active resource filter', async () => {\n     const writeText = vi.fn().mockResolvedValue(undefined);\n     Object.defineProperty(navigator, 'clipboard', {"
+  },
+  {
+   "filename": "ui/src/features/view-state/viewState.codec.test.ts",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -235,6 +235,27 @@ describe('view-state codec', () => {\n     }\n   });\n \n+  it('puts the state inside the route of a hash-history URL', () => {\n+    const encoded = encodeViewState(state);\n+    expect(encoded.ok).toBe(true);\n+    if (!encoded.ok) {\n+      return;\n+    }\n+\n+    const result = buildViewStateUrlFromEncodedState(\n+      'https://quent.test/simulator/#/profile/engine/e/query/q/timeline',\n+      encoded.value\n+    );\n+    expect(result.ok).toBe(true);\n+    if (result.ok) {\n+      const url = new URL(result.value);\n+      expect(url.search).toBe('');\n+      const route = new URL(url.hash.slice(1), url);\n+      expect(route.pathname).toBe('/profile/engine/e/query/q/timeline');\n+      expect(route.searchParams.get('s')).toBe(encoded.value);\n+    }\n+  });\n+\n   it('decodes links produced by the experimental CLI', () => {\n     expect(decodeViewState(DEEP_LINK_COMPATIBILITY_PAYLOAD)).toEqual({\n       ok: true,"
+  },
+  {
+   "filename": "ui/src/features/view-state/viewState.codec.ts",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 1,
+   "patch": "@@ -150,6 +150,20 @@ export function decodeViewState(\n   }\n }\n \n+/**\n+ * Edits the search params the router reads. Under hash history (static hosts)\n+ * the route and its params live after `#/`, not in `url.search`.\n+ */\n+export function editRouteSearchParams(url: URL, edit: (params: URLSearchParams) => void): void {\n+  if (!url.hash.startsWith('#/')) {\n+    edit(url.searchParams);\n+    return;\n+  }\n+  const route = new URL(url.hash.slice(1), url);\n+  edit(route.searchParams);\n+  url.hash = `${route.pathname}${route.search}`;\n+}\n+\n export function buildViewStateUrl(currentUrl: string, state: ViewStateV3): ViewStateResult<string> {\n   const encoded = encodeViewState(state);\n   if (!encoded.ok) {\n@@ -170,7 +184,7 @@ export function buildViewStateUrlFromEncodedState(\n     return failure('invalid-url', 'The current page URL is invalid.');\n   }\n \n-  url.searchParams.set(VIEW_STATE_SEARCH_KEY, encodedState);\n+  editRouteSearchParams(url, params => params.set(VIEW_STATE_SEARCH_KEY, encodedState));\n   const result = isAbsolute ? url.toString() : `${url.pathname}${url.search}${url.hash}`;\n   if (result.length > MAX_VIEW_STATE_URL_LENGTH) {\n     return failure("
+  }
+ ],
+ "test_files": [
+  "ui/src/features/view-state/ViewStateBoundary.test.tsx",
+  "ui/src/features/view-state/viewState.codec.test.ts"
+ ]
+}

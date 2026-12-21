@@ -1,0 +1,34 @@
+{
+ "repo": "gitbutlerapp/gitbutler",
+ "number": 17571,
+ "url": "https://github.com/gitbutlerapp/gitbutler/pull/17571",
+ "title": "fix(but-db): open submodules initialized inside a linked work tree",
+ "merged_at": "2026-12-15T09:47:46Z",
+ "files": [
+  {
+   "filename": "crates/but-db/src/worktrees.rs",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -109,7 +109,9 @@ pub fn worktrees_with_state(\n     repo: &gix::Repository,\n     db: &mut DbHandle,\n ) -> Result<Vec<WorktreeEntry>> {\n-    if repo.kind() == gix::repository::Kind::LinkedWorkTree {\n+    // Not `repo.kind()`: it classifies by path, and so mistakes a submodule initialized in a\n+    // linked worktree (`.git/worktrees/<name>/modules/<submodule>`) for a linked worktree.\n+    if repo.git_dir() != repo.common_dir() {\n         anyhow::bail!(\n             \"worktree state must be read from the main worktree - \\\n              a linked-worktree context has its own database, letting adoption \\"
+  },
+  {
+   "filename": "crates/but-db/tests/db/main.rs",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -3,3 +3,4 @@ mod handle;\n mod migration;\n mod table;\n mod transaction;\n+mod worktrees;"
+  },
+  {
+   "filename": "crates/but-db/tests/db/worktrees.rs",
+   "status": "added",
+   "additions": 60,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,60 @@\n+use std::{path::Path, process::Command};\n+\n+use but_db::{DbHandle, worktrees::worktrees_with_state};\n+\n+#[test]\n+fn submodule_of_a_linked_worktree_is_not_a_linked_worktree() -> anyhow::Result<()> {\n+    let tmp = tempfile::tempdir()?;\n+    let root = tmp.path();\n+    git(root, &[\"init\", \"-q\", \"sub\"])?;\n+    git(\n+        &root.join(\"sub\"),\n+        &[\"commit\", \"-qm\", \"init\", \"--allow-empty\"],\n+    )?;\n+    git(root, &[\"init\", \"-q\", \"parent\"])?;\n+    git(\n+        &root.join(\"parent\"),\n+        &[\"submodule\", \"add\", \"-q\", \"../sub\", \"sub\"],\n+    )?;\n+    git(&root.join(\"parent\"), &[\"commit\", \"-qm\", \"add submodule\"])?;\n+    git(\n+        &root.join(\"parent\"),\n+        &[\"worktree\", \"add\", \"-q\", \"../parent-wt\"],\n+    )?;\n+    git(\n+        &root.join(\"parent-wt\"),\n+        &[\"submodule\", \"update\", \"-q\", \"--init\"],\n+    )?;\n+\n+    let repo = gix::open(root.join(\"parent-wt/sub\"))?;\n+    let mut db = DbHandle::new_in_directory(root.join(\"db\"))?;\n+    assert!(worktrees_with_state(&repo, &mut db)?.is_empty());\n+\n+    let linked = gix::open(root.join(\"parent-wt\"))?;\n+    assert!(\n+        worktrees_with_state(&linked, &mut db).is_err(),\n+        \"actual linked worktrees are still refused\"\n+    );\n+    Ok(())\n+}\n+\n+fn git(dir: &Path, args: &[&str]) -> anyhow::Result<()> {\n+    let status = Command::new(\"git\")\n+        .current_dir(dir)\n+        .args([\n+            \"-c\",\n+            \"user.name=a\",\n+            \"-c\",\n+            \"user.email=a@example.com\",\n+            \"-c\",\n+            \"commit.gpgsign=false\",\n+            \"-c\",\n+            \"protocol.file.allow=always\",\n+        ])\n+        .args(args)\n+        .env(\"GIT_CONFIG_GLOBAL\", \"/dev/null\")\n+        .env(\"GIT_CONFIG_NOSYSTEM\", \"1\")\n+        .status()?;\n+    anyhow::ensure!(status.success(), \"git {args:?} failed\");\n+    Ok(())\n+}"
+  }
+ ],
+ "test_files": [
+  "crates/but-db/tests/db/main.rs",
+  "crates/but-db/tests/db/worktrees.rs"
+ ]
+}

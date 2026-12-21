@@ -1,0 +1,48 @@
+{
+ "repo": "craftcms/commerce",
+ "number": 4503,
+ "url": "https://github.com/craftcms/commerce/pull/4503",
+ "title": "Fix sale price and payment cap rounding for orders from another store",
+ "merged_at": "2026-12-21T11:14:56Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -7,6 +7,8 @@\n - Fixed a bug where an order could be fulfilled beyond a line item’s committed quantity.\n - Fixed a bug where catalog pricing rules that require the customer to be logged in didn’t apply to prices fetched before the customer logged in during the same request.\n - Fixed a bug where a cart restored at login could get its previous number back.\n+- Fixed a bug where sale prices were rounded using the current store’s currency instead of the purchasable’s store currency. ([#4503](https://github.com/craftcms/commerce/pull/4503))\n+- Fixed a bug where control panel payments weren’t capped at the order’s outstanding balance if the current store’s currency had fewer decimals than the order’s currency. ([#4503](https://github.com/craftcms/commerce/pull/4503))\n \n ## 5.7.11 - 2026-12-16\n "
+  },
+  {
+   "filename": "src/controllers/OrdersController.php",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -1492,7 +1492,7 @@ public function actionPaymentAmountData(): Response\n         $outstandingBalanceAsCurrency = $order->outstandingBalanceAsCurrency;\n \n         $message = '';\n-        if (Currency::round($baseCurrencyPaymentAmount) > Currency::round($outstandingBalance)) {\n+        if (Currency::round($baseCurrencyPaymentAmount, $baseCurrency) > Currency::round($outstandingBalance, $baseCurrency)) {\n             $baseCurrencyPaymentAmount = $outstandingBalance;\n             $baseCurrencyPaymentAmountAsCurrency = Craft::t('commerce', 'Pay {amount} of {currency} on the order.', ['amount' => $outstandingBalanceAsCurrency, 'currency' => $baseCurrency]);\n             $message = Craft::t('commerce', 'Order payment balance is {outstandingBalanceAsCurrency}. This is the maximum value that will be charged.', ['outstandingBalanceAsCurrency' => $outstandingBalanceAsCurrency]);"
+  },
+  {
+   "filename": "src/services/Sales.php",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -389,7 +389,7 @@ public function getSalePriceForPurchasable(PurchasableInterface $purchasable, Or\n             $salePrice = 0;\n         }\n \n-        return CurrencyHelper::round($salePrice);\n+        return CurrencyHelper::round($salePrice, $purchasable->getStore()->getCurrency());\n     }\n \n     /**"
+  },
+  {
+   "filename": "tests/unit/controllers/OrdersControllerTest.php",
+   "status": "modified",
+   "additions": 45,
+   "deletions": 0,
+   "patch": "@@ -15,6 +15,7 @@\n use craft\\commerce\\controllers\\OrdersController;\n use craft\\commerce\\elements\\Order;\n use craft\\commerce\\events\\RegisterAvailableShippingMethodsEvent;\n+use craft\\commerce\\helpers\\Currency;\n use craft\\commerce\\models\\InventoryFulfillmentLevel;\n use craft\\commerce\\models\\Store;\n use craft\\commerce\\Plugin;\n@@ -313,6 +314,50 @@ public function testUpdateOrderAddressRejectsUnknownOrder(): void\n         self::assertSame('Bad order ID.', $response->data['message']);\n     }\n \n+    /**\n+     * A payment above the outstanding balance is capped, even when the current store’s currency has fewer decimals.\n+     */\n+    public function testPaymentAmountDataCapsPaymentUsingOrderCurrency(): void\n+    {\n+        $ordersFixture = $this->tester->grabFixture('orders');\n+        /** @var Order $order */\n+        $order = $ordersFixture->getElement('completed-new');\n+\n+        $plugin = Plugin::getInstance();\n+        $stores = $plugin->getStores();\n+\n+        // Same store, but with a currency that has no decimals\n+        $currentStore = clone $stores->getCurrentStore();\n+        $currentStore->setCurrency('JPY');\n+\n+        try {\n+            $plugin->set('stores', $this->make(Stores::class, [\n+                'getCurrentStore' => $currentStore,\n+            ]));\n+\n+            $outstandingBalance = Order::find()->id($order->id)->one()->getOutstandingBalance();\n+            $paymentAmount = $outstandingBalance + 0.4;\n+            self::assertSame(Currency::round($outstandingBalance, 'JPY'), Currency::round($paymentAmount, 'JPY'));\n+\n+            $this->request->getHeaders()->set('Accept', 'application/json');\n+            $this->request->getHeaders()->set('X-Http-Method-Override', 'POST');\n+            $this->request->setBodyParams([\n+                'paymentCurrency' => $order->currency,\n+                'paymentAmount' => (string)$paymentAmount,\n+                'locale' => 'en-US',\n+                'orderId' => $order->id,\n+            ]);\n+\n+            $response = $this->controller->runAction('payment-amount-data');\n+        } finally {\n+            $plugin->set('stores', $stores);\n+        }\n+\n+        self::assertEquals(200, $response->statusCode);\n+        self::assertEqualsWithDelta($outstandingBalance, $response->data['baseCurrencyPaymentAmount'], 0.00001);\n+        self::assertNotEmpty($response->data['message']);\n+    }\n+\n     public function testGetShippingMethodOptionsReturnsOptions(): void\n     {\n         $ordersFixture = $this->tester->grabFixture('orders');"
+  },
+  {
+   "filename": "tests/unit/services/SalesTest.php",
+   "status": "modified",
+   "additions": 60,
+   "deletions": 0,
+   "patch": "@@ -9,11 +9,15 @@\n \n use Codeception\\Test\\Unit;\n use Craft;\n+use craft\\commerce\\base\\Purchasable;\n use craft\\commerce\\db\\Table;\n use craft\\commerce\\elements\\Variant;\n use craft\\commerce\\models\\Sale;\n+use craft\\commerce\\models\\Store;\n use craft\\commerce\\Plugin;\n+use craft\\commerce\\records\\Sale as SaleRecord;\n use craft\\commerce\\services\\Sales;\n+use craft\\commerce\\services\\Stores;\n use craft\\db\\Query;\n use craft\\helpers\\ArrayHelper;\n use craftcommercetests\\fixtures\\CustomerFixture;\n@@ -168,6 +172,62 @@ public function testGetSalePriceForPurchasable(): void\n         Craft::$app->getUser()->setIdentity($originalIdentity);\n     }\n \n+    /**\n+     * The sale price is rounded using the purchasable store’s currency, not the current store’s.\n+     */\n+    public function testGetSalePriceForPurchasableUsesPurchasableStoreCurrency(): void\n+    {\n+        $purchasableStore = new Store();\n+        $purchasableStore->setCurrency('USD');\n+\n+        $currentStore = new Store();\n+        $currentStore->setCurrency('JPY');\n+\n+        $purchasable = new class($purchasableStore) extends Purchasable {\n+            public function __construct(private Store $_testStore)\n+            {\n+                parent::__construct();\n+            }\n+\n+            public function getPrice(): float\n+            {\n+                return 10.40;\n+            }\n+\n+            public function getStore(): Store\n+            {\n+                return $this->_testStore;\n+            }\n+\n+            public function getSku(): string\n+            {\n+                return 'testing';\n+            }\n+        };\n+\n+        $sale = new Sale();\n+        $sale->apply = SaleRecord::APPLY_BY_PERCENT;\n+        $sale->applyAmount = -0.1;\n+\n+        $plugin = Plugin::getInstance();\n+        $stores = $plugin->getStores();\n+\n+        try {\n+            $plugin->set('stores', $this->make(Stores::class, [\n+                'getCurrentStore' => $currentStore,\n+            ]));\n+            $sales = $this->make(Sales::class, [\n+                'getSalesForPurchasable' => fn($p, $o = null) => [$sale],\n+            ]);\n+\n+            $salePrice = $sales->getSalePriceForPurchasable($purchasable);\n+        } finally {\n+            $plugin->set('stores', $stores);\n+        }\n+\n+        self::assertEqualsWithDelta(9.36, $salePrice, 0.00001);\n+    }\n+\n     /**\n      * @throws Exception\n      */"
+  }
+ ],
+ "test_files": [
+  "tests/unit/controllers/OrdersControllerTest.php",
+  "tests/unit/services/SalesTest.php"
+ ]
+}
