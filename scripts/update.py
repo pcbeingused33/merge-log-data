@@ -73,6 +73,22 @@ AI_DISCLOSURE = re.compile(r"claude|AI-assisted|generated with|copilot|codex|LLM
 TESTS_MENTIONED = re.compile(r"\btests?\b|regression|pytest|spec", re.I)
 TEST_PATH = re.compile(r"(^|/)(tests?|spec|__tests__|testing)/|(^|/)test_[^/]*$|_test\.[a-z]+$|\.(test|spec)\.[a-z]+$|Tests?\.cs$|Test\.java$", re.I)
 
+# Diffs and comments from other repositories sometimes carry strings shaped like credentials (test
+# fixtures, examples). They are masked before writing: GitHub refuses a push that contains them.
+CREDENTIAL = re.compile(
+    r"gl(?:pat|ptt|rt|dt|soat|cbt)-[0-9A-Za-z_\-.]{20,}"
+    r"|gh[pousr]_[0-9A-Za-z]{30,}|github_pat_[0-9A-Za-z_]{40,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{35}"
+    r"|xox[abprs]-[0-9A-Za-z\-]{10,}|hooks\.slack\.com/services/[0-9A-Za-z/]{20,}"
+    r"|sk-(?:ant-|proj-)?[0-9A-Za-z_\-]{32,}|(?:sk|rk)_live_[0-9A-Za-z]{16,}"
+    r"|npm_[0-9A-Za-z]{36}|hf_[0-9A-Za-z]{30,}|SG\.[0-9A-Za-z_\-]{22}\.[0-9A-Za-z_\-]{43}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+)
+
+
+def to_json(obj) -> str:
+    return CREDENTIAL.sub("[redacted]", json.dumps(obj, indent=1, ensure_ascii=False)) + "\n"
+
 
 class RateLimited(Exception):
     pass
@@ -311,7 +327,7 @@ def fetch_details(api: Api, prs: list[dict]) -> dict:
                 record["test_files"] = [f["filename"] for f in files if TEST_PATH.search(f["filename"])]
                 path = _detail_path(FIXES, pr)
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(json.dumps(record, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+                path.write_text(to_json(record), encoding="utf-8")
                 entry["files"] = len(files)
                 entry["test_files"] = len(record["test_files"])
             reviews = api.pages(f"repos/{owner_repo}/pulls/{n}/reviews")
@@ -340,7 +356,7 @@ def fetch_details(api: Api, prs: list[dict]) -> dict:
             }
             path = _detail_path(DISCUSSION, pr)
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(discussion, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+            path.write_text(to_json(discussion), encoding="utf-8")
             people = [x for x in discussion["reviews"] + discussion["review_comments"] + discussion["comments"]
                       if x["role"] not in ("author", "bot")]
             entry["human_replies"] = len(people)
@@ -446,7 +462,7 @@ def main() -> int:
     DATA.mkdir(exist_ok=True)
 
     def dump(name: str, obj) -> None:
-        (DATA / name).write_text(json.dumps(obj, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        (DATA / name).write_text(to_json(obj), encoding="utf-8")
 
     dump("pull_requests.json", prs)
     dump("issues.json", issues)
