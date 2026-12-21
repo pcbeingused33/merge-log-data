@@ -1,6 +1,6 @@
 # merge-log-data
 
-Every pull request opened by [@pcbeingused333](https://github.com/pcbeingused333) on GitHub, with its
+Every pull request opened by [@pcbeingused33](https://github.com/pcbeingused33) on GitHub, with its
 outcome, its repository and a bug-type category: the data behind the
 [Merge Log](https://portfolio-alexgonzalez33.vercel.app).
 
@@ -40,7 +40,7 @@ The same mistakes show up across the AI tooling ecosystem. Merged fixes per patt
 | Reasoning / thinking tokens missing from usage | 13 | 13 |
 | Anthropic cumulative `message_delta` usage | 9 | 8 |
 
-Several of these became rules in [llm-drift-lint](https://github.com/pcbeingused333/llm-drift-lint),
+Several of these became rules in [llm-drift-lint](https://github.com/pcbeingused33/llm-drift-lint),
 each tested against the real files from these fixes.
 
 ## Files

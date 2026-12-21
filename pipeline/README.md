@@ -5,7 +5,7 @@ designed and operate: a set of Claude Code sessions with fixed roles, coordinate
 shared queue on one Linux (WSL) machine. This page describes how it works, what it depends on
 and what its numbers say. It is a technical description: the scripts and prompts stay private,
 and no organisation or person is named. The public, general version of the idea is
-[tanda](https://github.com/pcbeingused333/tanda).
+[tanda](https://github.com/pcbeingused33/tanda).
 
 Snapshot of the design as of 2026-11-04. Synced with the private system about every two weeks.
 

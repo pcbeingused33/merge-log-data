@@ -69,7 +69,20 @@ PATTERNS = {
     "Tool calls with empty or invalid JSON arguments": r"(blank|empty|invalid|not valid).*(argument|json)|arguments are not valid",
 }
 
-AI_DISCLOSURE = re.compile(r"claude|AI-assisted|generated with|copilot|codex|LLM-assisted", re.I)
+# Phrases that disclose AI help. A bare "claude" or "codex" is not enough: many of these fixes are
+# about those products.
+AI_DISCLOSURE = re.compile(
+    r"\b(?:AI|LLM)[- ]assist(?:ed|ance)"
+    r"|\b(?:help|assistance) (?:of|from) (?:an? |the )?(?:AI|LLM|Claude|Codex|coding agent)"
+    r"|\bAI (?:coding )?(?:agent|assistant|tool)s? (?:helped|assisted|was used|were used|wrote|prepared|drafted)"
+    r"|(?:written|prepared|developed|drafted|authored)[^.\n]{0,50}"
+    r"\b(?:with|by|using|via)\b[^.\n]{0,25}\b(?:AI|LLM|Claude|Codex|Copilot|Gemini|coding agent)\b"
+    r"|\b(?:used|using) (?:an? )?(?:AI|Claude Code|Codex|Copilot|coding agent)\b"
+    r"|generated (?:with|by) \[?(?:Claude Code|Codex|Copilot)"
+    r"|co-authored-by:[^\n]*(?:claude|codex|copilot|gemini)"
+    r"|\bAI (?:disclosure|usage|use|involvement)\b",
+    re.I,
+)
 TESTS_MENTIONED = re.compile(r"\btests?\b|regression|pytest|spec", re.I)
 TEST_PATH = re.compile(r"(^|/)(tests?|spec|__tests__|testing)/|(^|/)test_[^/]*$|_test\.[a-z]+$|\.(test|spec)\.[a-z]+$|Tests?\.cs$|Test\.java$", re.I)
 
