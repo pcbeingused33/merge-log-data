@@ -2,7 +2,7 @@
  "repo": "awslabs/stickler",
  "number": 647,
  "url": "https://github.com/awslabs/stickler/pull/647",
- "state": "open",
+ "state": "merged",
  "reviews": [
   {
    "role": "contributor",
@@ -15,6 +15,30 @@
    "state": "APPROVED",
    "submitted_at": "2026-11-27T07:26:57Z",
    "body": "✅ LGTM!"
+  },
+  {
+   "role": "contributor",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-01T15:52:45Z",
+   "body": "Tested the PR head (`c1f7e3411`) in a clean worktree.\n\n**Result: 32/32 pass** across `test_comparators.py` + `test_comparator_scenarios.py`. Teeth confirmed: all 5 new parametrized cases fail on main with `DID NOT RAISE <class 'ValueError'>`.\n\nI also drove the constructor against 14 method shapes on both main and the PR. The thing that makes this more than a \"fail loudly on a typo\" fix is what main does with the comparator's `name`:\n\n```\n=== main ===\n'token_sort'      -> SILENT fallback, name='fuzzy_token_sort'\n'weighted_ratio'  -> SILENT fallback, name='fuzzy_weighted_ratio'\n''                -> SILENT fallback, name='fuzzy_'\nNone              -> SILENT fallback, name='fuzzy_None'\n1                 -> SILENT fallback, name='fuzzy_1'\nb'ratio'          -> SILENT fallback, name=\"fuzzy_b'ratio'\"\n['ratio']         -> TypeError: unhashable type: 'list'\n{'method': ...}   -> TypeError: unhashable type: 'dict'\n```\n\n`name` is `f\"fuzzy_{self._method}\"` (line 84) — the *requested* method — while `_fuzzy_func` was silently set to `fuzz.ratio`. So on main, anyone who asked for `weighted_ratio` got `ratio` scoring, and every result, report or comparison detail that carries the comparator name said `fuzzy_weighted_ratio`. In an evaluation framework that's a mislabelled score, not just an ignored argument. The `TypeError` shapes were also opaque (`unhashable type`) rather than pointing at the bad value.\n\nOn the PR all 14 produce the same clear `ValueError` naming the valid options, including the non-string ones thanks to the `isinstance` guard before the dict lookup. The scenario test's `weighted_ratio → ratio` rename is correct and score-neutral: main was already computing `ratio` under that name, and the test only touches the constructor.\n\n**One design question for the maintainer, not a blocker.** The scenario test is evidence that someone *expected* `weighted_ratio` to exist, and `rapidfuzz.fuzz` does ship it as `fuzz.WRatio` (verified on rapidfuzz 3.14.3). Rejecting it is the right call for a PR whose purpose is \"stop silently substituting\", and I'd keep this PR as-is. But a follow-up adding `\"weighted_ratio\": fuzz.WRatio` would turn a now-rejected name into a working option, and it's a one-line addition to `fuzzy_funcs`. The same applies to `\"token_sort\"` as an alias for `token_sort_ratio` — whether aliases are wanted is a maintainer preference.\n\n**Minor:** the `isinstance(method, str)` check means a `bytes` method like `b\"ratio\"` is rejected rather than decoded. That's the right default (it's a type error in the caller), just noting it's deliberate.\n\nThe docstring `Raises:` addition and the CHANGELOG entry are both clear. LGTM.\n"
+  },
+  {
+   "role": "contributor",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-01T23:41:08Z",
+   "body": "Thanks @pcbeingused33, this is a clean fix. On `c1f7e341` Diego's non-string check and the CHANGELOG move from vawsgit's note are both in, and an unknown `method` now raises from Python, from a Stickler config (top level, `structured_model` and `list_structured_model`) and from `x-aws-stickler-comparator-config`. It merges cleanly with current `dev`, and the full suite passes on the merge.\n\n## Smaller\n\n1. **`fuzzy_weighted` is now a second `ratio` comparator** (`tests/structured_object_evaluator/test_comparator_scenarios.py:28`), so the scenarios read as if a weighted method were covered. Details inline.\n\nOne heads-up: we're not merging anything outside the 1.1.0 milestone until 1.1.0 lands, so this will wait until after that even once it's ready."
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-09T15:44:20Z",
+   "body": "Thanks @pcbeingused33, and sorry for the wait. To your question: nothing else is needed from you. On head `6436f72`, merged with dev `32c16d1f`, `fuzzy_weighted` is gone as asked. The five `test_unknown_method_raises` cases fail with dev's `fuzzy.py` and pass here, and the full suite passes on the merge: 7901 passed, 3 skipped, 1 xfailed (two wall-clock tests failed under load and pass alone). Since my CHANGELOG commit the only push is a dev merge, and the entry still sits under `## [Unreleased]` in `### Changed` with its Upgrade note.\n\nOne thing I found that isn't this PR's to fix: with `\"x-aws-stickler-comparator\": \"auto\"` on an `address` field and `{\"method\": \"token_sort\"}` in its config, `from_json_schema()` raises `Unknown fuzzy method 'token_sort'...` with no field name, while naming the comparator gives `Invalid x-aws-stickler-comparator 'FuzzyComparator' in field 'address': ...`. The importer doesn't wrap the inferred comparator's construction the way it wraps the named one. That belongs in the importer, so it doesn't hold this up."
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-10T03:23:31Z",
+   "body": "✅ LGTM!\n\nRe-reviewed at head `6436f72` after the commits since my approval on `2774d3f`. No medium or high findings.\n\n**Earlier requests, all done**\n- Upgrade note: the entry sits under `[Unreleased]` → `### Changed` with an \"Upgrade note:\" sentence ([CHANGELOG.md#L15-L23](https://github.com/awslabs/stickler/blob/6436f72ed5eb3a6bec0b74a31d78c0c0b0a540ae/CHANGELOG.md#L15-L23)). Its claim about the four methods matches the Comparators guide.\n- Non-string `method` (@digalaviz): `isinstance(method, str)` runs before the lookup ([fuzzy.py#L73-L78](https://github.com/awslabs/stickler/blob/6436f72ed5eb3a6bec0b74a31d78c0c0b0a540ae/src/stickler/comparators/fuzzy.py#L73-L78)). `[\"ratio\"]`, a dict, `None`, `1` and `b\"ratio\"` all raise `ValueError: Unknown fuzzy method ... Expected one of: ratio, partial_ratio, token_sort_ratio, token_set_ratio`.\n- `fuzzy_weighted` (@sromoam): removed. The two assertions use `self.fuzzy_ratio`, and `weighted_score` is gone from `test_mix_and_match`.\n\n**Verified**\n- True diff against `origin/dev`: 4 files, +30/−7. The dev merges bring nothing else in.\n- Full suite at head: 7506 passed, 13 skipped, 1 xfailed, 0 failed. Merged with current `dev` (`5434709`, no conflicts): 7891 passed, 13 skipped, 1 xfailed, 0 failed. The skips need `bert` or `strands` extras and do not touch `FuzzyComparator`.\n- Mutation tests on [test_unknown_method_raises](https://github.com/awslabs/stickler/blob/6436f72ed5eb3a6bec0b74a31d78c0c0b0a540ae/tests/common/comparators/test_comparators.py#L178-L186): removing the `isinstance` check fails 2 cases (list, dict). Removing the name check fails 3 (`token_sort`, `weighted_ratio`, `\"\"`). Restoring the old `.get(method, fuzz.ratio)` fallback fails 3. Dev's `fuzzy.py` fails 5.\n- Config paths: `from_json_schema` and `model_from_json` load valid methods and score as expected (`token_sort_ratio` on \"john smith\" / \"smith john\" = 1.0). `token_sort` is rejected with the field named (`Invalid x-aws-stickler-comparator 'FuzzyComparator' in field 'n': Unknown fuzzy method 'token_sort'...`). `to_json_schema()` round-trips.\n- Callers: the built-in defaults in `src/stickler/auto/inference.py` use `token_sort_ratio` and `token_set_ratio`, both valid. No code, doc, example or notebook uses a method name outside the four.\n\n**Non-blocking**\n- The reply to @digalaviz names `cb6a53a` for the non-string check. The check went in at `a9f8599`; `cb6a53a` only restores test formatting. No code change needed.\n"
   }
  ],
  "review_comments": [
@@ -23,6 +47,12 @@
    "path": "CHANGELOG.md",
    "created_at": "2026-11-27T05:33:40Z",
    "body": "Optional: an unknown `method` used to load and score as `ratio`, and now it fails at construction, on the Python path and in configs. On this head, `from_json_schema()` raises `Invalid x-aws-stickler-comparator 'FuzzyComparator' in field 'n': Unknown fuzzy method 'token_sort'`, and `model_from_json()` raises too. The closest `[Unreleased]` entry is #607 (`model_from_json()` now raises for `match_threshold` on a primitive field, where 1.0.x warned), and it sits under `### Changed`, not `### Fixed`. Moving this entry there, or marking it `**Breaking:**` as #646 does, would make it show in the release notes as a change users must act on."
+  },
+  {
+   "role": "contributor",
+   "path": "tests/structured_object_evaluator/test_comparator_scenarios.py",
+   "created_at": "2026-12-01T23:41:08Z",
+   "body": "This now builds the same comparator as `self.fuzzy_ratio` on line 24, but the tests still treat it as its own method: `test_mix_and_match` collects it as `weighted_score` (152 and 163), and 127 and 180 assert on it. Could you drop this line, use `self.fuzzy_ratio` at 127 and 180, and remove `weighted_score` at 152 and 163? All 7 tests in the file still pass with that change."
   }
  ],
  "comments": [
@@ -30,6 +60,31 @@
    "role": "author",
    "created_at": "2026-11-27T06:26:45Z",
    "body": "Moved the entry to `### Changed`, after the #607 one, in 2774d3f. Only `CHANGELOG.md` changed.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "contributor",
+   "created_at": "2026-11-30T15:05:03Z",
+   "body": "Thanks! One more case while you're here: a non-string `method` such as `[\"ratio\"]` or a dict still raises `TypeError: unhashable type`, because `method not in fuzzy_funcs` hashes it first. Could you check `isinstance(method, str)` before the lookup, so it raises the same `ValueError`? #667 did the same for `AngleComparator(angle_unit=...)`.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-11-30T16:02:30Z",
+   "body": "\nThanks, Diego. In cb6a53a, `FuzzyComparator` checks that `method` is a string before looking it up. A list or dict now raises the same `ValueError` as an unknown name. Both inputs have regression coverage.\n\nThis comment was drafted with AI assistance (Codex).\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-02T02:51:29Z",
+   "body": "\nDropped `fuzzy_weighted`. The product-description and multilingual assertions now call `fuzzy_ratio`, and `test_mix_and_match` no longer keeps a second `ratio` score. The seven tests in this file pass.\n\nThis comment was drafted with AI assistance.\n\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-02T10:13:52Z",
+   "body": "Hi, this was approved a few days ago. Is anything else needed before it can be merged? Happy to rebase if that helps. Thanks!"
+  },
+  {
+   "role": "bot",
+   "created_at": "2026-12-21T21:34:37Z",
+   "body": "<!-- ash-security-scan-report -->\n## Security Scan Results\n\n# ASH Security Scan Report\n\n- **Report generated**: 2026-12-21T21:34:09+00:00\n- **Time since scan**: 2 minutes\n\n## Scan Metadata\n\n- **Project**: ASH\n- **Scan executed**: 2026-12-21T21:31:31+00:00\n- **ASH version**: 3.1.2\n\n## Summary\n\n### Scanner Results\n\nThe table below shows findings by scanner, with status based on severity thresholds and dependencies:\n\n- **Severity levels**:\n  - **Suppressed (S)**: Findings that have been explicitly suppressed and don't affect scanner status\n  - **Critical (C)**: Highest severity findings that require immediate attention\n  - **High (H)**: Serious findings that should be addressed soon\n  - **Medium (M)**: Moderate risk findings\n  - **Low (L)**: Lower risk findings\n  - **Info (I)**: Informational findings with minimal risk\n- **Duration (Time)**: Time taken by the scanner to complete its execution\n- **Actionable**: Number of findings at or above the threshold severity level that require attention\n- **Result**:\n  - **PASSED** = No findings at or above threshold\n  - **FAILED** = Findings at or above threshold\n  - **MISSING** = Required dependencies not available\n  - **SKIPPED** = Scanner explicitly disabled\n  - **ERROR** = Scanner execution error\n- **Threshold**: The minimum severity level that will cause a scanner to fail\n  - Thresholds: ALL, LOW, MEDIUM, HIGH, CRITICAL\n  - Source: Values in parentheses indicate where the threshold is set:\n    - `global` (global_settings section in the ASH_CONFIG used)\n    - `config` (scanner config section in the ASH_CONFIG used)\n    - `scanner` (default configuration in the plugin, if explicitly set)\n- **Statistics calculation**:\n  - All statistics are calculated from the final aggregated SARIF report\n  - Suppressed findings are counted separately and do not contribute to actionable findings\n  - Scanner status is determined by comparing actionable findings to the threshold\n\n| Scanner | Suppressed | Critical | High | Medium | Low | Info | Actionable | Result | Threshold |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |\n| bandit | 0 | 0 | 0 | 0 | 8237 | 0 | 0 | PASSED | MEDIUM (global) |\n| cdk-nag | 0 | 0 | 0 | 0 | 0 | 0 | 0 | PASSED | MEDIUM (global) |\n| cfn-nag | 0 | 0 | 0 | 0 | 0 | 0 | 0 | MISSING | MEDIUM (global) |\n| checkov | 0 | 0 | 0 | 0 | 0 | 0 | 0 | PASSED | MEDIUM (global) |\n| detect-secrets | 0 | 0 | 0 | 0 | 0 | 0 | 0 | PASSED | MEDIUM (global) |\n| grype | 0 | 0 | 0 | 0 | 0 | 0 | 0 | MISSING | MEDIUM (global) |\n| npm-audit | 0 | 0 | 0 | 0 | 0 | 0 | 0 | PASSED | MEDIUM (global) |\n| opengrep | 0 | 0 | 0 | 0 | 0 | 0 | 0 | MISSING | MEDIUM (global) |\n| semgrep | 7 | 0 | 0 | 0 | 0 | 0 | 0 | PASSED | MEDIUM (global) |\n| syft | 0 | 0 | 0 | 0 | 0 | 0 | 0 | MISSING | MEDIUM (global) |\n\n\n---\n\n*Report generated by [Automated Security Helper (ASH)](https://github.com/awslabs/automated-security-helper) at 2026-12-21T21:34:09+00:00*"
   }
  ]
 }

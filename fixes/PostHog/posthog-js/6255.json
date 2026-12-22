@@ -1,0 +1,33 @@
+{
+ "repo": "PostHog/posthog-js",
+ "number": 6255,
+ "url": "https://github.com/PostHog/posthog-js/pull/6255",
+ "title": "fix(ai): preserve raw chunk.usage in Vercel doStream telemetry",
+ "merged_at": "2026-12-17T19:24:50Z",
+ "files": [
+  {
+   "filename": ".changeset/honest-streams-count.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+'@posthog/ai': patch\n+---\n+\n+Fix streaming cost calculation for Vercel AI SDK calls by sending the provider's original usage in `$ai_usage`"
+  },
+  {
+   "filename": "packages/ai/src/vercel/middleware.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 2,
+   "patch": "@@ -708,6 +708,7 @@ export const wrapVercelLanguageModel = <T extends VercelLanguageModel>(\n           cacheReadInputTokens?: any\n           cacheCreationInputTokens?: any\n         } = {}\n+        let rawChunkUsage: unknown = undefined\n         let providerMetadata: unknown = undefined\n         const mergedParams = {\n           ...mergedOptions,\n@@ -820,6 +821,7 @@ export const wrapVercelLanguageModel = <T extends VercelLanguageModel>(\n \n             if (chunk.type === 'finish') {\n               providerMetadata = chunk.providerMetadata\n+              rawChunkUsage = chunk.usage\n               const chunkUsage = (chunk.usage as Record<string, unknown>) || {}\n               const additionalTokenValues = extractAdditionalTokenValues(providerMetadata, chunkUsage)\n               usage = {\n@@ -882,11 +884,11 @@ export const wrapVercelLanguageModel = <T extends VercelLanguageModel>(\n                     ]\n                   : []\n \n-              const webSearchCount = extractWebSearchCount(providerMetadata, usage)\n+              const webSearchCount = extractWebSearchCount(providerMetadata, rawChunkUsage)\n               const finalUsage = {\n                 ...usage,\n                 webSearchCount,\n-                rawUsage: privacyMode ? { usage } : { usage, providerMetadata },\n+                rawUsage: privacyMode ? { usage: rawChunkUsage } : { usage: rawChunkUsage, providerMetadata },\n               }\n               applyCacheAccounting(model, modelId, provider, finalUsage)\n "
+  },
+  {
+   "filename": "packages/ai/tests/vercel.test.ts",
+   "status": "modified",
+   "additions": 72,
+   "deletions": 0,
+   "patch": "@@ -2309,4 +2309,76 @@ describe('Vercel AI SDK - Dual Version Support', () => {\n       expect(captureCall[0].properties['$ai_base_url']).toBe('https://gateway.posthog.com/v1')\n     })\n   })\n+\n+  describe('doStream raw usage preservation', () => {\n+    it('preserves raw chunk.usage in $ai_usage during doStream', async () => {\n+      const rawUsage = {\n+        inputTokens: { total: 100, noCache: 60, cacheRead: 30, cacheWrite: 10 },\n+        outputTokens: { total: 50, text: 40, reasoning: 10 },\n+        raw: { prompt_tokens: 100, completion_tokens: 50 },\n+      }\n+      const providerMetadata = { openai: { reasoningTokens: 10 } }\n+      const streamParts: LanguageModelV3StreamPart[] = [\n+        { type: 'text-delta', id: 'text-1', delta: 'hello' },\n+        {\n+          type: 'finish',\n+          usage: rawUsage as any,\n+          finishReason: { unified: 'stop' as const, raw: undefined },\n+          providerMetadata,\n+        },\n+      ]\n+      const baseModel = createMockStreamingModel('v3', streamParts)\n+      const model = withTracing(baseModel, mockPostHogClient, { posthogDistinctId: 'test-user' })\n+\n+      const result = await model.doStream({\n+        prompt: [{ role: 'user' as const, content: [{ type: 'text' as const, text: 'hi' }] }],\n+      })\n+      const reader = result.stream.getReader()\n+      while (!(await reader.read()).done) {\n+        // drain\n+      }\n+      await flushPromises()\n+\n+      const [captureCall] = (mockPostHogClient.capture as vi.Mock).mock.calls\n+      expect(captureCall[0].properties['$ai_usage']).toEqual({\n+        usage: rawUsage,\n+        providerMetadata,\n+      })\n+    })\n+\n+    it('preserves raw chunk.usage without providerMetadata in privacy mode during doStream', async () => {\n+      const rawUsage = {\n+        inputTokens: { total: 20, noCache: 20, cacheRead: 0, cacheWrite: 0 },\n+        outputTokens: { total: 10, text: 10, reasoning: 0 },\n+      }\n+      const streamParts: LanguageModelV3StreamPart[] = [\n+        { type: 'text-delta', id: 'text-1', delta: 'secret' },\n+        {\n+          type: 'finish',\n+          usage: rawUsage as any,\n+          finishReason: { unified: 'stop' as const, raw: undefined },\n+          providerMetadata: { google: { groundingMetadata: { webSearchQueries: ['secret query'] } } },\n+        },\n+      ]\n+      const baseModel = createMockStreamingModel('v3', streamParts)\n+      const model = withTracing(baseModel, mockPostHogClient, {\n+        posthogDistinctId: 'test-user',\n+        posthogPrivacyMode: true,\n+      })\n+\n+      const result = await model.doStream({\n+        prompt: [{ role: 'user' as const, content: [{ type: 'text' as const, text: 'hi' }] }],\n+      })\n+      const reader = result.stream.getReader()\n+      while (!(await reader.read()).done) {\n+        // drain\n+      }\n+      await flushPromises()\n+\n+      const [captureCall] = (mockPostHogClient.capture as vi.Mock).mock.calls\n+      expect(captureCall[0].properties['$ai_usage']).toEqual({\n+        usage: rawUsage,\n+      })\n+    })\n+  })\n })"
+  }
+ ],
+ "test_files": [
+  "packages/ai/tests/vercel.test.ts"
+ ]
+}

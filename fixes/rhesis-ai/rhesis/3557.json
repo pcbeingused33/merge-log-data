@@ -1,0 +1,47 @@
+{
+ "repo": "rhesis-ai/rhesis",
+ "number": 3557,
+ "url": "https://github.com/rhesis-ai/rhesis/pull/3557",
+ "title": "fix(backend): escape SQL LIKE wildcards in annotation search and topic prefix queries",
+ "merged_at": "2026-12-18T18:52:55Z",
+ "files": [
+  {
+   "filename": "apps/backend/src/rhesis/backend/app/crud/annotation.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -21,6 +21,7 @@\n     update_item,\n )\n from rhesis.backend.app.utils.query_utils import QueryBuilder, include\n+from rhesis.backend.app.utils.sql_like import escape_like_pattern\n \n # Relationships serialized by schemas.Annotation.\n _ANNOTATION_RELATED_FIELDS = (\n@@ -75,10 +76,10 @@ def _annotations_query(\n \n     def _apply(q):\n         if search:\n-            pattern = f\"%{search}%\"\n+            pattern = f\"%{escape_like_pattern(search)}%\"\n             q = q.filter(\n-                models.Annotation.comments.ilike(pattern)\n-                | models.Annotation.target_reference.ilike(pattern)\n+                models.Annotation.comments.ilike(pattern, escape=\"\\\\\")\n+                | models.Annotation.target_reference.ilike(pattern, escape=\"\\\\\")\n             )\n         if rating:\n             q = q.join(models.Annotation.status).filter(models.Status.name == rating)"
+  },
+  {
+   "filename": "apps/backend/src/rhesis/backend/app/crud/explorer.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 2,
+   "patch": "@@ -24,6 +24,7 @@\n     parse_explorer_test_metadata,\n )\n from rhesis.backend.app.utils.query_utils import QueryBuilder\n+from rhesis.backend.app.utils.sql_like import escape_like_pattern\n \n logger = logging.getLogger(__name__)\n \n@@ -293,7 +294,7 @@ def find_unused_test_set_name(db: Session, organization_id: str, base_name: str)\n         A name not currently used by any test set in the organization.\n     \"\"\"\n     # LIKE wildcards in base_name would widen the match, so escape them.\n-    escaped = base_name.replace(\"\\\\\", \"\\\\\\\\\").replace(\"%\", \"\\\\%\").replace(\"_\", \"\\\\_\")\n+    escaped = escape_like_pattern(base_name)\n \n     rows = (\n         db.query(models.TestSet.name)\n@@ -385,6 +386,7 @@ def get_tests_under_topic(\n     list of models.Test\n         Tests under the topic and all of its subtopics, topic markers included.\n     \"\"\"\n+    escaped_prefix = escape_like_pattern(topic_path)\n     return (\n         db.query(models.Test)\n         .join(\n@@ -397,7 +399,10 @@ def get_tests_under_topic(\n             test_test_set_association.c.test_set_id == test_set_id,\n             models.Test.organization_id == organization_id,\n         )\n-        .filter((models.Topic.name == topic_path) | (models.Topic.name.like(topic_path + \"/%\")))\n+        .filter(\n+            (models.Topic.name == topic_path)\n+            | (models.Topic.name.like(f\"{escaped_prefix}/%\", escape=\"\\\\\"))\n+        )\n         .all()\n     )\n "
+  },
+  {
+   "filename": "apps/backend/src/rhesis/backend/app/crud/telemetry.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 6,
+   "patch": "@@ -107,6 +107,7 @@\n from rhesis.backend.app.services.telemetry.span_types import classify_span_type\n from rhesis.backend.app.utils.crud_utils import bulk_update, clean_strings_recursive\n from rhesis.backend.app.utils.query_utils import QueryBuilder, include, resolve_chain\n+from rhesis.backend.app.utils.sql_like import escape_like_pattern\n from rhesis.telemetry.attributes import AIAttributes\n \n logger = logging.getLogger(__name__)\n@@ -901,11 +902,6 @@ def get_trace_id_for_conversation(\n     return result[0] if result else None\n \n \n-def _escape_like_pattern(term: str) -> str:\n-    \"\"\"Escape SQL LIKE wildcards in user-provided search text.\"\"\"\n-    return term.replace(\"\\\\\", \"\\\\\\\\\").replace(\"%\", \"\\\\%\").replace(\"_\", \"\\\\_\")\n-\n-\n def _build_trace_search_conditions(pattern: str):\n     \"\"\"Case-insensitive substring match across common trace text fields.\"\"\"\n     from rhesis.backend.app.services.invokers.tracing import EndpointAttributes\n@@ -1315,7 +1311,7 @@ def _trace_set_filters(\n         endpoint_traces = _endpoint_trace_ids(root_filters, endpoint_uuid).subquery()\n         clauses.append(_trace_id_in(select(endpoint_traces.c.trace_id)))\n     if search and search.strip():\n-        pattern = f\"%{_escape_like_pattern(search.strip())}%\"\n+        pattern = f\"%{escape_like_pattern(search.strip())}%\"\n         search_filters = [\n             models.Trace.organization_id == org_uuid,\n             _build_trace_search_conditions(pattern),"
+  },
+  {
+   "filename": "apps/backend/src/rhesis/backend/app/utils/sql_like.py",
+   "status": "added",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,6 @@\n+\"\"\"Helpers for escaping SQL LIKE/ILIKE wildcard characters.\"\"\"\n+\n+\n+def escape_like_pattern(term: str) -> str:\n+    \"\"\"Escape SQL LIKE wildcards (``\\\\``, ``%``, ``_``) for ``escape='\\\\\\\\'``.\"\"\"\n+    return term.replace(\"\\\\\", \"\\\\\\\\\").replace(\"%\", \"\\\\%\").replace(\"_\", \"\\\\_\")"
+  },
+  {
+   "filename": "tests/backend/crud/test_like_escaping.py",
+   "status": "added",
+   "additions": 73,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,73 @@\n+\"\"\"Unit tests for SQL LIKE wildcard escaping in annotation and explorer CRUD queries.\"\"\"\n+\n+from __future__ import annotations\n+\n+import uuid\n+\n+import pytest\n+from sqlalchemy.dialects import postgresql\n+from sqlalchemy.orm import Query, Session\n+\n+from rhesis.backend.app.crud.annotation import _annotations_query\n+from rhesis.backend.app.crud.explorer import get_tests_under_topic\n+\n+\n+class _CapturingQuery(Query):\n+    \"\"\"Query subclass that records itself on .all() without hitting a DB.\"\"\"\n+\n+    def all(self):\n+        self.session.captured_query = self\n+        return []\n+\n+\n+class _CapturingSession(Session):\n+    \"\"\"Session subclass using _CapturingQuery.\"\"\"\n+\n+    def __init__(self) -> None:\n+        super().__init__(query_cls=_CapturingQuery)\n+        self.captured_query: Query | None = None\n+\n+\n+def _compile_pg(query: Query) -> tuple[str, dict]:\n+    compiled = query.statement.compile(dialect=postgresql.dialect())\n+    return str(compiled), dict(compiled.params)\n+\n+\n+@pytest.mark.unit\n+def test_annotations_query_escapes_like_wildcards_in_search():\n+    \"\"\"Search terms containing %, _, or \\\\ must be escaped in both ILIKE filters.\"\"\"\n+    db = Session()\n+    qb = _annotations_query(\n+        db=db,\n+        organization_id=str(uuid.uuid4()),\n+        search=r\"50%_foo\\bar\",\n+    )\n+    sql, params = _compile_pg(qb.build())\n+\n+    expected_pattern = r\"%50\\%\\_foo\\\\bar%\"\n+    like_params = [v for v in params.values() if isinstance(v, str) and \"50\" in v]\n+\n+    assert like_params == [expected_pattern, expected_pattern]\n+    assert sql.count(\"ESCAPE\") >= 2\n+\n+\n+@pytest.mark.unit\n+def test_get_tests_under_topic_escapes_like_wildcards_in_topic_path():\n+    \"\"\"Topic paths with %, _, or \\\\ must be escaped in the prefix LIKE while equality stays raw.\"\"\"\n+    db = _CapturingSession()\n+    topic_path = r\"Safety_100%\\Sub\"\n+\n+    get_tests_under_topic(\n+        db=db,\n+        test_set_id=uuid.uuid4(),\n+        organization_id=str(uuid.uuid4()),\n+        topic_path=topic_path,\n+    )\n+\n+    assert db.captured_query is not None\n+    sql, params = _compile_pg(db.captured_query)\n+\n+    expected_like = r\"Safety\\_100\\%\\\\Sub/%\"\n+    assert topic_path in params.values()\n+    assert expected_like in params.values()\n+    assert \"ESCAPE\" in sql"
+  }
+ ],
+ "test_files": [
+  "tests/backend/crud/test_like_escaping.py"
+ ]
+}

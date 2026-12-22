@@ -1,0 +1,41 @@
+{
+ "repo": "opengeos/geoai",
+ "number": 1132,
+ "url": "https://github.com/opengeos/geoai/pull/1132",
+ "title": "fix(inference): decode content-encoded responses for URL image sources",
+ "merged_at": "2026-12-19T11:18:00Z",
+ "files": [
+  {
+   "filename": "geoai/auto.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -23,6 +23,7 @@\n \n import logging\n import os\n+from io import BytesIO\n from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union\n \n if TYPE_CHECKING:\n@@ -768,7 +769,7 @@ def predict(\n             if source.startswith((\"http://\", \"https://\")):\n                 with requests.get(source, stream=True, timeout=60) as resp:\n                     resp.raise_for_status()\n-                    pil_image = Image.open(resp.raw).convert(\"RGB\")\n+                    pil_image = Image.open(BytesIO(resp.content)).convert(\"RGB\")\n                 metadata = None\n                 data = np.array(pil_image).transpose(2, 0, 1)\n             else:\n@@ -1314,7 +1315,7 @@ def _predict_detection(\n             if source.startswith((\"http://\", \"https://\")):\n                 with requests.get(source, stream=True, timeout=60) as resp:\n                     resp.raise_for_status()\n-                    pil_image = Image.open(resp.raw).convert(\"RGB\")\n+                    pil_image = Image.open(BytesIO(resp.content)).convert(\"RGB\")\n             else:\n                 try:\n                     # Try loading with rasterio for GeoTIFF"
+  },
+  {
+   "filename": "geoai/onnx.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -34,6 +34,7 @@\n import json\n import logging\n import os\n+from io import BytesIO\n from typing import Any, Dict, List, Optional, Tuple, Union\n \n import geopandas as gpd\n@@ -1955,7 +1956,7 @@ def predict(\n \n             with requests.get(source, stream=True, timeout=60) as resp:\n                 resp.raise_for_status()\n-                pil_image = Image.open(resp.raw).convert(\"RGB\")\n+                pil_image = Image.open(BytesIO(resp.content)).convert(\"RGB\")\n             data = np.array(pil_image).transpose(2, 0, 1)\n             metadata = None\n         else:"
+  },
+  {
+   "filename": "tests/test_issue_1013_models_pipeline_agents.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -443,7 +443,7 @@ def test_onnx_url_source_uses_with_timeout_and_raise_for_status(self):\n         )\n \n         resp = MagicMock()\n-        resp.raw = io.BytesIO(_png_bytes(16, 16))\n+        resp.content = _png_bytes(16, 16)\n         resp.__enter__.return_value = resp\n         resp.__exit__.return_value = False\n \n@@ -465,7 +465,7 @@ def test_auto_predict_and_detection_url_use_with_timeout_and_raise_for_status(se\n         )\n \n         resp = MagicMock()\n-        resp.raw = io.BytesIO(_png_bytes(16, 16))\n+        resp.content = _png_bytes(16, 16)\n         resp.__enter__.return_value = resp\n         resp.__exit__.return_value = False\n "
+  },
+  {
+   "filename": "tests/test_url_content_encoding.py",
+   "status": "added",
+   "additions": 66,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,66 @@\n+\"\"\"URL sources served with ``Content-Encoding`` must be decoded before PIL.\"\"\"\n+\n+import gzip\n+import io\n+import unittest\n+from unittest.mock import MagicMock, patch\n+\n+import requests\n+import urllib3\n+from PIL import Image\n+\n+from geoai import auto, onnx\n+\n+\n+def _gzip_png_response(*args, **kwargs):\n+    \"\"\"Build a streamed ``requests.Response`` carrying a gzip-encoded PNG.\"\"\"\n+    png = io.BytesIO()\n+    Image.new(\"RGB\", (8, 6), (10, 20, 30)).save(png, format=\"PNG\")\n+    response = requests.Response()\n+    response.status_code = 200\n+    response.raw = urllib3.HTTPResponse(\n+        body=io.BytesIO(gzip.compress(png.getvalue())),\n+        headers={\"content-encoding\": \"gzip\"},\n+        status=200,\n+        preload_content=False,\n+        decode_content=False,  # what requests.adapters passes\n+    )\n+    return response\n+\n+\n+@patch(\"requests.get\", side_effect=_gzip_png_response)\n+class TestGzipEncodedUrlSource(unittest.TestCase):\n+    url = \"https://example.com/image.png\"\n+\n+    def test_onnx_predict(self, _get):\n+        model = onnx.ONNXGeoModel.__new__(onnx.ONNXGeoModel)\n+        model.tile_size = 512\n+        model.task = \"semantic-segmentation\"\n+        model._predict_single = MagicMock(return_value={})\n+\n+        model.predict(self.url)\n+\n+        self.assertEqual(model._predict_single.call_args[0][0].shape, (3, 6, 8))\n+\n+    def test_auto_predict(self, _get):\n+        model = auto.AutoGeoModel.__new__(auto.AutoGeoModel)\n+        model.tile_size = 512\n+        model.task = \"semantic-segmentation\"\n+        model._predict_single = MagicMock(return_value={})\n+\n+        model.predict(self.url)\n+\n+        self.assertEqual(model._predict_single.call_args[0][0].shape, (3, 6, 8))\n+\n+    def test_auto_predict_detection(self, _get):\n+        model = auto.AutoGeoModel.__new__(auto.AutoGeoModel)\n+        model.task = \"zero-shot-object-detection\"\n+        model.processor = MagicMock()\n+\n+        # The missing-prompt error is raised only after the image has loaded.\n+        with self.assertRaisesRegex(ValueError, \"Text prompt is required\"):\n+            model._predict_detection(self.url)\n+\n+\n+if __name__ == \"__main__\":\n+    unittest.main()"
+  }
+ ],
+ "test_files": [
+  "tests/test_issue_1013_models_pipeline_agents.py",
+  "tests/test_url_content_encoding.py"
+ ]
+}

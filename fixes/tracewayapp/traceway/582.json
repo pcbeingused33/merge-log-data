@@ -1,0 +1,33 @@
+{
+ "repo": "tracewayapp/traceway",
+ "number": 582,
+ "url": "https://github.com/tracewayapp/traceway/pull/582",
+ "title": "fix(backend): count characters, not bytes, in LogQL trunc and substr",
+ "merged_at": "2026-12-19T17:09:18Z",
+ "files": [
+  {
+   "filename": "backend/app/logquery/template.go",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 22,
+   "patch": "@@ -162,12 +162,7 @@ func printfPrefix(s, verb string, precision int) string {\n \tcase \"x\", \"X\":\n \t\treturn s[:min(precision, len(s))]\n \tcase \"s\", \"q\", \"v\":\n-\t\tfor at := range s {\n-\t\t\tif precision == 0 {\n-\t\t\t\treturn s[:at]\n-\t\t\t}\n-\t\t\tprecision--\n-\t\t}\n+\t\treturn s[:runeOffset(s, precision)]\n \t}\n \treturn s\n }\n@@ -421,33 +416,47 @@ func titleCase(s string) string {\n \t}, s)\n }\n \n-func truncate(n int, s string) string {\n-\tif n < 0 {\n-\t\tif -n >= len(s) {\n-\t\t\treturn s\n+func runeOffset(s string, n int) int {\n+\tif n >= len(s) {\n+\t\treturn len(s)\n+\t}\n+\tfor i := range s {\n+\t\tif n <= 0 {\n+\t\t\treturn i\n \t\t}\n-\t\treturn s[len(s)+n:]\n+\t\tn--\n \t}\n-\tif n >= len(s) {\n+\treturn len(s)\n+}\n+\n+func truncate(n int, s string) string {\n+\tif n >= 0 {\n+\t\treturn s[:runeOffset(s, n)]\n+\t}\n+\tif n <= -len(s) {\n \t\treturn s\n \t}\n-\treturn s[:n]\n+\tstart := len(s)\n+\tfor n < 0 && start > 0 {\n+\t\t_, size := utf8.DecodeLastRuneInString(s[:start])\n+\t\tstart -= size\n+\t\tn++\n+\t}\n+\treturn s[start:]\n }\n \n func substr(start, end int, s string) string {\n \tif start < 0 {\n-\t\treturn s[:min(max(end, 0), len(s))]\n+\t\treturn s[:runeOffset(s, end)]\n \t}\n-\tif end < 0 || end > len(s) {\n-\t\tif start > len(s) {\n-\t\t\treturn \"\"\n-\t\t}\n-\t\treturn s[start:]\n-\t}\n-\tif start > end {\n+\tif end >= 0 && start >= end {\n \t\treturn \"\"\n \t}\n-\treturn s[start:end]\n+\ts = s[runeOffset(s, start):]\n+\tif end < 0 {\n+\t\treturn s\n+\t}\n+\treturn s[:runeOffset(s, end-start)]\n }\n \n func indent(n int, s string) (string, error) {"
+  },
+  {
+   "filename": "backend/app/logquery/template_test.go",
+   "status": "added",
+   "additions": 65,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,65 @@\n+package logquery\n+\n+import (\n+\t\"errors\"\n+\t\"fmt\"\n+\t\"strings\"\n+\t\"testing\"\n+\t\"time\"\n+)\n+\n+func TestTemplateTruncAndSubstrCountCharacters(t *testing.T) {\n+\tdata := map[string]string{\"v\": \"héllño\", \"msg\": \"a界🚀\"}\n+\tfor _, tc := range []struct{ tmpl, want string }{\n+\t\t{`{{trunc 0 .v}}`, \"\"},\n+\t\t{`{{trunc 2 .v}}`, \"hé\"},\n+\t\t{`{{trunc -2 .v}}`, \"ño\"},\n+\t\t{`{{trunc 6 .v}}`, \"héllño\"},\n+\t\t{`{{trunc -6 .v}}`, \"héllño\"},\n+\t\t{`{{trunc -99 .v}}`, \"héllño\"},\n+\t\t{`{{trunc -1 \"\"}}`, \"\"},\n+\t\t{`{{trunc -2 \"hello\"}}`, \"lo\"},\n+\t\t{`{{substr 1 4 \"hello\"}}`, \"ell\"},\n+\t\t{`{{.msg | trunc -2}}`, \"界🚀\"},\n+\t\t{`{{.msg | substr 1 3}}`, \"界🚀\"},\n+\t\t{`{{substr 0 2 .v}}`, \"hé\"},\n+\t\t{`{{substr 1 5 .v}}`, \"éllñ\"},\n+\t\t{`{{substr 4 -1 .v}}`, \"ño\"},\n+\t\t{`{{substr -1 2 .v}}`, \"hé\"},\n+\t\t{`{{substr -1 -1 .v}}`, \"\"},\n+\t\t{`{{substr 4 99 .v}}`, \"ño\"},\n+\t\t{`{{substr 2 2 .v}}`, \"\"},\n+\t\t{`{{substr 6 9 .v}}`, \"\"},\n+\t\t{`{{substr 7 -1 .v}}`, \"\"},\n+\t\t{`{{substr 3 2 .v}}`, \"\"},\n+\t} {\n+\t\tfuncs := newTemplateFuncs()\n+\t\ttmpl, err := funcs.parse(tc.tmpl)\n+\t\tif err != nil {\n+\t\t\tt.Fatal(err)\n+\t\t}\n+\t\tgot, err := funcs.render(tmpl, \"\", time.Time{}, data)\n+\t\tif err != nil {\n+\t\t\tt.Fatal(err)\n+\t\t}\n+\t\tif got != tc.want {\n+\t\t\tt.Errorf(\"%s = %q, want %q\", tc.tmpl, got, tc.want)\n+\t\t}\n+\t}\n+}\n+\n+func TestTemplateTruncAndSubstrRespectByteLimit(t *testing.T) {\n+\tcount := maxTemplateOutput/len(\"é\") + 1\n+\tline := strings.Repeat(\"é\", count)\n+\tfor _, format := range []string{`{{__line__ | trunc -%d}}`, `{{__line__ | substr 0 %d}}`} {\n+\t\texpr := fmt.Sprintf(format, count)\n+\t\tfuncs := newTemplateFuncs()\n+\t\ttmpl, err := funcs.parse(expr)\n+\t\tif err != nil {\n+\t\t\tt.Fatal(err)\n+\t\t}\n+\t\tif _, err := funcs.render(tmpl, line, time.Time{}, nil); !errors.Is(err, errTemplateTooLong) {\n+\t\t\tt.Errorf(\"%s: expected output size error, got %v\", expr, err)\n+\t\t}\n+\t}\n+}"
+  },
+  {
+   "filename": "docs/pages/learn/logql.mdx",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -141,6 +141,8 @@ Join comparisons with `and`, a comma or a space, or with `or`, and group them wi\n \n Templates support `if`, `with`, `eq`, `len` and `printf` with fixed widths and sequential arguments. Output is limited to 64 KiB. Regular expression counting and replacement accept up to 65,536 matches, fewer when there are many capture groups. Formatting helpers also check the size of their arguments and padding before they run. Loops and calls to other templates are disabled.\n \n+Traceway counts Unicode code points in `trunc` and `substr`. If `.msg` is `a界🚀`, both `{{.msg | trunc -2}}` and `{{.msg | substr 1 3}}` return `界🚀`. Check offsets when porting queries from Loki 3.4.0, where these functions count bytes. The output limit and `len` on strings still count bytes.\n+\n The following functions are available.\n \n - `__line__` and `__timestamp__`, the line and its time."
+  }
+ ],
+ "test_files": [
+  "backend/app/logquery/template_test.go"
+ ]
+}

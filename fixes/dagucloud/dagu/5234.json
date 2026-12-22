@@ -1,0 +1,26 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 5234,
+ "url": "https://github.com/dagucloud/dagu/pull/5234",
+ "title": "fix(sftp): resolve relative local paths against step WorkingDir",
+ "merged_at": "2026-12-19T10:34:35Z",
+ "files": [
+  {
+   "filename": "internal/runtime/builtin/ssh/sftp_path_test.go",
+   "status": "modified",
+   "additions": 105,
+   "deletions": 0,
+   "patch": "@@ -4,9 +4,13 @@\n package ssh\n \n import (\n+\t\"context\"\n \t\"path/filepath\"\n \t\"testing\"\n \n+\t\"github.com/dagucloud/dagu/v2/internal/ir\"\n+\t\"github.com/dagucloud/dagu/v2/internal/runtime\"\n+\t\"github.com/dagucloud/dagu/v2/internal/sshconn\"\n \t\"github.com/stretchr/testify/assert\"\n \t\"github.com/stretchr/testify/require\"\n )\n@@ -45,3 +49,104 @@ func TestDownloadPath(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestSFTPExecutor_RelativeLocalPath(t *testing.T) {\n+\tt.Parallel()\n+\n+\tworkDir := t.TempDir()\n+\tabsLocal := filepath.Join(t.TempDir(), \"abs.txt\")\n+\tdagClient := &sshconn.Client{}\n+\n+\tfor _, tc := range []struct {\n+\t\tname       string\n+\t\tworkDir    string\n+\t\tconfig     map[string]any\n+\t\twantSource string\n+\t\twantDest   string\n+\t}{\n+\t\t{\n+\t\t\tname:    \"UploadRelativeSource\",\n+\t\t\tworkDir: workDir,\n+\t\t\tconfig: map[string]any{\n+\t\t\t\t\"direction\":   \"upload\",\n+\t\t\t\t\"source\":      \"dist/app.tar.gz\",\n+\t\t\t\t\"destination\": \"releases/app.tar.gz\",\n+\t\t\t},\n+\t\t\twantSource: filepath.Join(workDir, \"dist/app.tar.gz\"),\n+\t\t\twantDest:   \"releases/app.tar.gz\",\n+\t\t},\n+\t\t{\n+\t\t\tname:    \"UploadDefaultDirection\",\n+\t\t\tworkDir: workDir,\n+\t\t\tconfig: map[string]any{\n+\t\t\t\t\"source\":      \"local.txt\",\n+\t\t\t\t\"destination\": \"remote.txt\",\n+\t\t\t},\n+\t\t\twantSource: filepath.Join(workDir, \"local.txt\"),\n+\t\t\twantDest:   \"remote.txt\",\n+\t\t},\n+\t\t{\n+\t\t\tname:    \"UploadAbsoluteSource\",\n+\t\t\tworkDir: workDir,\n+\t\t\tconfig: map[string]any{\n+\t\t\t\t\"direction\":   \"upload\",\n+\t\t\t\t\"source\":      absLocal,\n+\t\t\t\t\"destination\": \"releases/app.tar.gz\",\n+\t\t\t},\n+\t\t\twantSource: absLocal,\n+\t\t\twantDest:   \"releases/app.tar.gz\",\n+\t\t},\n+\t\t{\n+\t\t\tname:    \"DownloadRelativeDestination\",\n+\t\t\tworkDir: workDir,\n+\t\t\tconfig: map[string]any{\n+\t\t\t\t\"direction\":   \"download\",\n+\t\t\t\t\"source\":      \"releases/app.tar.gz\",\n+\t\t\t\t\"destination\": \"downloads/app.tar.gz\",\n+\t\t\t},\n+\t\t\twantSource: \"releases/app.tar.gz\",\n+\t\t\twantDest:   filepath.Join(workDir, \"downloads/app.tar.gz\"),\n+\t\t},\n+\t\t{\n+\t\t\tname:    \"DownloadAbsoluteDestination\",\n+\t\t\tworkDir: workDir,\n+\t\t\tconfig: map[string]any{\n+\t\t\t\t\"direction\":   \"download\",\n+\t\t\t\t\"source\":      \"releases/app.tar.gz\",\n+\t\t\t\t\"destination\": absLocal,\n+\t\t\t},\n+\t\t\twantSource: \"releases/app.tar.gz\",\n+\t\t\twantDest:   absLocal,\n+\t\t},\n+\t\t{\n+\t\t\tname:    \"EmptyWorkingDir\",\n+\t\t\tworkDir: \"\",\n+\t\t\tconfig: map[string]any{\n+\t\t\t\t\"direction\":   \"upload\",\n+\t\t\t\t\"source\":      \"dist/app.tar.gz\",\n+\t\t\t\t\"destination\": \"releases/app.tar.gz\",\n+\t\t\t},\n+\t\t\twantSource: \"dist/app.tar.gz\",\n+\t\t\twantDest:   \"releases/app.tar.gz\",\n+\t\t},\n+\t} {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\t\t\tstep := ir.Step{ExecutorConfig: ir.ExecutorConfig{Type: \"sftp\", Config: tc.config}}\n+\t\t\tctx := WithSSHClient(context.Background(), dagClient)\n+\t\t\tif tc.workDir != \"\" {\n+\t\t\t\tdag := &ir.DAG{Name: \"sftp-test\", WorkingDir: tc.workDir, WorkingDirExplicit: true}\n+\t\t\t\tctx = runtime.NewContext(ctx, dag, \"run-1\", \"\")\n+\t\t\t\tctx = runtime.WithEnv(ctx, runtime.NewEnv(ctx, step))\n+\t\t\t} else {\n+\t\t\t\tctx = runtime.WithEnv(ctx, runtime.Env{})\n+\t\t\t}\n+\n+\t\t\texec, err := NewSFTPExecutor(ctx, step)\n+\t\t\trequire.NoError(t, err)\n+\t\t\tsftpExec := exec.(*sftpExecutor)\n+\t\t\tassert.Equal(t, tc.wantSource, sftpExec.source)\n+\t\t\tassert.Equal(t, tc.wantDest, sftpExec.destination)\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "specs/043-sftp-transfer.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -23,6 +23,8 @@ for invalid transfer inputs.\n \n Both actions accept `with.source` and `with.destination` paths and SSH\n connection fields under `with`.\n+A relative local path, the upload source or the download destination, names\n+a file under the step working directory. Remote paths are sent unchanged.\n When `with` contains only transfer options (`source`, `destination`, and\n `direction`), the action inherits the DAG-level `ssh` configuration. Explicit\n step-level SSH configuration takes precedence and is not merged with DAG-level"
+  }
+ ],
+ "test_files": [
+  "internal/runtime/builtin/ssh/sftp_path_test.go"
+ ]
+}

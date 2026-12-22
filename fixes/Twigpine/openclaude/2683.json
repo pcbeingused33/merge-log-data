@@ -1,0 +1,48 @@
+{
+ "repo": "Twigpine/openclaude",
+ "number": 2683,
+ "url": "https://github.com/Twigpine/openclaude/pull/2683",
+ "title": "fix(gemini-vertex): use .rep hosts for us and eu multi-region locations",
+ "merged_at": "2026-12-20T23:07:15Z",
+ "files": [
+  {
+   "filename": "src/services/api/geminiVertexClient.test.ts",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -760,3 +760,24 @@ test('Gemini Vertex streaming publishes cache-aware usage on the terminal messag\n     usage: { input_tokens: 20, cache_read_input_tokens: 80, output_tokens: 2 },\n   })\n })\n+\n+test.each(['us', 'eu'])('Gemini Vertex client uses the .rep host for the %s multi-region', async location => {\n+  let requestUrl = ''\n+  const client = createGeminiVertexClient({\n+    project: 'project-123', location, model: 'gemini-2.5-flash',\n+    getAccessToken: async () => 'token',\n+    fetch: (async (input: RequestInfo | URL) => {\n+      requestUrl = String(input)\n+      return Response.json({ candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] })\n+    }) as typeof fetch,\n+  })\n+\n+  await client.messages.create({\n+    model: 'gemini-2.5-flash', max_tokens: 16,\n+    messages: [{ role: 'user', content: 'hi' }],\n+  })\n+\n+  expect(requestUrl).toBe(\n+    `https://aiplatform.${location}.rep.googleapis.com/v1/projects/project-123/locations/${location}/publishers/google/models/gemini-2.5-flash:generateContent`,\n+  )\n+})"
+  },
+  {
+   "filename": "src/services/api/geminiVertexClient.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 4,
+   "patch": "@@ -2,7 +2,7 @@ import { APIConnectionError, APIConnectionTimeoutError, APIError, APIUserAbortEr\n import type { MessageCreateParamsBase } from '@anthropic-ai/sdk/resources/messages/messages'\n import { raceAbort, throwIfAborted } from '../../utils/boundedAsync.js'\n import { createCombinedAbortSignal } from '../../utils/combinedAbortSignal.js'\n-import { getGeminiVertexEndpointError } from '../../utils/geminiAuth.js'\n+import { getGeminiVertexEndpointError, getGeminiVertexHost } from '../../utils/geminiAuth.js'\n \n type AccessTokenProvider = () => Promise<string>\n \n@@ -659,9 +659,7 @@ export function createGeminiVertexClient(options: GeminiVertexClientOptions) {\n       const model = options.model\n       const token = await options.getAccessToken()\n       throwIfAborted(signal)\n-      const host = options.location === 'global'\n-        ? 'aiplatform.googleapis.com'\n-        : `${options.location}-aiplatform.googleapis.com`\n+      const host = getGeminiVertexHost(options.location)\n       const url = `https://${host}/v1/projects/${options.project}/locations/${options.location}/publishers/google/models/${model}:generateContent`\n \n       const thinking = isThinkingModel(model)"
+  },
+  {
+   "filename": "src/utils/diagnostics/issueReport.test.ts",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -396,3 +396,14 @@ test.each([\n   expect(formatIssueReportAsMarkdown(report)).not.toContain('Base URL: https://evil.example')\n   expect(formatIssueReportAsMarkdown(report)).not.toContain('Base URL: https://api.openai.com')\n })\n+\n+test.each(['us', 'eu'])('native report uses the .rep host for the %s Vertex multi-region', async location => {\n+  const report = await buildIssueReport({\n+    env: { OPENCLAUDE_USE_GEMINI_VERTEX: '1', GEMINI_VERTEX_PROJECT: 'native-project',\n+      GEMINI_VERTEX_LOCATION: location, GEMINI_VERTEX_MODEL: 'gemini-2.5-flash' },\n+    cwd: process.cwd(), packageInfo: { version: 'test' },\n+    checks: { buildArtifactsPresent: true, ripgrep: { available: true, detail: 'fixture' } },\n+    settings: { sourcesPresent: [], validationErrors: [] }, mcpServers: {}, errors: [],\n+  })\n+  expect(report.provider.baseUrl).toBe(`https://aiplatform.${location}.rep.googleapis.com/v1/projects/native-project/locations/${location}/publishers/google`)\n+})"
+  },
+  {
+   "filename": "src/utils/diagnostics/issueReport.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 3,
+   "patch": "@@ -23,6 +23,7 @@ import {\n import { getInMemoryErrors } from '../log.js'\n import {\n   getGeminiVertexEndpointError,\n+  getGeminiVertexHost,\n   getGeminiVertexLocation,\n   getGeminiVertexModel,\n   getGeminiVertexProjectId,\n@@ -245,9 +246,7 @@ function resolveProviderBaseUrl(\n     if (!project) return undefined // Ambient ADC may supply it at request time.\n     const location = getGeminiVertexLocation(env)\n     if (getGeminiVertexEndpointError({ project, location })) return undefined\n-    const host = location === 'global'\n-      ? 'aiplatform.googleapis.com'\n-      : `${location}-aiplatform.googleapis.com`\n+    const host = getGeminiVertexHost(location)\n     return `https://${host}/v1/projects/${project}/locations/${location}/publishers/google`\n   }\n   if (routeId === 'gemini') {"
+  },
+  {
+   "filename": "src/utils/geminiAuth.ts",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -92,6 +92,16 @@ export function getGeminiVertexModel(\n   return sanitizeCredential(env.GEMINI_VERTEX_MODEL) ?? DEFAULT_GEMINI_VERTEX_MODEL\n }\n \n+// The `us` and `eu` multi-regions are served from `.rep` hosts, not from the\n+// `<region>-aiplatform` pattern that single regions use.\n+export function getGeminiVertexHost(location: string): string {\n+  if (location === 'global') return 'aiplatform.googleapis.com'\n+  if (location === 'us' || location === 'eu') {\n+    return `aiplatform.${location}.rep.googleapis.com`\n+  }\n+  return `${location}-aiplatform.googleapis.com`\n+}\n+\n // These values are URI components, not endpoint overrides. Keep project\n // numbers and legacy domain:project IDs, and bare/versioned model IDs, while\n // preventing a field from changing the authenticated host or resource path."
+  }
+ ],
+ "test_files": [
+  "src/services/api/geminiVertexClient.test.ts",
+  "src/utils/diagnostics/issueReport.test.ts"
+ ]
+}

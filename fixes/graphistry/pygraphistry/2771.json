@@ -1,0 +1,40 @@
+{
+ "repo": "graphistry/pygraphistry",
+ "number": 2771,
+ "url": "https://github.com/graphistry/pygraphistry/pull/2771",
+ "title": "fix(gfql): drop cuDF index when converting back to Polars",
+ "merged_at": "2026-12-20T11:53:54Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -64,6 +64,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm\n \n ### Fixed\n \n+- **GFQL `polars-gpu` off-engine graph calls** (#2691): `df_to_engine` now calls `df.to_arrow(preserve_index=False)` when converting cuDF frames back to Polars, preventing off-engine calls such as `prune_self_edges`, `filter_edges_by_dict`, `drop_nodes`, and `hop` from materializing a non-default cuDF index as an extra `index` column on node or edge frames. For example, `g.gfql([n(), e_forward(), n(), call(\"prune_self_edges\")], engine=\"polars-gpu\")` now returns only the edge columns of `g` (a real property named `index` is kept), with no extra cuDF index column.\n - `tree_layout()` now raises a clear `ValueError` for disconnected graphs with edges, including graphs with isolated nodes (#1962).\n - **GFQL edge-property CALL on Polars LazyFrame edges** (#2694 item 2): `g.edges(edges.lazy(), \"src\", \"dst\").gfql(\"CALL graphistry.nx.edge_betweenness_centrality.write({out_col: 'score'})\", engine=\"polars\")` raised `TypeError: expected other to be a 'LazyFrame'`. The lazy edge source is now read once per CALL: scoring and write-back use the same edge rows, the result is an eager Polars frame, and the caller's `LazyFrame` is left as it was.\n "
+  },
+  {
+   "filename": "bin/test-polars.sh",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -60,6 +60,7 @@ POLARS_TEST_FILES=(\n     # polars single-alias lowering memo can only execute where polars is installed\n     graphistry/tests/compute/gfql/test_clear_caches_covers_every_cache.py\n     graphistry/tests/compute/gfql/test_engine_polars_hop.py\n+    graphistry/tests/compute/gfql/test_polars_gpu_off_engine_calls.py\n     graphistry/tests/compute/gfql/test_parquet_hop.py\n     graphistry/tests/compute/gfql/test_cudf_semijoin_comparison_ops.py\n     graphistry/tests/compute/gfql/routes/test_replay.py"
+  },
+  {
+   "filename": "graphistry/Engine.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -472,7 +472,7 @@ def df_to_engine(df, engine: Engine, *, validate: Optional[ValidationParam] = No\n             import cudf\n             if isinstance(df, cudf.DataFrame):\n                 # see the pa.Table branch above for the from_arrow union\n-                return _pl_nan_to_null(pl.from_arrow(df.to_arrow()))\n+                return _pl_nan_to_null(pl.from_arrow(df.to_arrow(preserve_index=False)))\n         # dask/spark and anything else: route through pandas\n         return _pl_from_pandas(df_to_engine(df, Engine.PANDAS), validate=pl_validate, warn=warn)\n     raise ValueError(f'Only engines pandas/cudf/dask/polars supported, got: {engine}')"
+  },
+  {
+   "filename": "graphistry/tests/compute/gfql/test_polars_gpu_off_engine_calls.py",
+   "status": "added",
+   "additions": 106,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,106 @@\n+\"\"\"Pandas-parity tests for off-engine GFQL graph calls on polars-gpu (#2691).\"\"\"\n+\n+import sys\n+import types\n+\n+import pandas as pd\n+import pyarrow as pa\n+import pytest\n+\n+import graphistry\n+from graphistry.Engine import Engine, df_to_engine\n+from graphistry.compute.ast import ASTCall, e_forward, n\n+\n+\n+def _sample_frames():\n+    \"\"\"Parallel edges, a self-edge, and real user properties named ``index``.\"\"\"\n+    nodes = pd.DataFrame(\n+        {\"id\": [1, 2, 3, 4], \"cohort\": [\"A\", \"A\", \"B\", None], \"index\": [101, 102, 103, 104]}\n+    )\n+    edges = pd.DataFrame(\n+        {\n+            \"s\": [1, 1, 1, 2, 3, 3],\n+            \"d\": [2, 2, 3, 3, 3, 4],\n+            \"edge_type\": [\"FOLLOWS\", \"FOLLOWS\", \"LIKES\", \"FOLLOWS\", \"FOLLOWS\", \"FOLLOWS\"],\n+            \"w\": [1.0, 2.0, None, 3.0, 5.0, 4.0],\n+            \"index\": [70, 60, 50, 40, 30, 20],\n+        }\n+    )\n+    return nodes, edges\n+\n+\n+def _rows(df):\n+    \"\"\"Order-insensitive row values, with every missing value as None.\"\"\"\n+    pdf = df.to_pandas() if hasattr(df, \"to_pandas\") else df\n+    columns = sorted(pdf.columns)\n+    records = pdf[columns].astype(object).where(pdf[columns].notna(), None)\n+    return columns, sorted(records.itertuples(index=False, name=None), key=repr)\n+\n+\n+def test_df_to_engine_cudf_to_polars_drops_index_cpu(monkeypatch):\n+    \"\"\"A cuDF frame's row index is dropped; its rows and ``index`` property are not.\"\"\"\n+    pl = pytest.importorskip(\"polars\")\n+\n+    class FakeCuDFDataFrame:\n+        def __init__(self, pdf):\n+            self.pdf = pdf\n+\n+        def to_arrow(self, preserve_index=None):\n+            return pa.Table.from_pandas(self.pdf, preserve_index=preserve_index)\n+\n+    FakeCuDFDataFrame.__module__ = \"cudf.core.dataframe\"\n+    fake_cudf = types.ModuleType(\"cudf\")\n+    fake_cudf.DataFrame = FakeCuDFDataFrame\n+    monkeypatch.setitem(sys.modules, \"cudf\", fake_cudf)\n+\n+    _, edges = _sample_frames()\n+    survivors = edges.iloc[[0, 1, 3, 5]]  # non-default row index, parallel 1->2 edges\n+\n+    out = df_to_engine(FakeCuDFDataFrame(survivors), Engine.POLARS_GPU)\n+\n+    assert isinstance(out, pl.DataFrame)\n+    assert out.columns == list(edges.columns)\n+    assert out.to_dicts() == survivors.to_dict(\"records\")\n+\n+\n+@pytest.mark.parametrize(\n+    (\"call_name\", \"call_params\"),\n+    [\n+        (\"prune_self_edges\", {}),\n+        (\"filter_edges_by_dict\", {\"filter_dict\": {\"edge_type\": \"FOLLOWS\"}}),\n+        (\"drop_nodes\", {\"nodes\": [4]}),\n+        (\"hop\", {\"hops\": 1}),\n+    ],\n+)\n+@pytest.mark.parametrize(\"lazy\", [False, True])\n+def test_polars_gpu_off_engine_calls_match_pandas_columns(call_name, call_params, lazy):\n+    \"\"\"Off-engine calls on polars-gpu must not materialize an extra index column.\"\"\"\n+    pl = pytest.importorskip(\"polars\")\n+    pytest.importorskip(\"cudf\", reason=\"polars-gpu requires the RAPIDS CUDA stack\")\n+    pytest.importorskip(\"cudf_polars\", reason=\"polars-gpu requires cudf_polars\")\n+\n+    nodes_pd, edges_pd = _sample_frames()\n+    ops = [n(name=\"a\"), e_forward(name=\"r\"), n(name=\"b\"), ASTCall(call_name, call_params)]\n+\n+    expected = (\n+        graphistry.nodes(nodes_pd, \"id\")\n+        .edges(edges_pd, \"s\", \"d\")\n+        .gfql(ops, engine=\"pandas\")\n+    )\n+\n+    nodes_pl = pl.from_pandas(nodes_pd)\n+    edges_pl = pl.from_pandas(edges_pd)\n+    if lazy:\n+        nodes_pl = nodes_pl.lazy()\n+        edges_pl = edges_pl.lazy()\n+\n+    actual = (\n+        graphistry.nodes(nodes_pl, \"id\")\n+        .edges(edges_pl, \"s\", \"d\")\n+        .gfql(ops, engine=\"polars-gpu\")\n+    )\n+\n+    assert isinstance(actual._nodes, pl.DataFrame)\n+    assert isinstance(actual._edges, pl.DataFrame)\n+    assert _rows(actual._nodes) == _rows(expected._nodes)\n+    assert _rows(actual._edges) == _rows(expected._edges)"
+  }
+ ],
+ "test_files": [
+  "graphistry/tests/compute/gfql/test_polars_gpu_off_engine_calls.py"
+ ]
+}

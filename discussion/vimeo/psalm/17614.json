@@ -1,0 +1,98 @@
+{
+ "repo": "vimeo/psalm",
+ "number": 17614,
+ "url": "https://github.com/vimeo/psalm/pull/17614",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-19T09:37:59Z",
+   "body": "<!-- BUGBOT_REVIEW -->\n<!-- BUGBOT_REVIEW_STALE -->\nStale Bugbot comment from a previous run."
+  },
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-19T10:42:15Z",
+   "body": "Thanks for the fix: I reproduced #17412 and the three new valid `proc_open`/timing cases fail on master and pass with your branch, and the key-bound reasoning looks right to me.\n\nBefore merging, though, the perf report needs explaining: it shows **42 taint issues removed and 2 added** on laravel and tempest, of types that have nothing obvious to do with `proc_open` — TaintedFile ×18, TaintedSSRF ×7, TaintedUnserialize ×6, TaintedCallable ×8, TaintedEval, TaintedInclude, TaintedShell (e.g. tempest `console/src/Output/LogOutputBuffer.php:32`, `command-bus/src/AsyncCommandRepositories/DatabaseCommandRepository.php:41`, laravel `Database/Eloquent/Factories/Factory.php:953`, `Foundation/Console/ConfigCacheCommand.php:75`), plus a new TaintedHtml/TaintedTextWithQuotes at tempest `router/src/GenericResponseSender.php:166`. A narrowing like this can fix false positives just as well as lose real detections, so could you, for each group, show the path that was reported before and the `[x, ...$y]` (or `int<…>`-keyed) construction that now cuts it, and say why it is a false positive? And why does a change that only narrows add 2 issues (the caps `taint.convergence_levels` / `taint.call_open_assignment_depth` moved on tempest)?\n\nIt would also be good to cover the re-keying of such an array with a test: `$a = array_slice([\"safe\", ...$tainted], 1); echo $a[0];` (and `array_shift`) must still report TaintedHtml. The `getKeysAfter()` change also makes prefixed and case-insensitive keys match where they used to need strict equality; if that is intended, please add a case for it, otherwise restrict it to the new keys.\n"
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-20T09:33:19Z",
+   "body": "<!-- BUGBOT_REVIEW -->\n<!-- BUGBOT_REVIEW_STALE -->\nStale Bugbot comment from a previous run."
+  },
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-20T10:06:39Z",
+   "body": "Thanks for the follow-up: the re-keying tests and the restriction of `getKeysAfter()` to the bounded keys are what I asked for, and the new cases behave as expected. Thanks also for the detailed traces.\n\nThey worry me more, though: since none of the 42 removed paths (nor the 2 added ones) goes through a `[x, ...$y]` or an `int<…>`-keyed construction, they are not fixed by this PR but by the caps moving, and the same truncation can drop true positives elsewhere. The added `TaintedHtml`/`TaintedTextWithQuotes` at tempest `router/src/GenericResponseSender.php:166` go through the same kind of conflation (`ObjectFactory::$from`, `Arr\\wrap()`), so they look like new false positives.\n\nI think the cap shift comes from the second change in `ArrayAnalyzer` (the `TIntRange` key suffix): it applies to every item with an explicit `int<…>` key, e.g. `[$i => $v]` in a `foreach` over a list, not only to the items after an unpack. For instance:\n\n```php\n/** @param list<int<0, max>> $is */\nfunction f(array $is): void {\n    foreach ($is as $i) {\n        $arr = [$i => (string) $_GET['y']];\n        echo $arr['k']; // reported on master, not with this PR\n    }\n}\n```\n\nThat is more precise, but it is outside the scope of #17412, untested, and it gives many arrays in large codebases a new distinct key (`#>=0` instead of the unknown key), which fits the `taint.convergence_keys` jump (laravel 36,351 → 38,358). Could you restrict that suffix to items without an explicit key (`$item->key === null`), whose key comes from the offset after the unpack, and see whether the perf report then shrinks to the targeted constructions? If you want to keep it for explicit keys, please say so in the description and add valid and invalid cases for it.\n"
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-20T13:46:39Z",
+   "body": "<!-- BUGBOT_REVIEW -->\n<!-- BUGBOT_REVIEW_STALE -->\nStale Bugbot comment from a previous run."
+  },
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-20T15:37:19Z",
+   "body": "Thanks for restricting the suffix to items without an explicit key and for adding the test: that part is fine now.\n\nHowever, the perf report on this push is exactly the same as before (laravel −7, tempest +2 −35, `taint.convergence_keys` laravel 36,329 → 38,339, tempest 8,916 → 9,228), so the explicit keys were not the cause: the cap shift comes from the unpack paths themselves.\n\nLooking at `TaintFlowResolution::getClass()`, a plain `arrayvalue-assignment` falls in `UNKEYED_VALUE_CLASS`, but each `arrayvalue-assignment-#>=N` gets its own keyed class, one per bound `N`. Every `[$a, ...$b]` (a very common idiom) thus brings a new open-assignment state, so `MAX_CONVERGENCE_KEYS` is reached more often, and past it `getConvergenceOpenAssignmentClass()` forgets some assignments. That would explain why flows that never go through an unpack change, in both directions, including the two likely false positives added at tempest `packages/router/src/GenericResponseSender.php:166`.\n\nCould you look for a way to keep the fix without multiplying those states, e.g. by classing the bounded keys like unkeyed assignments at convergences, or by not distinguishing every `N`, and check that the perf report then only moves on the targeted constructions? If the cap shift can't be avoided, please explain why the 42 removals are not lost detections.\n"
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-20T17:02:19Z",
+   "body": "<!-- BUGBOT_REVIEW -->\n✅ Bugbot reviewed your changes and found no new issues!\n\n_Comment `@cursor review` or `bugbot run` to trigger another review on this PR_\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit ec71e63e6d89a0a4d36b3ba1e716d0e05ec48a51. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>"
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "bot",
+   "created_at": "2026-12-19T08:00:53Z",
+   "body": "<!-- psalm-perf-report -->\n## ✅ Performance: unchanged · Types: unchanged\n\n| Project | Memory (MB) | RSS (MB) | Wall (s) | Issues | Weighted (types) | Taint |\n|:--|--:|--:|--:|--:|--:|--:|\n| ✅ laravel | 842.1 | 1 091.1 | 72.2 $\\color{gray}{\\textsf{+0.2\\\\%}}$ | 26 556 | 54 221 | 794 |\n| ✅ symfony | 1 521.7 | 1 812.8 | 224.2 $\\color{gray}{\\textsf{+1.6\\\\%}}$ | 51 214 | 95 742 | 2 102 |\n| ✅ doctrine-orm | 249.1 | 389.4 | 25.7 $\\color{gray}{\\textsf{+0.4\\\\%}}$ | 3 555 | 6 125 | 0 |\n| ✅ psl | 257.3 | 419.9 $\\color{gray}{\\textsf{-0.3\\\\%}}$ | 28.5 $\\color{gray}{\\textsf{+0.5\\\\%}}$ | 1 263 | 4 432 | 3 |\n| ✅ phpunit | 223.4 | 372.1 $\\color{gray}{\\textsf{+0.2\\\\%}}$ | 18.5 $\\color{gray}{\\textsf{+0.5\\\\%}}$ | 1 552 | 2 295 | 18 |\n| ✅ php-parser | 170.1 | 312.2 | 8.3 $\\color{gray}{\\textsf{+2.5\\\\%}}$ | 16 916 | 21 012 | 0 |\n| ✅ tempest | 484.7 | 700.6 $\\color{gray}{\\textsf{+0.1\\\\%}}$ | 31.4 $\\color{gray}{\\textsf{-2.8\\\\%}}$ | 5 866 | 12 029 | 339 |\n| ✅ amphp-amp | 34.6 | 169.9 | 1.8 $\\color{gray}{\\textsf{+1.7\\\\%}}$ | 32 | 59 | 0 |\n| ✅ webmozarts-assert | 191.5 | 330.6 $\\color{gray}{\\textsf{-0.2\\\\%}}$ | 6.5 $\\color{gray}{\\textsf{+1.3\\\\%}}$ | 594 | 2 750 | 0 |\n| ✅ guzzle-promises | 36.8 | 173.4 $\\color{gray}{\\textsf{+0.1\\\\%}}$ | 2.0 $\\color{gray}{\\textsf{-1.0\\\\%}}$ | 126 | 289 | 2 |\n| ✅ monolog | 84.1 | 224.5 $\\color{gray}{\\textsf{-0.2\\\\%}}$ | 7.0 $\\color{gray}{\\textsf{-0.6\\\\%}}$ | 862 | 2 508 | 12 |\n| ✅ drupal | 2 092.4 | 2 304.4 | 260.6 $\\color{gray}{\\textsf{-0.5\\\\%}}$ | 99 015 | 168 099 | 977 |\n| ✅ wordpress | 883.5 | 1 122.0 $\\color{gray}{\\textsf{-0.6\\\\%}}$ | 161.7 $\\color{gray}{\\textsf{+1.9\\\\%}}$ | 144 724 | 677 368 | 757 |\n| **Total** | 7 071.4 | 9 423.0 $\\color{gray}{\\textsf{-0.1\\\\%}}$ | 848.3 $\\color{gray}{\\textsf{+0.6\\\\%}}$ | 352 275 | 1 046 929 | 5 004 |\n\n<details><summary>How to read this table</summary>\n\n- **Memory**: Psalm's own peak figure, `threads=1`. More than +5 % fails, unless the PR changes `composer.json`.\n- **RSS**: peak resident memory of the process as the kernel counts it, so also what PHP allocates outside its own memory manager. Orange past ±5 %, informational: never warns or fails.\n- **Wall**: base and head run side by side on the same runner; ±10 % is noise. Above +10 % warns, never fails. *re-run*: a second round was taken and the faster run of each side kept.\n- **Issues**: head count over all categories, then $\\color{red}{\\textsf{+added}}$ $\\color{green}{\\textsf{-removed}}$ against base.\n- **Weighted (types)**: type issues weighted by error level (levels 1–8 as is, always-errors 10, strictness checks 1). Taint and dead-code issues are not weighed. The projects' own code is pinned and their dependencies resolve identically for base and head, so a change means Psalm reports more, fewer or differently serious issues. A rise is not necessarily a regression.\n- **Taint**: head count of `Tainted*` issues, then $\\color{orange}{\\textsf{+added}}$ $\\color{orange}{\\textsf{-removed}}$ against base. Both are orange as either direction needs review: more can be new detection or false positives, fewer can be fixed false positives or lost detection.\n- **Total**: sum over the projects compared on both sides. Its wall time warns above +5 % (±5 % is noise); the other thresholds apply per project.\n- **Profiling**: when both sides support it, the measured runs use `--debug-performance=PATH` for the hot-files block, which adds the same small CPU and memory cost to both sides.\n- **Colors**: $\\color{red}{\\textsf{red}}$ past a fail or warn threshold (or more issues), $\\color{green}{\\textsf{green}}$ an improvement past noise (or fewer issues), $\\color{orange}{\\textsf{orange}}$ needs review, $\\color{gray}{\\textsf{gray}}$ noise.\n- **Performance**: *regressed* if a head run crashed or timed out or a memory or wall delta is red, else *improved* if one is green, else *unchanged*. Its icon is the check result: ❌ fail · ⚠️ warn · ✅ pass; the icon next to each project is that project's result, 💥 = not comparable: base crashed or timed out (counts as ⚠️).\n- **Types** (heading): direction of the total weighted change, *increased* · *decreased* · *unchanged*. **Taint** and **Dead code** (heading): added and removed counts, present only when non-zero. Informational, never fails the check.\n\n</details>\n\n<sub>head ec71e63e6d89 · base 2daad459f192 (merge-base) · [workflow run](https://github.com/vimeo/psalm/actions/runs/50648695649)</sub>\n"
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-19T09:37:40Z",
+   "body": "bugbot review"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-19T23:45:59Z",
+   "body": "\nThanks for the review! Pushed a follow-up commit addressing both code points and inspected the full base-vs-head taint traces on Laravel (`1449bf24`) and Tempest (`54b2aa8a`):\n\n### 1. Code changes\n- **Re-keying tests**: Added `rekeyedUnpackedArrayAfterPrefixWithArraySliceReportsTaintAtOffsetZero` (`array_slice([\"safe\", ...$tainted], 1)`) and `rekeyedUnpackedArrayAfterPrefixWithArrayShiftReportsTaintAtOffsetZero` (`array_shift`) in `tests/TaintTest.php` — both report `TaintedHtml` as expected.\n- **`getKeysAfter()`**: Restricted the `DataFlowGraph::keysMayBeEqual()` fallback in `TaintFlowGraph::getKeysAfter()` to bounded integer keys (`#>=` / `*>=` via `DataFlowGraph::isBoundedIntKey()`), so prefixed and case-insensitive keys keep their previous strict-equality behavior.\n\n### 2. Perf report taint changes (Laravel −7, Tempest +2 −35)\n\nNone of the removed or added paths in Laravel or Tempest actually contain a `[x, ...$y]` or `int<…>`-keyed construction on their own path. Instead, introducing the new `#>=N` / `*>=N` keys elsewhere in those codebases increases the number of distinct array keys tracked in the graph, which shifts where the convergence / open-assignment caps trigger (`taint.convergence_keys`: Laravel `36,351 → 38,358`, Tempest `8,916 → 9,228`; `taint.convergence_levels`: Tempest `0 → 1`; `taint.call_open_assignment_depth`: Tempest `1 → 2`; `taint.tracking_filter_facts`: Tempest `6 → 11`).\n\nEvery removed issue is a cross-call / property-conflation false positive passing through shared container properties or helpers:\n\n- **Laravel `TaintedEval` (×1 — `Foundation/Console/ConfigCacheCommand.php:75`)**:\n  - Path on base: `Throwable::__toString` (`DatabaseFailedJobProvider.php:59`) → `Builder::insertGetId()` → `Collection::__construct()` → `Collection::$items` → `Collection::all()` → `Arr::dot()` → `ConfigCacheCommand.php:75` (`eval(var_export($value, true).';')`).\n  - False positive: conflates `Collection::$items` and `Arr::dot()` across unrelated callers/instances.\n- **Laravel `TaintedCallable` (×6 — `Factory.php:953` ×2, `EnumeratesValues.php:483`, `QueriesRelationships.php:824`, `Model.php:2596`, `CollectsResources.php:102`)**:\n  - Path on base (e.g. `Factory.php:953`): `$e` (`Console/Scheduling/Event.php:595`) → `ExceptionHandlerFake::$reported` → `Collection::$items` → `Arr::wrap()` → `BroadcastEvent` → `AblyBroadcaster::formatChannels()` → `Str::replaceFirst()` → `Factory::modelName()` → `new $model($attributes)`.\n  - False positive: conflates `Collection::$items`, `Arr::wrap()`, and `Str::replaceFirst()` across unrelated callers.\n- **Tempest `TaintedFile` (×18), `TaintedSSRF` (×7), `TaintedShell` (×1), `TaintedCallable` (×2) (e.g. `LogOutputBuffer.php:32`, `TailReader.php:16`, `GenericScheduler.php:107`, `ConsoleInstaller.php:27`, `Debug.php:83`, `Filesystem/functions.php`)**:\n  - Path on base (e.g. `LogOutputBuffer.php:32`): `file_get_contents(php://input)` (`StdinInputStream.php:15`) → `ImmutableString::$value` → `CountStatement.php:46` → `ImmutableArray::$value` → `ImmutableArray::toArray()` → `Str\\excerpt()` → `Path::createOrModify()` → `Path\\normalize()` → `LogOutputBuffer::$path` → `fopen($this->path, 'a')`.\n  - False positive: conflates `ImmutableString::$value` and `ImmutableArray::$value` across unrelated instances. (The direct `$_ENV['HOME']` and request-header paths to `LogOutputBuffer.php:32` remain reported.)\n- **Tempest `TaintedUnserialize` (×6 — `DatabaseCommandRepository.php:41,69`, `DatabaseSessionManager.php:165`) and `TaintedInclude` (×1 — `LoadConfig.php:33`)**:\n  - Path on base (e.g. `DatabaseCommandRepository.php:41`): `$_SERVER['argv']` (`ConsoleArgumentBagInitializer.php:17`) / `$e` (`MessageFormatter.php:60`) → `Arr\\to_array()` → `Arr\\map_with_keys()` → `ObjectFactory::$from` → `SelectQueryBuilder::all()` → `unserialize($row->payload)`.\n  - False positive: conflates `Arr\\to_array()` and `ObjectFactory::$from` across unrelated callers/instances.\n- **Tempest added `TaintedHtml` + `TaintedTextWithQuotes` (×2 — `router/src/GenericResponseSender.php:166`)**:\n  - Path on head: `UriInterface::getPath` (`PsrRequestToGenericRequestMapper.php:66`) → `ObjectFactory::$from` → `ArrayToObjectMapper::map()` → `Arr\\wrap()` → `GenericResponseSender.php:166` (`echo \"data: {$line}\\n\"`).\n  - Why a narrowing change adds 2 issues: as you suspected, it is a cap-shift effect — `taint.convergence_levels` (`0 → 1`) and `taint.call_open_assignment_depth` (`1 → 2`) moved on Tempest, changing which cross-call paths through `ObjectFactory::$from` and `Arr\\wrap()` are cut vs. retained.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-20T09:30:09Z",
+   "body": "bugbot review"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-20T11:11:33Z",
+   "body": "\nYou're right. Pushed a commit that restricts the `#>=N` suffix to items without an explicit key (`$item->key === null`), so explicit `int<…>` keys are keyed as on master again. I added your example as a test (`explicitRangedKeyWithoutUnpackStillReportsTaintOnStringKeyFetch`): it fails on the previous head and passes now (it also reports on master, as it guards against this regression).\n\nI haven't run the laravel/tempest comparison locally, so I don't know yet how far the taint diff shrinks; I'll go by the perf report on this push.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-20T13:44:03Z",
+   "body": "bugbot review"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-20T16:12:52Z",
+   "body": "\nI tried both of your suggestions on tempest (`54b2aa8a`), and neither stopped the shift:\n\n- classing the bounded keys like unkeyed assignments at convergences: taint +4 −38;\n- a single bound for every `N`: +2 −35;\n- as a control, distinct keys that filter no fetch at all: still +2 −35.\n\nSo the removals did not come from the narrowing rejecting a fetch: any distinct key adds open-assignment states, and the caps then cut different flows. I can't show those removals are not lost detections, so I narrowed the change instead.\n\nThe bounded key is now only used in an array literal passed directly as the command of `proc_open()` or `Process::start()`. Locally (PHP 8.4, against the merge-base `2daad459`), tempest and laravel now show no taint issue added or removed, and `taint.convergence_keys` is unchanged on both.\n\nWhat this gives up: `$cmd = [PHP_BINARY, $script, ...$args]; proc_open($cmd, ...)` and the non-command cases (`echo $arr[\"k\"]`, the timing comparison) are reported as on master. I removed their tests and the `getKeysAfter()` change, and added cases for `Process::start()`, a named `command:` argument, and unpacked values that must still be reported.\n\nThis comment was drafted with Claude Code.\n\n"
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-20T16:59:48Z",
+   "body": "bugbot review"
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-20T18:10:09Z",
+   "body": "Merged, thanks @pcbeingused33!"
+  }
+ ]
+}

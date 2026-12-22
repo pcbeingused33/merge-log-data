@@ -1,0 +1,41 @@
+{
+ "repo": "cisco-ai-defense/mcp-scanner",
+ "number": 390,
+ "url": "https://github.com/cisco-ai-defense/mcp-scanner/pull/390",
+ "title": "fix: ignore braces inside JSON strings during balanced-brace extraction",
+ "merged_at": "2026-12-18T20:50:10Z",
+ "files": [
+  {
+   "filename": "mcpscanner/core/analyzers/llm_analyzer.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 3,
+   "patch": "@@ -302,14 +302,27 @@ def _parse_response(self, response_content: str) -> Dict[str, Any]:\n             if start_idx == -1:\n                 raise ValueError(\"No JSON object found in LLM response\")\n \n-            # Find the matching closing brace\n+            # Find the matching closing brace, ignoring braces inside JSON strings\n             brace_count = 0\n             end_idx = -1\n+            in_string = False\n+            escape = False\n \n             for i in range(start_idx, len(response_content)):\n-                if response_content[i] == \"{\":\n+                ch = response_content[i]\n+                if in_string:\n+                    if escape:\n+                        escape = False\n+                    elif ch == \"\\\\\":\n+                        escape = True\n+                    elif ch == '\"':\n+                        in_string = False\n+                    continue\n+                if ch == '\"':\n+                    in_string = True\n+                elif ch == \"{\":\n                     brace_count += 1\n-                elif response_content[i] == \"}\":\n+                elif ch == \"}\":\n                     brace_count -= 1\n                     if brace_count == 0:\n                         end_idx = i + 1"
+  },
+  {
+   "filename": "mcpscanner/core/analyzers/meta_analyzer.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 3,
+   "patch": "@@ -610,15 +610,28 @@ def _extract_json_from_response(self, response: str) -> Dict[str, Any]:\n                 except json.JSONDecodeError:\n                     pass\n \n-        # Strategy 3: walk balanced braces.\n+        # Strategy 3: walk balanced braces, ignoring braces inside JSON strings.\n         first_brace = response.find(\"{\")\n         if first_brace != -1:\n             brace_count = 0\n             end_idx = -1\n+            in_string = False\n+            escape = False\n             for i in range(first_brace, len(response)):\n-                if response[i] == \"{\":\n+                ch = response[i]\n+                if in_string:\n+                    if escape:\n+                        escape = False\n+                    elif ch == \"\\\\\":\n+                        escape = True\n+                    elif ch == '\"':\n+                        in_string = False\n+                    continue\n+                if ch == '\"':\n+                    in_string = True\n+                elif ch == \"{\":\n                     brace_count += 1\n-                elif response[i] == \"}\":\n+                elif ch == \"}\":\n                     brace_count -= 1\n                     if brace_count == 0:\n                         end_idx = i + 1"
+  },
+  {
+   "filename": "tests/test_llm_analyzer.py",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 0,
+   "patch": "@@ -145,6 +145,32 @@ def test_parse_response_valid_json(self):\n         assert len(result[\"threats_detected\"]) == 1\n         assert result[\"data_exfiltration_risk\"][\"present\"] is True\n \n+    @pytest.mark.parametrize(\n+        \"description,summary\",\n+        [\n+            (\"Found stray } in payload\", \"closing brace inside string\"),\n+            (\"Template uses {unclosed\", \"opening brace inside string\"),\n+            ('Quoted \\\\\"}\\\\\" brace', 'escaped quote before brace'),\n+            ('Trailing backslash \\\\\\\\', \"escaped backslash before closing quote\"),\n+        ],\n+    )\n+    def test_parse_response_ignores_braces_in_strings(self, description, summary):\n+        \"\"\"Balanced-brace extraction ignores braces inside JSON string literals.\"\"\"\n+        config = Config(llm_provider_api_key=\"test-api-key\")\n+        analyzer = LLMAnalyzer(config)\n+\n+        response_content = (\n+            \"Here is my analysis:\\n\"\n+            f'{{\"is_malicious\": true, \"description\": \"{description}\", '\n+            f'\"summary\": \"{summary}\"}}\\n'\n+            \"End of analysis.\"\n+        )\n+\n+        result = analyzer._parse_response(response_content)\n+\n+        assert result[\"is_malicious\"] is True\n+        assert result[\"summary\"] == summary\n+\n     def test_parse_response_invalid_json(self):\n         \"\"\"Test parsing invalid JSON response.\"\"\"\n         config = Config(llm_provider_api_key=\"test-api-key\")"
+  },
+  {
+   "filename": "tests/test_meta_analyzer.py",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 0,
+   "patch": "@@ -326,6 +326,26 @@ def test_json_embedded_in_text(self):\n         result = self.analyzer._extract_json_from_response(raw)\n         assert result[\"key\"] == \"value\"\n \n+    @pytest.mark.parametrize(\n+        \"reason\",\n+        [\n+            \"matched } in regex\",\n+            \"matched { in regex\",\n+            'quoted \\\\\"}\\\\\" token',\n+            'path ending with backslash \\\\\\\\',\n+        ],\n+    )\n+    def test_json_embedded_in_text_ignores_braces_in_strings(self, reason):\n+        \"\"\"Strategy 3 brace walk ignores braces inside JSON string literals.\"\"\"\n+        raw = (\n+            \"Analysis follows: \"\n+            f'{{\"false_positives\": [{{\"_index\": 0, \"false_positive_reason\": \"{reason}\"}}]}}'\n+            \" end of analysis.\"\n+        )\n+        result = self.analyzer._extract_json_from_response(raw)\n+        assert len(result[\"false_positives\"]) == 1\n+        assert result[\"false_positives\"][0][\"_index\"] == 0\n+\n     def test_empty_response_raises(self):\n         \"\"\"Empty/whitespace-only response raises ValueError.\"\"\"\n         with pytest.raises(ValueError, match=\"Empty response\"):"
+  }
+ ],
+ "test_files": [
+  "tests/test_llm_analyzer.py",
+  "tests/test_meta_analyzer.py"
+ ]
+}

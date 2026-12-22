@@ -1,0 +1,41 @@
+{
+ "repo": "dynamiq-ai/dynamiq",
+ "number": 1242,
+ "url": "https://github.com/dynamiq-ai/dynamiq/pull/1242",
+ "title": "fix(agents): strip leading think blocks when parsing graph manager JSON",
+ "merged_at": "2026-12-21T15:52:49Z",
+ "files": [
+  {
+   "filename": "dynamiq/nodes/agents/orchestrators/graph.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 6,
+   "patch": "@@ -8,7 +8,7 @@\n from dynamiq.connections.managers import ConnectionManager\n from dynamiq.nodes.agents.base import Agent\n from dynamiq.nodes.agents.orchestrators.graph_manager import GraphAgentManager\n-from dynamiq.nodes.agents.orchestrators.graph_state import GraphState\n+from dynamiq.nodes.agents.orchestrators.graph_state import GraphState, _strip_manager_json_wrapper\n from dynamiq.nodes.agents.orchestrators.orchestrator import (\n     Decision,\n     Orchestrator,\n@@ -262,11 +262,7 @@ def get_next_state_by_manager(self, state: GraphState, config: RunnableConfig, *\n             raise OrchestratorError(\"Failed to generate final answer\")\n \n         try:\n-            result = manager_result.output.get(\"content\").get(\"result\").strip()\n-            if result.startswith(\"```\") and result.endswith(\"```\"):\n-                opening_fence, separator, fenced_result = result.partition(\"\\n\")\n-                if separator and opening_fence.strip().lower() in {\"```\", \"```json\"}:\n-                    result = fenced_result.rsplit(\"```\", 1)[0].strip()\n+            result = _strip_manager_json_wrapper(manager_result.output.get(\"content\").get(\"result\"))\n             next_state = json.loads(result)[\"state\"]\n \n             if self.manager.streaming.enabled and self.manager.streaming.mode == StreamingMode.ALL:"
+  },
+  {
+   "filename": "dynamiq/nodes/agents/orchestrators/graph_state.py",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 3,
+   "patch": "@@ -1,5 +1,6 @@\n import copy\n import json\n+import re\n from typing import Any, ClassVar\n \n from pydantic import BaseModel, Field, model_validator\n@@ -18,14 +19,21 @@\n from dynamiq.utils.logger import logger\n \n \n-def _parse_manager_agent_input(result: str) -> Any:\n-    normalized_result = result.strip()\n+_THINK_BLOCK_PREFIX_RE = re.compile(r\"^(?:\\s*<think>.*?</think>\\s*)+\", re.IGNORECASE | re.DOTALL)\n+\n+\n+def _strip_manager_json_wrapper(result: str) -> str:\n+    normalized_result = _THINK_BLOCK_PREFIX_RE.sub(\"\", result).strip()\n     if normalized_result.startswith(\"```\") and normalized_result.endswith(\"```\"):\n         opening_fence, separator, fenced_result = normalized_result.partition(\"\\n\")\n         if separator and opening_fence.strip().lower() in {\"```\", \"```json\"}:\n             normalized_result = fenced_result.rsplit(\"```\", 1)[0].strip()\n \n-    return json.loads(normalized_result)[\"input\"]\n+    return normalized_result\n+\n+\n+def _parse_manager_agent_input(result: str) -> Any:\n+    return json.loads(_strip_manager_json_wrapper(result))[\"input\"]\n \n \n class StateInputSchema(BaseModel):"
+  },
+  {
+   "filename": "tests/unit/nodes/agents/test_graph_orchestrator.py",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -32,3 +32,36 @@ def test_manager_selects_state_without_changing_id(mocker, state_id, fence):\n     )\n \n     assert orchestrator.get_next_state_by_manager(orchestrator._state_by_id[START], RunnableConfig()) is target\n+\n+\n+@pytest.mark.parametrize(\n+    \"prefix\",\n+    [\n+        \"<think>Choosing next state</think>\\n\",\n+        \"<think>Step 1\\nStep 2</think>\\n\",\n+        \"<THINK>Uppercase reasoning</THINK> \",\n+        \"<think>First</think>\\n<think>Second</think>\\n\",\n+    ],\n+)\n+@pytest.mark.parametrize(\"fence\", [None, \"json\"])\n+def test_manager_selects_state_with_leading_think_block(mocker, prefix, fence):\n+    target = GraphState(id=\"next_step\")\n+    manager = GraphAgentManager(\n+        llm=OpenAI(\n+            model=\"gpt-4o-mini\",\n+            connection=OpenAIConnection(api_key=\"test-key\"),\n+            is_postponed_component_init=True,\n+        )\n+    )\n+    orchestrator = GraphOrchestrator(manager=manager, states=[target])\n+    response = json.dumps({\"state\": \"next_step\"})\n+    if fence is not None:\n+        response = f\"```{fence}\\n{response}\\n```\"\n+    response = f\"{prefix}{response}\"\n+    mocker.patch.object(\n+        GraphAgentManager,\n+        \"run\",\n+        return_value=RunnableResult(status=RunnableStatus.SUCCESS, output={\"content\": {\"result\": response}}),\n+    )\n+\n+    assert orchestrator.get_next_state_by_manager(orchestrator._state_by_id[START], RunnableConfig()) is target"
+  },
+  {
+   "filename": "tests/unit/nodes/agents/test_graph_state.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -13,6 +13,22 @@\n         (f\"```\\n{json.dumps({'input': 'Analyze this json document'})}\\n```\", \"Analyze this json document\"),\n         (f\"```json\\n{json.dumps({'input': 'Analyze this json document'})}\\n```\", \"Analyze this json document\"),\n         (f\"```JSON\\n{json.dumps({'input': 'Analyze this json document'})}\\n```\", \"Analyze this json document\"),\n+        (\n+            f\"<think>Deciding input</think>\\n{json.dumps({'input': 'Analyze this json document'})}\",\n+            \"Analyze this json document\",\n+        ),\n+        (\n+            f\"<think>Step 1\\nStep 2</think>\\n```json\\n{json.dumps({'input': 'Analyze this json document'})}\\n```\",\n+            \"Analyze this json document\",\n+        ),\n+        (\n+            f\"<THINK>Uppercase reasoning</THINK>{json.dumps({'input': 'Analyze this json document'})}\",\n+            \"Analyze this json document\",\n+        ),\n+        (\n+            json.dumps({\"input\": \"Explain <think>reasoning</think> tags\"}),\n+            \"Explain <think>reasoning</think> tags\",\n+        ),\n     ],\n )\n def test_parse_manager_agent_input_preserves_json_substring(manager_result: str, expected_input: str):"
+  }
+ ],
+ "test_files": [
+  "tests/unit/nodes/agents/test_graph_orchestrator.py",
+  "tests/unit/nodes/agents/test_graph_state.py"
+ ]
+}

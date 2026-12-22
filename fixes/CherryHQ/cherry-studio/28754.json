@@ -1,0 +1,47 @@
+{
+ "repo": "CherryHQ/cherry-studio",
+ "number": 28754,
+ "url": "https://github.com/CherryHQ/cherry-studio/pull/28754",
+ "title": "fix(scheduled-tasks): refresh next-run day labels after midnight",
+ "merged_at": "2026-12-18T13:55:06Z",
+ "files": [
+  {
+   "filename": "src/renderer/pages/agents/components/AgentRightPane/SessionAutomationsSection.tsx",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -96,7 +96,7 @@ export function SessionAutomationsList({\n   onDeleteWatch?: (subscriptionId: string) => void\n }) {\n   const { t } = useTranslation()\n-  useMinuteTick(scheduledTasks.some(({ run }) => isTaskRunRunning(run)))\n+  useMinuteTick(scheduledTasks.some(({ task, run }) => Boolean(task.nextRun) || isTaskRunRunning(run)))\n \n   return (\n     <div className=\"space-y-2\">"
+  },
+  {
+   "filename": "src/renderer/pages/agents/components/ScheduledTaskConversation.tsx",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next'\n \n import { isTaskRunQueued, isTaskRunRunning, type TaskConversation } from '@renderer/hooks/agent/useTaskRuns'\n \n-import { formatRunWhen } from './ScheduledTaskRuns'\n+import { formatRunWhen, useMinuteTick } from './ScheduledTaskRuns'\n \n const ROW_STATUS_CLASS =\n   'pointer-events-none flex shrink-0 items-center gap-0.5 text-[11px] leading-4 tabular-nums group-hover:hidden group-has-[[data-slot=hover-card-trigger][data-state=open]]:hidden group-has-[[data-resource-list-item-actions]:focus-within]:hidden group-has-[[data-resource-list-item-actions][data-active=true]]:hidden no-hover:flex!'\n@@ -36,6 +36,7 @@ export function TaskConversationStatus({\n   const { task, run } = rowBinding(bindings)\n   const running = isTaskRunRunning(run)\n   const queued = isTaskRunQueued(run)\n+  useMinuteTick(Boolean(task.nextRun))\n   const text = running\n     ? t('agent.tasks.runSummary.running')\n     : queued"
+  },
+  {
+   "filename": "src/renderer/pages/agents/components/ScheduledTaskRuns.tsx",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -105,7 +105,7 @@ export function runConversationId(run: AgentTaskRunListItem, task: ScheduledTask\n   return run.status === 'running' && task?.reuseSession ? task.reuseSessionId : null\n }\n \n-/** Re-renders every 30 seconds while `active`, for elapsed-minute labels. */\n+/** Re-renders every 30 seconds while `active`, for elapsed-minute and relative-day labels. */\n export function useMinuteTick(active: boolean) {\n   const [, tick] = useReducer((value: number) => value + 1, 0)\n   useEffect(() => {"
+  },
+  {
+   "filename": "src/renderer/pages/agents/components/ScheduledTaskViews.tsx",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -16,7 +16,7 @@ import { useDeleteTask, useRunTask, useSetTaskEnabled, useUpdateTask } from '@re\n import type { AgentTaskRunListItem, ScheduledTaskDetail, ScheduledTaskListItem } from '@shared/data/api/schemas/agents'\n import type { AgentTaskRunFilter } from '@shared/data/api/schemas/agentTaskRuns'\n \n-import { formatRunWhen, TaskRunList } from './ScheduledTaskRuns'\n+import { formatRunWhen, TaskRunList, useMinuteTick } from './ScheduledTaskRuns'\n \n const SelectableTaskFormDialog = lazy(() =>\n   import('@renderer/components/ScheduledTask/SelectableTaskFormDialog').then((module) => ({\n@@ -67,6 +67,7 @@ export function RecentRunsView({\n   ...listProps\n }: RunListProps & { runs: AgentTaskRunListItem[]; upcoming: ScheduledTaskListItem[] }) {\n   const { t } = useTranslation()\n+  useMinuteTick(upcoming.length > 0)\n   return (\n     <div className=\"h-full min-h-0 overflow-y-auto\">\n       <div className=\"mx-auto flex max-w-3xl flex-col gap-1 px-6 py-5\">\n@@ -229,6 +230,7 @@ export function TaskDetailView({\n   onOpenConversation: (conversationId: string) => void\n }) {\n   const { t } = useTranslation()\n+  useMinuteTick(Boolean(task.nextRun))\n   const { recentOutcomes } = task\n   const counts = [\n     [recentOutcomes.completed, 'scheduledTasks.detail.count.completed'],"
+  },
+  {
+   "filename": "src/renderer/pages/agents/components/__tests__/ScheduledTaskConversation.test.tsx",
+   "status": "modified",
+   "additions": 39,
+   "deletions": 1,
+   "patch": "@@ -1,4 +1,4 @@\n-import { render, screen, within } from '@testing-library/react'\n+import { act, render, screen, within } from '@testing-library/react'\n import userEvent from '@testing-library/user-event'\n import i18next from 'i18next'\n import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'\n@@ -13,6 +13,7 @@ import {\n } from '../AgentRightPane/SessionAutomationsSection'\n import { TaskConversationStatus } from '../ScheduledTaskConversation'\n import { formatRunWhen } from '../ScheduledTaskRuns'\n+import { RecentRunsView } from '../ScheduledTaskViews'\n \n const NOW = new Date('2026-12-16T10:00:00Z').getTime()\n const minutesAgo = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString()\n@@ -52,6 +53,43 @@ describe('scheduled task conversation', () => {\n   // A spinning icon signals execution even when the label says the task is queued (#28682).\n   const spinner = 'svg[class*=\"animate-spin\"]'\n \n+  it('relabels the next run from tomorrow to today once midnight passes', () => {\n+    vi.useFakeTimers({ now: new Date(2026, 11, 16, 23, 59) })\n+    const next = {\n+      ...task('idle', 'active', 'conv'),\n+      nextRun: new Date(2026, 11, 17, 15, 0).toISOString(),\n+      runSummary: null\n+    }\n+    render(\n+      <>\n+        <TaskConversationStatus bindings={[{ task: next }]} />\n+        <SessionAutomationsList scheduledTasks={[{ task: next }]} />\n+        <RecentRunsView\n+          runs={[]}\n+          upcoming={[next]}\n+          agentLabels={new Map()}\n+          tasks={new Map()}\n+          hasMore={false}\n+          loading={false}\n+          onRetry={vi.fn()}\n+          onLoadMore={vi.fn()}\n+          onViewConversation={vi.fn()}\n+          onViewProcess={vi.fn()}\n+        />\n+      </>\n+    )\n+    const tomorrow = i18next.t('scheduledTasks.when.tomorrow', { time: '15:00' })\n+    const today = i18next.t('scheduledTasks.when.today', { time: '15:00' })\n+    expect(screen.getAllByText(tomorrow, { exact: false })).toHaveLength(3)\n+\n+    act(() => {\n+      vi.advanceTimersByTime(3 * 60_000)\n+    })\n+\n+    expect(screen.queryAllByText(tomorrow, { exact: false })).toHaveLength(0)\n+    expect(screen.getAllByText(today, { exact: false })).toHaveLength(3)\n+  })\n+\n   it('shows a queued task without a running label or spinner in the sidebar', () => {\n     render(<TaskConversationStatus bindings={[queued]} unread />)\n     const status = screen.getByTestId('scheduled-task-conversation-status')"
+  }
+ ],
+ "test_files": [
+  "src/renderer/pages/agents/components/__tests__/ScheduledTaskConversation.test.tsx"
+ ]
+}

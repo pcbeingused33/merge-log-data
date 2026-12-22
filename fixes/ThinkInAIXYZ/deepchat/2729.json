@@ -1,0 +1,33 @@
+{
+ "repo": "ThinkInAIXYZ/deepchat",
+ "number": 2729,
+ "url": "https://github.com/ThinkInAIXYZ/deepchat/pull/2729",
+ "title": "fix(session): escape LIKE wildcards in search",
+ "merged_at": "2026-12-21T03:57:25Z",
+ "files": [
+  {
+   "filename": "src/main/session/data/tables/deepchatSearchDocuments.ts",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 3,
+   "patch": "@@ -30,6 +30,10 @@ function buildFtsMatchQuery(query: string): string {\n     .join(' AND ')\n }\n \n+export function escapeLikePattern(value: string): string {\n+  return value.replace(/[\\\\%_]/g, '\\\\$&')\n+}\n+\n export class DeepChatSearchDocumentsTable extends BaseTable {\n   private ftsUnavailable = false\n \n@@ -241,7 +245,7 @@ export class DeepChatSearchDocumentsTable extends BaseTable {\n   }\n \n   searchLike(query: string, limit: number): Array<DeepChatSearchDocumentRow & { rank: number }> {\n-    const likeQuery = `%${query.trim().toLowerCase()}%`\n+    const likeQuery = `%${escapeLikePattern(query.trim().toLowerCase())}%`\n     return this.db\n       .prepare(\n         `SELECT\n@@ -256,8 +260,8 @@ export class DeepChatSearchDocumentsTable extends BaseTable {\n            updated_at,\n            0 AS rank\n          FROM deepchat_search_documents\n-         WHERE lower(title) LIKE ?\n-            OR lower(content) LIKE ?\n+         WHERE lower(title) LIKE ? ESCAPE '\\\\'\n+            OR lower(content) LIKE ? ESCAPE '\\\\'\n          ORDER BY updated_at DESC\n          LIMIT ?`\n       )"
+  },
+  {
+   "filename": "src/main/session/sessionHistorySearch.ts",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -1,6 +1,7 @@\n import type { SessionDatabase } from '@/session/data/database'\n import type { AppSessionService } from '@/agent/shared/appSessionService'\n import { getSessionReferenceText } from '@shared/sessionReferences'\n+import { escapeLikePattern } from './data/tables/deepchatSearchDocuments'\n import type {\n   HistorySearchHit,\n   HistorySearchMessageHit,\n@@ -178,13 +179,13 @@ export class SessionHistorySearch {\n       }\n     }\n \n-    const likeQuery = `%${normalizedQuery}%`\n+    const likeQuery = `%${escapeLikePattern(normalizedQuery)}%`\n     const messageRows = db\n       .prepare(\n         `SELECT m.id AS id, m.session_id AS sessionId, s.title AS title, m.role AS role,\n                 m.content AS content, m.updated_at AS updatedAt\n          FROM deepchat_messages m INNER JOIN new_sessions s ON s.id = m.session_id\n-         WHERE s.session_kind = 'regular' AND s.is_draft = 0 AND lower(m.content) LIKE ?\n+         WHERE s.session_kind = 'regular' AND s.is_draft = 0 AND lower(m.content) LIKE ? ESCAPE '\\\\'\n          ORDER BY m.updated_at DESC LIMIT ?`\n       )\n       .all(likeQuery, limit * 4) as SearchableMessageRow[]"
+  },
+  {
+   "filename": "test/main/session/data/tables/deepchatSearchDocumentsTable.test.ts",
+   "status": "added",
+   "additions": 74,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,74 @@\n+import { afterEach, beforeEach, expect, it } from 'vitest'\n+import { DeepChatMessagesTable } from '@/session/data/tables/deepchatMessages'\n+import { DeepChatSearchDocumentsTable } from '@/session/data/tables/deepchatSearchDocuments'\n+import { NewSessionsTable } from '@/session/data/tables/newSessions'\n+import { SessionHistorySearch } from '@/session/sessionHistorySearch'\n+import { Database, nativeSqliteDescribeIf } from '../../../nativeSqliteHarness'\n+\n+const DatabaseCtor = Database!\n+const describeIfNativeSqlite = nativeSqliteDescribeIf()\n+\n+describeIfNativeSqlite('session history LIKE search', () => {\n+  let db: InstanceType<typeof DatabaseCtor>\n+  let search: DeepChatSearchDocumentsTable\n+\n+  beforeEach(() => {\n+    db = new DatabaseCtor(':memory:')\n+    new NewSessionsTable(db).createTable()\n+    new DeepChatMessagesTable(db).createTable()\n+    search = new DeepChatSearchDocumentsTable(db)\n+    search.createTable()\n+  })\n+\n+  afterEach(() => db.close())\n+\n+  it.each([\n+    ['%', 'rate is 50% today', 'rate is 50 today'],\n+    ['_', 'call my_func now', 'call myXfunc now'],\n+    ['\\\\', 'open C:\\\\temp now', 'open C:/temp now']\n+  ])('matches %s literally in indexed documents', (query, matching, other) => {\n+    for (const [documentKey, content] of [\n+      ['matching', matching],\n+      ['other', other]\n+    ]) {\n+      search.upsert({\n+        documentKey,\n+        sessionId: 'session',\n+        documentKind: 'message',\n+        title: 'Notes',\n+        content\n+      })\n+    }\n+\n+    expect(search.searchLike(query, 10).map((row) => row.document_key)).toEqual(['matching'])\n+  })\n+\n+  it.each(['50%', 'my_func'])(\n+    'does not let wildcard matches of %s crowd out the unindexed message fallback',\n+    async (query) => {\n+      db.prepare(\n+        `INSERT INTO new_sessions\n+         (id, agent_id, title, project_dir, is_draft, session_kind, created_at, updated_at)\n+         VALUES ('session', 'agent', 'Notes', NULL, 0, 'regular', 1, 1)`\n+      ).run()\n+      const insert = db.prepare(\n+        `INSERT INTO deepchat_messages\n+         (id, session_id, order_seq, role, content, status, created_at, updated_at)\n+         VALUES (?, 'session', ?, 'user', ?, 'sent', ?, ?)`\n+      )\n+      insert.run('literal', 1, JSON.stringify({ text: query }), 1, 1)\n+      for (let index = 2; index <= 5; index += 1) {\n+        const text = JSON.stringify({ text: '500 myXfunc' })\n+        insert.run(`other-${index}`, index, text, index, index)\n+      }\n+      const service = new SessionHistorySearch(\n+        { getDatabase: () => db, deepchatSearchDocumentsTable: search } as never,\n+        { get: () => null } as never\n+      )\n+\n+      await expect(service.search(query, { limit: 1 })).resolves.toEqual([\n+        expect.objectContaining({ messageId: 'literal' })\n+      ])\n+    }\n+  )\n+})"
+  }
+ ],
+ "test_files": [
+  "test/main/session/data/tables/deepchatSearchDocumentsTable.test.ts"
+ ]
+}

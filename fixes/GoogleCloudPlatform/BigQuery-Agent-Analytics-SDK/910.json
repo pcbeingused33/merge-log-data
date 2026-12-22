@@ -1,0 +1,61 @@
+{
+ "repo": "GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK",
+ "number": 910,
+ "url": "https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK/pull/910",
+ "title": "fix(deploy): tighten Bigtable export check and fix continuous query notes",
+ "merged_at": "2026-12-18T12:53:22Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -65,6 +65,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n \n ### Fixed\n \n+- **Continuous query templates pass a start time to `APPENDS()`** — without\n+  one it starts at table creation, so the query failed to start on a table\n+  older than the time travel window. The templates now start 10 minutes back.\n - **`NativeAgentEventsRun.from_bigquery(session_ids=[])` returns an empty\n   run** — an empty `session_ids` sequence was treated like `None`, omitting\n   `WHERE session_id IN UNNEST(@session_ids)` and scanning the entire"
+  },
+  {
+   "filename": "deploy/continuous_queries/bigtable_dashboard.sql",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 2,
+   "patch": "@@ -25,7 +25,8 @@\n -- Prerequisites:\n --   1. Enterprise reservation (see setup_reservation.md)\n --   2. Bigtable instance + table with column family \"metrics\"\n---   3. BQ connection with Bigtable write access\n+--   3. Bigtable write access (e.g. roles/bigtable.user) for the principal\n+--      running the query; no BigQuery connection is needed\n --\n -- Placeholders:\n --   PROJECT      — GCP project ID\n@@ -73,4 +74,8 @@ SELECT\n     CAST(timestamp AS STRING) AS event_timestamp\n   ) AS metrics\n FROM\n-  APPENDS(TABLE `PROJECT.DATASET.agent_events`);\n+  APPENDS(\n+    TABLE `PROJECT.DATASET.agent_events`,\n+    -- Start time: keep it inside the table's time travel window.\n+    CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE\n+  );"
+  },
+  {
+   "filename": "deploy/continuous_queries/pubsub_alerting.sql",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -53,7 +53,11 @@ SELECT\n     )\n   ) AS message\n FROM\n-  APPENDS(TABLE `PROJECT.DATASET.agent_events`)\n+  APPENDS(\n+    TABLE `PROJECT.DATASET.agent_events`,\n+    -- Start time: keep it inside the table's time travel window.\n+    CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE\n+  )\n WHERE\n   ENDS_WITH(event_type, '_ERROR')\n   OR LOWER(TRIM(error_message)) NOT IN"
+  },
+  {
+   "filename": "deploy/continuous_queries/realtime_error_analysis.sql",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -79,7 +79,11 @@ FROM\n           '\"severity\": \"...\", \"action\": \"...\"}\\n\\nError: ',\n           COALESCE(e.error_message, e.event_type)\n         ) AS prompt\n-      FROM APPENDS(TABLE `PROJECT.DATASET.agent_events`) AS e\n+      FROM APPENDS(\n+        TABLE `PROJECT.DATASET.agent_events`,\n+        -- Start time: keep it inside the table's time travel window.\n+        CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE\n+      ) AS e\n       WHERE\n         ENDS_WITH(e.event_type, '_ERROR')\n         OR LOWER(TRIM(e.error_message)) NOT IN"
+  },
+  {
+   "filename": "deploy/continuous_queries/session_scoring.sql",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -66,4 +66,8 @@ SELECT\n   ) AS latency_total_ms,\n   CURRENT_TIMESTAMP() AS ingested_at\n FROM\n-  APPENDS(TABLE `PROJECT.DATASET.agent_events`);\n+  APPENDS(\n+    TABLE `PROJECT.DATASET.agent_events`,\n+    -- Start time: keep it inside the table's time travel window.\n+    CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE\n+  );"
+  },
+  {
+   "filename": "docs/prd_unified_analytics_interface.md",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 16,
+   "patch": "@@ -633,14 +633,14 @@ bq query --project_id=myproject --use_legacy_sql=false \\\n   '\n INSERT INTO `myproject.analytics.realtime_error_analysis`\n SELECT\n-  base.session_id,\n-  base.agent,\n-  base.event_type,\n-  base.error_message,\n-  base.timestamp,\n-  JSON_VALUE(analysis.ml_generate_text_llm_result, \"$.root_cause\") AS root_cause,\n-  JSON_VALUE(analysis.ml_generate_text_llm_result, \"$.severity\") AS severity,\n-  JSON_VALUE(analysis.ml_generate_text_llm_result, \"$.suggested_fix\") AS suggested_fix,\n+  analysis.session_id,\n+  analysis.agent,\n+  analysis.event_type,\n+  analysis.error_message,\n+  analysis.timestamp,\n+  JSON_VALUE(analysis.result, \"$.root_cause\") AS root_cause,\n+  JSON_VALUE(analysis.result, \"$.severity\") AS severity,\n+  JSON_VALUE(analysis.result, \"$.suggested_fix\") AS suggested_fix,\n   CURRENT_TIMESTAMP() AS analyzed_at\n FROM\n   AI.GENERATE_TEXT(\n@@ -749,18 +749,18 @@ EXPORT DATA\n   OPTIONS (\n     format = \"CLOUD_BIGTABLE\",\n     overwrite = TRUE,\n-    uri = \"https://bigtable.googleapis.com/projects/myproject/instances/agent-metrics/tables/session-scores\"\n+    uri = \"https://bigtable.googleapis.com/projects/myproject/instances/agent-metrics/appProfiles/bq-export/tables/session-scores\"\n   )\n AS (\n   SELECT\n-    CONCAT(base.session_id, \"#\", CAST(base.timestamp AS STRING)) AS rowkey,\n+    CONCAT(analysis.session_id, \"#\", CAST(analysis.timestamp AS STRING)) AS rowkey,\n     STRUCT(\n-      base.session_id,\n-      base.agent,\n-      CAST(base.timestamp AS STRING) AS event_timestamp,\n-      JSON_VALUE(analysis.ml_generate_text_llm_result, \"$.quality_score\") AS quality_score,\n-      JSON_VALUE(analysis.ml_generate_text_llm_result, \"$.outcome\") AS outcome,\n-      JSON_VALUE(analysis.ml_generate_text_llm_result, \"$.summary\") AS summary\n+      analysis.session_id,\n+      analysis.agent,\n+      CAST(analysis.timestamp AS STRING) AS event_timestamp,\n+      JSON_VALUE(analysis.result, \"$.quality_score\") AS quality_score,\n+      JSON_VALUE(analysis.result, \"$.outcome\") AS outcome,\n+      JSON_VALUE(analysis.result, \"$.summary\") AS summary\n     ) AS metrics\n   FROM\n     AI.GENERATE_TEXT("
+  },
+  {
+   "filename": "tests/test_deploy_sql_parity.py",
+   "status": "modified",
+   "additions": 38,
+   "deletions": 1,
+   "patch": "@@ -212,22 +212,59 @@ def test_cloud_bigtable_export_is_well_formed():\n   )\n   assert set(config) == {\"columnFamilies\"}\n   families = config[\"columnFamilies\"]\n+  assert [family.get(\"familyId\") for family in families] == [\"metrics\"]\n   for family in families:\n     assert set(family) <= {\"familyId\", \"encoding\", \"columns\"}\n \n+  # Every other top-level column is read as a column family, so the outer\n+  # projection is exactly the rowkey and the mapped STRUCT.\n+  projection = re.search(r\"(?ms)^SELECT$(.*?)^FROM$\", code)[1]\n+  assert re.fullmatch(\n+      r\"(?s)\\s*CONCAT\\([^\\n]*\\) AS rowkey,\\n\"\n+      r\"  STRUCT\\(\\n.*?\\n  \\) AS metrics\\s*\",\n+      projection,\n+  ), \"Outer SELECT must project only rowkey and the metrics STRUCT\"\n+\n   # Each column family is a STRUCT column; raw TIMESTAMP cells are rejected.\n   for family in families:\n     struct = re.search(\n         rf\"(?ms)^  STRUCT\\($(.*?)^  \\) AS {family['familyId']}$\", code\n     )\n     assert struct, f\"No STRUCT column for family {family['familyId']}\"\n-    assert not re.search(r\"(?m)^\\s*timestamp,?$\", struct[1])\n+    # Drop string literals (e.g. '$.timestamp') and the allowed casts; any\n+    # remaining reference to timestamp, aliased or not, is a raw TIMESTAMP.\n+    uncast = re.sub(r\"'[^'\\n]*'\", \"''\", struct[1])\n+    uncast = re.sub(\n+        r\"(?i)\\bCAST\\(\\s*timestamp\\s+AS\\s+STRING\\s*\\)(\\s+AS\\s+\\w+)?\",\n+        \"\",\n+        uncast,\n+    )\n+    # A field may be named timestamp; CAST(x AS TIMESTAMP) is still caught.\n+    uncast = re.sub(r\"(?i)\\bAS\\s+timestamp\\b(?!\\s*\\))\", \"\", uncast)\n+    assert not re.search(r\"(?i)\\btimestamp\\b\", uncast), \"Uncast timestamp\"\n     assert re.search(\n         r\"(?i)\\bCAST\\(\\s*timestamp\\s+AS\\s+STRING\\s*\\)\\s+AS\\s+event_timestamp\\b\",\n         struct[1],\n     ), \"event_timestamp must be the event time cast to STRING\"\n \n \n+@pytest.mark.parametrize(\n+    \"template\",\n+    [\n+        \"bigtable_dashboard.sql\",\n+        \"pubsub_alerting.sql\",\n+        \"realtime_error_analysis.sql\",\n+        \"session_scoring.sql\",\n+    ],\n+)\n+def test_continuous_query_appends_has_start_timestamp(template):\n+  # Without one, APPENDS starts at table creation, and the query fails to\n+  # start once that is older than the time travel window.\n+  sql = _read_required(_ROOT / \"deploy\" / \"continuous_queries\" / template)\n+  code = _without_full_line_comments(sql)\n+  assert re.search(r\"\\bAPPENDS\\(\\s*TABLE\\s+`[^`]+`\\s*,\", code)\n+\n+\n def _extract_where_clause(sql):\n   \"\"\"Returns the condition of the file's only WHERE clause.\"\"\"\n   code = _without_full_line_comments(sql)"
+  }
+ ],
+ "test_files": [
+  "tests/test_deploy_sql_parity.py"
+ ]
+}

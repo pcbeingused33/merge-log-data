@@ -1,0 +1,41 @@
+{
+ "repo": "tracewayapp/traceway",
+ "number": 573,
+ "url": "https://github.com/tracewayapp/traceway/pull/573",
+ "title": "fix(logs): treat %, _ and \\ literally in ClickHouse log search",
+ "merged_at": "2026-12-18T18:43:06Z",
+ "files": [
+  {
+   "filename": "backend/app/repositories/telemetry/clickhouse/log_record.repository.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -403,7 +403,7 @@ func (r *logRecordRepository) buildWhere(params shared.LogSearchParams) (string,\n \t\tswitch params.SearchType {\n \t\tcase \"service\":\n \t\t\tclauses = append(clauses, \"service_name ILIKE ?\")\n-\t\t\targs = append(args, \"%\"+params.Search+\"%\")\n+\t\t\targs = append(args, shared.LikeSubstringPattern(params.Search))\n \t\tcase \"trace\":\n \t\t\tclauses = append(clauses, \"trace_id = ?\")\n \t\t\targs = append(args, params.Search)\n@@ -416,7 +416,7 @@ func (r *logRecordRepository) buildWhere(params shared.LogSearchParams) (string,\n \t\t\t\targs = append(args, params.Search)\n \t\t\t} else {\n \t\t\t\tclauses = append(clauses, \"body ILIKE ?\")\n-\t\t\t\targs = append(args, \"%\"+params.Search+\"%\")\n+\t\t\t\targs = append(args, shared.LikeSubstringPattern(params.Search))\n \t\t\t}\n \t\t}\n \t}"
+  },
+  {
+   "filename": "backend/app/repositories/telemetry/clickhouse/log_record_search_test.go",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 1,
+   "patch": "@@ -2,7 +2,11 @@\n \n package clickhouse\n \n-import \"testing\"\n+import (\n+\t\"testing\"\n+\n+\t\"github.com/tracewayapp/traceway/backend/v2/app/repositories/telemetry/shared\"\n+)\n \n func TestIsSingleToken(t *testing.T) {\n \tcases := map[string]bool{\n@@ -20,3 +24,20 @@ func TestIsSingleToken(t *testing.T) {\n \t\t}\n \t}\n }\n+\n+func TestBuildWhereSearchIsLiteral(t *testing.T) {\n+\tcases := []struct {\n+\t\tsearchType, search, want string\n+\t}{\n+\t\t{\"\", \"100% done\", `%100\\% done%`},\n+\t\t{\"\", \"user_id\", `%user\\_id%`},\n+\t\t{\"\", `C:\\temp`, `%C:\\\\temp%`},\n+\t\t{\"service\", \"billing_api\", `%billing\\_api%`},\n+\t}\n+\tfor _, c := range cases {\n+\t\t_, args := (&logRecordRepository{}).buildWhere(shared.LogSearchParams{Search: c.search, SearchType: c.searchType})\n+\t\tif got := args[len(args)-1]; got != c.want {\n+\t\t\tt.Errorf(\"search %q (type %q): pattern = %q, want %q\", c.search, c.searchType, got, c.want)\n+\t\t}\n+\t}\n+}"
+  },
+  {
+   "filename": "backend/app/repositories/telemetry/log_record_repository_test.go",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -319,3 +319,31 @@ func TestLogRecordRepository_HistogramGroupsByBucketAndLevel(t *testing.T) {\n \t\tt.Errorf(\"min severity 17: total %d, want 2 (the error and the fatal)\", total)\n \t}\n }\n+\n+func TestLogRecordRepository_LiteralSearch(t *testing.T) {\n+\tsetupTestDB(t)\n+\tprojectId := uuid.New()\n+\tnow := truncateMs(time.Now().UTC())\n+\tmatch := makeLogRecord(projectId, 9, `user_id: 100% done in C:\\tmp`, now)\n+\tmatch.ServiceName = \"billing_api\"\n+\tother := makeLogRecord(projectId, 9, `userXid: 1000 done in C:tmp`, now)\n+\tother.ServiceName = \"billingXapi\"\n+\tif err := LogRecordRepository.InsertAsync(t.Context(), []models.LogRecord{match, other}); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\n+\tfor _, tc := range []struct{ field, search string }{\n+\t\t{\"body\", \"USER_ID\"},\n+\t\t{\"body\", \"100% done\"},\n+\t\t{\"body\", `c:\\`},\n+\t\t{\"service\", \"BILLING_\"},\n+\t} {\n+\t\tbodies, total := searchBodies(t, shared.LogSearchParams{\n+\t\t\tProjectId: projectId, FromDate: now.Add(-time.Minute), ToDate: now.Add(time.Minute),\n+\t\t\tSearchType: tc.field, Search: tc.search, Page: 1, PageSize: 10,\n+\t\t})\n+\t\tif total != 1 || len(bodies) != 1 || bodies[0] != match.Body {\n+\t\t\tt.Errorf(\"%s search %q: total %d, got %q, want only %q\", tc.field, tc.search, total, bodies, match.Body)\n+\t\t}\n+\t}\n+}"
+  },
+  {
+   "filename": "backend/app/repositories/telemetry/shared/like_pattern.go",
+   "status": "added",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,11 @@\n+package shared\n+\n+import \"strings\"\n+\n+var likeEscaper = strings.NewReplacer(`\\`, `\\\\`, `%`, `\\%`, `_`, `\\_`)\n+\n+// LikeSubstringPattern builds a LIKE or ILIKE pattern for a literal substring.\n+// SQLite and DuckDB require an explicit ESCAPE '\\' for the backslash.\n+func LikeSubstringPattern(text string) string {\n+\treturn \"%\" + likeEscaper.Replace(text) + \"%\"\n+}"
+  }
+ ],
+ "test_files": [
+  "backend/app/repositories/telemetry/clickhouse/log_record_search_test.go",
+  "backend/app/repositories/telemetry/log_record_repository_test.go"
+ ]
+}

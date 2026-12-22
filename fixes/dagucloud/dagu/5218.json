@@ -1,0 +1,34 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 5218,
+ "url": "https://github.com/dagucloud/dagu/pull/5218",
+ "title": "fix(tests): stabilize TestTransportReasonBeforeEnd and serialize MCPSession stepLog writes",
+ "merged_at": "2026-12-19T03:46:04Z",
+ "files": [
+  {
+   "filename": "internal/aigateway/transport_test.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 6,
+   "patch": "@@ -164,10 +164,10 @@ func TestTransportKeepsAnswerReason(t *testing.T) {\n }\n \n // The read that ends a cut answer returns only once the transport gives the\n-// request's reason, so the step's error names it. The client stops reading\n-// while the gateway writes, so the idle timeout ends the call through the\n-// blocked write. The ordering itself cannot be forced; the test checks the\n-// contract on that path.\n+// request's reason, so the step's error names it. The client reads nothing\n+// until the idle timeout passes, so the timeout ends the call through the\n+// blocked write. The provider never ends the answer, so any other ordering\n+// of the scheduler also ends in upstream_timeout.\n func TestTransportReasonBeforeEnd(t *testing.T) {\n \tt.Parallel()\n \tupstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n@@ -183,8 +183,6 @@ func TestTransportReasonBeforeEnd(t *testing.T) {\n \tresp, err := client.Post(\"http://model-gateway/v1/messages\", \"application/json\", strings.NewReader(`{}`))\n \trequire.NoError(t, err)\n \tdefer func() { _ = resp.Body.Close() }()\n-\t_, err = resp.Body.Read(make([]byte, 1))\n-\trequire.NoError(t, err)\n \ttime.Sleep(3 * limits.IdleTimeout)\n \t_, err = io.ReadAll(resp.Body)\n \trequire.Error(t, err)"
+  },
+  {
+   "filename": "internal/runtime/builtin/internal/agenttools/mcp.go",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 5,
+   "patch": "@@ -82,8 +82,9 @@ type MCPTool struct {\n // budget, the limits, and the hold of a 429. It writes a line for each call\n // to the step log, and sends the calls through the gateway of the attempt.\n type MCPSession struct {\n-\tgateway runctx.MCPAttempt\n-\tstepLog io.Writer\n+\tgateway   runctx.MCPAttempt\n+\tstepLogMu sync.Mutex\n+\tstepLog   io.Writer\n \t// record, when set, records each call for the step's node status.\n \trecord  *runtime.MCPRecord\n \tservers []*mcpServer\n@@ -171,7 +172,7 @@ func (s *MCPSession) Close(ctx context.Context) {\n \tif past == 0 {\n \t\treturn\n \t}\n-\t_, _ = fmt.Fprintf(s.stepLog, \"mcp gateway: %d calls past the budget of %d got %s\\n\", past, mcpBudget, mcpBudgetExhausted)\n+\ts.writeStepLog(\"mcp gateway: %d calls past the budget of %d got %s\\n\", past, mcpBudget, mcpBudgetExhausted)\n \tlogger.Warn(ctx, \"MCP gateway calls past the budget\",\n \t\tslog.String(\"action\", \"mcp_gateway_call\"),\n \t\tslog.String(\"outcome\", string(mcpBudgetExhausted)),\n@@ -280,14 +281,20 @@ func (s *MCPSession) logCall(ctx context.Context, connection, tool string, outco\n \tif connection == \"\" {\n \t\t// The name comes from the agent and can hold a secret of the\n \t\t// attempt, which only the masked step log may show.\n-\t\t_, _ = fmt.Fprintf(s.stepLog, \"mcp call %s: %s in %d ms, %d bytes sent, %d bytes received\\n\", tool, outcome, ms, sent, received)\n+\t\ts.writeStepLog(\"mcp call %s: %s in %d ms, %d bytes sent, %d bytes received\\n\", tool, outcome, ms, sent, received)\n \t\tlogger.Info(ctx, \"MCP gateway call\", attrs...)\n \t\treturn\n \t}\n-\t_, _ = fmt.Fprintf(s.stepLog, \"mcp call %s %s: %s in %d ms, %d bytes sent, %d bytes received\\n\", connection, tool, outcome, ms, sent, received)\n+\ts.writeStepLog(\"mcp call %s %s: %s in %d ms, %d bytes sent, %d bytes received\\n\", connection, tool, outcome, ms, sent, received)\n \tlogger.Info(ctx, \"MCP gateway call\", append(attrs, slog.String(\"connection\", connection), tag.Tool(tool))...)\n }\n \n+func (s *MCPSession) writeStepLog(format string, args ...any) {\n+\ts.stepLogMu.Lock()\n+\tdefer s.stepLogMu.Unlock()\n+\t_, _ = fmt.Fprintf(s.stepLog, format, args...)\n+}\n+\n // CallTool makes the call of the tool name that a CLI sent through the\n // listener, with the arguments args, and returns the text that the CLI gets\n // and whether it is an error. The text fits resultMax bytes; 0 sets no"
+  },
+  {
+   "filename": "internal/runtime/builtin/internal/agenttools/mcp_test.go",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 0,
+   "patch": "@@ -491,3 +491,28 @@ func (g *fakeGateway) checks() int {\n \tdefer g.mu.Unlock()\n \treturn g.checked\n }\n+\n+// Concurrent tool calls write their lines to stepLog without a data race.\n+func TestMCPConcurrentStepLogNoRace(t *testing.T) {\n+\tt.Parallel()\n+\tf := newMCPFixture(t, unattended(\"search\"))\n+\n+\tconst workers = 8\n+\tvar wg sync.WaitGroup\n+\twg.Add(workers)\n+\tfor i := range workers {\n+\t\tgo func(i int) {\n+\t\t\tdefer wg.Done()\n+\t\t\tif i%2 == 0 {\n+\t\t\t\tf.session.CallTool(context.Background(), \"docs__search\", json.RawMessage(`{\"q\":\"test\"}`), 0)\n+\t\t\t} else {\n+\t\t\t\tf.session.CallTool(context.Background(), \"unknown__tool\", json.RawMessage(`{}`), 0)\n+\t\t\t}\n+\t\t}(i)\n+\t}\n+\twg.Wait()\n+\tf.session.Close(context.Background())\n+\n+\tlines := strings.Split(strings.TrimSpace(f.log.String()), \"\\n\")\n+\tassert.Len(t, lines, workers)\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/aigateway/transport_test.go",
+  "internal/runtime/builtin/internal/agenttools/mcp_test.go"
+ ]
+}

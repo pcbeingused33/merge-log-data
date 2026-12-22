@@ -1,0 +1,26 @@
+{
+ "repo": "zhayujie/CowAgent",
+ "number": 4457,
+ "url": "https://github.com/zhayujie/CowAgent/pull/4457",
+ "title": "fix(modelscope): guard against null usage in reply_text_stream",
+ "merged_at": "2026-12-21T09:57:40Z",
+ "files": [
+  {
+   "filename": "models/modelscope/modelscope_bot.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -239,9 +239,10 @@ def reply_text_stream(self, session, args=None):\n                     try:\n                         json_data = json.loads(data_str)\n \n-                        if \"usage\" in json_data:\n-                            total_tokens = json_data[\"usage\"].get(\"total_tokens\", 0)\n-                            completion_tokens = json_data[\"usage\"].get(\"completion_tokens\", 0)\n+                        usage = json_data.get(\"usage\")\n+                        if isinstance(usage, dict):\n+                            total_tokens = usage.get(\"total_tokens\", 0)\n+                            completion_tokens = usage.get(\"completion_tokens\", 0)\n \n                         # Usage-only chunks may carry an empty choices list.\n                         choices = json_data.get(\"choices\") or []"
+  },
+  {
+   "filename": "tests/test_modelscope_stream_null_usage.py",
+   "status": "added",
+   "additions": 96,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,96 @@\n+\"\"\"ModelScopeBot.reply_text_stream must ignore SSE chunks with `\"usage\": null`.\n+\n+OpenAI-compatible streaming endpoints (including ModelScope when streaming with\n+usage reporting) emit `\"usage\": null` on intermediate content chunks before the\n+final usage-only chunk. Previously, `if \"usage\" in json_data:` called\n+`json_data[\"usage\"].get(...)` without checking for `None`, raising\n+`AttributeError` and aborting the stream with the generic error fallback.\n+\"\"\"\n+import json\n+\n+from config import conf\n+from models.modelscope import modelscope_bot\n+\n+\n+class _StreamResponse:\n+    def __init__(self, chunks, status_code=200):\n+        self.status_code = status_code\n+        self._lines = [f\"data: {json.dumps(c)}\".encode(\"utf-8\") for c in chunks]\n+        self._lines.append(b\"data: [DONE]\")\n+        self.closed = False\n+\n+    def iter_lines(self):\n+        return iter(self._lines)\n+\n+    def close(self):\n+        self.closed = True\n+\n+\n+class _Session:\n+    messages = [{\"role\": \"user\", \"content\": \"hi\"}]\n+\n+\n+def _stream(monkeypatch, chunks):\n+    monkeypatch.setitem(conf(), \"modelscope_api_key\", \"k\")\n+    monkeypatch.setitem(conf(), \"modelscope_base_url\", \"https://example.test/v1\")\n+    bot = modelscope_bot.ModelScopeBot()\n+    resp = _StreamResponse(chunks)\n+    monkeypatch.setattr(modelscope_bot.requests, \"post\", lambda *a, **k: resp)\n+    return bot.reply_text_stream(_Session(), args={\"model\": \"m\"})\n+\n+\n+def test_reply_text_stream_handles_null_usage_before_final_usage(monkeypatch):\n+    chunks = [\n+        {\n+            \"choices\": [{\"delta\": {\"content\": \"hello \"}, \"finish_reason\": None}],\n+            \"usage\": None,\n+        },\n+        {\n+            \"choices\": [{\"delta\": {\"content\": \"world\"}, \"finish_reason\": \"stop\"}],\n+            \"usage\": None,\n+        },\n+        {\n+            \"choices\": [],\n+            \"usage\": {\"total_tokens\": 15, \"completion_tokens\": 5},\n+        },\n+    ]\n+\n+    out = _stream(monkeypatch, chunks)\n+\n+    assert out == {\n+        \"total_tokens\": 15,\n+        \"completion_tokens\": 5,\n+        \"content\": \"hello world\",\n+    }\n+\n+\n+def test_reply_text_stream_handles_all_null_usage_chunks(monkeypatch):\n+    chunks = [\n+        {\n+            \"choices\": [{\"delta\": {\"content\": \"hello\"}, \"finish_reason\": \"stop\"}],\n+            \"usage\": None,\n+        },\n+    ]\n+\n+    out = _stream(monkeypatch, chunks)\n+\n+    assert out == {\n+        \"total_tokens\": 0,\n+        \"completion_tokens\": 0,\n+        \"content\": \"hello\",\n+    }\n+\n+\n+def test_reply_text_stream_usage_dict_without_null_chunks(monkeypatch):\n+    chunks = [\n+        {\"choices\": [{\"delta\": {\"content\": \"ok\"}, \"finish_reason\": \"stop\"}]},\n+        {\"choices\": [], \"usage\": {\"total_tokens\": 9, \"completion_tokens\": 2}},\n+    ]\n+\n+    out = _stream(monkeypatch, chunks)\n+\n+    assert out == {\n+        \"total_tokens\": 9,\n+        \"completion_tokens\": 2,\n+        \"content\": \"ok\",\n+    }"
+  }
+ ],
+ "test_files": [
+  "tests/test_modelscope_stream_null_usage.py"
+ ]
+}

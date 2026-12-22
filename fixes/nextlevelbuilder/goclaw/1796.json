@@ -1,0 +1,40 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1796,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1796",
+ "title": "fix(providers): fall back to refusal text in OpenAI Chat and ChatStream",
+ "merged_at": "2026-12-17T19:09:45Z",
+ "files": [
+  {
+   "filename": "internal/providers/openai_chat.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 2,
+   "patch": "@@ -200,8 +200,12 @@ func (p *OpenAIProvider) chatStreamOnce(ctx context.Context, req ChatRequest, on\n \t\t\t\tonChunk(StreamChunk{Thinking: reasoning})\n \t\t\t}\n \t\t}\n-\t\tif delta.Content != \"\" {\n-\t\t\tnormalized := normalizer.Append(delta.Content)\n+\t\tcontent := delta.Content\n+\t\tif content == \"\" {\n+\t\t\tcontent = delta.Refusal\n+\t\t}\n+\t\tif content != \"\" {\n+\t\t\tnormalized := normalizer.Append(content)\n \t\t\temitNormalizedControlChunk(result, normalized, stripThinking, onChunk)\n \t\t\ttextToolCalls = append(textToolCalls, normalized.ToolCalls...)\n \t\t}"
+  },
+  {
+   "filename": "internal/providers/openai_http.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -87,6 +87,9 @@ func (p *OpenAIProvider) parseResponse(resp *openAIResponse, tools ...[]ToolDefi\n \tif len(resp.Choices) > 0 {\n \t\tmsg := resp.Choices[0].Message\n \t\tresult.Content = msg.Content\n+\t\tif result.Content == \"\" {\n+\t\t\tresult.Content = msg.Refusal\n+\t\t}\n \t\tresult.Thinking = msg.ReasoningContent\n \t\tif result.Thinking == \"\" {\n \t\t\tresult.Thinking = msg.Reasoning"
+  },
+  {
+   "filename": "internal/providers/openai_refusal_test.go",
+   "status": "added",
+   "additions": 115,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,115 @@\n+package providers\n+\n+import (\n+\t\"context\"\n+\t\"fmt\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+)\n+\n+func TestOpenAIChat_RefusalFallback(t *testing.T) {\n+\ttests := []struct {\n+\t\tname        string\n+\t\tresponse    string\n+\t\twantContent string\n+\t}{\n+\t\t{\n+\t\t\tname:        \"null content with refusal returns refusal text\",\n+\t\t\tresponse:    `{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"refusal\":\"I cannot assist with that request.\"},\"finish_reason\":\"stop\"}]}`,\n+\t\t\twantContent: \"I cannot assist with that request.\",\n+\t\t},\n+\t\t{\n+\t\t\tname:        \"empty content with refusal returns refusal text\",\n+\t\t\tresponse:    `{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"refusal\":\"Policy refusal.\"},\"finish_reason\":\"stop\"}]}`,\n+\t\t\twantContent: \"Policy refusal.\",\n+\t\t},\n+\t\t{\n+\t\t\tname:        \"non-empty content takes precedence over refusal\",\n+\t\t\tresponse:    `{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Allowed answer\",\"refusal\":\"Ignored refusal\"},\"finish_reason\":\"stop\"}]}`,\n+\t\t\twantContent: \"Allowed answer\",\n+\t\t},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\t\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\t\t\tfmt.Fprint(w, tt.response)\n+\t\t\t}))\n+\t\t\tdefer srv.Close()\n+\n+\t\t\tp := NewOpenAIProvider(\"test-openai\", \"test-key\", srv.URL, \"gpt-4o\")\n+\t\t\tresp, err := p.Chat(context.Background(), ChatRequest{\n+\t\t\t\tMessages: []Message{{Role: \"user\", Content: \"hi\"}},\n+\t\t\t})\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatalf(\"Chat() error = %v\", err)\n+\t\t\t}\n+\t\t\tif resp.Content != tt.wantContent {\n+\t\t\t\tt.Errorf(\"Chat() Content = %q, want %q\", resp.Content, tt.wantContent)\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n+func TestOpenAIChatStream_RefusalFallback(t *testing.T) {\n+\ttests := []struct {\n+\t\tname        string\n+\t\tsseBody     string\n+\t\twantContent string\n+\t}{\n+\t\t{\n+\t\t\tname: \"streamed delta.refusal chunks populate content and stream callback\",\n+\t\t\tsseBody: strings.Join([]string{\n+\t\t\t\t`data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null,\"refusal\":\"I cannot \"},\"finish_reason\":null}]}`,\n+\t\t\t\t``,\n+\t\t\t\t`data: {\"choices\":[{\"delta\":{\"refusal\":\"help with that.\"},\"finish_reason\":null}]}`,\n+\t\t\t\t``,\n+\t\t\t\t`data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}`,\n+\t\t\t\t``,\n+\t\t\t\t`data: [DONE]`,\n+\t\t\t\t``,\n+\t\t\t}, \"\\n\"),\n+\t\t\twantContent: \"I cannot help with that.\",\n+\t\t},\n+\t\t{\n+\t\t\tname: \"delta.content takes precedence over delta.refusal\",\n+\t\t\tsseBody: strings.Join([]string{\n+\t\t\t\t`data: {\"choices\":[{\"delta\":{\"content\":\"Safe output\",\"refusal\":\"Ignored\"},\"finish_reason\":\"stop\"}]}`,\n+\t\t\t\t``,\n+\t\t\t\t`data: [DONE]`,\n+\t\t\t\t``,\n+\t\t\t}, \"\\n\"),\n+\t\t\twantContent: \"Safe output\",\n+\t\t},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\t\t\tw.Header().Set(\"Content-Type\", \"text/event-stream\")\n+\t\t\t\tfmt.Fprint(w, tt.sseBody)\n+\t\t\t}))\n+\t\t\tdefer srv.Close()\n+\n+\t\t\tp := NewOpenAIProvider(\"test-openai\", \"test-key\", srv.URL, \"gpt-4o\")\n+\t\t\tvar streamed strings.Builder\n+\t\t\tresp, err := p.ChatStream(context.Background(), ChatRequest{\n+\t\t\t\tMessages: []Message{{Role: \"user\", Content: \"hi\"}},\n+\t\t\t}, func(chunk StreamChunk) {\n+\t\t\t\tstreamed.WriteString(chunk.Content)\n+\t\t\t})\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatalf(\"ChatStream() error = %v\", err)\n+\t\t\t}\n+\t\t\tif resp.Content != tt.wantContent {\n+\t\t\t\tt.Errorf(\"ChatStream() Content = %q, want %q\", resp.Content, tt.wantContent)\n+\t\t\t}\n+\t\t\tif streamed.String() != tt.wantContent {\n+\t\t\t\tt.Errorf(\"ChatStream() streamed = %q, want %q\", streamed.String(), tt.wantContent)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/providers/openai_types.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -17,6 +17,7 @@ type openAIChoice struct {\n type openAIMessage struct {\n \tRole             string            `json:\"role\"`\n \tContent          string            `json:\"content\"`\n+\tRefusal          string            `json:\"refusal,omitempty\"`\n \tReasoningContent string            `json:\"reasoning_content,omitempty\"`\n \tReasoning        string            `json:\"reasoning,omitempty\"` // Ollama alias for reasoning_content\n \tToolCalls        []openAIToolCall  `json:\"tool_calls,omitempty\"`\n@@ -86,6 +87,7 @@ type openAIStreamChoice struct {\n \n type openAIStreamDelta struct {\n \tContent          string                 `json:\"content,omitempty\"`\n+\tRefusal          string                 `json:\"refusal,omitempty\"`\n \tReasoningContent string                 `json:\"reasoning_content,omitempty\"`\n \tReasoning        string                 `json:\"reasoning,omitempty\"` // Ollama alias for reasoning_content\n \tToolCalls        []openAIStreamToolCall `json:\"tool_calls,omitempty\"`"
+  }
+ ],
+ "test_files": [
+  "internal/providers/openai_refusal_test.go"
+ ]
+}

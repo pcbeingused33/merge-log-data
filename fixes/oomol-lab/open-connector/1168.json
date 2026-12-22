@@ -1,0 +1,26 @@
+{
+ "repo": "oomol-lab/open-connector",
+ "number": 1168,
+ "url": "https://github.com/oomol-lab/open-connector/pull/1168",
+ "title": "fix(gemini): return null from extractRaiFiltering when no RAI filtering occurred",
+ "merged_at": "2026-12-21T01:45:35Z",
+ "files": [
+  {
+   "filename": "src/providers/gemini/runtime.test.ts",
+   "status": "modified",
+   "additions": 75,
+   "deletions": 1,
+   "patch": "@@ -1,7 +1,7 @@\n import type { ApiKeyProviderContext } from \"../provider-executors.ts\";\n \n import { afterEach, describe, expect, it, vi } from \"vitest\";\n-import { generateGeminiContent } from \"./runtime.ts\";\n+import { generateGeminiContent, waitForGeminiVideo } from \"./runtime.ts\";\n \n function delayedContext(delayMs: number): ApiKeyProviderContext {\n   const fetcher = (_url: string | URL | Request, init?: RequestInit) =>\n@@ -66,3 +66,77 @@ describe(\"Gemini generate_content timeout\", () => {\n     expect(fetcher).not.toHaveBeenCalled();\n   });\n });\n+\n+describe(\"Gemini waitForGeminiVideo RAI filtering\", () => {\n+  function videoContext(payload: Record<string, unknown>) {\n+    return {\n+      apiKey: \"test-key\",\n+      fetcher: vi.fn(async () => Response.json(payload)),\n+      sleep: vi.fn(async () => {}),\n+      now: () => 0,\n+      pollIntervalMs: 10,\n+      maxWaitMs: 1000,\n+    };\n+  }\n+\n+  it(\"throws 502 when done without video URLs and without RAI filtering\", async () => {\n+    const context = videoContext({ done: true, response: {} });\n+    await expect(waitForGeminiVideo({ operation_name: \"operations/123\" }, context)).rejects.toMatchObject({\n+      status: 502,\n+      message: \"gemini response did not include a usable video file\",\n+    });\n+  });\n+\n+  it(\"throws 502 when done without video URLs and raiMediaFilteredCount is 0\", async () => {\n+    const context = videoContext({\n+      done: true,\n+      metadata: { raiMediaFilteredCount: 0 },\n+      response: {},\n+    });\n+    await expect(waitForGeminiVideo({ operation_name: \"operations/123\" }, context)).rejects.toMatchObject({\n+      status: 502,\n+      message: \"gemini response did not include a usable video file\",\n+    });\n+  });\n+\n+  it(\"returns rai_filtering when RAI filter reasons are present\", async () => {\n+    const context = videoContext({\n+      done: true,\n+      response: {\n+        generateVideoResponse: {\n+          raiMediaFilteredReasons: [\"SAFETY\"],\n+          raiMediaFilteredCount: 1,\n+        },\n+      },\n+    });\n+    await expect(waitForGeminiVideo({ operation_name: \"operations/123\" }, context)).resolves.toEqual({\n+      success: false,\n+      rai_filtering: {\n+        filtered: true,\n+        filtered_count: 1,\n+        filter_reasons: [\"SAFETY\"],\n+        message: \"Gemini blocked video generation: SAFETY\",\n+      },\n+    });\n+  });\n+\n+  it(\"returns rai_filtering when positive raiMediaFilteredCount is present without reasons\", async () => {\n+    const context = videoContext({\n+      done: true,\n+      response: {\n+        generateVideoResponse: {\n+          raiMediaFilteredCount: 2,\n+        },\n+      },\n+    });\n+    await expect(waitForGeminiVideo({ operation_name: \"operations/123\" }, context)).resolves.toEqual({\n+      success: false,\n+      rai_filtering: {\n+        filtered: true,\n+        filtered_count: 2,\n+        filter_reasons: [],\n+        message: \"Gemini blocked video generation due to RAI filtering.\",\n+      },\n+    });\n+  });\n+});"
+  },
+  {
+   "filename": "src/providers/gemini/runtime.ts",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -822,9 +822,10 @@ function extractRaiFiltering(payload: Record<string, unknown>): GeminiRaiFilteri\n     optionalInteger(metadata?.filtered_count) ??\n     optionalInteger(metadata?.raiMediaFilteredCount) ??\n     optionalInteger(metadata?.rai_media_filtered_count) ??\n-    filterReasons.length;\n+    optionalInteger(responseDetails?.raiMediaFilteredCount) ??\n+    optionalInteger(responseDetails?.rai_media_filtered_count);\n \n-  if (filterReasons.length === 0 && filteredCount === undefined) {\n+  if (filterReasons.length === 0 && (filteredCount === undefined || filteredCount <= 0)) {\n     return null;\n   }\n "
+  }
+ ],
+ "test_files": [
+  "src/providers/gemini/runtime.test.ts"
+ ]
+}

@@ -1,0 +1,92 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 5201,
+ "url": "https://github.com/dagucloud/dagu/pull/5201",
+ "title": "fix(agent): keep large integers in tool call arguments",
+ "merged_at": "2026-12-19T11:25:52Z",
+ "files": [
+  {
+   "filename": "internal/cmn/value/resolve_json.go",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -4,6 +4,7 @@\n package value\n \n import (\n+\t\"bytes\"\n \t\"context\"\n \t\"encoding/json\"\n \t\"fmt\"\n@@ -48,6 +49,26 @@ func parseJSONValue(ctx context.Context, varName, jsonStr string) (any, bool) {\n \treturn NormalizeJSONNumbers(raw), true\n }\n \n+// DecodeJSONObject decodes data as one JSON object, accepting the same input\n+// as json.Unmarshal. Numbers decode to float64, except an integer a float64\n+// cannot hold exactly, which stays a json.Number with every digit. JSON null\n+// gives a nil map.\n+func DecodeJSONObject(data []byte) (map[string]any, error) {\n+\t// json.Unmarshal checks the syntax and the float64 range of each number,\n+\t// and reports a failure in its usual form.\n+\tif err := json.Unmarshal(data, new(map[string]any)); err != nil {\n+\t\treturn nil, err\n+\t}\n+\tvar object map[string]any\n+\tdecoder := json.NewDecoder(bytes.NewReader(data))\n+\tdecoder.UseNumber()\n+\tif err := decoder.Decode(&object); err != nil {\n+\t\treturn nil, err\n+\t}\n+\tNormalizeJSONNumbers(object)\n+\treturn object, nil\n+}\n+\n // maxExactInt is the largest magnitude a float64 represents without rounding.\n const maxExactInt = 1 << 53\n "
+  },
+  {
+   "filename": "internal/llm/providers/anthropic/anthropic.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 7,
+   "patch": "@@ -301,10 +301,10 @@ func (p *Provider) processMessages(reqMessages []llm.Message) (string, []message\n \t\t\t\t}\n \t\t\t\tfor _, tc := range m.ToolCalls {\n \t\t\t\t\t// Parse arguments from JSON string\n-\t\t\t\t\tvar input map[string]any\n+\t\t\t\t\tvar input map[string]json.RawMessage\n \t\t\t\t\tif tc.Function.Arguments != \"\" {\n \t\t\t\t\t\tif err := json.Unmarshal([]byte(tc.Function.Arguments), &input); err != nil {\n-\t\t\t\t\t\t\tinput = map[string]any{}\n+\t\t\t\t\t\t\tinput = map[string]json.RawMessage{}\n \t\t\t\t\t\t}\n \t\t\t\t\t}\n \t\t\t\t\tcontentBlocks = append(contentBlocks, map[string]any{\n@@ -643,11 +643,11 @@ type outputConfig struct {\n }\n \n type contentBlock struct {\n-\tType  string         `json:\"type\"`\n-\tText  string         `json:\"text,omitempty\"`\n-\tID    string         `json:\"id,omitempty\"`    // For tool_use blocks\n-\tName  string         `json:\"name,omitempty\"`  // For tool_use blocks\n-\tInput map[string]any `json:\"input,omitempty\"` // For tool_use blocks\n+\tType  string                     `json:\"type\"`\n+\tText  string                     `json:\"text,omitempty\"`\n+\tID    string                     `json:\"id,omitempty\"`    // For tool_use blocks\n+\tName  string                     `json:\"name,omitempty\"`  // For tool_use blocks\n+\tInput map[string]json.RawMessage `json:\"input,omitempty\"` // For tool_use blocks\n }\n \n type messagesResponse struct {"
+  },
+  {
+   "filename": "internal/llm/providers/anthropic/anthropic_test.go",
+   "status": "modified",
+   "additions": 39,
+   "deletions": 0,
+   "patch": "@@ -8,6 +8,8 @@ import (\n \t\"encoding/json\"\n \t\"errors\"\n \t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n \t\"strings\"\n \t\"testing\"\n \n@@ -654,3 +656,40 @@ func TestStreamResponse_PrematureEOF(t *testing.T) {\n \trequire.NoError(t, stopped.Error)\n \tassert.Equal(t, \"end_turn\", stopped.FinishReason)\n }\n+\n+// Integers beyond float64 precision, such as record IDs, must survive both\n+// reading a tool call and sending it back in the history.\n+func TestToolCallArguments_PreserveLargeIntegers(t *testing.T) {\n+\tt.Parallel()\n+\n+\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {\n+\t\t_, _ = io.WriteString(w, `{\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"get_order\",\"input\":{\"order_id\":1234567890123456789}}],\"stop_reason\":\"tool_use\"}`)\n+\t}))\n+\tdefer server.Close()\n+\n+\tprovider, err := New(llm.Config{APIKey: \"test-key\", BaseURL: server.URL})\n+\trequire.NoError(t, err)\n+\n+\treq := &llm.ChatRequest{\n+\t\tModel:    \"claude-sonnet-4-5\",\n+\t\tMessages: []llm.Message{{Role: llm.RoleUser, Content: \"look up the order\"}},\n+\t}\n+\tresp, err := provider.Chat(context.Background(), req)\n+\trequire.NoError(t, err)\n+\trequire.Len(t, resp.ToolCalls, 1)\n+\tassert.Equal(t, `{\"order_id\":1234567890123456789}`, resp.ToolCalls[0].Function.Arguments)\n+\n+\t// Without ProviderState, the history is rebuilt from the tool calls.\n+\treq.Messages = append(req.Messages,\n+\t\tllm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{\n+\t\t\tID: \"call_0\", Type: \"function\",\n+\t\t\tFunction: llm.ToolCallFunction{Name: \"get_order\", Arguments: `{\"order_id\":9007199254740993}`},\n+\t\t}}},\n+\t\tllm.Message{Role: llm.RoleTool, ToolCallID: \"call_0\", Content: \"shipped\"},\n+\t)\n+\tconcrete, ok := provider.(*Provider)\n+\trequire.True(t, ok)\n+\tbody, err := concrete.buildRequestBody(req, false)\n+\trequire.NoError(t, err)\n+\tassert.Contains(t, string(body), `\"order_id\":9007199254740993`)\n+}"
+  },
+  {
+   "filename": "internal/llm/providers/gemini/gemini.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 4,
+   "patch": "@@ -261,10 +261,10 @@ func (p *Provider) processMessages(reqMessages []llm.Message) (*systemInstructio\n \t\t\t\t}\n \t\t\t\tfor _, tc := range m.ToolCalls {\n \t\t\t\t\t// Parse arguments from JSON string\n-\t\t\t\t\tvar args map[string]any\n+\t\t\t\t\tvar args map[string]json.RawMessage\n \t\t\t\t\tif tc.Function.Arguments != \"\" {\n \t\t\t\t\t\tif err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {\n-\t\t\t\t\t\t\targs = map[string]any{}\n+\t\t\t\t\t\t\targs = map[string]json.RawMessage{}\n \t\t\t\t\t\t}\n \t\t\t\t\t}\n \t\t\t\t\tparts = append(parts, part{\n@@ -598,8 +598,8 @@ type inlineData struct {\n \n // Function calling types\n type functionCallPart struct {\n-\tName string         `json:\"name\"`\n-\tArgs map[string]any `json:\"args\"`\n+\tName string                     `json:\"name\"`\n+\tArgs map[string]json.RawMessage `json:\"args\"`\n }\n \n type functionResponsePart struct {"
+  },
+  {
+   "filename": "internal/llm/providers/gemini/gemini_test.go",
+   "status": "modified",
+   "additions": 39,
+   "deletions": 0,
+   "patch": "@@ -7,6 +7,8 @@ import (\n \t\"context\"\n \t\"encoding/json\"\n \t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n \t\"strings\"\n \t\"testing\"\n \n@@ -816,3 +818,40 @@ func TestStreamResponse_PromptBlocked(t *testing.T) {\n \trequire.NotNil(t, got[0].Usage)\n \tassert.Equal(t, 12, got[0].Usage.PromptTokens)\n }\n+\n+// Integers beyond float64 precision, such as record IDs, must survive both\n+// reading a tool call and sending it back in the history.\n+func TestToolCallArguments_PreserveLargeIntegers(t *testing.T) {\n+\tt.Parallel()\n+\n+\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {\n+\t\t_, _ = io.WriteString(w, `{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"get_order\",\"args\":{\"order_id\":1234567890123456789}}}]},\"finishReason\":\"STOP\"}]}`)\n+\t}))\n+\tdefer server.Close()\n+\n+\tprovider, err := New(llm.Config{APIKey: \"test-key\", BaseURL: server.URL})\n+\trequire.NoError(t, err)\n+\n+\treq := &llm.ChatRequest{\n+\t\tModel:    \"gemini-2.5-flash\",\n+\t\tMessages: []llm.Message{{Role: llm.RoleUser, Content: \"look up the order\"}},\n+\t}\n+\tresp, err := provider.Chat(context.Background(), req)\n+\trequire.NoError(t, err)\n+\trequire.Len(t, resp.ToolCalls, 1)\n+\tassert.Equal(t, `{\"order_id\":1234567890123456789}`, resp.ToolCalls[0].Function.Arguments)\n+\n+\t// Without ProviderState, the history is rebuilt from the tool calls.\n+\treq.Messages = append(req.Messages,\n+\t\tllm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{\n+\t\t\tID: \"call_0\", Type: \"function\",\n+\t\t\tFunction: llm.ToolCallFunction{Name: \"get_order\", Arguments: `{\"order_id\":9007199254740993}`},\n+\t\t}}},\n+\t\tllm.Message{Role: llm.RoleTool, ToolCallID: \"call_0\", Content: \"shipped\"},\n+\t)\n+\tconcrete, ok := provider.(*Provider)\n+\trequire.True(t, ok)\n+\tbody, err := concrete.buildRequestBody(req)\n+\trequire.NoError(t, err)\n+\tassert.Contains(t, string(body), `\"order_id\":9007199254740993`)\n+}"
+  },
+  {
+   "filename": "internal/runtime/agentloop/agentloop_test.go",
+   "status": "modified",
+   "additions": 34,
+   "deletions": 0,
+   "patch": "@@ -638,3 +638,37 @@ func transcriptOf(s *agentloop.State) string {\n \t}\n \treturn out.String()\n }\n+\n+// Integers beyond float64 precision keep every digit at any depth. Other\n+// numbers are normalized: 1.50 becomes 1.5.\n+func TestPlanner_ToolCallParamsPreserveLargeIntegers(t *testing.T) {\n+\tt.Parallel()\n+\n+\tprovider := &stubProvider{response: &llm.ChatResponse{\n+\t\tFinishReason: \"tool_calls\",\n+\t\tToolCalls: []llm.ToolCall{{\n+\t\t\tID:   \"call_alpha\",\n+\t\t\tType: \"function\",\n+\t\t\tFunction: llm.ToolCallFunction{\n+\t\t\t\tName:      \"alpha\",\n+\t\t\t\tArguments: `{\"id\":1234567890123456789,\"ids\":[9007199254740993,1.50],\"rate\":1.50}`,\n+\t\t\t},\n+\t\t}},\n+\t}}\n+\tdag := &ir.DAG{\n+\t\tType:  ir.TypeAgent,\n+\t\tSteps: []ir.Step{{Name: \"alpha\"}},\n+\t\tTasks: []ir.AgentTask{{Name: \"done\", Description: \"The action ran.\"}},\n+\t}\n+\tcatalog, err := agentloop.NewCatalog(t.Context(), dag)\n+\trequire.NoError(t, err)\n+\tplanner := agentloop.NewPlanner(\n+\t\tprovider, &ir.LLMConfig{Model: \"test\"}, catalog, \"\", nil)\n+\n+\tdecisions, err := planner.Next(t.Context(), agentloop.NewState(dag))\n+\trequire.NoError(t, err)\n+\trequire.Len(t, decisions, 1)\n+\tassert.Equal(t,\n+\t\t`id=\"1234567890123456789\" ids=\"[9007199254740993,1.5]\" rate=\"1.5\"`,\n+\t\tagentloop.ParamString(decisions[0].Args))\n+}"
+  },
+  {
+   "filename": "internal/runtime/agentloop/params.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -79,6 +79,9 @@ func formatArgValue(value any) string {\n \t\treturn v\n \tcase bool:\n \t\treturn strconv.FormatBool(v)\n+\tcase json.Number:\n+\t\t// Only an integer beyond float64 precision stays a json.Number.\n+\t\treturn v.String()\n \tcase float64:\n \t\t// JSON numbers decode as float64; render whole numbers without a fraction.\n \t\tif v == float64(int64(v)) {"
+  },
+  {
+   "filename": "internal/runtime/agentloop/planner.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -5,12 +5,12 @@ package agentloop\n \n import (\n \t\"context\"\n-\t\"encoding/json\"\n \t\"fmt\"\n \t\"maps\"\n \t\"slices\"\n \t\"strings\"\n \n+\tcmnvalue \"github.com/dagucloud/dagu/v2/internal/cmn/value\"\n \t\"github.com/dagucloud/dagu/v2/internal/ir\"\n \tllmpkg \"github.com/dagucloud/dagu/v2/internal/llm\"\n )\n@@ -292,8 +292,8 @@ func decodeArgs(raw string) (map[string]any, error) {\n \tif strings.TrimSpace(raw) == \"\" {\n \t\treturn map[string]any{}, nil\n \t}\n-\tvar args map[string]any\n-\tif err := json.Unmarshal([]byte(raw), &args); err != nil {\n+\targs, err := cmnvalue.DecodeJSONObject([]byte(raw))\n+\tif err != nil {\n \t\treturn nil, err\n \t}\n \tif args == nil {"
+  },
+  {
+   "filename": "internal/runtime/builtin/internal/agenttools/bridge.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -17,6 +17,7 @@ import (\n \t\"github.com/dagucloud/dagu/v2/internal/agentcli\"\n \t\"github.com/dagucloud/dagu/v2/internal/cmn/logger\"\n \t\"github.com/dagucloud/dagu/v2/internal/cmn/masking\"\n+\tcmnvalue \"github.com/dagucloud/dagu/v2/internal/cmn/value\"\n \t\"github.com/dagucloud/dagu/v2/internal/ir\"\n \tllmpkg \"github.com/dagucloud/dagu/v2/internal/llm\"\n \tmcpsdk \"github.com/modelcontextprotocol/go-sdk/mcp\"\n@@ -300,9 +301,11 @@ func (b *Bridge) handleCall(ctx context.Context, req *mcpsdk.CallToolRequest) (*\n func (b *Bridge) holdsSecret(name string, arguments json.RawMessage) bool {\n \tvar args map[string]any\n \tif len(arguments) > 0 {\n-\t\tif err := json.Unmarshal(arguments, &args); err != nil {\n+\t\tdecoded, err := cmnvalue.DecodeJSONObject(arguments)\n+\t\tif err != nil {\n \t\t\treturn false\n \t\t}\n+\t\targs = decoded\n \t}\n \tif holdsMatch(args, b.masker.Matches) {\n \t\treturn true"
+  },
+  {
+   "filename": "internal/runtime/builtin/internal/agenttools/tool_executor.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 3,
+   "patch": "@@ -183,14 +183,16 @@ func (e *ToolExecutor) executeToolCall(ctx context.Context, tc llmpkg.ToolCall)\n \t// Parse the arguments from JSON string\n \tvar args map[string]any\n \tif tc.Function.Arguments != \"\" {\n-\t\tif err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {\n+\t\tdecoded, err := cmnvalue.DecodeJSONObject([]byte(tc.Function.Arguments))\n+\t\tif err != nil {\n \t\t\tlogger.Error(ctx, \"Failed to parse tool arguments\", tag.Error(err))\n \t\t\treturn ir.ToolResult{\n \t\t\t\tToolCallID: tc.ID,\n \t\t\t\tName:       toolName,\n \t\t\t\tError:      fmt.Sprintf(\"failed to parse arguments: %v\", err),\n \t\t\t}, ir.SubDAGRun{}, false\n \t\t}\n+\t\targs = decoded\n \t}\n \n \tlogger.Debug(ctx, \"Parsed tool arguments\", slog.Any(\"args\", args))\n@@ -409,8 +411,9 @@ func formatArgValue(value any) string {\n \tswitch v := value.(type) {\n \tcase string:\n \t\treturn v\n-\tcase float64:\n-\t\t// JSON numbers decode as float64 and insert in decimal form.\n+\tcase float64, json.Number:\n+\t\t// Numbers insert in decimal form; an integer beyond float64 precision\n+\t\t// stays a json.Number and keeps every digit.\n \t\treturn cmnvalue.FormatScalar(v)\n \tcase bool:\n \t\treturn fmt.Sprintf(\"%t\", v)"
+  },
+  {
+   "filename": "internal/runtime/builtin/internal/agenttools/tool_executor_test.go",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -10,6 +10,7 @@ import (\n \t\"strings\"\n \t\"testing\"\n \n+\t\"github.com/dagucloud/dagu/v2/internal/cmn/masking\"\n \t\"github.com/dagucloud/dagu/v2/internal/ir\"\n \tllmpkg \"github.com/dagucloud/dagu/v2/internal/llm\"\n \t\"github.com/dagucloud/dagu/v2/internal/runctx\"\n@@ -371,3 +372,30 @@ func TestNewToolExecutor(t *testing.T) {\n \t\tassert.NotNil(t, executor.runningDAGs)\n \t})\n }\n+\n+// Integers beyond float64 precision keep every digit at any depth. Other\n+// numbers are normalized: 1.50 becomes 1.5.\n+func TestToolParamsPreserveLargeIntegers(t *testing.T) {\n+\tt.Parallel()\n+\n+\tlookup := toolDAG(\"lookup\", \"Lookup\", \"ID\", \"IDS\", \"RATE\")\n+\tctx := catalogContext(t, map[string]*ir.DAG{\"lookup\": lookup})\n+\tregistry, err := BuildToolRegistry(ctx, &ir.LLMConfig{ToolEntries: []ir.ToolEntry{dagEntry(\"lookup\")}})\n+\trequire.NoError(t, err)\n+\n+\tresults := NewToolExecutor(registry, t.TempDir()).ExecuteToolCalls(ctx, []llmpkg.ToolCall{\n+\t\t{ID: \"call\", Function: llmpkg.ToolCallFunction{\n+\t\t\tName:      \"lookup\",\n+\t\t\tArguments: `{\"ID\":1234567890123456789,\"IDS\":[9007199254740993,1.50],\"RATE\":1.50}`,\n+\t\t}},\n+\t})\n+\trequire.Len(t, results, 1)\n+\tassert.Equal(t, `{\"ID\":\"1234567890123456789\",\"IDS\":\"[9007199254740993,1.5]\",\"RATE\":\"1.5\"}`, results[0].SubRun.Params)\n+\n+\t// A numeric secret is found with every digit, as the child run gets it.\n+\tbridge := &Bridge{\n+\t\tmasker:   masking.NewValueMasker([]string{\"9007199254740993\"}),\n+\t\texecutor: NewToolExecutor(registry, t.TempDir()),\n+\t}\n+\tassert.True(t, bridge.holdsSecret(\"lookup\", []byte(`{\"ID\":9007199254740993}`)))\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/llm/providers/anthropic/anthropic_test.go",
+  "internal/llm/providers/gemini/gemini_test.go",
+  "internal/runtime/agentloop/agentloop_test.go",
+  "internal/runtime/builtin/internal/agenttools/tool_executor_test.go"
+ ]
+}

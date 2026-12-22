@@ -1,0 +1,26 @@
+{
+ "repo": "oomol-lab/open-connector",
+ "number": 1152,
+ "url": "https://github.com/oomol-lab/open-connector/pull/1152",
+ "title": "fix(tinypng): preserve non-JSON error bodies in readTinypngError",
+ "merged_at": "2026-12-19T03:51:51Z",
+ "files": [
+  {
+   "filename": "src/providers/tinypng/runtime.test.ts",
+   "status": "added",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,52 @@\n+import { describe, expect, it } from \"vitest\";\n+import { ProviderRequestError } from \"../provider-runtime.ts\";\n+import { validateTinypngCredential } from \"./runtime.ts\";\n+\n+describe(\"tinypng error handling\", () => {\n+  it(\"preserves non-JSON error response bodies instead of failing on a consumed stream\", async () => {\n+    const fetcher: typeof fetch = async () =>\n+      new Response(\"Upstream gateway timeout\", {\n+        status: 502,\n+        headers: { \"content-type\": \"text/plain\" },\n+      });\n+\n+    await expect(validateTinypngCredential({ apiKey: \"test-key\" }, fetcher)).rejects.toThrowError(\n+      new ProviderRequestError(502, \"Upstream gateway timeout\"),\n+    );\n+  });\n+\n+  it(\"extracts structured JSON error messages\", async () => {\n+    const fetcher: typeof fetch = async () =>\n+      new Response(JSON.stringify({ error: \"Unauthorized\", message: \"Credentials are invalid.\" }), {\n+        status: 401,\n+        headers: { \"content-type\": \"application/json\" },\n+      });\n+\n+    await expect(validateTinypngCredential({ apiKey: \"bad-key\" }, fetcher)).rejects.toThrowError(\n+      new ProviderRequestError(400, \"Credentials are invalid.\"),\n+    );\n+  });\n+\n+  it(\"falls back to status message when error body is empty\", async () => {\n+    const fetcher: typeof fetch = async () =>\n+      new Response(\"\", {\n+        status: 503,\n+      });\n+\n+    await expect(validateTinypngCredential({ apiKey: \"test-key\" }, fetcher)).rejects.toThrowError(\n+      new ProviderRequestError(503, \"tinypng request failed with 503\"),\n+    );\n+  });\n+\n+  it(\"falls back to status message for non-object JSON error bodies\", async () => {\n+    const fetcher: typeof fetch = async () =>\n+      new Response('\"Rate limited\"', {\n+        status: 429,\n+        headers: { \"content-type\": \"application/json\" },\n+      });\n+\n+    await expect(validateTinypngCredential({ apiKey: \"test-key\" }, fetcher)).rejects.toThrowError(\n+      new ProviderRequestError(429, \"tinypng request failed with 429\"),\n+    );\n+  });\n+});"
+  },
+  {
+   "filename": "src/providers/tinypng/runtime.ts",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 11,
+   "patch": "@@ -12,7 +12,7 @@ import {\n   requiredString,\n } from \"../../core/cast.ts\";\n import { assertPublicHttpUrl, storeResponseInTransit } from \"../../core/request.ts\";\n-import { ProviderRequestError, providerUserAgent } from \"../provider-runtime.ts\";\n+import { ProviderRequestError, providerUserAgent, readProviderErrorTextBody } from \"../provider-runtime.ts\";\n \n export const tinypngApiBaseUrl: string = \"https://api.tinify.com\";\n const tinypngShrinkUrl = `${tinypngApiBaseUrl}/shrink`;\n@@ -315,20 +315,21 @@ async function readTinypngJson<T>(response: Response, actionName: TinypngActionN\n }\n \n async function readTinypngError(response: Response) {\n+  const fallback = `tinypng request failed with ${response.status}`;\n+  const rawText = (await readProviderErrorTextBody(response, \"tinypng error response\")).trim();\n+  if (!rawText) {\n+    return { error: \"provider_error\", message: fallback };\n+  }\n   try {\n-    const payload = (await response.json()) as {\n-      error?: unknown;\n-      message?: unknown;\n-    };\n+    const payload = optionalRecord(JSON.parse(rawText));\n+    if (!payload) {\n+      return { error: \"provider_error\", message: fallback };\n+    }\n     return {\n       error: typeof payload.error === \"string\" ? payload.error : \"provider_error\",\n-      message: typeof payload.message === \"string\" ? payload.message : `tinypng request failed with ${response.status}`,\n+      message: typeof payload.message === \"string\" ? payload.message : fallback,\n     };\n   } catch {\n-    const message = (await response.text().catch(() => \"\")) || `tinypng request failed with ${response.status}`;\n-    return {\n-      error: \"provider_error\",\n-      message,\n-    };\n+    return { error: \"provider_error\", message: rawText };\n   }\n }"
+  }
+ ],
+ "test_files": [
+  "src/providers/tinypng/runtime.test.ts"
+ ]
+}

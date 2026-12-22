@@ -1,0 +1,75 @@
+{
+ "repo": "fim-ai/fim-one",
+ "number": 117,
+ "url": "https://github.com/fim-ai/fim-one/pull/117",
+ "title": "fix(web): escape SQL LIKE wildcards in search filters",
+ "merged_at": "2026-12-20T04:05:00Z",
+ "files": [
+  {
+   "filename": "docs/changelog.mdx",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -160,6 +160,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions corresp\n \n ### Fixed\n \n+- Search treats `%` and `_` as literal characters.\n - A late Stripe `customer.subscription.updated` event no longer reactivates a subscription that is already canceled. If that event carries a new plan, the plan still updates.\n - Localized docs pages no longer include translator placeholder comments that broke the Mintlify docs build.\n - HTTP 429 and 5xx responses raised as httpx status errors are retried."
+  },
+  {
+   "filename": "src/fim_one/web/api/admin.py",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 7,
+   "patch": "@@ -614,8 +614,10 @@ async def list_users(\n     count_query = select(func.count()).select_from(User)\n \n     if q:\n-        pattern = f\"%{q}%\"\n-        filter_clause = or_(User.username.ilike(pattern), User.email.ilike(pattern))\n+        filter_clause = or_(\n+            User.username.icontains(q, autoescape=True),\n+            User.email.icontains(q, autoescape=True),\n+        )\n         query = query.where(filter_clause)\n         count_query = count_query.where(filter_clause)\n \n@@ -1893,8 +1895,13 @@ async def list_all_conversations(\n     if user_id:\n         stmt = stmt.where(Conversation.user_id == user_id)\n     if q:\n-        like = f\"%{q}%\"\n-        stmt = stmt.where(or_(Conversation.title.ilike(like), User.username.ilike(like), User.email.ilike(like)))\n+        stmt = stmt.where(\n+            or_(\n+                Conversation.title.icontains(q, autoescape=True),\n+                User.username.icontains(q, autoescape=True),\n+                User.email.icontains(q, autoescape=True),\n+            )\n+        )\n \n     count_stmt = select(func.count()).select_from(stmt.subquery())\n     total = (await db.execute(count_stmt)).scalar_one()\n@@ -4156,9 +4163,9 @@ async def list_billing_subscriptions(\n         base_stmt = base_stmt.where(BillingPlan.slug == plan_slug)\n         count_stmt = count_stmt.where(BillingPlan.slug == plan_slug)\n     if search:\n-        pattern = f\"%{search}%\"\n-        base_stmt = base_stmt.where(User.email.ilike(pattern))\n-        count_stmt = count_stmt.where(User.email.ilike(pattern))\n+        email_match = User.email.icontains(search, autoescape=True)\n+        base_stmt = base_stmt.where(email_match)\n+        count_stmt = count_stmt.where(email_match)\n \n     total_result = await db.execute(count_stmt)\n     total = int(total_result.scalar_one() or 0)"
+  },
+  {
+   "filename": "src/fim_one/web/api/admin_eval.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 2,
+   "patch": "@@ -126,8 +126,7 @@ async def list_eval_datasets(\n     count_base = select(EvalDataset)\n \n     if q:\n-        pattern = f\"%{q}%\"\n-        filter_clause = EvalDataset.name.ilike(pattern)\n+        filter_clause = EvalDataset.name.icontains(q, autoescape=True)\n         stmt = stmt.where(filter_clause)\n         count_base = count_base.where(filter_clause)\n "
+  },
+  {
+   "filename": "src/fim_one/web/api/admin_resources.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 4,
+   "patch": "@@ -122,8 +122,7 @@ async def list_all_agents(\n     count_base = select(Agent)\n \n     if q:\n-        pattern = f\"%{q}%\"\n-        filter_clause = Agent.name.ilike(pattern)\n+        filter_clause = Agent.name.icontains(q, autoescape=True)\n         stmt = stmt.where(filter_clause)\n         count_base = count_base.where(filter_clause)\n \n@@ -263,8 +262,7 @@ async def list_all_knowledge_bases(\n     count_base = select(KnowledgeBase)\n \n     if q:\n-        pattern = f\"%{q}%\"\n-        filter_clause = KnowledgeBase.name.ilike(pattern)\n+        filter_clause = KnowledgeBase.name.icontains(q, autoescape=True)\n         stmt = stmt.where(filter_clause)\n         count_base = count_base.where(filter_clause)\n "
+  },
+  {
+   "filename": "src/fim_one/web/api/admin_skills.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 2,
+   "patch": "@@ -120,8 +120,7 @@ async def list_all_skills(\n     count_base = select(Skill)\n \n     if q:\n-        pattern = f\"%{q}%\"\n-        filter_clause = Skill.name.ilike(pattern)\n+        filter_clause = Skill.name.icontains(q, autoescape=True)\n         stmt = stmt.where(filter_clause)\n         count_base = count_base.where(filter_clause)\n "
+  },
+  {
+   "filename": "src/fim_one/web/api/admin_workflows.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 2,
+   "patch": "@@ -115,8 +115,7 @@ async def list_all_workflows(\n     count_base = select(Workflow)\n \n     if search:\n-        pattern = f\"%{search}%\"\n-        filter_clause = Workflow.name.ilike(pattern)\n+        filter_clause = Workflow.name.icontains(search, autoescape=True)\n         stmt = stmt.where(filter_clause)\n         count_base = count_base.where(filter_clause)\n "
+  },
+  {
+   "filename": "src/fim_one/web/api/conversations.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -161,16 +161,16 @@ async def list_conversations(\n     if q:\n         # EXISTS rather than a join + DISTINCT: DISTINCT over the whole row\n         # fails on PostgreSQL, which has no equality for the JSON ``kb_ids``.\n-        pattern = f\"%{q}%\"\n         message_matches = (\n             select(Message.id)\n             .where(\n                 Message.conversation_id == Conversation.id,\n-                Message.content.ilike(pattern),\n+                Message.content.icontains(q, autoescape=True),\n             )\n             .exists()\n         )\n-        base = base.where(or_(Conversation.title.ilike(pattern), message_matches))\n+        title_matches = Conversation.title.icontains(q, autoescape=True)\n+        base = base.where(or_(title_matches, message_matches))\n \n     count_result = await db.execute(\n         select(func.count()).select_from(base.subquery())"
+  },
+  {
+   "filename": "src/fim_one/web/api/organizations.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 2,
+   "patch": "@@ -911,9 +911,11 @@ async def admin_list_orgs(\n     \"\"\"List all organizations (paginated). Admin only.\"\"\"\n     base = select(Organization)\n     if search:\n-        pattern = f\"%{search}%\"\n         base = base.where(\n-            or_(Organization.name.ilike(pattern), Organization.slug.ilike(pattern))\n+            or_(\n+                Organization.name.icontains(search, autoescape=True),\n+                Organization.slug.icontains(search, autoescape=True),\n+            )\n         )\n \n     count_result = await db.execute("
+  },
+  {
+   "filename": "tests/test_search_like_wildcards.py",
+   "status": "added",
+   "additions": 167,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,167 @@\n+\"\"\"Search boxes treat ``%`` and ``_`` as literal characters.\"\"\"\n+\n+from __future__ import annotations\n+\n+from collections.abc import AsyncIterator\n+from datetime import UTC, datetime\n+from typing import Any\n+\n+import pytest\n+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine\n+\n+from fim_one.db.base import Base\n+from fim_one.web.api.admin import (\n+    list_all_conversations,\n+    list_billing_subscriptions,\n+    list_users,\n+)\n+from fim_one.web.api.admin_eval import list_eval_datasets\n+from fim_one.web.api.admin_resources import list_all_agents, list_all_knowledge_bases\n+from fim_one.web.api.admin_skills import list_all_skills\n+from fim_one.web.api.admin_workflows import list_all_workflows\n+from fim_one.web.api.conversations import list_conversations\n+from fim_one.web.api.organizations import admin_list_orgs\n+from fim_one.web.models import (\n+    Agent,\n+    BillingPlan,\n+    Conversation,\n+    EvalDataset,\n+    KnowledgeBase,\n+    Message,\n+    Organization,\n+    Skill,\n+    Subscription,\n+    User,\n+    Workflow,\n+)\n+\n+NAMES = (\"a_b\", \"axb\", \"100% done\", \"1000 done\")\n+\n+\n+@pytest.fixture\n+async def db() -> AsyncIterator[AsyncSession]:\n+    engine = create_async_engine(\"sqlite+aiosqlite://\")\n+    async with engine.begin() as conn:\n+        await conn.run_sync(Base.metadata.create_all)\n+    async with async_sessionmaker(engine, expire_on_commit=False)() as session:\n+        owner = User(id=\"owner\", username=\"owner\", email=\"owner@example.com\")\n+        session.add(owner)\n+        await session.flush()\n+        for i, name in enumerate(NAMES):\n+            session.add_all(\n+                [\n+                    User(id=f\"u{i}\", username=name, email=f\"u{i}@example.com\"),\n+                    Conversation(id=f\"c{i}\", user_id=\"owner\", title=name, mode=\"react\"),\n+                    Organization(id=f\"o{i}\", name=name, slug=f\"org-{i}\", owner_id=\"owner\"),\n+                    Agent(id=f\"a{i}\", user_id=\"owner\", name=name),\n+                    KnowledgeBase(id=f\"k{i}\", user_id=\"owner\", name=name),\n+                    Skill(id=f\"s{i}\", user_id=\"owner\", name=name, content=\"x\"),\n+                    Workflow(id=f\"w{i}\", user_id=\"owner\", name=name, blueprint={}),\n+                    EvalDataset(id=f\"e{i}\", user_id=\"owner\", name=name),\n+                ]\n+            )\n+        await session.commit()\n+        yield session\n+    await engine.dispose()\n+\n+\n+async def _total(endpoint: str, q: str, db: AsyncSession) -> int:\n+    admin: Any = await db.get(User, \"owner\")\n+    paged: dict[str, Any] = {\"page\": 1, \"size\": 50, \"db\": db}\n+    if endpoint == \"conversations\":\n+        res: Any = await list_conversations(\n+            conv_status=\"active\", q=q, business_ref=None, current_user=admin, **paged\n+        )\n+    elif endpoint == \"admin_conversations\":\n+        res = await list_all_conversations(user_id=None, q=q, current_user=admin, **paged)\n+    elif endpoint == \"organizations\":\n+        res = await admin_list_orgs(search=q, _admin=admin, **paged)\n+    elif endpoint == \"workflows\":\n+        res = await list_all_workflows(search=q, status=None, current_user=admin, **paged)\n+    else:\n+        lister = {\n+            \"users\": list_users,\n+            \"agents\": list_all_agents,\n+            \"knowledge_bases\": list_all_knowledge_bases,\n+            \"skills\": list_all_skills,\n+            \"eval_datasets\": list_eval_datasets,\n+        }[endpoint]\n+        res = await lister(q=q, current_user=admin, **paged)\n+    return int(res.total)\n+\n+\n+@pytest.mark.parametrize(\"q\", [\"a_b\", \"100%\"])\n+@pytest.mark.parametrize(\n+    \"endpoint\",\n+    [\n+        \"conversations\",\n+        \"admin_conversations\",\n+        \"users\",\n+        \"organizations\",\n+        \"agents\",\n+        \"knowledge_bases\",\n+        \"skills\",\n+        \"workflows\",\n+        \"eval_datasets\",\n+    ],\n+)\n+async def test_wildcards_match_literally(endpoint: str, q: str, db: AsyncSession) -> None:\n+    assert await _total(endpoint, q, db) == 1\n+\n+\n+async def test_message_content_wildcards_match_literally(db: AsyncSession) -> None:\n+    db.add_all(\n+        [\n+            Message(id=\"m0\", conversation_id=\"c0\", role=\"user\", content=\"x_y\"),\n+            Message(id=\"m1\", conversation_id=\"c1\", role=\"user\", content=\"xzy\"),\n+        ]\n+    )\n+    await db.commit()\n+\n+    assert await _total(\"conversations\", \"x_y\", db) == 1\n+\n+\n+async def test_billing_email_search_matches_literally(db: AsyncSession) -> None:\n+    admin: Any = await db.get(User, \"owner\")\n+    db.add(User(id=\"b\", username=\"b\", email=\"a_b@example.com\"))\n+    db.add(User(id=\"c\", username=\"c\", email=\"axb@example.com\"))\n+    db.add(BillingPlan(id=1, slug=\"pro\", name=\"Pro\", monthly_token_quota=0))\n+    await db.flush()\n+    now = datetime(2026, 1, 1, tzinfo=UTC)\n+    db.add(\n+        Subscription(\n+            user_id=\"b\",\n+            plan_id=1,\n+            stripe_subscription_id=\"sub_b\",\n+            stripe_price_id=\"price_1\",\n+            status=\"active\",\n+            current_period_start=now,\n+            current_period_end=now,\n+            updated_at=now,\n+        )\n+    )\n+    db.add(\n+        Subscription(\n+            user_id=\"c\",\n+            plan_id=1,\n+            stripe_subscription_id=\"sub_c\",\n+            stripe_price_id=\"price_1\",\n+            status=\"active\",\n+            current_period_start=now,\n+            current_period_end=now,\n+            updated_at=now,\n+        )\n+    )\n+    await db.commit()\n+\n+    res: Any = await list_billing_subscriptions(\n+        status=None,\n+        plan_slug=None,\n+        search=\"a_b\",\n+        limit=50,\n+        offset=0,\n+        current_user=admin,\n+        db=db,\n+    )\n+\n+    assert res.total == 1"
+  }
+ ],
+ "test_files": [
+  "tests/test_search_like_wildcards.py"
+ ]
+}

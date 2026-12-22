@@ -1,0 +1,33 @@
+{
+ "repo": "useplunk/plunk",
+ "number": 653,
+ "url": "https://github.com/useplunk/plunk/pull/653",
+ "title": "fix: strip trailing slashes from URI environment constants",
+ "merged_at": "2026-12-19T08:11:28Z",
+ "files": [
+  {
+   "filename": "apps/api/src/app/__tests__/constants.test.ts",
+   "status": "added",
+   "additions": 71,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,71 @@\n+import {afterEach, describe, expect, it, vi} from 'vitest';\n+\n+const BASE_ENV: Record<string, string> = {\n+  JWT_SECRET: 'test-jwt-secret',\n+  API_URI: 'https://api.example.com',\n+  DASHBOARD_URI: 'https://app.example.com',\n+  LANDING_URI: 'https://example.com',\n+  WIKI_URI: 'https://wiki.example.com',\n+  AWS_SES_REGION: 'us-east-1',\n+  AWS_SES_ACCESS_KEY_ID: 'test-access-key',\n+  AWS_SES_SECRET_ACCESS_KEY: 'test-secret-key',\n+  REDIS_URL: 'redis://localhost:6379',\n+  DATABASE_URL: 'postgresql://localhost:5432/plunk',\n+  DIRECT_DATABASE_URL: 'postgresql://localhost:5432/plunk',\n+};\n+\n+async function loadConstants(overrides: Record<string, string> = {}) {\n+  vi.resetModules();\n+  for (const [key, value] of Object.entries({...BASE_ENV, ...overrides})) {\n+    vi.stubEnv(key, value);\n+  }\n+  return import('../constants.js');\n+}\n+\n+describe('URI constants trailing-slash normalization', () => {\n+  afterEach(() => {\n+    vi.unstubAllEnvs();\n+  });\n+\n+  it('strips a single trailing slash from API_URI, DASHBOARD_URI, LANDING_URI, and WIKI_URI', async () => {\n+    const constants = await loadConstants({\n+      API_URI: 'https://api.example.com/',\n+      DASHBOARD_URI: 'https://app.example.com/',\n+      LANDING_URI: 'https://example.com/',\n+      WIKI_URI: 'https://wiki.example.com/',\n+    });\n+\n+    expect(constants.API_URI).toBe('https://api.example.com');\n+    expect(constants.DASHBOARD_URI).toBe('https://app.example.com');\n+    expect(constants.LANDING_URI).toBe('https://example.com');\n+    expect(constants.WIKI_URI).toBe('https://wiki.example.com');\n+  });\n+\n+  it('strips multiple trailing slashes while preserving subpaths', async () => {\n+    const constants = await loadConstants({\n+      API_URI: 'https://example.com/api///',\n+      DASHBOARD_URI: 'https://example.com/app//',\n+      LANDING_URI: 'https://example.com///',\n+      WIKI_URI: 'https://example.com/docs//',\n+    });\n+\n+    expect(constants.API_URI).toBe('https://example.com/api');\n+    expect(constants.DASHBOARD_URI).toBe('https://example.com/app');\n+    expect(constants.LANDING_URI).toBe('https://example.com');\n+    expect(constants.WIKI_URI).toBe('https://example.com/docs');\n+  });\n+\n+  it('leaves URIs without trailing slashes and empty WIKI_URI unchanged', async () => {\n+    const constants = await loadConstants({\n+      API_URI: 'https://api.example.com',\n+      DASHBOARD_URI: 'https://app.example.com',\n+      LANDING_URI: 'https://example.com',\n+      WIKI_URI: '',\n+    });\n+\n+    expect(constants.API_URI).toBe('https://api.example.com');\n+    expect(constants.DASHBOARD_URI).toBe('https://app.example.com');\n+    expect(constants.LANDING_URI).toBe('https://example.com');\n+    expect(constants.WIKI_URI).toBe('');\n+  });\n+});"
+  },
+  {
+   "filename": "apps/api/src/app/constants.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 4,
+   "patch": "@@ -27,12 +27,14 @@ export const NODE_ENV = validateEnv<'development' | 'production' | 'test'>('NODE\n export const JWT_SECRET = validateEnv('JWT_SECRET');\n export const PORT = Number(validateEnv('PORT', '8080'));\n \n+const stripTrailingSlashes = (value: string) => value.trim().replace(/\\/+$/, '');\n+\n // URLs\n-export const API_URI = validateEnv('API_URI');\n-export const DASHBOARD_URI = validateEnv('DASHBOARD_URI');\n-export const LANDING_URI = validateEnv('LANDING_URI');\n+export const API_URI = stripTrailingSlashes(validateEnv('API_URI'));\n+export const DASHBOARD_URI = stripTrailingSlashes(validateEnv('DASHBOARD_URI'));\n+export const LANDING_URI = stripTrailingSlashes(validateEnv('LANDING_URI'));\n // Optional: an install without the documentation site leaves it unset\n-export const WIKI_URI = validateEnv('WIKI_URI', '');\n+export const WIKI_URI = stripTrailingSlashes(validateEnv('WIKI_URI', ''));\n \n // S3-compatible storage (Minio)\n export const S3_ENDPOINT = validateEnv('S3_ENDPOINT', 'http://minio:9000');"
+  },
+  {
+   "filename": "docker/nginx/setup-nginx.sh",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 4,
+   "patch": "@@ -39,11 +39,16 @@ if [ -z \"$API_DOMAIN\" ] || [ -z \"$DASHBOARD_DOMAIN\" ] || [ -z \"$LANDING_DOMAIN\"\n     echo \"   WIKI_DOMAIN=${WIKI_DOMAIN}\"\n fi\n \n+# Every app appends paths to these, and the API compares them with the Origin header, which has no trailing slash\n+strip_trailing_slashes() {\n+    printf '%s' \"$1\" | sed 's|/*$||'\n+}\n+\n # Auto-configure API URIs based on domains and protocol\n-export API_URI=\"${API_URI:-${PROTOCOL}://${API_DOMAIN}}\"\n-export DASHBOARD_URI=\"${DASHBOARD_URI:-${PROTOCOL}://${DASHBOARD_DOMAIN}}\"\n-export LANDING_URI=\"${LANDING_URI:-${PROTOCOL}://${LANDING_DOMAIN}}\"\n-export WIKI_URI=\"${WIKI_URI:-${PROTOCOL}://${WIKI_DOMAIN}}\"\n+export API_URI=\"$(strip_trailing_slashes \"${API_URI:-${PROTOCOL}://${API_DOMAIN}}\")\"\n+export DASHBOARD_URI=\"$(strip_trailing_slashes \"${DASHBOARD_URI:-${PROTOCOL}://${DASHBOARD_DOMAIN}}\")\"\n+export LANDING_URI=\"$(strip_trailing_slashes \"${LANDING_URI:-${PROTOCOL}://${LANDING_DOMAIN}}\")\"\n+export WIKI_URI=\"$(strip_trailing_slashes \"${WIKI_URI:-${PROTOCOL}://${WIKI_DOMAIN}}\")\"\n \n # Generate nginx configuration from template\n echo \"📝 Generating nginx configuration...\""
+  }
+ ],
+ "test_files": [
+  "apps/api/src/app/__tests__/constants.test.ts"
+ ]
+}

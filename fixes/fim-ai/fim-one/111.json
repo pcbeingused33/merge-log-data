@@ -1,0 +1,40 @@
+{
+ "repo": "fim-ai/fim-one",
+ "number": 111,
+ "url": "https://github.com/fim-ai/fim-one/pull/111",
+ "title": "fix(model): preserve OpenAI Chat Completions and Responses API refusals",
+ "merged_at": "2026-12-19T11:11:35Z",
+ "files": [
+  {
+   "filename": "docs/changelog.mdx",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -160,6 +160,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions corresp\n \n ### Fixed\n \n+- OpenAI refusal text is kept instead of being dropped when the model declines a request.\n - **The container key-store database check opens SQLite read-only.** Asking whether a schema exists no longer needs write access to the database file.\n - Updated Cloud and documentation links to use the current FIM One domains.\n - **An MCP server that accepts a connection and then stops answering no longer hangs the chat.** The handshake and the tool listing each have a time limit (120 seconds, `MCP_CONNECT_TIMEOUT`); past it the connection is closed and the server is treated as unreachable."
+  },
+  {
+   "filename": "src/fim_one/core/model/openai_compatible.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -1868,6 +1868,10 @@ def _parse_choice_message(choice: Any) -> ChatMessage:\n         # Strip <think>...</think> from content (providers like MiniMax embed\n         # CoT this way instead of using an API-level reasoning field).\n         content = msg.content\n+        if not content:\n+            refusal = getattr(msg, \"refusal\", None)\n+            if isinstance(refusal, str) and refusal:\n+                content = refusal\n         if isinstance(content, str) and \"<think>\" in content:\n             think_parts: list[str] = []\n "
+  },
+  {
+   "filename": "src/fim_one/core/model/responses_adapter.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 2,
+   "patch": "@@ -329,10 +329,15 @@ def parse_response(response: Any) -> LLMResult:\n             summary_parts.extend(_summary_text(item))\n         elif item_type == \"message\":\n             for part in _get(item, \"content\") or []:\n-                if _get(part, \"type\") == \"output_text\":\n+                part_type = _get(part, \"type\")\n+                if part_type == \"output_text\":\n                     text = _get(part, \"text\")\n                     if text:\n                         content_parts.append(text)\n+                elif part_type == \"refusal\":\n+                    refusal = _get(part, \"refusal\")\n+                    if refusal:\n+                        content_parts.append(refusal)\n         elif item_type == \"function_call\":\n             tool_calls.append(\n                 ToolCallRequest(\n@@ -412,7 +417,7 @@ async def stream_to_chunks(\n         raw_type = _get(event, \"type\") or \"\"\n         event_type = getattr(raw_type, \"value\", raw_type)\n \n-        if event_type == \"response.output_text.delta\":\n+        if event_type in (\"response.output_text.delta\", \"response.refusal.delta\"):\n             delta = _get(event, \"delta\")\n             if delta:\n                 yield StreamChunk(delta_content=delta)"
+  },
+  {
+   "filename": "tests/test_openai_refusal.py",
+   "status": "added",
+   "additions": 94,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,94 @@\n+\"\"\"Tests for OpenAI Chat Completions and Responses API refusal handling.\"\"\"\n+\n+from __future__ import annotations\n+\n+from collections.abc import AsyncIterator\n+from types import SimpleNamespace\n+from typing import Any\n+from unittest.mock import MagicMock\n+\n+from fim_one.core.model.openai_compatible import OpenAICompatibleLLM\n+from fim_one.core.model.responses_adapter import parse_response, stream_to_chunks\n+\n+\n+async def _aiter(items: list[Any]) -> AsyncIterator[Any]:\n+    for item in items:\n+        yield item\n+\n+\n+class TestChatCompletionsRefusal:\n+    def test_parse_choice_message_preserves_refusal_when_content_is_none(self) -> None:\n+        choice = SimpleNamespace(\n+            message=SimpleNamespace(\n+                role=\"assistant\",\n+                content=None,\n+                refusal=\"I'm sorry, I can't assist with that.\",\n+                tool_calls=None,\n+            )\n+        )\n+        msg = OpenAICompatibleLLM._parse_choice_message(choice)\n+        assert msg.content == \"I'm sorry, I can't assist with that.\"\n+\n+    def test_parse_choice_message_ignores_non_string_refusal(self) -> None:\n+        choice = SimpleNamespace(\n+            message=SimpleNamespace(\n+                role=\"assistant\",\n+                content=None,\n+                refusal=MagicMock(),\n+                tool_calls=None,\n+            )\n+        )\n+        msg = OpenAICompatibleLLM._parse_choice_message(choice)\n+        assert msg.content is None\n+\n+\n+class TestResponsesRefusal:\n+    def test_parse_response_extracts_refusal_part(self) -> None:\n+        response = {\n+            \"status\": \"completed\",\n+            \"output\": [\n+                {\n+                    \"type\": \"message\",\n+                    \"content\": [\n+                        {\n+                            \"type\": \"refusal\",\n+                            \"refusal\": \"I'm sorry, I can't assist with that.\",\n+                        }\n+                    ],\n+                }\n+            ],\n+        }\n+        result = parse_response(response)\n+        assert result.message.content == \"I'm sorry, I can't assist with that.\"\n+        assert result.finish_reason == \"stop\"\n+\n+    async def test_stream_to_chunks_yields_refusal_deltas(self) -> None:\n+        events = [\n+            {\"type\": \"response.refusal.delta\", \"delta\": \"I'm sorry, \"},\n+            {\"type\": \"response.refusal.delta\", \"delta\": \"I can't help with that.\"},\n+            {\n+                \"type\": \"response.refusal.done\",\n+                \"refusal\": \"I'm sorry, I can't help with that.\",\n+            },\n+            {\n+                \"type\": \"response.completed\",\n+                \"response\": {\n+                    \"status\": \"completed\",\n+                    \"output\": [\n+                        {\n+                            \"type\": \"message\",\n+                            \"content\": [\n+                                {\n+                                    \"type\": \"refusal\",\n+                                    \"refusal\": \"I'm sorry, I can't help with that.\",\n+                                }\n+                            ],\n+                        }\n+                    ],\n+                },\n+            },\n+        ]\n+        chunks = [c async for c in stream_to_chunks(_aiter(events))]\n+        text = \"\".join(c.delta_content for c in chunks if c.delta_content)\n+        assert text == \"I'm sorry, I can't help with that.\"\n+        assert chunks[-1].finish_reason == \"stop\""
+  }
+ ],
+ "test_files": [
+  "tests/test_openai_refusal.py"
+ ]
+}

@@ -1,0 +1,48 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 5294,
+ "url": "https://github.com/dagucloud/dagu/pull/5294",
+ "title": "fix(ssh): resolve relative key and known_host_file paths against working_dir",
+ "merged_at": "2026-12-21T01:55:06Z",
+ "files": [
+  {
+   "filename": "internal/runtime/builtin/ssh/config.go",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -12,6 +12,8 @@ import (\n \t\"github.com/dagucloud/dagu/v2/internal/executor/registry\"\n \n \t\"github.com/dagucloud/dagu/v2/internal/ir\"\n+\t\"github.com/dagucloud/dagu/v2/internal/runtime\"\n+\t\"github.com/dagucloud/dagu/v2/internal/runtime/builtin/internal/workpath\"\n \t\"github.com/dagucloud/dagu/v2/internal/sshconn\"\n \t\"github.com/go-viper/mapstructure/v2\"\n \t\"github.com/google/jsonschema-go/jsonschema\"\n@@ -51,9 +53,28 @@ func FromMapConfig(ctx context.Context, mapCfg map[string]any) (*sshconn.Client,\n \tif err != nil {\n \t\treturn nil, err\n \t}\n+\tresolveConfigPaths(&cfg, runtime.GetEnv(ctx).WorkingDir)\n \treturn sshconn.NewClient(ctx, &cfg)\n }\n \n+func resolveConfigPaths(cfg *sshconn.Config, workDir string) {\n+\tcfg.Key = resolveSSHPath(workDir, cfg.Key)\n+\tcfg.KnownHostFile = resolveSSHPath(workDir, cfg.KnownHostFile)\n+\tif cfg.Bastion != nil {\n+\t\tcfg.Bastion.Key = resolveSSHPath(workDir, cfg.Bastion.Key)\n+\t}\n+}\n+\n+// resolveSSHPath resolves a relative key or known_hosts path against workDir,\n+// leaving empty, home-relative (~), and absolute paths for sshconn to handle.\n+func resolveSSHPath(workDir, path string) string {\n+\ttrimmed := strings.TrimSpace(path)\n+\tif trimmed == \"\" || strings.HasPrefix(trimmed, \"~\") {\n+\t\treturn path\n+\t}\n+\treturn workpath.Resolve(workDir, trimmed)\n+}\n+\n // configFromMap reads the connection a step or DAG sets in mapCfg.\n func configFromMap(mapCfg map[string]any) (sshconn.Config, error) {\n \tdef := sshMapConfig{StrictHostKey: true}"
+  },
+  {
+   "filename": "internal/runtime/builtin/ssh/node.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 3,
+   "patch": "@@ -13,6 +13,7 @@ import (\n \t\"github.com/go-viper/mapstructure/v2\"\n \n \t\"github.com/dagucloud/dagu/v2/internal/ir\"\n+\t\"github.com/dagucloud/dagu/v2/internal/runtime\"\n \t\"github.com/dagucloud/dagu/v2/internal/sshconn\"\n )\n \n@@ -66,7 +67,7 @@ func namesHost(with map[string]any, key string) bool {\n // clientWith returns a client for the node with the fields set under with in\n // place of the node's.\n func (n *nodeConnection) clientWith(ctx context.Context, with map[string]any) (*sshconn.Client, error) {\n-\tcfg, err := n.configWith(with)\n+\tcfg, err := n.configWith(with, runtime.GetEnv(ctx).WorkingDir)\n \tif err != nil {\n \t\treturn nil, err\n \t}\n@@ -75,8 +76,8 @@ func (n *nodeConnection) clientWith(ctx context.Context, with map[string]any) (*\n \n // configWith returns the node's connection with the fields set under with in\n // place of the node's. A key or a password replaces all of the node's\n-// credentials.\n-func (n *nodeConnection) configWith(with map[string]any) (sshconn.Config, error) {\n+// credentials. A relative key under with names a file under workDir.\n+func (n *nodeConnection) configWith(with map[string]any, workDir string) (sshconn.Config, error) {\n \tvar def sshMapConfig\n \tmd, err := mapstructure.NewDecoder(&mapstructure.DecoderConfig{Result: &def, WeaklyTypedInput: true})\n \tif err != nil {\n@@ -111,6 +112,7 @@ func (n *nodeConnection) configWith(with map[string]any) (sshconn.Config, error)\n \t\tif err != nil {\n \t\t\treturn sshconn.Config{}, err\n \t\t}\n+\t\tauth.Key = resolveSSHPath(workDir, auth.Key)\n \t\tcfg.SSHAuth = overrideAuth(cfg.SSHAuth, auth)\n \t}\n \tswitch {"
+  },
+  {
+   "filename": "internal/runtime/builtin/ssh/node_test.go",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 2,
+   "patch": "@@ -4,6 +4,7 @@\n package ssh\n \n import (\n+\t\"path/filepath\"\n \t\"testing\"\n \n \t\"github.com/stretchr/testify/require\"\n@@ -42,7 +43,7 @@ func TestNodeConnectionWithOverrides(t *testing.T) {\n \t\tt.Run(tc.name, func(t *testing.T) {\n \t\t\tt.Parallel()\n \n-\t\t\tcfg, err := node.configWith(tc.with)\n+\t\t\tcfg, err := node.configWith(tc.with, \"\")\n \t\t\trequire.NoError(t, err)\n \t\t\trequire.Equal(t, tc.user, cfg.User)\n \t\t\trequire.Equal(t, \"127.0.0.1\", cfg.Host)\n@@ -53,6 +54,35 @@ func TestNodeConnectionWithOverrides(t *testing.T) {\n \t}\n \trequire.Equal(t, []string{\"-e\"}, node.cfg.ShellArgs, \"the node's own arguments are unchanged\")\n \n-\t_, err := node.configWith(map[string]any{\"known_host_file\": \"/tmp/known_hosts\"})\n+\t_, err := node.configWith(map[string]any{\"known_host_file\": \"/tmp/known_hosts\"}, \"\")\n \trequire.ErrorContains(t, err, \"with.known_host_file does not apply to a node\")\n }\n+\n+// A relative key under a step's with names a file under the step working\n+// directory. An empty with.key keeps the node's key as the inventory sets it.\n+func TestNodeConnectionRelativeKey(t *testing.T) {\n+\tt.Parallel()\n+\n+\tworkDir := t.TempDir()\n+\tnode := &nodeConnection{cfg: sshconn.Config{\n+\t\tHost:    \"127.0.0.1\",\n+\t\tSSHAuth: ir.SSHAuth{Key: filepath.Join(\"keys\", \"node_key\")},\n+\t}}\n+\n+\tfor _, tc := range []struct {\n+\t\tname string\n+\t\tkey  string\n+\t\twant string\n+\t}{\n+\t\t{name: \"StepKey\", key: filepath.Join(\"keys\", \"step_key\"), want: filepath.Join(workDir, \"keys\", \"step_key\")},\n+\t\t{name: \"NodeKey\", key: \"\", want: filepath.Join(\"keys\", \"node_key\")},\n+\t} {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\n+\t\t\tcfg, err := node.configWith(map[string]any{\"key\": tc.key}, workDir)\n+\t\t\trequire.NoError(t, err)\n+\t\t\trequire.Equal(t, tc.want, cfg.Key)\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/runtime/builtin/ssh/ssh_test.go",
+   "status": "modified",
+   "additions": 74,
+   "deletions": 0,
+   "patch": "@@ -1376,3 +1376,77 @@ func TestFromMapConfigReadsSecretCredentials(t *testing.T) {\n \t})\n \trequire.ErrorContains(t, err, \"field 'with.bastion.key.secret'\")\n }\n+\n+func TestFromMapConfigResolvesRelativePaths(t *testing.T) {\n+\tt.Parallel()\n+\n+\tworkDir := t.TempDir()\n+\tctx := runtime.WithEnv(context.Background(), runtime.Env{WorkingDir: workDir})\n+\n+\ttests := []struct {\n+\t\tname           string\n+\t\tcfg            map[string]any\n+\t\twantContains   string\n+\t\twantNotContain string\n+\t}{\n+\t\t{\n+\t\t\tname: \"Key\",\n+\t\t\tcfg: map[string]any{\n+\t\t\t\t\"host\":            \"app.example.com\",\n+\t\t\t\t\"user\":            \"deploy\",\n+\t\t\t\t\"strict_host_key\": false,\n+\t\t\t\t\"key\":             filepath.Join(\"keys\", \"id_ed25519\"),\n+\t\t\t},\n+\t\t\twantContains: filepath.Join(workDir, \"keys\", \"id_ed25519\"),\n+\t\t},\n+\t\t{\n+\t\t\tname: \"BastionKey\",\n+\t\t\tcfg: map[string]any{\n+\t\t\t\t\"host\":            \"app.example.com\",\n+\t\t\t\t\"user\":            \"deploy\",\n+\t\t\t\t\"password\":        \"pass\",\n+\t\t\t\t\"strict_host_key\": false,\n+\t\t\t\t\"bastion\": map[string]any{\n+\t\t\t\t\t\"host\": \"jump.example.com\",\n+\t\t\t\t\t\"user\": \"ops\",\n+\t\t\t\t\t\"key\":  filepath.Join(\"keys\", \"bastion_key\"),\n+\t\t\t\t},\n+\t\t\t},\n+\t\t\twantContains: filepath.Join(workDir, \"keys\", \"bastion_key\"),\n+\t\t},\n+\t\t{\n+\t\t\tname: \"KnownHostFile\",\n+\t\t\tcfg: map[string]any{\n+\t\t\t\t\"host\":            \"app.example.com\",\n+\t\t\t\t\"user\":            \"deploy\",\n+\t\t\t\t\"password\":        \"pass\",\n+\t\t\t\t\"strict_host_key\": true,\n+\t\t\t\t\"known_host_file\": filepath.Join(\"ssh\", \"known_hosts\"),\n+\t\t\t},\n+\t\t\twantContains: filepath.Join(workDir, \"ssh\", \"known_hosts\"),\n+\t\t},\n+\t\t{\n+\t\t\tname: \"TildeKeyPreserved\",\n+\t\t\tcfg: map[string]any{\n+\t\t\t\t\"host\":            \"app.example.com\",\n+\t\t\t\t\"user\":            \"deploy\",\n+\t\t\t\t\"strict_host_key\": false,\n+\t\t\t\t\"key\":             \"~/.ssh/dagu-missing-test-key\",\n+\t\t\t},\n+\t\t\twantContains:   \"dagu-missing-test-key\",\n+\t\t\twantNotContain: workDir,\n+\t\t},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\t\t\t_, err := FromMapConfig(ctx, tt.cfg)\n+\t\t\trequire.Error(t, err)\n+\t\t\tassert.Contains(t, err.Error(), tt.wantContains)\n+\t\t\tif tt.wantNotContain != \"\" {\n+\t\t\t\tassert.NotContains(t, err.Error(), tt.wantNotContain)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "specs/042-ssh-run.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -36,6 +36,8 @@ These rules apply to `ssh.run`, `sftp.upload`, `sftp.download`, and DAG-level\n \n - `key` is a path, `{ file: <path> }`, or `{ secret: <ref> }`. It holds a\n   private key, or the public key of a key that ssh-agent holds.\n+- A relative `key`, `bastion.key`, or `known_host_file` path under a step's\n+  `with` names a file under the step working directory.\n - `password` and `passphrase` are a string or `{ secret: <ref> }`.\n - `<ref>` names a Dagu-managed secret in the registry and follows the ref\n   grammar of [Spec 069: Secrets Providers](069-secrets-providers.md). It"
+  }
+ ],
+ "test_files": [
+  "internal/runtime/builtin/ssh/node_test.go",
+  "internal/runtime/builtin/ssh/ssh_test.go"
+ ]
+}

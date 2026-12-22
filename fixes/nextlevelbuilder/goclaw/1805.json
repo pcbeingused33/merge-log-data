@@ -1,0 +1,48 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1805,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1805",
+ "title": "fix(store): escape LIKE wildcards in session list and last-used channel queries",
+ "merged_at": "2026-12-18T10:13:46Z",
+ "files": [
+  {
+   "filename": "internal/store/pg/sessions_list.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 7,
+   "patch": "@@ -36,13 +36,13 @@ func buildSessionFilter(ctx context.Context, opts store.SessionListOpts, tableAl\n \n \tif opts.AgentID != \"\" {\n \t\tconditions = append(conditions, fmt.Sprintf(\"%ssession_key LIKE $%d\", prefix, idx))\n-\t\targs = append(args, \"agent:\"+opts.AgentID+\":%\")\n+\t\targs = append(args, \"agent:\"+escapeLike(opts.AgentID)+\":%\")\n \t\tidx++\n \t}\n \tif opts.Channel != \"\" {\n \t\t// Match canonical format: agent:X:{channel}:...\n \t\tconditions = append(conditions, fmt.Sprintf(\"%ssession_key LIKE $%d\", prefix, idx))\n-\t\targs = append(args, \"agent:%:\"+opts.Channel+\":%\")\n+\t\targs = append(args, \"agent:%:\"+escapeLike(opts.Channel)+\":%\")\n \t\tidx++\n \t}\n \tif opts.UserID != \"\" {\n@@ -76,7 +76,7 @@ func (s *PGSessionStore) List(ctx context.Context, agentID string) []store.Sessi\n \n \tif agentID != \"\" {\n \t\tconditions = append(conditions, fmt.Sprintf(\"session_key LIKE $%d\", idx))\n-\t\targs = append(args, \"agent:\"+agentID+\":%\")\n+\t\targs = append(args, \"agent:\"+escapeLike(agentID)+\":%\")\n \t\tidx++\n \t}\n \tif !store.IsCrossTenant(ctx) {\n@@ -275,7 +275,7 @@ func (s *PGSessionStore) Save(ctx context.Context, key string) error {\n }\n \n func (s *PGSessionStore) LastUsedChannel(ctx context.Context, agentID string) (string, string) {\n-\tprefix := \"agent:\" + agentID + \":%\"\n+\tagentPrefix := \"agent:\" + escapeLike(agentID)\n \ttid := tenantIDForInsert(ctx)\n \tvar sessionKey string\n \terr := s.db.QueryRowContext(ctx,\n@@ -285,9 +285,9 @@ func (s *PGSessionStore) LastUsedChannel(ctx context.Context, agentID string) (s\n \t\t   AND session_key NOT LIKE $3\n \t\t   AND tenant_id = $4\n \t\t ORDER BY updated_at DESC LIMIT 1`,\n-\t\tprefix,\n-\t\t\"agent:\"+agentID+\":cron:%\",\n-\t\t\"agent:\"+agentID+\":subagent:%\",\n+\t\tagentPrefix+\":%\",\n+\t\tagentPrefix+\":cron:%\",\n+\t\tagentPrefix+\":subagent:%\",\n \t\ttid,\n \t).Scan(&sessionKey)\n \tif err != nil {"
+  },
+  {
+   "filename": "internal/store/pg/sessions_list_like_test.go",
+   "status": "added",
+   "additions": 19,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,19 @@\n+package pg\n+\n+import (\n+\t\"context\"\n+\t\"reflect\"\n+\t\"testing\"\n+\n+\t\"github.com/nextlevelbuilder/goclaw/internal/store\"\n+)\n+\n+func TestBuildSessionFilterEscapesLikeWildcards(t *testing.T) {\n+\tctx := store.WithCrossTenant(context.Background())\n+\t_, args := buildSessionFilter(ctx, store.SessionListOpts{AgentID: \"my_bot\", Channel: \"a%b\"}, \"\")\n+\n+\twant := []any{`agent:my\\_bot:%`, `agent:%:a\\%b:%`}\n+\tif !reflect.DeepEqual(args, want) {\n+\t\tt.Errorf(\"args = %q, want %q\", args, want)\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/store/sqlitestore/sessions_list.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 6,
+   "patch": "@@ -24,12 +24,12 @@ func buildSessionFilter(opts store.SessionListOpts, tableAlias string) (string,\n \tvar args []any\n \n \tif opts.AgentID != \"\" {\n-\t\tconditions = append(conditions, prefix+\"session_key LIKE ?\")\n-\t\targs = append(args, \"agent:\"+opts.AgentID+\":%\")\n+\t\tconditions = append(conditions, prefix+\"session_key LIKE ? ESCAPE '\\\\'\")\n+\t\targs = append(args, \"agent:\"+escapeLike(opts.AgentID)+\":%\")\n \t}\n \tif opts.Channel != \"\" {\n-\t\tconditions = append(conditions, prefix+\"session_key LIKE ?\")\n-\t\targs = append(args, \"agent:%:\"+opts.Channel+\":%\")\n+\t\tconditions = append(conditions, prefix+\"session_key LIKE ? ESCAPE '\\\\'\")\n+\t\targs = append(args, \"agent:%:\"+escapeLike(opts.Channel)+\":%\")\n \t}\n \tif opts.UserID != \"\" {\n \t\tconditions = append(conditions, prefix+\"user_id = ?\")\n@@ -51,8 +51,8 @@ func (s *SQLiteSessionStore) List(ctx context.Context, agentID string) []store.S\n \tvar args []any\n \n \tif agentID != \"\" {\n-\t\tconditions = append(conditions, \"session_key LIKE ?\")\n-\t\targs = append(args, \"agent:\"+agentID+\":%\")\n+\t\tconditions = append(conditions, \"session_key LIKE ? ESCAPE '\\\\'\")\n+\t\targs = append(args, \"agent:\"+escapeLike(agentID)+\":%\")\n \t}\n \tif !store.IsCrossTenant(ctx) {\n \t\ttid := store.TenantIDFromContext(ctx)"
+  },
+  {
+   "filename": "internal/store/sqlitestore/sessions_list_like_test.go",
+   "status": "added",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,52 @@\n+//go:build sqlite || sqliteonly\n+\n+package sqlitestore\n+\n+import (\n+\t\"context\"\n+\t\"testing\"\n+\n+\t\"github.com/nextlevelbuilder/goclaw/internal/store\"\n+)\n+\n+// TestSessionListEscapesLikeWildcards verifies that \"_\" and \"%\" in agent IDs and\n+// channel names are matched literally, not as LIKE wildcards.\n+func TestSessionListEscapesLikeWildcards(t *testing.T) {\n+\tdb := openTestDB(t)\n+\tif err := EnsureSchema(db); err != nil {\n+\t\tt.Fatalf(\"EnsureSchema: %v\", err)\n+\t}\n+\tsessionStore := NewSQLiteSessionStore(db)\n+\tctx := store.WithTenantID(context.Background(), store.MasterTenantID)\n+\n+\t// The look-alike key is saved last so it is also the most recently updated.\n+\tfor _, key := range []string{\n+\t\t\"agent:my_bot:tg_main:direct:1\",\n+\t\t\"agent:myxbot:tgxmain:direct:2\",\n+\t} {\n+\t\tsessionStore.GetOrCreate(ctx, key)\n+\t\tif err := sessionStore.Save(ctx, key); err != nil {\n+\t\t\tt.Fatalf(\"Save: %v\", err)\n+\t\t}\n+\t}\n+\n+\tif got := sessionStore.List(ctx, \"my_bot\"); len(got) != 1 {\n+\t\tt.Errorf(\"List: got %d sessions, want 1\", len(got))\n+\t}\n+\tfor name, opts := range map[string]store.SessionListOpts{\n+\t\t\"agent\":   {AgentID: \"my_bot\", Limit: 10},\n+\t\t\"channel\": {Channel: \"tg_main\", Limit: 10},\n+\t\t\"percent\": {Channel: \"%\", Limit: 10},\n+\t} {\n+\t\twant := 1\n+\t\tif name == \"percent\" {\n+\t\t\twant = 0\n+\t\t}\n+\t\tif got := sessionStore.ListPagedRich(ctx, opts).Total; got != want {\n+\t\t\tt.Errorf(\"ListPagedRich %s: Total = %d, want %d\", name, got, want)\n+\t\t}\n+\t}\n+\tif channel, chatID := sessionStore.LastUsedChannel(ctx, \"my_bot\"); channel != \"tg_main\" || chatID != \"1\" {\n+\t\tt.Errorf(\"LastUsedChannel = (%q, %q), want (tg_main, 1)\", channel, chatID)\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/store/sqlitestore/sessions_ops.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 7,
+   "patch": "@@ -157,19 +157,19 @@ func (s *SQLiteSessionStore) Delete(ctx context.Context, key string) error {\n }\n \n func (s *SQLiteSessionStore) LastUsedChannel(ctx context.Context, agentID string) (string, string) {\n-\tprefix := \"agent:\" + agentID + \":%\"\n+\tagentPrefix := \"agent:\" + escapeLike(agentID)\n \ttid := tenantIDForInsert(ctx)\n \tvar sessionKey string\n \terr := s.db.QueryRowContext(ctx,\n \t\t`SELECT session_key FROM sessions\n-\t\t WHERE session_key LIKE ?\n-\t\t   AND session_key NOT LIKE ?\n-\t\t   AND session_key NOT LIKE ?\n+\t\t WHERE session_key LIKE ? ESCAPE '\\'\n+\t\t   AND session_key NOT LIKE ? ESCAPE '\\'\n+\t\t   AND session_key NOT LIKE ? ESCAPE '\\'\n \t\t   AND tenant_id = ?\n \t\t ORDER BY updated_at DESC LIMIT 1`,\n-\t\tprefix,\n-\t\t\"agent:\"+agentID+\":cron:%\",\n-\t\t\"agent:\"+agentID+\":subagent:%\",\n+\t\tagentPrefix+\":%\",\n+\t\tagentPrefix+\":cron:%\",\n+\t\tagentPrefix+\":subagent:%\",\n \t\ttid,\n \t).Scan(&sessionKey)\n \tif err != nil {"
+  }
+ ],
+ "test_files": [
+  "internal/store/pg/sessions_list_like_test.go",
+  "internal/store/sqlitestore/sessions_list_like_test.go"
+ ]
+}

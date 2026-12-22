@@ -1,0 +1,40 @@
+{
+ "repo": "awslabs/stickler",
+ "number": 668,
+ "url": "https://github.com/awslabs/stickler/pull/668",
+ "title": "fix: match a numeric difference exactly at the tolerance",
+ "merged_at": "2026-12-21T21:50:08Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -14,6 +14,13 @@ Each release links to full notes on the\n \n ### Fixed\n \n+- **`NumericComparator` matches a difference exactly at its tolerance.**\n+  Upgrade note: scores move for a difference exactly at the tolerance, which\n+  now matches. The exact decimal difference was compared against the float's binary value, so\n+  `absolute_tolerance=0.3` failed `8.0` against `8.3` while `0.5` passed `2.0`\n+  against `2.5`. `absolute_tolerance`, `tolerance` and `relative_tolerance` are\n+  now read as written\n+  ([#648](https://github.com/awslabs/stickler/issues/648)).\n - **`LLMComparator` no longer raises `KeyError: 'text'` when the reply does not\n   start with a text block**, as with a reasoning model that sends\n   `reasoningContent` first. The verdict is read from the reply's text blocks; a"
+  },
+  {
+   "filename": "docs/docs/Guides/Comparators/README.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -142,7 +142,7 @@ class Contact(StructuredModel):\n \n ### NumericComparator\n \n-Extracts numeric values from strings or numbers and compares them with configurable tolerance. Handles currency symbols, commas, and accounting notation (e.g., `(123)` for negative values). A value that is exactly a number in scientific notation, such as `\"1.5E+3\"` or a `Decimal` that `str()` writes that way, reads as that number when its exponent has at most five digits. Returns 1.0 if the numbers match within tolerance, 0.0 otherwise.\n+Extracts numeric values from strings or numbers and compares them with configurable tolerance. Handles currency symbols, commas, and accounting notation (e.g., `(123)` for negative values). A value that is exactly a number in scientific notation, such as `\"1.5E+3\"` or a `Decimal` that `str()` writes that way, reads as that number when its exponent has at most five digits. Returns 1.0 if the difference is at most the tolerance, 0.0 otherwise.\n \n String values may use decimal digits in other scripts: `\"١٬٢٥٠٫٥٠\"` reads 1250.50, as `\"1,250.50\"` does. A value whose digits are all outside ASCII reads as no number unless it holds one unambiguous number. A value that also has ASCII digits reads its ASCII number and ignores its other-script digits (`\"1,250.00 (١٬٢٥٠٫٠٠)\"` reads 1250.00), but a number whose digits switch script, such as `\"١٢٥٠.50\"`, reads as no number unless it is the same amount written twice. A minus sign such as U+2212 marks a negative when it opens the value or follows a currency symbol (`\"−1250\"`, `\"$−1250\"`), as do accounting parentheses that are fullwidth or have spaces around them (`\"（1250）\"`, `\" (1250) \"`); `\"(-1250)\"` reads -1250. A compact form such as `\"١٫٣ ألف\"` reads the number shown (1.3), as `\"1.3K\"` does; one with a CJK numeral (`\"１２万円\"`) reads as no number. A `number` or `integer` field built by `from_json_schema()`, or a `float` or `int` field built by `model_from_json()`, keeps a string it cannot read as written, so `\"١٬٢٥٠٫٥٠\"` reaches the comparator ([details](../../Advanced/dynamic-models.md#a-string-a-numeric-field-cannot-read)). On a class you write yourself, declare the field `str`: a `float`, `int` or `Decimal` field there rejects `\"١٬٢٥٠٫٥٠\"` before the comparator runs.\n \n@@ -164,8 +164,8 @@ class Invoice(StructuredModel):\n | Parameter | Default | Description |\n |---|---|---|\n | `threshold` | `1.0` | Similarity threshold for binary classification |\n-| `relative_tolerance` | `0.0` | Relative tolerance (e.g., `0.1` = 10%) |\n-| `absolute_tolerance` | `0.0` | Absolute tolerance (e.g., `0.01` for cents) |\n+| `relative_tolerance` | `0.0` | Largest relative difference that still matches (e.g., `0.1` = 10%) |\n+| `absolute_tolerance` | `0.0` | Largest absolute difference that still matches (e.g., `0.01` for cents) |\n | `tolerance` | `None` | Alias for `absolute_tolerance` (backward compatibility) |\n \n ---"
+  },
+  {
+   "filename": "src/stickler/comparators/numeric.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 3,
+   "patch": "@@ -668,18 +668,22 @@ def _numbers_equal(self, num1: Decimal, num2: Decimal) -> bool:\n \n         # Check with relative tolerance\n         if self.relative_tolerance > 0:\n+            # Read the tolerance as written, as the values are: the float 0.3 is\n+            # slightly below Decimal(\"0.3\"), which would fail an exact boundary.\n+            relative_tolerance = Decimal(str(self.relative_tolerance))\n+\n             # Handle zero case\n             if num1 == 0:\n-                return abs(num2) <= self.relative_tolerance\n+                return abs(num2) <= relative_tolerance\n \n             # Calculate relative difference using num1 as base\n             relative_diff = abs(num1 - num2) / abs(num1)\n-            if relative_diff <= self.relative_tolerance:\n+            if relative_diff <= relative_tolerance:\n                 return True\n \n         # Check with absolute tolerance\n         if self.absolute_tolerance > 0:\n-            if abs(num1 - num2) <= self.absolute_tolerance:\n+            if abs(num1 - num2) <= Decimal(str(self.absolute_tolerance)):\n                 return True\n \n         return False"
+  },
+  {
+   "filename": "tests/common/comparators/test_comparators.py",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -4,6 +4,7 @@\n to ensure they work correctly and maintain compatibility with existing code.\n \"\"\"\n \n+import pytest\n \n from stickler.comparators import (\n     LevenshteinComparator,\n@@ -108,6 +109,26 @@ def test_negative_numbers(self):\n         assert self.comparator.compare(\"-123\", -123) == 1.0\n         assert self.comparator.compare(\"(123)\", -123) == 1.0\n \n+    @pytest.mark.parametrize(\n+        \"kwargs, first, second\",\n+        [\n+            ({\"absolute_tolerance\": 0.3}, 8.0, 8.3),\n+            ({\"tolerance\": 0.3}, 8.0, 8.3),\n+            ({\"relative_tolerance\": 0.3}, 10, 13),\n+            ({\"relative_tolerance\": 0.3}, 0, 0.3),\n+        ],\n+    )\n+    def test_difference_equal_to_tolerance_matches(self, kwargs, first, second):\n+        \"\"\"A difference exactly at the tolerance is within it (#648).\"\"\"\n+        assert NumericComparator(**kwargs).compare(first, second) == 1.0\n+\n+    def test_difference_just_past_tolerance_does_not_match(self):\n+        \"\"\"A difference just past the tolerance stays a miss (#648).\"\"\"\n+        score = NumericComparator(absolute_tolerance=0.3).compare(\n+            8.0, \"8.3000000000000001\"\n+        )\n+        assert score == 0.0\n+\n     def test_tolerance(self):\n         \"\"\"Test that tolerance is respected.\"\"\"\n         # Without tolerance"
+  }
+ ],
+ "test_files": [
+  "tests/common/comparators/test_comparators.py"
+ ]
+}

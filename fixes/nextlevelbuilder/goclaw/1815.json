@@ -1,0 +1,41 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1815,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1815",
+ "title": "fix(utf8): cut session keys and workspace previews on rune boundaries",
+ "merged_at": "2026-12-20T16:13:45Z",
+ "files": [
+  {
+   "filename": "cmd/sessions_cmd.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -6,6 +6,7 @@ import (\n \t\"os\"\n \t\"text/tabwriter\"\n \t\"time\"\n+\t\"unicode/utf8\"\n \n \t\"github.com/spf13/cobra\"\n \n@@ -153,5 +154,9 @@ func truncateStr(s string, max int) string {\n \tif len(s) <= max {\n \t\treturn s\n \t}\n-\treturn s[:max-3] + \"...\"\n+\tcut := max - 3\n+\tfor cut > 0 && !utf8.RuneStart(s[cut]) {\n+\t\tcut--\n+\t}\n+\treturn s[:cut] + \"...\"\n }"
+  },
+  {
+   "filename": "cmd/sessions_cmd_test.go",
+   "status": "added",
+   "additions": 18,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,18 @@\n+package cmd\n+\n+import (\n+\t\"strings\"\n+\t\"testing\"\n+\t\"unicode/utf8\"\n+)\n+\n+func TestTruncateStr_RuneBoundary(t *testing.T) {\n+\t// 3-byte runes: the cut at max-3 bytes falls inside one of them.\n+\tgot := truncateStr(\"agent:\"+strings.Repeat(\"ế\", 20), 20)\n+\tif !utf8.ValidString(got) {\n+\t\tt.Fatalf(\"truncateStr produced invalid UTF-8: %q\", got)\n+\t}\n+\tif len(got) > 20 {\n+\t\tt.Fatalf(\"len = %d, want <= 20\", len(got))\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/gateway/methods/teams_workspace.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -8,6 +8,7 @@ import (\n \t\"os\"\n \t\"path/filepath\"\n \t\"strings\"\n+\t\"unicode/utf8\"\n \n \t\"github.com/google/uuid\"\n \n@@ -263,7 +264,11 @@ func (m *TeamsMethods) handleWorkspaceRead(ctx context.Context, client *gateway.\n \n \tcontent := string(data)\n \tif len(content) > 500000 {\n-\t\tcontent = content[:500000] + \"\\n\\n[...truncated]\"\n+\t\tcut := 500000\n+\t\tfor cut > 0 && !utf8.RuneStart(content[cut]) {\n+\t\t\tcut--\n+\t\t}\n+\t\tcontent = content[:cut] + \"\\n\\n[...truncated]\"\n \t}\n \n \tinfo, _ := os.Stat(diskPath)"
+  },
+  {
+   "filename": "internal/gateway/methods/teams_workspace_read_utf8_test.go",
+   "status": "added",
+   "additions": 56,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,56 @@\n+package methods\n+\n+import (\n+\t\"context\"\n+\t\"encoding/json\"\n+\t\"errors\"\n+\t\"os\"\n+\t\"path/filepath\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/google/uuid\"\n+\n+\t\"github.com/nextlevelbuilder/goclaw/internal/gateway\"\n+\t\"github.com/nextlevelbuilder/goclaw/internal/permissions\"\n+\t\"github.com/nextlevelbuilder/goclaw/internal/store\"\n+\t\"github.com/nextlevelbuilder/goclaw/pkg/protocol\"\n+)\n+\n+type isolatedTeamStore struct{ store.TeamStore }\n+\n+func (isolatedTeamStore) GetTeam(context.Context, uuid.UUID) (*store.TeamData, error) {\n+\treturn nil, errors.New(\"not found\")\n+}\n+\n+func TestHandleWorkspaceRead_TruncatesOnRuneBoundary(t *testing.T) {\n+\tctx := store.WithTenantID(context.Background(), store.MasterTenantID)\n+\tdataDir := t.TempDir()\n+\tteamID := uuid.New()\n+\tdir := teamWorkspaceDir(ctx, dataDir, teamID, \"chat1\")\n+\tif err := os.MkdirAll(dir, 0o755); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\t// 3-byte runes: the 500000-byte cap falls inside one of them.\n+\tif err := os.WriteFile(filepath.Join(dir, \"big.txt\"), []byte(strings.Repeat(\"ế\", 170000)), 0o644); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\n+\tclient, frames := gateway.NewCapturingTestClient(permissions.RoleAdmin, store.MasterTenantID, \"user-1\", 1)\n+\tparams, _ := json.Marshal(map[string]string{\"team_id\": teamID.String(), \"chat_id\": \"chat1\", \"file_name\": \"big.txt\"})\n+\tm := &TeamsMethods{teamStore: isolatedTeamStore{}, dataDir: dataDir}\n+\tm.handleWorkspaceRead(ctx, client, &protocol.RequestFrame{ID: \"1\", Params: params})\n+\n+\tvar resp struct {\n+\t\tPayload struct {\n+\t\t\tContent string `json:\"content\"`\n+\t\t} `json:\"payload\"`\n+\t}\n+\tif err := json.Unmarshal(<-frames, &resp); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\twant := strings.Repeat(\"ế\", 500000/3) + \"\\n\\n[...truncated]\"\n+\tif got := resp.Payload.Content; got != want {\n+\t\tt.Fatalf(\"content split a rune: len=%d want=%d tail=%q\", len(got), len(want), got[max(0, len(got)-30):])\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "cmd/sessions_cmd_test.go",
+  "internal/gateway/methods/teams_workspace_read_utf8_test.go"
+ ]
+}

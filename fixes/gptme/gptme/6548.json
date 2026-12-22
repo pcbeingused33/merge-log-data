@@ -1,0 +1,33 @@
+{
+ "repo": "gptme/gptme",
+ "number": 6548,
+ "url": "https://github.com/gptme/gptme/pull/6548",
+ "title": "fix(context): show non-ASCII filenames in directory listings",
+ "merged_at": "2026-12-20T01:52:03Z",
+ "files": [
+  {
+   "filename": "gptme/util/context.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -1339,6 +1339,9 @@ def _dir_to_listing(\n         result = subprocess.run(\n             [\n                 *git_inspect_cmd(),\n+                # keep non-ASCII names readable instead of octal-escaped\n+                \"-c\",\n+                \"core.quotePath=false\",\n                 \"ls-files\",\n                 \"--cached\",\n                 \"--others\",\n@@ -1347,11 +1350,13 @@ def _dir_to_listing(\n             cwd=path,\n             capture_output=True,\n             text=True,\n+            encoding=\"utf-8\",\n+            errors=\"replace\",\n             timeout=5,\n             check=False,\n         )\n         if result.returncode == 0:\n-            git_entries = sorted(line for line in result.stdout.splitlines() if line)\n+            git_entries = sorted(line for line in result.stdout.split(\"\\n\") if line)\n             known_total = len(git_entries)\n             entries = git_entries[:max_entries]\n     except (subprocess.TimeoutExpired, FileNotFoundError):"
+  },
+  {
+   "filename": "gptme/util/tree.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 3,
+   "patch": "@@ -39,7 +39,14 @@ def get_tree_output(workspace: Path, method: TreeMethod = \"git\") -> str | None:\n \n     # git and tree --gitignore require a git repo; ls works anywhere\n     git_methods: dict[TreeMethod, list[str]] = {\n-        \"git\": [*git_inspect_cmd(), \"ls-files\", \"--exclude-standard\"],\n+        \"git\": [\n+            *git_inspect_cmd(),\n+            # keep non-ASCII names readable instead of octal-escaped\n+            \"-c\",\n+            \"core.quotePath=false\",\n+            \"ls-files\",\n+            \"--exclude-standard\",\n+        ],\n         \"tree\": [\"tree\", \"-fi\", \"--gitignore\", \".\"],\n     }\n     non_git_methods: dict[TreeMethod, list[str]] = {\n@@ -67,6 +74,8 @@ def get_tree_output(workspace: Path, method: TreeMethod = \"git\") -> str | None:\n                 cwd=workspace,\n                 capture_output=True,\n                 text=True,\n+                encoding=\"utf-8\",\n+                errors=\"replace\",\n                 timeout=5,\n             )\n             if result.returncode != 0:\n@@ -101,9 +110,9 @@ def get_tree_output(workspace: Path, method: TreeMethod = \"git\") -> str | None:\n \n def _reduce_tree_output_by_depth(output: str, budget: int = 20000) -> str | None:\n     \"\"\"Reduce tree output by progressively filtering deeper paths until under budget.\"\"\"\n-    lines = output.splitlines()\n-    if not lines:\n+    if not output:\n         return output\n+    lines = output.removesuffix(\"\\n\").split(\"\\n\")\n \n     # Find the current maximum depth\n     max_depth = max(line.count(\"/\") for line in lines)"
+  },
+  {
+   "filename": "tests/test_listing_non_ascii.py",
+   "status": "added",
+   "additions": 54,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,54 @@\n+\"\"\"File listings must show non-ASCII names verbatim, not git's octal quoting.\"\"\"\n+\n+import subprocess\n+\n+import pytest\n+\n+from gptme.util.context import _dir_to_listing\n+from gptme.util.tree import _reduce_tree_output_by_depth, get_tree_output\n+\n+NAME = \"señal_文档.py\"\n+SEP_NAME = \"z\\u2028a.py\"\n+\n+\n+@pytest.fixture\n+def repo(tmp_path):\n+    subprocess.run([\"git\", \"init\", \"-q\"], cwd=tmp_path, check=True)\n+    subprocess.run(\n+        [\"git\", \"config\", \"core.quotePath\", \"true\"], cwd=tmp_path, check=True\n+    )\n+    (tmp_path / NAME).write_text(\"x\")\n+    subprocess.run([\"git\", \"add\", \"-A\"], cwd=tmp_path, check=True)\n+    return tmp_path\n+\n+\n+def test_dir_listing_non_ascii(repo):\n+    assert NAME in _dir_to_listing(repo, \"dir\").split(\"\\n\")\n+\n+\n+def test_tree_output_non_ascii(repo, monkeypatch):\n+    monkeypatch.setenv(\"GPTME_CONTEXT_TREE\", \"1\")\n+    output = get_tree_output(repo, method=\"git\")\n+    assert output is not None\n+    assert NAME in output.split(\"\\n\")\n+\n+\n+def test_dir_listing_unicode_line_separator(repo):\n+    (repo / SEP_NAME).write_text(\"x\")\n+    subprocess.run([\"git\", \"add\", \"-A\"], cwd=repo, check=True)\n+    lines = _dir_to_listing(repo, \"dir\").split(\"\\n\")\n+    assert SEP_NAME in lines\n+    assert \"z\" not in lines\n+    assert \"a.py\" not in lines\n+\n+\n+def test_reduce_tree_output_unicode_line_separator():\n+    output = f\"{SEP_NAME}\\ndeep/nested/file.py\\n\"\n+    reduced = _reduce_tree_output_by_depth(output, budget=len(SEP_NAME) + 5)\n+    assert reduced == SEP_NAME\n+\n+\n+def test_reduce_tree_output_preserves_blank_lines():\n+    output = \"./a:\\nx\\n\\n./a/b:\\ny\\n\"\n+    reduced = _reduce_tree_output_by_depth(output, budget=12)\n+    assert reduced == \"./a:\\nx\\n\\ny\""
+  }
+ ],
+ "test_files": [
+  "tests/test_listing_non_ascii.py"
+ ]
+}

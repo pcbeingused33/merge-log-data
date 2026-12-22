@@ -1,0 +1,48 @@
+{
+ "repo": "GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK",
+ "number": 908,
+ "url": "https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK/pull/908",
+ "title": "fix(native-events): return empty run when from_bigquery receives empty session_ids",
+ "merged_at": "2026-12-18T08:21:02Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -65,6 +65,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n \n ### Fixed\n \n+- **`NativeAgentEventsRun.from_bigquery(session_ids=[])` returns an empty\n+  run** — an empty `session_ids` sequence was treated like `None`, omitting\n+  `WHERE session_id IN UNNEST(@session_ids)` and scanning the entire\n+  `agent_events` table. It now returns an empty `NativeAgentEventsRun`\n+  without querying BigQuery; `None` keeps reading all sessions, and\n+  `evalbench-native-import` normalizes an empty `--session-id` list from\n+  older Typer releases to `None`.\n - **`BigFramesEvaluator.extract_facets(session_ids=[])` selects no sessions\n   (#860)** — an empty list was treated like `None`, so up to `max_sessions`\n   unrelated sessions were sent to `AI.GENERATE`. It now returns an empty"
+  },
+  {
+   "filename": "src/bigquery_agent_analytics/cli.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -2730,7 +2730,7 @@ def evalbench_native_import(\n     run = NativeAgentEventsRun.from_bigquery(\n         source_table=source_table,\n         job_id=job_id,\n-        session_ids=session_id,\n+        session_ids=session_id or None,\n         location=location,\n         snapshot_at=parsed_snapshot,\n     )"
+  },
+  {
+   "filename": "src/bigquery_agent_analytics/native_events.py",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 5,
+   "patch": "@@ -1491,7 +1491,9 @@ def from_bigquery(  # type: ignore[override]  # pylint: disable=arguments-differ\n       source_table: Fully-qualified ``project.dataset.table`` reference of\n         the production ADK ``agent_events`` table to read.\n       job_id: The native snapshot's job identifier (the pin's first half).\n-      session_ids: Optional session ids to restrict the read to.\n+      session_ids: Optional session ids to restrict the read to. When\n+        ``None``, all sessions are read; an empty sequence selects no\n+        sessions and returns an empty run without querying BigQuery.\n       location: Optional BigQuery location.\n       snapshot_at: Optional timezone-aware timestamp; when set, the read\n         uses ``FOR SYSTEM_TIME AS OF`` so a live table cannot mix versions.\n@@ -1505,6 +1507,18 @@ def from_bigquery(  # type: ignore[override]  # pylint: disable=arguments-differ\n     ):\n       raise ValueError(\"snapshot_at must be a timezone-aware datetime\")\n \n+    session_id_list: Optional[list[str]] = None\n+    if session_ids is not None:\n+      session_id_list = [str(value) for value in session_ids]\n+      if not session_id_list:\n+        return cls.from_agent_events(\n+            (),\n+            source_table=source_table,\n+            job_id=job_id,\n+            location=location,\n+            snapshot_at=snapshot_at,\n+        )\n+\n     client = bq_client or make_bq_client(project, location=location)\n     parameters: list[bigquery.ScalarQueryParameter] = []\n     snapshot_clause = \"\"\n@@ -1514,12 +1528,10 @@ def from_bigquery(  # type: ignore[override]  # pylint: disable=arguments-differ\n           bigquery.ScalarQueryParameter(\"snapshot_at\", \"TIMESTAMP\", snapshot_at)\n       )\n     where_clause = \"\"\n-    if session_ids:\n+    if session_id_list is not None:\n       where_clause = \"\\nWHERE session_id IN UNNEST(@session_ids)\"\n       parameters.append(\n-          bigquery.ArrayQueryParameter(\n-              \"session_ids\", \"STRING\", [str(value) for value in session_ids]\n-          )\n+          bigquery.ArrayQueryParameter(\"session_ids\", \"STRING\", session_id_list)\n       )\n     job_config = bigquery.QueryJobConfig(query_parameters=parameters)\n     job_config = with_sdk_labels(job_config, feature=_NATIVE_FEATURE)"
+  },
+  {
+   "filename": "tests/test_cli_evalbench_native_import.py",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -25,6 +25,7 @@\n from bigquery_agent_analytics import evalbench\n from bigquery_agent_analytics import native_events\n from bigquery_agent_analytics.cli import app\n+from bigquery_agent_analytics.cli import evalbench_native_import\n \n runner = CliRunner()\n \n@@ -260,3 +261,31 @@ def test_native_import_rejects_reserved_span_labels_table(\n   assert result.exit_code == 2\n   assert \"reserved ADK plugin table\" in result.output\n   assert calls == []\n+\n+\n+def test_native_import_normalizes_empty_session_id_list_to_none(\n+    monkeypatch: pytest.MonkeyPatch,\n+) -> None:\n+  # Typer 0.9.x passes [] instead of None for Optional[list[str]] options\n+  # when --session-id is omitted; forward None so all sessions are imported.\n+  calls = _patch_from_bigquery(monkeypatch)\n+  evalbench_native_import(\n+      source_table=_SOURCE_TABLE,\n+      job_id=\"mvp-e2e-real-traces\",\n+      target_dataset=\"bqaa\",\n+      target_project=None,\n+      events_table=\"evalbench_agent_events\",\n+      scores_table=\"evalbench_scores_imported\",\n+      session_id=[],\n+      import_version=None,\n+      replace=False,\n+      snapshot_at=None,\n+      failed_sessions_view=\"evalbench_failed_sessions\",\n+      skip_failed_sessions_view=False,\n+      span_labels_table=None,\n+      min_score=None,\n+      missing_score_passes=False,\n+      location=None,\n+      fmt=\"json\",\n+  )\n+  assert calls[0][\"from_bigquery\"][\"session_ids\"] is None"
+  },
+  {
+   "filename": "tests/test_native_events_writer.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -1346,6 +1346,22 @@ def test_from_bigquery_reads_only_the_agent_events_table() -> None:\n   assert run.results == () and run.scores == () and run.config_rows == ()\n \n \n+@pytest.mark.parametrize(\"session_ids\", [[], ()])\n+def test_from_bigquery_empty_session_ids_returns_empty_run_without_querying(\n+    session_ids: Any,\n+) -> None:\n+  fake = _FakeReadClient(_stuck_events() + _gold_events())\n+  run = NativeAgentEventsRun.from_bigquery(\n+      source_table=_SOURCE_TABLE,\n+      job_id=_JOB_ID,\n+      session_ids=session_ids,\n+      bq_client=fake,\n+  )\n+  assert fake.calls == []\n+  assert run.source_events == ()\n+  assert run.results == () and run.scores == () and run.config_rows == ()\n+\n+\n def test_publish_never_touches_the_source_dataset() -> None:\n   fake = _FakeWriteClient()\n   _materialize(_acceptance_run(), fake)"
+  }
+ ],
+ "test_files": [
+  "tests/test_cli_evalbench_native_import.py",
+  "tests/test_native_events_writer.py"
+ ]
+}

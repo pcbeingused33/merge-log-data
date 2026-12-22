@@ -1,0 +1,55 @@
+{
+ "repo": "microsoft/waza",
+ "number": 1491,
+ "url": "https://github.com/microsoft/waza/pull/1491",
+ "title": "fix(session): render run_complete events in timeline view",
+ "merged_at": "2026-12-21T17:47:49Z",
+ "files": [
+  {
+   "filename": "README.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -2048,6 +2048,8 @@ Render a session timeline from an NDJSON event log.\n waza session view session-2025-06-15.ndjson\n ```\n \n+`run_complete` events are rendered as `✓ Run <n> complete  tools=<count>` (or `✗` for non-passing statuses, with `errors=<count>` appended when errors are present). Older logs that omit `status` omit the status icon (`Run <n> complete`).\n+\n ## Cloud Storage\n \n Waza can automatically upload evaluation results to Azure Blob Storage for team collaboration and historical tracking."
+  },
+  {
+   "filename": "cmd/waza/cmd_run.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -1295,6 +1295,7 @@ func runSingleModelWithPartialPath(cmd *cobra.Command, spec *models.EvalSpec, sp\n \t\t\tev = session.NewEvent(session.EventRunComplete, map[string]any{\n \t\t\t\t\"task_name\":      event.TestName,\n \t\t\t\t\"run_number\":     event.RunNum,\n+\t\t\t\t\"status\":         string(event.Status),\n \t\t\t\t\"session_digest\": event.Details[\"session_digest\"],\n \t\t\t})\n \t\tcase orchestration.EventTestComplete:"
+  },
+  {
+   "filename": "cmd/waza/cmd_run_toolpolicy_test.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -27,6 +27,7 @@ func (r *policyLogRunner) RunBenchmark(context.Context) (*models.EvaluationOutco\n \tfor _, listener := range r.listeners {\n \t\tlistener(orchestration.ProgressEvent{\n \t\t\tEventType: orchestration.EventRunComplete, TestName: \"reader\", RunNum: 1,\n+\t\t\tStatus: models.StatusPassed,\n \t\t\tDetails: map[string]any{\"session_digest\": models.SessionDigest{\n \t\t\t\tToolPolicyMode:    \"allow_list\",\n \t\t\t\tToolPolicyDenials: []models.ToolPolicyDenial{{Tool: \"bash\", Kind: \"shell\", Reason: \"undeclared\"}},\n@@ -58,6 +59,7 @@ func TestRunCommandSessionLogIncludesToolPolicy(t *testing.T) {\n \t\tData struct {\n \t\t\tTaskName      string               `json:\"task_name\"`\n \t\t\tRunNumber     int                  `json:\"run_number\"`\n+\t\t\tStatus        string               `json:\"status\"`\n \t\t\tSessionDigest models.SessionDigest `json:\"session_digest\"`\n \t\t} `json:\"data\"`\n \t}\n@@ -73,6 +75,7 @@ func TestRunCommandSessionLogIncludesToolPolicy(t *testing.T) {\n \trequire.Equal(t, \"run_complete\", event.Type)\n \trequire.Equal(t, \"reader\", event.Data.TaskName)\n \trequire.Equal(t, 1, event.Data.RunNumber)\n+\trequire.Equal(t, string(models.StatusPassed), event.Data.Status)\n \trequire.Equal(t, \"allow_list\", event.Data.SessionDigest.ToolPolicyMode)\n \trequire.Equal(t, []models.ToolPolicyDenial{{Tool: \"bash\", Kind: \"shell\", Reason: \"undeclared\"}}, event.Data.SessionDigest.ToolPolicyDenials)\n }"
+  },
+  {
+   "filename": "internal/session/session_test.go",
+   "status": "modified",
+   "additions": 79,
+   "deletions": 0,
+   "patch": "@@ -306,3 +306,82 @@ func TestRenderTimelineEmpty(t *testing.T) {\n \t\tt.Error(\"empty events should print 'No events found.'\")\n \t}\n }\n+\n+func TestRenderTimelineRunComplete(t *testing.T) {\n+\tbase := time.Date(2025, 1, 15, 10, 0, 0, 0, time.UTC)\n+\tevents := []Event{\n+\t\t{\n+\t\t\tTimestamp: base,\n+\t\t\tType:      EventRunComplete,\n+\t\t\tData: map[string]any{\n+\t\t\t\t\"task_name\":  \"Golden passing task\",\n+\t\t\t\t\"run_number\": float64(1),\n+\t\t\t\t\"status\":     \"passed\",\n+\t\t\t\t\"session_digest\": map[string]any{\n+\t\t\t\t\t\"session_id\":      \"mock-session-1\",\n+\t\t\t\t\t\"tool_call_count\": float64(3),\n+\t\t\t\t\t\"tools_used\":      []any{\"bash\"},\n+\t\t\t\t\t\"errors\":          []any{},\n+\t\t\t\t},\n+\t\t\t},\n+\t\t},\n+\t\t{\n+\t\t\tTimestamp: base.Add(100 * time.Millisecond),\n+\t\t\tType:      EventRunComplete,\n+\t\t\tData: map[string]any{\n+\t\t\t\t\"task_name\":  \"Failing task with empty errors\",\n+\t\t\t\t\"run_number\": float64(2),\n+\t\t\t\t\"status\":     \"failed\",\n+\t\t\t\t\"session_digest\": map[string]any{\n+\t\t\t\t\t\"tool_call_count\": float64(1),\n+\t\t\t\t\t\"errors\":          []any{},\n+\t\t\t\t},\n+\t\t\t},\n+\t\t},\n+\t\t{\n+\t\t\tTimestamp: base.Add(200 * time.Millisecond),\n+\t\t\tType:      EventRunComplete,\n+\t\t\tData: map[string]any{\n+\t\t\t\t\"task_name\":  \"Failing task with errors\",\n+\t\t\t\t\"run_number\": float64(3),\n+\t\t\t\t\"status\":     \"failed\",\n+\t\t\t\t\"session_digest\": map[string]any{\n+\t\t\t\t\t\"tool_call_count\": float64(2),\n+\t\t\t\t\t\"errors\":          []string{\"boom\"},\n+\t\t\t\t},\n+\t\t\t},\n+\t\t},\n+\t\t{\n+\t\t\tTimestamp: base.Add(300 * time.Millisecond),\n+\t\t\tType:      EventRunComplete,\n+\t\t\tData: map[string]any{\n+\t\t\t\t\"task_name\":  \"Legacy log without status or digest\",\n+\t\t\t\t\"run_number\": float64(4),\n+\t\t\t},\n+\t\t},\n+\t}\n+\n+\tvar buf bytes.Buffer\n+\tRenderTimeline(&buf, events)\n+\toutput := buf.String()\n+\n+\tif bytes.Contains([]byte(output), []byte(\"map[\")) {\n+\t\tt.Errorf(\"output should not contain raw Go map formatting, got:\\n%s\", output)\n+\t}\n+\tif bytes.Contains([]byte(output), []byte(\"errors=0\")) {\n+\t\tt.Errorf(\"output should not print misleading errors=0, got:\\n%s\", output)\n+\t}\n+\tfor _, want := range []string{\n+\t\t\"✓ Run 1 complete  tools=3\",\n+\t\t\"✗ Run 2 complete  tools=1\",\n+\t\t\"✗ Run 3 complete  tools=2  errors=1\",\n+\t\t\"   Run 4 complete\",\n+\t} {\n+\t\tif !bytes.Contains([]byte(output), []byte(want)) {\n+\t\t\tt.Errorf(\"output missing %q, got:\\n%s\", want, output)\n+\t\t}\n+\t}\n+\tif bytes.Contains([]byte(output), []byte(\"✓ Run 4\")) || bytes.Contains([]byte(output), []byte(\"✗ Run 4\")) {\n+\t\tt.Errorf(\"legacy event without status should not have pass/fail icon, got:\\n%s\", output)\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/session/viewer.go",
+   "status": "modified",
+   "additions": 35,
+   "deletions": 0,
+   "patch": "@@ -140,6 +140,9 @@ func RenderTimeline(w io.Writer, events []Event) {\n \t\t\t}\n \t\t\tfmt.Fprintf(w, \"[%s]    %s Grader %s  score=%.2f\\n\", ts, icon, grader, score)\n \n+\t\tcase EventRunComplete:\n+\t\t\tfmt.Fprintf(w, \"[%s]    %s\\n\", ts, formatRunComplete(ev.Data))\n+\n \t\tcase EventTaskComplete:\n \t\t\tname, _ := ev.Data[\"task_name\"].(string)\n \t\t\tstatus, _ := ev.Data[\"status\"].(string)\n@@ -202,3 +205,35 @@ func jsonFloat(v any) float64 {\n \t}\n \treturn 0\n }\n+\n+func formatRunComplete(data map[string]any) string {\n+\trunNum := jsonNumber(data[\"run_number\"])\n+\tprefix := \"\"\n+\tif status, _ := data[\"status\"].(string); status != \"\" {\n+\t\tif status == \"passed\" {\n+\t\t\tprefix = \"✓ \"\n+\t\t} else {\n+\t\t\tprefix = \"✗ \"\n+\t\t}\n+\t}\n+\tbase := fmt.Sprintf(\"%sRun %d complete\", prefix, runNum)\n+\tdigest, ok := data[\"session_digest\"].(map[string]any)\n+\tif !ok {\n+\t\treturn base\n+\t}\n+\ttools := jsonNumber(digest[\"tool_call_count\"])\n+\tif errCount := jsonSliceLen(digest[\"errors\"]); errCount > 0 {\n+\t\treturn fmt.Sprintf(\"%s  tools=%d  errors=%d\", base, tools, errCount)\n+\t}\n+\treturn fmt.Sprintf(\"%s  tools=%d\", base, tools)\n+}\n+\n+func jsonSliceLen(v any) int {\n+\tswitch s := v.(type) {\n+\tcase []any:\n+\t\treturn len(s)\n+\tcase []string:\n+\t\treturn len(s)\n+\t}\n+\treturn 0\n+}"
+  },
+  {
+   "filename": "site/src/content/docs/reference/cli.mdx",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -2207,6 +2207,8 @@ Render a session timeline from an NDJSON event log.\n waza session view <session-file>\n ```\n \n+`run_complete` events are rendered as `✓ Run <n> complete  tools=<count>` (or `✗` for non-passing statuses, with `errors=<count>` appended when errors are present). Older logs that omit `status` omit the status icon (`Run <n> complete`).\n+\n ## waza optimize\n \n **Released in v0.41.0.** Let an optimizer adapter propose skill or"
+  }
+ ],
+ "test_files": [
+  "cmd/waza/cmd_run_toolpolicy_test.go",
+  "internal/session/session_test.go"
+ ]
+}

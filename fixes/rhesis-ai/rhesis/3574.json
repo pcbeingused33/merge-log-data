@@ -1,0 +1,26 @@
+{
+ "repo": "rhesis-ai/rhesis",
+ "number": 3574,
+ "url": "https://github.com/rhesis-ai/rhesis/pull/3574",
+ "title": "fix(backend): percent-encode repository paths when downloading raw GitHub files",
+ "merged_at": "2026-12-19T18:31:45Z",
+ "files": [
+  {
+   "filename": "apps/backend/src/rhesis/backend/app/services/github.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -5,7 +5,7 @@\n import tempfile\n from contextlib import contextmanager\n from pathlib import Path\n-from urllib.parse import urlsplit\n+from urllib.parse import quote, urlsplit\n \n import chardet\n from pathspec import PathSpec\n@@ -167,7 +167,7 @@ def download_github_repo(github_url: str, local_path: Path) -> None:\n         if not file_path.is_relative_to(root) or file_path == root:\n             raise ValueError(f\"Refusing to write outside the download directory: {path}\")\n \n-        content = _download_file(f\"{base_url}/{path}\")\n+        content = _download_file(f\"{base_url}/{quote(path, safe='/')}\")\n         if content is None:\n             continue\n         total_bytes += len(content)"
+  },
+  {
+   "filename": "tests/backend/services/test_github_download.py",
+   "status": "added",
+   "additions": 76,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,76 @@\n+\"\"\"Tests for downloading GitHub repository files via services.github.\"\"\"\n+\n+from contextlib import contextmanager\n+from unittest.mock import MagicMock, patch\n+from urllib.parse import quote, urlsplit\n+\n+import pytest\n+\n+from rhesis.backend.app.services import github\n+\n+\n+def _fake_github_raw(tree: list[dict], files: dict[str, bytes]):\n+    \"\"\"Simulate GitHub tree API + raw.githubusercontent.com URL path matching.\"\"\"\n+    encoded_files = {\n+        f\"/owner/repo/main/{quote(path, safe='/')}\": body for path, body in files.items()\n+    }\n+\n+    def fake_request(url: str):\n+        resp = MagicMock()\n+        resp.__enter__.return_value = resp\n+        if url.startswith(\"https://api.github.com/\"):\n+            resp.status_code = 200\n+            resp.json.return_value = {\"tree\": tree}\n+            resp.raise_for_status.return_value = None\n+        else:\n+            # Real HTTP clients split off ?query and #fragment before sending the path.\n+            req_path = urlsplit(url).path\n+            body = encoded_files.get(req_path)\n+            resp.status_code = 200 if body is not None else 404\n+            payload = body or b\"\"\n+            resp.iter_bytes.side_effect = lambda chunk_size: iter(\n+                [payload[i : i + chunk_size] for i in range(0, len(payload), chunk_size)]\n+            )\n+        return resp\n+\n+    return fake_request\n+\n+\n+@contextmanager\n+def _patch_http(fake):\n+    calls: list[str] = []\n+\n+    def record(url: str):\n+        calls.append(url)\n+        return fake(url)\n+\n+    with (\n+        patch.object(github, \"_http_get\", side_effect=record),\n+        patch.object(github, \"_http_stream\", side_effect=record),\n+    ):\n+        yield calls\n+\n+\n+@pytest.mark.unit\n+def test_download_github_repo_escapes_special_url_chars_in_paths(tmp_path):\n+    files = {\n+        \"docs/c# guide.md\": b\"# C# Guide\\n\",\n+        \"notes/what?.md\": b\"question\\n\",\n+        \"data/100% real.txt\": b\"percent\\n\",\n+        \"src/app.py\": b\"print('ok')\\n\",\n+    }\n+    tree = [{\"type\": \"blob\", \"path\": p, \"size\": len(b)} for p, b in files.items()]\n+    dest = tmp_path / \"repo\"\n+\n+    with _patch_http(_fake_github_raw(tree, files)) as calls:\n+        github.download_github_repo(\"https://github.com/owner/repo\", dest)\n+\n+    assert calls == [\n+        \"https://api.github.com/repos/owner/repo/git/trees/main?recursive=1\",\n+        \"https://raw.githubusercontent.com/owner/repo/main/docs/c%23%20guide.md\",\n+        \"https://raw.githubusercontent.com/owner/repo/main/notes/what%3F.md\",\n+        \"https://raw.githubusercontent.com/owner/repo/main/data/100%25%20real.txt\",\n+        \"https://raw.githubusercontent.com/owner/repo/main/src/app.py\",\n+    ]\n+    for rel_path, expected in files.items():\n+        assert (dest / rel_path).read_bytes() == expected"
+  }
+ ],
+ "test_files": [
+  "tests/backend/services/test_github_download.py"
+ ]
+}

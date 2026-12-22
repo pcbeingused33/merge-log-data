@@ -1,0 +1,47 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1798,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1798",
+ "title": "fix(providers): surface refusal text from the OpenAI Responses API",
+ "merged_at": "2026-12-18T04:13:51Z",
+ "files": [
+  {
+   "filename": "internal/providers/adapter_codex.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 4,
+   "patch": "@@ -117,7 +117,7 @@ func (a *CodexAdapter) FromStreamChunk(data []byte) (*StreamChunk, error) {\n \t}\n \n \tswitch event.Type {\n-\tcase \"response.output_text.delta\":\n+\tcase \"response.output_text.delta\", \"response.refusal.delta\":\n \t\tif event.Delta != \"\" {\n \t\t\treturn &StreamChunk{Content: event.Delta}, nil\n \t\t}\n@@ -165,9 +165,7 @@ func parseCodexAPIResponse(resp *codexAPIResponse) *ChatResponse {\n \t\tswitch item.Type {\n \t\tcase \"message\":\n \t\t\tfor _, c := range item.Content {\n-\t\t\t\tif c.Type == \"output_text\" {\n-\t\t\t\t\tresult.Content += c.Text\n-\t\t\t\t}\n+\t\t\t\tresult.Content += c.visibleText()\n \t\t\t}\n \t\t\tif item.Phase != \"\" {\n \t\t\t\tresult.Phase = item.Phase"
+  },
+  {
+   "filename": "internal/providers/codex.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 3,
+   "patch": "@@ -300,15 +300,19 @@ func (p *CodexProvider) processSSEEvent(event *codexSSEEvent, result *ChatRespon\n \t\t\tstreamState.registerMessageItem(event.ItemID, event.OutputIndex, event.Item)\n \t\t}\n \n-\tcase \"response.output_text.delta\":\n+\tcase \"response.output_text.delta\", \"response.refusal.delta\":\n \t\tstreamState.recordTextDelta(event.ItemID, event.OutputIndex, event.ContentIndex, event.Delta, result, onChunk)\n \n \tcase \"response.output_text.done\":\n \t\tstreamState.recordFinalText(event.ItemID, event.OutputIndex, event.ContentIndex, event.Text, result, onChunk)\n \n+\tcase \"response.refusal.done\":\n+\t\tstreamState.recordFinalText(event.ItemID, event.OutputIndex, event.ContentIndex, event.Refusal, result, onChunk)\n+\n \tcase \"response.content_part.done\":\n-\t\tif event.Part != nil && event.Part.Type == \"output_text\" {\n-\t\t\tstreamState.recordFinalText(event.ItemID, event.OutputIndex, event.ContentIndex, event.Part.Text, result, onChunk)\n+\t\tif event.Part != nil {\n+\t\t\ttext := codexContent(*event.Part).visibleText()\n+\t\t\tstreamState.recordFinalText(event.ItemID, event.OutputIndex, event.ContentIndex, text, result, onChunk)\n \t\t}\n \n \tcase \"response.function_call_arguments.delta\":"
+  },
+  {
+   "filename": "internal/providers/codex_refusal_test.go",
+   "status": "added",
+   "additions": 107,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,107 @@\n+package providers\n+\n+import (\n+\t\"context\"\n+\t\"fmt\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+)\n+\n+const codexRefusalItem = `{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"I cannot help with that.\"}]}`\n+\n+func TestCodexChatStream_Refusal(t *testing.T) {\n+\tcompleted := `{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}`\n+\ttests := []struct {\n+\t\tname   string\n+\t\tevents []string\n+\t}{\n+\t\t{\n+\t\t\tname: \"refusal deltas followed by done events\",\n+\t\t\tevents: []string{\n+\t\t\t\t`{\"type\":\"response.refusal.delta\",\"item_id\":\"msg_1\",\"delta\":\"I cannot \"}`,\n+\t\t\t\t`{\"type\":\"response.refusal.delta\",\"item_id\":\"msg_1\",\"delta\":\"help with that.\"}`,\n+\t\t\t\t`{\"type\":\"response.refusal.done\",\"item_id\":\"msg_1\",\"refusal\":\"I cannot help with that.\"}`,\n+\t\t\t\t`{\"type\":\"response.content_part.done\",\"item_id\":\"msg_1\",\"part\":{\"type\":\"refusal\",\"refusal\":\"I cannot help with that.\"}}`,\n+\t\t\t\t`{\"type\":\"response.output_item.done\",\"item\":` + codexRefusalItem + `}`,\n+\t\t\t\tcompleted,\n+\t\t\t},\n+\t\t},\n+\t\t{\n+\t\t\tname: \"refusal.done only\",\n+\t\t\tevents: []string{\n+\t\t\t\t`{\"type\":\"response.refusal.done\",\"item_id\":\"msg_1\",\"refusal\":\"I cannot help with that.\"}`,\n+\t\t\t\tcompleted,\n+\t\t\t},\n+\t\t},\n+\t\t{\n+\t\t\tname: \"content_part.done only\",\n+\t\t\tevents: []string{\n+\t\t\t\t`{\"type\":\"response.content_part.done\",\"item_id\":\"msg_1\",\"part\":{\"type\":\"refusal\",\"refusal\":\"I cannot help with that.\"}}`,\n+\t\t\t\tcompleted,\n+\t\t\t},\n+\t\t},\n+\t\t{\n+\t\t\tname: \"output_item.done only\",\n+\t\t\tevents: []string{\n+\t\t\t\t`{\"type\":\"response.output_item.done\",\"item\":` + codexRefusalItem + `}`,\n+\t\t\t\tcompleted,\n+\t\t\t},\n+\t\t},\n+\t\t{\n+\t\t\tname: \"response.completed only\",\n+\t\t\tevents: []string{\n+\t\t\t\t`{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[` + codexRefusalItem + `]}}`,\n+\t\t\t},\n+\t\t},\n+\t}\n+\n+\tconst want = \"I cannot help with that.\"\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\t\t\tw.Header().Set(\"Content-Type\", \"text/event-stream\")\n+\t\t\t\tfor _, e := range tt.events {\n+\t\t\t\t\tfmt.Fprintf(w, \"data: %s\\n\\n\", e)\n+\t\t\t\t}\n+\t\t\t}))\n+\t\t\tdefer srv.Close()\n+\n+\t\t\tp := NewCodexProvider(\"test-codex\", &staticTokenSource{token: \"test-token\"}, srv.URL, \"gpt-5.3-codex\")\n+\t\t\tvar streamed strings.Builder\n+\t\t\tresp, err := p.ChatStream(context.Background(), ChatRequest{\n+\t\t\t\tMessages: []Message{{Role: \"user\", Content: \"hi\"}},\n+\t\t\t}, func(c StreamChunk) { streamed.WriteString(c.Content) })\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatalf(\"ChatStream() error = %v\", err)\n+\t\t\t}\n+\t\t\tif resp.Content != want {\n+\t\t\t\tt.Errorf(\"Content = %q, want %q\", resp.Content, want)\n+\t\t\t}\n+\t\t\tif streamed.String() != want {\n+\t\t\t\tt.Errorf(\"streamed = %q, want %q\", streamed.String(), want)\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n+func TestCodexAdapter_Refusal(t *testing.T) {\n+\ta := &CodexAdapter{}\n+\n+\tresp, err := a.FromResponse([]byte(`{\"status\":\"completed\",\"output\":[` + codexRefusalItem + `]}`))\n+\tif err != nil {\n+\t\tt.Fatalf(\"FromResponse() error = %v\", err)\n+\t}\n+\tif resp.Content != \"I cannot help with that.\" {\n+\t\tt.Errorf(\"FromResponse() Content = %q\", resp.Content)\n+\t}\n+\n+\tchunk, err := a.FromStreamChunk([]byte(`{\"type\":\"response.refusal.delta\",\"delta\":\"I cannot \"}`))\n+\tif err != nil {\n+\t\tt.Fatalf(\"FromStreamChunk() error = %v\", err)\n+\t}\n+\tif chunk == nil || chunk.Content != \"I cannot \" {\n+\t\tt.Errorf(\"FromStreamChunk() = %+v, want refusal delta as content\", chunk)\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/providers/codex_stream_state.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -45,11 +45,12 @@ func (s *codexMessageStreamState) registerMessageItem(itemID string, outputIndex\n \t\tmsg.outputIndex = outputIndex\n \t}\n \tfor idx, part := range item.Content {\n-\t\tif part.Type != \"output_text\" || part.Text == \"\" {\n+\t\ttext := part.visibleText()\n+\t\tif text == \"\" {\n \t\t\tcontinue\n \t\t}\n \t\ttextPart := msg.ensurePart(idx)\n-\t\ttextPart.text = part.Text\n+\t\ttextPart.text = text\n \t}\n }\n "
+  },
+  {
+   "filename": "internal/providers/codex_types.go",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 4,
+   "patch": "@@ -34,8 +34,21 @@ type codexItem struct {\n }\n \n type codexContent struct {\n-\tType string `json:\"type\"` // \"output_text\"\n-\tText string `json:\"text\"`\n+\tType    string `json:\"type\"` // \"output_text\", \"refusal\"\n+\tText    string `json:\"text\"`\n+\tRefusal string `json:\"refusal,omitempty\"`\n+}\n+\n+// visibleText returns the assistant-visible text of a message content part.\n+// A refusal carries its explanation in the refusal field instead of text.\n+func (c codexContent) visibleText() string {\n+\tswitch c.Type {\n+\tcase \"output_text\":\n+\t\treturn c.Text\n+\tcase \"refusal\":\n+\t\treturn c.Refusal\n+\t}\n+\treturn \"\"\n }\n \n type codexSummary struct {\n@@ -66,6 +79,7 @@ type codexSSEEvent struct {\n \tType              string            `json:\"type\"`\n \tDelta             string            `json:\"delta,omitempty\"`\n \tText              string            `json:\"text,omitempty\"`\n+\tRefusal           string            `json:\"refusal,omitempty\"` // response.refusal.done\n \tItemID            string            `json:\"item_id,omitempty\"`\n \tOutputIndex       int               `json:\"output_index,omitempty\"`\n \tContentIndex      int               `json:\"content_index,omitempty\"`\n@@ -88,6 +102,7 @@ type codexToolCallAcc struct {\n }\n \n type codexContentPart struct {\n-\tType string `json:\"type\"`\n-\tText string `json:\"text,omitempty\"`\n+\tType    string `json:\"type\"`\n+\tText    string `json:\"text,omitempty\"`\n+\tRefusal string `json:\"refusal,omitempty\"`\n }"
+  }
+ ],
+ "test_files": [
+  "internal/providers/codex_refusal_test.go"
+ ]
+}

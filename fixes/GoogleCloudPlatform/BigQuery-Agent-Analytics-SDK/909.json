@@ -1,0 +1,33 @@
+{
+ "repo": "GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK",
+ "number": 909,
+ "url": "https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK/pull/909",
+ "title": "fix(deploy): name the event type when the error message is a placeholder",
+ "merged_at": "2026-12-18T14:24:00Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -65,6 +65,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n \n ### Fixed\n \n+- **Continuous-query error classification with placeholder messages (#856)** —\n+  `deploy/continuous_queries/realtime_error_analysis.sql` now treats `''`,\n+  `<na>`, `nan`, `nat`, `none` and `null` messages as missing in the prompt, as\n+  its filter already does, so the model sees the `event_type` (or the `status`\n+  when `event_type` is blank) instead of the placeholder.\n - **Continuous query templates pass a start time to `APPENDS()`** — without\n   one it starts at table creation, so the query failed to start on a table\n   older than the time travel window. The templates now start 10 minutes back."
+  },
+  {
+   "filename": "deploy/continuous_queries/realtime_error_analysis.sql",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 1,
+   "patch": "@@ -77,7 +77,17 @@ FROM\n           'timeout, internal, unknown) and severity (critical, high, ',\n           'medium, low). Return JSON only: {\"category\": \"...\", ',\n           '\"severity\": \"...\", \"action\": \"...\"}\\n\\nError: ',\n-          COALESCE(e.error_message, e.event_type)\n+          -- Placeholder messages count as missing, as in the filter below.\n+          COALESCE(\n+            CASE\n+              WHEN LOWER(TRIM(e.error_message)) IN\n+                ('', '<na>', 'nan', 'nat', 'none', 'null')\n+                THEN NULL\n+              ELSE e.error_message\n+            END,\n+            NULLIF(TRIM(e.event_type), ''),\n+            e.status\n+          )\n         ) AS prompt\n       FROM APPENDS(\n         TABLE `PROJECT.DATASET.agent_events`,"
+  },
+  {
+   "filename": "tests/test_deploy_sql_parity.py",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 2,
+   "patch": "@@ -382,6 +382,20 @@ def _prompt_expression(query):\n   return query[name:index].strip()\n \n \n+def _output_columns(query):\n+  \"\"\"Returns the column names the input query's SELECT list produces.\"\"\"\n+  body = query.strip()[1:-1].strip()\n+  assert body.upper().startswith(\"SELECT\"), \"expected a SELECT subquery\"\n+  names = []\n+  for item in _split_top_level_args(body[len(\"SELECT\") :]):\n+    # The last projected item is followed by the FROM and WHERE clauses.\n+    projection, *rest = re.split(r\"(?m)^\\s*FROM\\b\", item)\n+    names.append(re.search(r\"\\w+$\", projection.strip()).group(0))\n+    if rest:\n+      break\n+  return names\n+\n+\n def _assert_prompt_uses_event_type(expression):\n   connection = _sqlite_connection()\n   connection.create_function(\"CONCAT\", -1, _bq_concat)\n@@ -396,6 +410,13 @@ def _assert_prompt_uses_event_type(expression):\n       ((\"AGENT_ERROR\", None, \"OK\"), \"AGENT_ERROR\"),\n       ((\"INVOCATION_ERROR\", None, \"ERROR\"), \"INVOCATION_ERROR\"),\n       ((\"TOOL_ERROR\", \"boom\", \"OK\"), \"boom\"),\n+      # Without a usable event_type the status still names the failure.\n+      ((None, None, \"ERROR\"), \"ERROR\"),\n+      ((\"  \", \"null\", \"ERROR\"), \"ERROR\"),\n+  ) + tuple(\n+      ((\"LLM_ERROR\", placeholder, \"OK\"), \"LLM_ERROR\")\n+      for missing in sorted(udf_kernels._MISSING_ERROR_TEXT)\n+      for placeholder in (missing, f\" {missing.upper()} \")\n   )\n   for row, expected in cases:\n     text = connection.execute(statement, row).fetchone()[0]\n@@ -437,8 +458,9 @@ def _assert_realtime_error_analysis(sql):\n   assert re.search(\n       r\"\\(\\s*SELECT\\b\", query, re.IGNORECASE\n   ), \"the second argument must be a query with a prompt column\"\n-  for column in (\"session_id\", \"timestamp\", \"error_message\"):\n-    assert re.search(rf\"\\b{column}\\b\", query), f\"input query drops {column}\"\n+  columns = _output_columns(query)\n+  for column in (\"session_id\", \"timestamp\", \"error_message\", \"prompt\"):\n+    assert column in columns, f\"input query drops {column}\"\n   _assert_prompt_uses_event_type(_prompt_expression(query))\n   assert re.search(\n       r\"JSON_VALUE\\s*\\(\\s*[A-Za-z_][A-Za-z0-9_]*\\.result\\s*,\","
+  }
+ ],
+ "test_files": [
+  "tests/test_deploy_sql_parity.py"
+ ]
+}

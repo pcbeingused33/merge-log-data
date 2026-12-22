@@ -1,0 +1,41 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1814,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1814",
+ "title": "fix(store): use channel parameter in MigrateGroupChatID session filter",
+ "merged_at": "2026-12-19T13:13:20Z",
+ "files": [
+  {
+   "filename": "internal/store/pg/pairing.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -297,13 +297,14 @@ func (s *PGPairingStore) MigrateGroupChatID(ctx context.Context, channel, oldCha\n \t}\n \n \t// 2. sessions: update session_key and user_id\n+\tsessionPattern := \"%:\" + escapeLike(channel) + \":%:\" + escapeLike(oldChatID) + \"%\"\n \tif _, err := tx.ExecContext(ctx,\n \t\t`UPDATE sessions\n \t\t SET session_key = REPLACE(session_key, ':' || $1, ':' || $2),\n \t\t     user_id = REPLACE(user_id, ':' || $1, ':' || $2)\n-\t\t WHERE session_key LIKE '%:telegram:%:' || $1 || '%'\n-\t\t   AND tenant_id = $3`,\n-\t\toldChatID, newChatID, tid,\n+\t\t WHERE session_key LIKE $3 ESCAPE '\\'\n+\t\t   AND tenant_id = $4`,\n+\t\toldChatID, newChatID, sessionPattern, tid,\n \t); err != nil {\n \t\treturn fmt.Errorf(\"migrate sessions: %w\", err)\n \t}"
+  },
+  {
+   "filename": "internal/store/pg/pairing_migrate_test.go",
+   "status": "added",
+   "additions": 86,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,86 @@\n+package pg\n+\n+import (\n+\t\"context\"\n+\t\"database/sql\"\n+\t\"database/sql/driver\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/nextlevelbuilder/goclaw/internal/store\"\n+)\n+\n+type pairingCapturedExec struct {\n+\tquery string\n+\targs  []driver.NamedValue\n+}\n+\n+type pairingCaptureConnector struct {\n+\tcaptured *[]pairingCapturedExec\n+}\n+\n+func (c *pairingCaptureConnector) Connect(context.Context) (driver.Conn, error) {\n+\treturn &pairingCaptureConn{captured: c.captured}, nil\n+}\n+\n+func (c *pairingCaptureConnector) Driver() driver.Driver { return nil }\n+\n+type pairingCaptureConn struct {\n+\tcaptured *[]pairingCapturedExec\n+}\n+\n+func (c *pairingCaptureConn) Prepare(string) (driver.Stmt, error) { return nil, driver.ErrSkip }\n+func (c *pairingCaptureConn) Close() error                        { return nil }\n+func (c *pairingCaptureConn) Begin() (driver.Tx, error)           { return &pairingNoopTx{}, nil }\n+\n+func (c *pairingCaptureConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {\n+\t*c.captured = append(*c.captured, pairingCapturedExec{query: query, args: args})\n+\treturn driver.RowsAffected(1), nil\n+}\n+\n+type pairingNoopTx struct{}\n+\n+func (t *pairingNoopTx) Commit() error   { return nil }\n+func (t *pairingNoopTx) Rollback() error { return nil }\n+\n+func TestPGPairingStore_MigrateGroupChatID_UsesEscapedChannel(t *testing.T) {\n+\tvar captured []pairingCapturedExec\n+\tdb := sql.OpenDB(&pairingCaptureConnector{captured: &captured})\n+\tt.Cleanup(func() { _ = db.Close() })\n+\n+\ts := NewPGPairingStore(db)\n+\tctx := store.WithTenantID(context.Background(), store.MasterTenantID)\n+\n+\tif err := s.MigrateGroupChatID(ctx, \"tg_work\", \"-1001\", \"-1002001\"); err != nil {\n+\t\tt.Fatalf(\"MigrateGroupChatID: %v\", err)\n+\t}\n+\n+\tvar sessExec *pairingCapturedExec\n+\tfor i := range captured {\n+\t\tif strings.Contains(captured[i].query, \"UPDATE sessions\") {\n+\t\t\tsessExec = &captured[i]\n+\t\t\tbreak\n+\t\t}\n+\t}\n+\tif sessExec == nil {\n+\t\tt.Fatalf(\"expected UPDATE sessions query, got %d queries\", len(captured))\n+\t}\n+\tif strings.Contains(sessExec.query, \":telegram:\") {\n+\t\tt.Errorf(\"UPDATE sessions query hardcodes :telegram:: %s\", sessExec.query)\n+\t}\n+\tif !strings.Contains(sessExec.query, `ESCAPE '\\'`) {\n+\t\tt.Errorf(\"UPDATE sessions query missing ESCAPE clause: %s\", sessExec.query)\n+\t}\n+\n+\twantPattern := `%:tg\\_work:%:-1001%`\n+\tfoundPattern := false\n+\tfor _, a := range sessExec.args {\n+\t\tif v, ok := a.Value.(string); ok && v == wantPattern {\n+\t\t\tfoundPattern = true\n+\t\t\tbreak\n+\t\t}\n+\t}\n+\tif !foundPattern {\n+\t\tt.Errorf(\"UPDATE sessions args missing escaped pattern %q; got %+v\", wantPattern, sessExec.args)\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/store/sqlitestore/pairing.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -291,13 +291,14 @@ func (s *SQLitePairingStore) MigrateGroupChatID(ctx context.Context, channel, ol\n \t}\n \n \t// 2. sessions: update session_key and user_id\n+\tsessionPattern := \"%:\" + escapeLike(channel) + \":%:\" + escapeLike(oldChatID) + \"%\"\n \tif _, err := tx.ExecContext(ctx,\n \t\t`UPDATE sessions\n \t\t SET session_key = REPLACE(session_key, ':' || ?, ':' || ?),\n \t\t     user_id = REPLACE(user_id, ':' || ?, ':' || ?)\n-\t\t WHERE session_key LIKE '%:telegram:%:' || ? || '%'\n+\t\t WHERE session_key LIKE ? ESCAPE '\\'\n \t\t   AND tenant_id = ?`,\n-\t\toldChatID, newChatID, oldChatID, newChatID, oldChatID, tid,\n+\t\toldChatID, newChatID, oldChatID, newChatID, sessionPattern, tid,\n \t); err != nil {\n \t\treturn fmt.Errorf(\"migrate sessions: %w\", err)\n \t}"
+  },
+  {
+   "filename": "internal/store/sqlitestore/pairing_migrate_test.go",
+   "status": "added",
+   "additions": 56,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,56 @@\n+//go:build sqlite || sqliteonly\n+\n+package sqlitestore\n+\n+import (\n+\t\"testing\"\n+\n+\t\"github.com/nextlevelbuilder/goclaw/internal/store\"\n+)\n+\n+func TestSQLitePairing_MigrateGroupChatID_CustomChannelName(t *testing.T) {\n+\ts, ctx := newTestSQLitePairingStore(t)\n+\n+\t// Insert a session for a custom-named Telegram channel instance containing\n+\t// a LIKE wildcard character ('_') and a sibling channel whose name would\n+\t// match if '_' were not escaped.\n+\t_, err := s.db.ExecContext(ctx,\n+\t\t`INSERT INTO sessions (id, session_key, user_id, tenant_id) VALUES (?, ?, ?, ?)`,\n+\t\t\"sess-1\", \"agent:bot1:tg_work:group:-1001\", \"group:tg_work:-1001\", store.MasterTenantID,\n+\t)\n+\tif err != nil {\n+\t\tt.Fatalf(\"insert sess-1: %v\", err)\n+\t}\n+\t_, err = s.db.ExecContext(ctx,\n+\t\t`INSERT INTO sessions (id, session_key, user_id, tenant_id) VALUES (?, ?, ?, ?)`,\n+\t\t\"sess-2\", \"agent:bot1:tgXwork:group:-1001\", \"group:tgXwork:-1001\", store.MasterTenantID,\n+\t)\n+\tif err != nil {\n+\t\tt.Fatalf(\"insert sess-2: %v\", err)\n+\t}\n+\n+\tif err := s.MigrateGroupChatID(ctx, \"tg_work\", \"-1001\", \"-1002001\"); err != nil {\n+\t\tt.Fatalf(\"MigrateGroupChatID: %v\", err)\n+\t}\n+\n+\tvar gotKey, gotUser string\n+\tif err := s.db.QueryRowContext(ctx, `SELECT session_key, user_id FROM sessions WHERE id = 'sess-1'`).Scan(&gotKey, &gotUser); err != nil {\n+\t\tt.Fatalf(\"query sess-1: %v\", err)\n+\t}\n+\tif gotKey != \"agent:bot1:tg_work:group:-1002001\" {\n+\t\tt.Errorf(\"sess-1 session_key = %q, want %q\", gotKey, \"agent:bot1:tg_work:group:-1002001\")\n+\t}\n+\tif gotUser != \"group:tg_work:-1002001\" {\n+\t\tt.Errorf(\"sess-1 user_id = %q, want %q\", gotUser, \"group:tg_work:-1002001\")\n+\t}\n+\n+\tif err := s.db.QueryRowContext(ctx, `SELECT session_key, user_id FROM sessions WHERE id = 'sess-2'`).Scan(&gotKey, &gotUser); err != nil {\n+\t\tt.Fatalf(\"query sess-2: %v\", err)\n+\t}\n+\tif gotKey != \"agent:bot1:tgXwork:group:-1001\" {\n+\t\tt.Errorf(\"sess-2 session_key = %q, want unchanged %q\", gotKey, \"agent:bot1:tgXwork:group:-1001\")\n+\t}\n+\tif gotUser != \"group:tgXwork:-1001\" {\n+\t\tt.Errorf(\"sess-2 user_id = %q, want unchanged %q\", gotUser, \"group:tgXwork:-1001\")\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/store/pg/pairing_migrate_test.go",
+  "internal/store/sqlitestore/pairing_migrate_test.go"
+ ]
+}

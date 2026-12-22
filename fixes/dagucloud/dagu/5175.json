@@ -1,0 +1,34 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 5175,
+ "url": "https://github.com/dagucloud/dagu/pull/5175",
+ "title": "fix(llm/gemini): surface promptFeedback.blockReason in Chat and ChatStream",
+ "merged_at": "2026-12-18T11:21:41Z",
+ "files": [
+  {
+   "filename": "internal/llm/providers/gemini/chat_test.go",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 0,
+   "patch": "@@ -172,3 +172,27 @@ func TestChatIgnoresOtherProviderState(t *testing.T) {\n \trequire.NoError(t, err)\n \tassert.JSONEq(t, `{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"lookup\",\"args\":{\"q\":\"a\"}}}]}`, string(turn))\n }\n+\n+type usageRecords []llm.UsageRecord\n+\n+func (r *usageRecords) RecordLLMUsage(record llm.UsageRecord) { *r = append(*r, record) }\n+\n+// A blocked prompt still reports its usage, since the call is billed.\n+func TestChat_PromptBlocked(t *testing.T) {\n+\tt.Parallel()\n+\n+\tserver := generateServer(`{\"promptFeedback\":{\"blockReason\":\"SAFETY\"},\"usageMetadata\":{\"promptTokenCount\":12,\"totalTokenCount\":12}}`)\n+\tprovider, err := llm.NewProvider(llm.ProviderGemini, llm.Config{APIKey: \"test-key\", BaseURL: server.Start(t)})\n+\trequire.NoError(t, err)\n+\tvar records usageRecords\n+\n+\t_, err = provider.Chat(llm.WithUsageSink(context.Background(), &records), &llm.ChatRequest{\n+\t\tModel:    \"gemini-3.8-flash\",\n+\t\tMessages: []llm.Message{{Role: llm.RoleUser, Content: \"blocked prompt\"}},\n+\t})\n+\trequire.ErrorContains(t, err, \"blocked: SAFETY\")\n+\tassert.False(t, llm.IsRetryable(err))\n+\tassert.Equal(t, usageRecords{{Provider: \"gemini\", Model: \"gemini-3.8-flash\", Usage: llm.Usage{\n+\t\tPromptTokens: 12, TotalTokens: 12,\n+\t}}}, records)\n+}"
+  },
+  {
+   "filename": "internal/llm/providers/gemini/gemini.go",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 1,
+   "patch": "@@ -87,6 +87,17 @@ func (p *Provider) Chat(ctx context.Context, req *llm.ChatRequest) (*llm.ChatRes\n \t\treturn nil, llm.WrapError(providerName, fmt.Errorf(\"failed to decode response: %w\", err))\n \t}\n \n+\tif len(resp.Candidates) == 0 {\n+\t\tif err := resp.PromptFeedback.blockError(); err != nil {\n+\t\t\t// A blocked call is billed, but only answered calls report\n+\t\t\t// their usage on return.\n+\t\t\tif resp.UsageMetadata != nil {\n+\t\t\t\tllm.RecordUsage(ctx, llm.UsageRecord{Provider: providerName, Model: req.Model, Usage: resp.UsageMetadata.llm()})\n+\t\t\t}\n+\t\t\treturn nil, err\n+\t\t}\n+\t}\n+\n \t// Extract content and function calls from response\n \tvar content strings.Builder\n \tvar finishReason string\n@@ -536,6 +547,14 @@ func (p *Provider) streamResponse(ctx context.Context, body io.ReadCloser, event\n \t\t\tusage = &chunkUsage\n \t\t}\n \n+\t\t// A prompt blocked by safety or policy filters arrives with no candidates.\n+\t\tif len(chunk.Candidates) == 0 {\n+\t\t\tif err := chunk.PromptFeedback.blockError(); err != nil {\n+\t\t\t\tevents <- llm.StreamEvent{Error: err, Done: true, Usage: usage}\n+\t\t\t\treturn\n+\t\t\t}\n+\t\t}\n+\n \t\t// Extract text content\n \t\tif len(chunk.Candidates) > 0 {\n \t\t\tcandidate := chunk.Candidates[0]\n@@ -676,5 +695,17 @@ type generateContentResponse struct {\n \t\t\tProbability string `json:\"probability\"`\n \t\t} `json:\"safetyRatings\"`\n \t} `json:\"candidates\"`\n-\tUsageMetadata *usageMetadata `json:\"usageMetadata\"`\n+\tPromptFeedback *promptFeedback `json:\"promptFeedback,omitempty\"`\n+\tUsageMetadata  *usageMetadata  `json:\"usageMetadata\"`\n+}\n+\n+type promptFeedback struct {\n+\tBlockReason string `json:\"blockReason\"`\n+}\n+\n+func (f *promptFeedback) blockError() error {\n+\tif f == nil || f.BlockReason == \"\" || f.BlockReason == \"BLOCK_REASON_UNSPECIFIED\" {\n+\t\treturn nil\n+\t}\n+\treturn llm.WrapError(providerName, fmt.Errorf(\"blocked: %s\", f.BlockReason))\n }"
+  },
+  {
+   "filename": "internal/llm/providers/gemini/gemini_test.go",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 0,
+   "patch": "@@ -794,3 +794,25 @@ func TestStreamResponse_PrematureEOF(t *testing.T) {\n \trequire.NotNil(t, got[1].Usage)\n \tassert.Equal(t, 10, got[1].Usage.PromptTokens)\n }\n+\n+func TestStreamResponse_PromptBlocked(t *testing.T) {\n+\tt.Parallel()\n+\n+\tstream := `data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"},\"usageMetadata\":{\"promptTokenCount\":12,\"totalTokenCount\":12}}` + \"\\n\\n\"\n+\n+\tprovider := &Provider{}\n+\tevents := make(chan llm.StreamEvent)\n+\tgo provider.streamResponse(context.Background(), io.NopCloser(strings.NewReader(stream)), events)\n+\n+\tvar got []llm.StreamEvent\n+\tfor event := range events {\n+\t\tgot = append(got, event)\n+\t}\n+\n+\trequire.Len(t, got, 1)\n+\tassert.True(t, got[0].Done)\n+\trequire.ErrorContains(t, got[0].Error, \"blocked: SAFETY\")\n+\tassert.False(t, llm.IsRetryable(got[0].Error))\n+\trequire.NotNil(t, got[0].Usage)\n+\tassert.Equal(t, 12, got[0].Usage.PromptTokens)\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/llm/providers/gemini/chat_test.go",
+  "internal/llm/providers/gemini/gemini_test.go"
+ ]
+}

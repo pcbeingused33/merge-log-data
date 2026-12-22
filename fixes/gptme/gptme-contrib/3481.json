@@ -1,0 +1,71 @@
+{
+ "repo": "gptme/gptme-contrib",
+ "number": 3481,
+ "url": "https://github.com/gptme/gptme-contrib/pull/3481",
+ "title": "fix: tolerate null author/user in GitHub and Linear GraphQL responses",
+ "merged_at": "2026-12-20T00:26:32Z",
+ "files": [
+  {
+   "filename": "packages/gptme-runloops/src/gptme_runloops/utils/github.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -300,7 +300,7 @@ def has_unresolved_bot_reviews(repo: str, pr_number: int) -> tuple[bool, list[st\n         comments = thread.get(\"comments\", {}).get(\"nodes\", [])\n         if comments:\n             first_comment = comments[0]\n-            author = first_comment.get(\"author\", {})\n+            author = first_comment.get(\"author\") or {}\n             username = author.get(\"login\", \"\")\n \n             if is_bot_user(username):"
+  },
+  {
+   "filename": "packages/gptme-runloops/tests/test_utils/test_github.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -394,6 +394,22 @@ def test_graphql_errors_returns_empty(self, mock_run):\n class TestHasUnresolvedBotReviews:\n     \"\"\"Tests for has_unresolved_bot_reviews.\"\"\"\n \n+    @patch(\"gptme_runloops.utils.github.get_review_threads\")\n+    def test_deleted_author_does_not_crash(self, mock_threads):\n+        \"\"\"A thread started by a deleted account (author: null) is skipped.\"\"\"\n+        mock_threads.return_value = [\n+            {\"isResolved\": False, \"comments\": {\"nodes\": [{\"author\": None}]}},\n+            {\n+                \"isResolved\": False,\n+                \"comments\": {\"nodes\": [{\"author\": {\"login\": \"greptile-apps[bot]\"}}]},\n+            },\n+        ]\n+\n+        assert has_unresolved_bot_reviews(\"owner/repo\", 1) == (\n+            True,\n+            [\"greptile-apps[bot]\"],\n+        )\n+\n     @patch(\"gptme_runloops.utils.github.get_review_threads\")\n     def test_detects_unresolved_bot_thread(self, mock_threads):\n         \"\"\"Detects unresolved review threads from bots.\"\"\""
+  },
+  {
+   "filename": "scripts/github/pr-review-guide.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -244,7 +244,7 @@ def fetch_greptile_status(repo: str, pr_number: int) -> dict[str, Any]:\n         comments = thread.get(\"comments\", {}).get(\"nodes\", [])\n         if not comments:\n             continue\n-        author = comments[0].get(\"author\", {}).get(\"login\", \"\")\n+        author = (comments[0].get(\"author\") or {}).get(\"login\", \"\")\n         if \"greptile\" not in author:\n             continue\n         total += 1"
+  },
+  {
+   "filename": "scripts/github/self-merge-check.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -4647,7 +4647,7 @@ def evaluate_pr(\n     repo: str, number: int, *, workspace_repos: list[str] | None\n ) -> CheckResult:\n     pr = fetch_pr(repo, number)\n-    author = pr.get(\"author\", {}).get(\"login\", \"\")\n+    author = (pr.get(\"author\") or {}).get(\"login\", \"\")\n     title = pr.get(\"title\", \"\")\n     url = pr.get(\"url\", f\"https://github.com/{repo}/pull/{number}\")\n     files = [f.get(\"path\", \"\") for f in pr.get(\"files\", []) if f.get(\"path\")]"
+  },
+  {
+   "filename": "scripts/linear/linear-activity.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -734,7 +734,7 @@ def get_comments(identifier: str) -> list[dict[str, Any]]:\n         print(\"No comments\")\n     else:\n         for c in comments:\n-            user = c.get(\"user\", {}).get(\"displayName\", \"Unknown\")\n+            user = (c.get(\"user\") or {}).get(\"displayName\", \"Unknown\")\n             print(f\"--- {user} ({c['createdAt'][:10]}) ---\")\n             print(c.get(\"body\", \"\")[:500])\n             print()"
+  },
+  {
+   "filename": "tests/test_linear_comments_deleted_user.py",
+   "status": "added",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,33 @@\n+\"\"\"Linear returns user: null for comments from integrations or removed users.\"\"\"\n+\n+from __future__ import annotations\n+\n+import importlib.util\n+import sys\n+from pathlib import Path\n+\n+SCRIPT_DIR = Path(__file__).parent.parent / \"scripts\" / \"linear\"\n+sys.path.insert(0, str(SCRIPT_DIR))\n+\n+spec = importlib.util.spec_from_file_location(\n+    \"linear_activity_comments\", SCRIPT_DIR / \"linear-activity.py\"\n+)\n+assert spec is not None and spec.loader is not None\n+linear_activity = importlib.util.module_from_spec(spec)\n+spec.loader.exec_module(linear_activity)\n+\n+\n+def test_get_comments_null_user(monkeypatch, capsys):\n+    comment = {\n+        \"id\": \"c1\",\n+        \"body\": \"hello\",\n+        \"createdAt\": \"2026-01-01T00:00:00Z\",\n+        \"user\": None,\n+    }\n+    issue = {\"identifier\": \"ENG-1\", \"title\": \"T\", \"comments\": {\"nodes\": [comment]}}\n+    monkeypatch.setattr(\n+        linear_activity, \"_graphql_request\", lambda *a, **k: {\"issue\": issue}\n+    )\n+\n+    assert linear_activity.get_comments(\"ENG-1\") == [comment]\n+    assert \"--- Unknown (2026-01-01) ---\" in capsys.readouterr().out"
+  },
+  {
+   "filename": "tests/test_pr_review_guide.py",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 0,
+   "patch": "@@ -3,6 +3,7 @@\n from __future__ import annotations\n \n import importlib.util\n+import json\n import sys\n from pathlib import Path\n from typing import Any\n@@ -524,3 +525,24 @@ def test_format_estimate_empty_factors_and_positives():\n     est = _make_estimate(factors=[], positives=[])\n     lines = format_estimate(est, rank=1).splitlines()\n     assert len(lines) == 3\n+\n+\n+def test_fetch_greptile_status_deleted_author(monkeypatch):\n+    \"\"\"A thread from a deleted account has author: null and must be skipped.\"\"\"\n+    nodes = [\n+        {\"isResolved\": False, \"comments\": {\"nodes\": [{\"author\": None}]}},\n+        {\n+            \"isResolved\": False,\n+            \"comments\": {\"nodes\": [{\"author\": {\"login\": \"greptile-apps\"}}]},\n+        },\n+    ]\n+    payload = {\n+        \"data\": {\"repository\": {\"pullRequest\": {\"reviewThreads\": {\"nodes\": nodes}}}}\n+    }\n+    monkeypatch.setattr(mod, \"run_gh\", lambda *a, **k: json.dumps(payload))\n+\n+    assert mod.fetch_greptile_status(\"owner/repo\", 1) == {\n+        \"has_review\": True,\n+        \"unresolved\": 1,\n+        \"total\": 1,\n+    }"
+  },
+  {
+   "filename": "tests/test_self_merge_check_deleted_author.py",
+   "status": "added",
+   "additions": 54,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,54 @@\n+\"\"\"A PR from a deleted account has author: null in the GitHub response.\"\"\"\n+\n+from __future__ import annotations\n+\n+import sys\n+from pathlib import Path\n+from unittest.mock import patch\n+\n+sys.path.insert(0, str(Path(__file__).resolve().parent))\n+\n+from test_self_merge_check import (  # type: ignore[import-not-found]  # noqa: E402\n+    _make_clean_pr_data,\n+    _stub_external_merge_checks,  # noqa: F401  (autouse fixture)\n+    self_merge_check,\n+)\n+\n+\n+def test_evaluate_pr_deleted_author_is_not_eligible() -> None:\n+    \"\"\"A PR from a deleted account has author: null; block it instead of crashing.\"\"\"\n+    with (\n+        patch.object(\n+            self_merge_check,\n+            \"fetch_pr\",\n+            return_value=_make_clean_pr_data(author=None),\n+        ),\n+        patch.object(self_merge_check, \"get_gh_user\", return_value=\"TimeToBuildBob\"),\n+        patch.object(\n+            self_merge_check, \"_fetch_greptile_review_data\", return_value=([], [])\n+        ),\n+        patch.object(\n+            self_merge_check,\n+            \"fetch_greptile_status\",\n+            return_value={\"has_review\": True, \"unresolved\": 0, \"total\": 1},\n+        ),\n+        patch.object(self_merge_check, \"greptile_summary_score\", return_value=None),\n+        patch.object(\n+            self_merge_check,\n+            \"fetch_unresolved_human_threads\",\n+            return_value={\"unresolved\": 0, \"total\": 0, \"authors\": []},\n+        ),\n+        patch.object(\n+            self_merge_check,\n+            \"fetch_ai_review_status\",\n+            return_value={\"accepted\": True, \"detail\": \"AI review accepted\"},\n+        ),\n+    ):\n+        result = self_merge_check.evaluate_pr(\n+            \"gptme/gptme-contrib\",\n+            999,\n+            workspace_repos=[\"gptme/gptme-contrib\"],\n+        )\n+\n+    assert not result.eligible\n+    assert \"PR author is , expected TimeToBuildBob\" in result.reasons"
+  }
+ ],
+ "test_files": [
+  "packages/gptme-runloops/tests/test_utils/test_github.py",
+  "tests/test_linear_comments_deleted_user.py",
+  "tests/test_pr_review_guide.py",
+  "tests/test_self_merge_check_deleted_author.py"
+ ]
+}

@@ -1,0 +1,34 @@
+{
+ "repo": "zhayujie/CowAgent",
+ "number": 4439,
+ "url": "https://github.com/zhayujie/CowAgent/pull/4439",
+ "title": "fix(telegram): propagate missing chat_id and remote file download failures in send()",
+ "merged_at": "2026-12-19T01:40:09Z",
+ "files": [
+  {
+   "filename": "channel/telegram/telegram_channel.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 6,
+   "patch": "@@ -594,15 +594,12 @@ def send(self, reply: Reply, context: Context):\n             chat_id = context.get(\"receiver\")\n         reply_to = context.get(\"telegram_reply_to_msg_id\")\n         if not chat_id:\n-            logger.warning(\"[Telegram] no telegram_chat_id in context, drop reply\")\n-            return\n+            raise RuntimeError(\"[Telegram] no chat_id to send to: telegram_chat_id/receiver both empty\")\n \n         downloaded = None\n         if reply.type in (ReplyType.FILE, ReplyType.VIDEO) and isinstance(reply.content, str) \\\n                 and reply.content.startswith((\"http://\", \"https://\")):\n             reply, downloaded = self._download_file_reply(reply)\n-            if reply is None:\n-                return\n \n         progress = {\"sent\": False}\n         coro = self._async_send(reply, chat_id, reply_to, progress)\n@@ -625,7 +622,7 @@ def _download_file_reply(self, reply: Reply):\n         \"\"\"Fetch a remote file reply so it can be uploaded like a local one.\n \n         A file reply may carry an http(s) URL instead of a local path. Returns\n-        ``(local_reply, temp_path)``, or ``(None, None)`` if the download failed.\n+        ``(local_reply, temp_path)``, or raises if the download fails.\n         \"\"\"\n         url = reply.content\n         url_path = urlparse(url).path\n@@ -636,7 +633,7 @@ def _download_file_reply(self, reply: Reply):\n         except Exception as e:\n             logger.error(f\"[Telegram] failed to fetch remote file: {type(e).__name__}\")\n             remove_download(path)\n-            return None, None\n+            raise RuntimeError(f\"[Telegram] failed to fetch remote file: {type(e).__name__}\") from None\n         local = copy.copy(reply)\n         local.content = \"file://\" + path\n         # The published URL's last segment is a random hash, not the user's file name."
+  },
+  {
+   "filename": "tests/test_telegram_remote_file_reply.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 2,
+   "patch": "@@ -88,11 +88,15 @@ def test_local_file_reply_is_unchanged(loop, tmp_path, monkeypatch):\n     assert local.exists()\n \n \n-def test_unreachable_remote_file_sends_nothing(loop, tmp_path, monkeypatch):\n+def test_unreachable_remote_file_raises_and_sends_nothing(loop, tmp_path, monkeypatch):\n     bot = _Bot()\n     ch = _channel(loop, bot, tmp_path, monkeypatch)\n \n-    ch.send(Reply(ReplyType.FILE, \"http://127.0.0.1:9/missing.pdf\"), {\"telegram_chat_id\": 42})\n+    with pytest.raises(RuntimeError, match=\"failed to fetch remote file\"):\n+        ch.send(\n+            Reply(ReplyType.FILE, \"http://127.0.0.1:9/missing.pdf?token=secret\"),\n+            {\"telegram_chat_id\": 42},\n+        )\n \n     assert bot.documents == []\n     assert list(tmp_path.iterdir()) == []"
+  },
+  {
+   "filename": "tests/test_telegram_send_failures.py",
+   "status": "added",
+   "additions": 61,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,61 @@\n+\"\"\"TelegramChannel.send() must raise instead of returning silently on missing target or remote media download failure.\"\"\"\n+import asyncio\n+import threading\n+from unittest.mock import Mock\n+\n+import pytest\n+\n+from bridge.reply import Reply, ReplyType\n+from channel.telegram import telegram_channel as mod\n+from common import state_dir\n+\n+\n+@pytest.fixture\n+def loop():\n+    loop = asyncio.new_event_loop()\n+    thread = threading.Thread(target=loop.run_forever, daemon=True)\n+    thread.start()\n+    yield loop\n+    loop.call_soon_threadsafe(loop.stop)\n+    thread.join(timeout=5)\n+    loop.close()\n+\n+\n+def _channel(loop, tmp_path, monkeypatch):\n+    monkeypatch.setattr(state_dir, \"tmp_dir\", lambda *a, **k: tmp_path)\n+    cls = mod.TelegramChannel.__wrapped__\n+    ch = cls.__new__(cls)\n+    ch._loop = loop\n+    ch._bot = object()\n+    ch._async_send = Mock()\n+    return ch\n+\n+\n+def test_missing_chat_id_and_receiver_raises(loop, tmp_path, monkeypatch):\n+    ch = _channel(loop, tmp_path, monkeypatch)\n+\n+    with pytest.raises(RuntimeError, match=\"chat_id\"):\n+        ch.send(Reply(ReplyType.TEXT, \"hello\"), {})\n+\n+    ch._async_send.assert_not_called()\n+\n+\n+@pytest.mark.parametrize(\"reply_type\", [ReplyType.FILE, ReplyType.VIDEO])\n+def test_remote_media_download_failure_raises_without_leaking_url(loop, tmp_path, monkeypatch, reply_type):\n+    secret_url = \"https://example.test/private/clip.mp4?token=super-secret-value\"\n+\n+    def fail_download(url, path, max_bytes, **kwargs):\n+        with open(path, \"wb\") as f:\n+            f.write(b\"partial\")\n+        raise ConnectionError(f\"failed to fetch {url}\")\n+\n+    monkeypatch.setattr(mod, \"download_to_file\", fail_download)\n+    ch = _channel(loop, tmp_path, monkeypatch)\n+\n+    with pytest.raises(RuntimeError, match=\"failed to fetch remote file\") as exc_info:\n+        ch.send(Reply(reply_type, secret_url), {\"telegram_chat_id\": 42})\n+\n+    assert \"super-secret-value\" not in str(exc_info.value)\n+    assert \"example.test\" not in str(exc_info.value)\n+    ch._async_send.assert_not_called()\n+    assert list(tmp_path.iterdir()) == []"
+  }
+ ],
+ "test_files": [
+  "tests/test_telegram_remote_file_reply.py",
+  "tests/test_telegram_send_failures.py"
+ ]
+}

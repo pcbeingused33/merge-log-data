@@ -1,0 +1,40 @@
+{
+ "repo": "OpenCSGs/csglite",
+ "number": 411,
+ "url": "https://github.com/OpenCSGs/csglite/pull/411",
+ "title": "fix(server): forward reasoning.effort on /v1/responses",
+ "merged_at": "2026-12-18T03:11:27Z",
+ "files": [
+  {
+   "filename": "internal/server/handlers_openai_test.go",
+   "status": "modified",
+   "additions": 97,
+   "deletions": 0,
+   "patch": "@@ -1759,3 +1759,100 @@ func TestHandleOpenAIResponsesForwardsTextFormat(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestHandleOpenAIResponses_ForwardsReasoningEffort(t *testing.T) {\n+\tcases := []struct {\n+\t\tname string\n+\t\tbody string\n+\t\twant interface{}\n+\t}{\n+\t\t{\n+\t\t\tname: \"forwards effort\",\n+\t\t\tbody: `{\"model\":\"test/model\",\"input\":\"solve\",\"reasoning\":{\"effort\":\"high\"}}`,\n+\t\t\twant: \"high\",\n+\t\t},\n+\t\t{\n+\t\t\tname: \"trims effort whitespace\",\n+\t\t\tbody: `{\"model\":\"test/model\",\"input\":\"solve\",\"reasoning\":{\"effort\":\" low \"}}`,\n+\t\t\twant: \"low\",\n+\t\t},\n+\t\t{\n+\t\t\tname: \"forwards effort with tools\",\n+\t\t\tbody: `{\"model\":\"test/model\",\"input\":\"solve\",\"reasoning\":{\"effort\":\"medium\"},\"tools\":[{\"type\":\"function\",\"name\":\"lookup\",\"parameters\":{\"type\":\"object\"}}]}`,\n+\t\t\twant: \"medium\",\n+\t\t},\n+\t\t{\n+\t\t\tname: \"omits when reasoning absent\",\n+\t\t\tbody: `{\"model\":\"test/model\",\"input\":\"solve\"}`,\n+\t\t\twant: nil,\n+\t\t},\n+\t\t{\n+\t\t\tname: \"omits when reasoning null\",\n+\t\t\tbody: `{\"model\":\"test/model\",\"input\":\"solve\",\"reasoning\":null}`,\n+\t\t\twant: nil,\n+\t\t},\n+\t\t{\n+\t\t\tname: \"omits when reasoning not object\",\n+\t\t\tbody: `{\"model\":\"test/model\",\"input\":\"solve\",\"reasoning\":\"high\"}`,\n+\t\t\twant: nil,\n+\t\t},\n+\t\t{\n+\t\t\tname: \"omits when effort missing\",\n+\t\t\tbody: `{\"model\":\"test/model\",\"input\":\"solve\",\"reasoning\":{}}`,\n+\t\t\twant: nil,\n+\t\t},\n+\t\t{\n+\t\t\tname: \"omits when effort null\",\n+\t\t\tbody: `{\"model\":\"test/model\",\"input\":\"solve\",\"reasoning\":{\"effort\":null}}`,\n+\t\t\twant: nil,\n+\t\t},\n+\t\t{\n+\t\t\tname: \"omits when effort blank\",\n+\t\t\tbody: `{\"model\":\"test/model\",\"input\":\"solve\",\"reasoning\":{\"effort\":\"   \"}}`,\n+\t\t\twant: nil,\n+\t\t},\n+\t\t{\n+\t\t\tname: \"omits when effort not string\",\n+\t\t\tbody: `{\"model\":\"test/model\",\"input\":\"solve\",\"reasoning\":{\"effort\":123}}`,\n+\t\t\twant: nil,\n+\t\t},\n+\t}\n+\n+\tfor _, tc := range cases {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tengine := &fakeChatCompletionEngine{\n+\t\t\t\tresp: api.OpenAIChatResponse{\n+\t\t\t\t\tID:      \"chatcmpl-test\",\n+\t\t\t\t\tObject:  \"chat.completion\",\n+\t\t\t\t\tCreated: 123,\n+\t\t\t\t\tModel:   \"test/model\",\n+\t\t\t\t\tChoices: []api.OpenAIChoice{{\n+\t\t\t\t\t\tIndex:   0,\n+\t\t\t\t\t\tMessage: &api.Message{Role: \"assistant\", Content: \"ok\"},\n+\t\t\t\t\t}},\n+\t\t\t\t},\n+\t\t\t}\n+\t\t\ts := newTestServerWithConfig(t, &config.Config{ModelDir: t.TempDir()})\n+\t\t\ts.engines[\"test/model\"] = &managedEngine{engine: engine, numCtx: 8192, numParallel: 1}\n+\n+\t\t\treq := httptest.NewRequest(http.MethodPost, \"/v1/responses\", strings.NewReader(tc.body))\n+\t\t\tw := httptest.NewRecorder()\n+\n+\t\t\ts.handleOpenAIResponses(w, req)\n+\n+\t\t\tif w.Code != http.StatusOK {\n+\t\t\t\tt.Fatalf(\"unexpected status code: %d body=%s\", w.Code, w.Body.String())\n+\t\t\t}\n+\t\t\tgot, exists := engine.lastReq[\"reasoning_effort\"]\n+\t\t\tif tc.want == nil {\n+\t\t\t\tif exists {\n+\t\t\t\t\tt.Fatalf(\"reasoning_effort = %#v, want unset\", got)\n+\t\t\t\t}\n+\t\t\t\treturn\n+\t\t\t}\n+\t\t\tif got != tc.want {\n+\t\t\t\tt.Fatalf(\"reasoning_effort = %#v, want %#v\", got, tc.want)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/server/handlers_responses.go",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 0,
+   "patch": "@@ -24,6 +24,7 @@ type openAIResponsesRequest struct {\n \tToolChoice        interface{}              `json:\"tool_choice,omitempty\"`\n \tParallelToolCalls *bool                    `json:\"parallel_tool_calls,omitempty\"`\n \tText              *openAIResponsesText     `json:\"text,omitempty\"`\n+\tReasoning         interface{}              `json:\"reasoning,omitempty\"`\n }\n \n type openAIResponsesText struct {\n@@ -402,9 +403,28 @@ func responsesRequestToOpenAIChatRequest(req openAIResponsesRequest) (api.OpenAI\n \tif req.Text != nil {\n \t\tchatReq.ResponseFormat = responsesTextFormatToOpenAI(req.Text.Format)\n \t}\n+\tif effort := responsesReasoningEffortToOpenAI(req.Reasoning); effort != nil {\n+\t\tchatReq.ReasoningEffort = effort\n+\t}\n \treturn chatReq, nil\n }\n \n+func responsesReasoningEffortToOpenAI(reasoning interface{}) *string {\n+\tobj, ok := reasoning.(map[string]interface{})\n+\tif !ok {\n+\t\treturn nil\n+\t}\n+\traw, ok := obj[\"effort\"].(string)\n+\tif !ok {\n+\t\treturn nil\n+\t}\n+\teffort := strings.TrimSpace(raw)\n+\tif effort == \"\" {\n+\t\treturn nil\n+\t}\n+\treturn &effort\n+}\n+\n // responsesTextFormatToOpenAI maps a Responses API text.format object to the\n // Chat Completions response_format shape. Responses flattens the json_schema\n // fields (name, schema, strict, description) into the format object, while"
+  },
+  {
+   "filename": "internal/server/static/openapi/local-api.json",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -19735,6 +19735,16 @@\n                 }\n               }\n             }\n+          },\n+          \"reasoning\": {\n+            \"type\": \"object\",\n+            \"description\": \"Reasoning configuration for reasoning-capable models.\",\n+            \"properties\": {\n+              \"effort\": {\n+                \"type\": \"string\",\n+                \"description\": \"Reasoning effort level forwarded as reasoning_effort.\"\n+              }\n+            }\n           }\n         }\n       },"
+  },
+  {
+   "filename": "openapi/local-api.json",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -19735,6 +19735,16 @@\n                 }\n               }\n             }\n+          },\n+          \"reasoning\": {\n+            \"type\": \"object\",\n+            \"description\": \"Reasoning configuration for reasoning-capable models.\",\n+            \"properties\": {\n+              \"effort\": {\n+                \"type\": \"string\",\n+                \"description\": \"Reasoning effort level forwarded as reasoning_effort.\"\n+              }\n+            }\n           }\n         }\n       },"
+  }
+ ],
+ "test_files": [
+  "internal/server/handlers_openai_test.go"
+ ]
+}

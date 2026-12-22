@@ -1,0 +1,47 @@
+{
+ "repo": "tracewayapp/traceway",
+ "number": 574,
+ "url": "https://github.com/tracewayapp/traceway/pull/574",
+ "title": "fix(backend): match % and _ literally in notification history search",
+ "merged_at": "2026-12-18T18:24:14Z",
+ "files": [
+  {
+   "filename": "backend/app/repositories/telemetry/clickhouse/fired_notification.repository.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -38,7 +38,7 @@ func (r *firedNotificationRepository) FindByProject(ctx context.Context, project\n \n \tif search != \"\" {\n \t\twhere += \" AND (rule_name ILIKE ? OR channel_name ILIKE ? OR subject ILIKE ?)\"\n-\t\tpattern := \"%\" + search + \"%\"\n+\t\tpattern := shared.LikeSubstringPattern(search)\n \t\targs = append(args, pattern, pattern, pattern)\n \t}\n \tif from != nil {"
+  },
+  {
+   "filename": "backend/app/repositories/telemetry/duckdb/fired_notification.repository.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -6,7 +6,6 @@ import (\n \t\"context\"\n \t\"github.com/tracewayapp/traceway/backend/v2/app/repositories/telemetry/shared\"\n \t\"github.com/tracewayapp/traceway/backend/v2/app/repositories/telemetry/sqlitetypes\"\n-\t\"strings\"\n \t\"time\"\n \n \t\"github.com/duckdb/duckdb-go/v2\"\n@@ -49,8 +48,10 @@ func (r *firedNotificationRepository) FindByProject(ctx context.Context, project\n \targs := []interface{}{projectId.String()}\n \n \tif search != \"\" {\n-\t\twhere += \" AND (LOWER(rule_name) LIKE ? OR LOWER(channel_name) LIKE ? OR LOWER(subject) LIKE ?)\"\n-\t\tpattern := \"%\" + strings.ToLower(search) + \"%\"\n+\t\twhere += ` AND (LOWER(rule_name) LIKE LOWER(?) ESCAPE '\\'\n+\t\t\tOR LOWER(channel_name) LIKE LOWER(?) ESCAPE '\\'\n+\t\t\tOR LOWER(subject) LIKE LOWER(?) ESCAPE '\\')`\n+\t\tpattern := shared.LikeSubstringPattern(search)\n \t\targs = append(args, pattern, pattern, pattern)\n \t}\n \tif from != nil {"
+  },
+  {
+   "filename": "backend/app/repositories/telemetry/fired_notification_repository_test.go",
+   "status": "modified",
+   "additions": 39,
+   "deletions": 0,
+   "patch": "@@ -35,3 +35,42 @@ func TestFiredNotificationRepository_InsertMultiple(t *testing.T) {\n \t\t}\n \t}\n }\n+\n+func TestFiredNotificationSearchMatchesWildcardsLiterally(t *testing.T) {\n+\tsetupTestDB(t)\n+\tprojectId := uuid.New()\n+\tnow := truncateMs(time.Now().UTC())\n+\tmatch := makeFiredNotification(projectId, \"CPU_usage\", \"sent\", now)\n+\tmatch.ChannelName = `ops\\alerts`\n+\tmatch.Subject = \"Écart de 5% ce matin\"\n+\tother := makeFiredNotification(projectId, \"CPUxusage\", \"sent\", now)\n+\tother.ChannelName = \"ops%\"\n+\tother.Subject = \"écart de 50% ce matin\"\n+\tunrelated := match\n+\tunrelated.ProjectId = uuid.New()\n+\tfor _, n := range []FiredNotification{match, other, unrelated} {\n+\t\tif err := FiredNotificationRepository.Insert(t.Context(), n); err != nil {\n+\t\t\tt.Fatal(err)\n+\t\t}\n+\t}\n+\n+\tfor _, tc := range []struct{ search, want string }{\n+\t\t{\"cpu_\", match.RuleName},\n+\t\t{`OPS\\`, match.RuleName},\n+\t\t{\"5%\", match.RuleName},\n+\t\t{\"ÉCART DE 5%\", match.RuleName},\n+\t\t{\"ÉCART DE 50%\", other.RuleName},\n+\t} {\n+\t\titems, total, err := FiredNotificationRepository.FindByProject(t.Context(), projectId, 1, 10, tc.search, nil, nil)\n+\t\tif err != nil {\n+\t\t\tt.Fatalf(\"search %q: %v\", tc.search, err)\n+\t\t}\n+\t\tif total != 1 || len(items) != 1 || items[0].RuleName != tc.want {\n+\t\t\tvar got []string\n+\t\t\tfor _, item := range items {\n+\t\t\t\tgot = append(got, item.RuleName)\n+\t\t\t}\n+\t\t\tt.Errorf(\"search %q: total %d, got %q, want only %q\", tc.search, total, got, tc.want)\n+\t\t}\n+\t}\n+}"
+  },
+  {
+   "filename": "backend/app/repositories/telemetry/shared/like_pattern.go",
+   "status": "added",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,11 @@\n+package shared\n+\n+import \"strings\"\n+\n+var likeEscaper = strings.NewReplacer(`\\`, `\\\\`, `%`, `\\%`, `_`, `\\_`)\n+\n+// LikeSubstringPattern builds a LIKE or ILIKE pattern for a literal substring.\n+// SQLite and DuckDB require an explicit ESCAPE '\\' for the backslash.\n+func LikeSubstringPattern(text string) string {\n+\treturn \"%\" + likeEscaper.Replace(text) + \"%\"\n+}"
+  },
+  {
+   "filename": "backend/app/repositories/telemetry/sqlite/fired_notification.repository.go",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 4,
+   "patch": "@@ -4,15 +4,16 @@ package sqlite\n \n import (\n \t\"context\"\n-\t\"github.com/tracewayapp/traceway/backend/v2/app/repositories/telemetry/shared\"\n-\t\"github.com/tracewayapp/traceway/backend/v2/app/repositories/telemetry/sqlitetypes\"\n \t\"strings\"\n \t\"time\"\n+\t\"unicode\"\n \n \t\"github.com/google/uuid\"\n \t\"github.com/tracewayapp/lit/v2\"\n \t\"github.com/tracewayapp/traceway/backend/v2/app/db\"\n \t\"github.com/tracewayapp/traceway/backend/v2/app/models\"\n+\t\"github.com/tracewayapp/traceway/backend/v2/app/repositories/telemetry/shared\"\n+\t\"github.com/tracewayapp/traceway/backend/v2/app/repositories/telemetry/sqlitetypes\"\n )\n \n type firedNotificationRow struct {\n@@ -89,9 +90,21 @@ func (r *firedNotificationRepository) FindByProject(ctx context.Context, project\n \targs := []interface{}{projectId.String()}\n \n \tif search != \"\" {\n-\t\twhere += \" AND (LOWER(rule_name) LIKE ? OR LOWER(channel_name) LIKE ? OR LOWER(subject) LIKE ?)\"\n-\t\tpattern := \"%\" + strings.ToLower(search) + \"%\"\n+\t\tconst matches = `LOWER(rule_name) LIKE ? ESCAPE '\\'\n+\t\t\tOR LOWER(channel_name) LIKE ? ESCAPE '\\'\n+\t\t\tOR LOWER(subject) LIKE ? ESCAPE '\\'`\n+\t\twhere += \" AND (\" + matches\n+\t\tpattern := shared.LikeSubstringPattern(strings.ToLower(search))\n \t\targs = append(args, pattern, pattern, pattern)\n+\n+\t\t// SQLite LIKE folds ASCII only. When Go also lowercases an accented\n+\t\t// letter, keep the original spelling so both Écart and écart match ÉCART.\n+\t\tif strings.ContainsFunc(search, func(r rune) bool { return r > unicode.MaxASCII && unicode.ToLower(r) != r }) {\n+\t\t\twhere += \" OR \" + matches\n+\t\t\toriginal := shared.LikeSubstringPattern(search)\n+\t\t\targs = append(args, original, original, original)\n+\t\t}\n+\t\twhere += \")\"\n \t}\n \tif from != nil {\n \t\twhere += \" AND fired_at >= ?\""
+  }
+ ],
+ "test_files": [
+  "backend/app/repositories/telemetry/fired_notification_repository_test.go"
+ ]
+}

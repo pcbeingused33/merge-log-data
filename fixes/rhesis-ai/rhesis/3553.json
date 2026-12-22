@@ -1,0 +1,26 @@
+{
+ "repo": "rhesis-ai/rhesis",
+ "number": 3553,
+ "url": "https://github.com/rhesis-ai/rhesis/pull/3553",
+ "title": "fix(sdk): paginate MCP tools/list in rhesis tool CLI",
+ "merged_at": "2026-12-18T18:52:50Z",
+ "files": [
+  {
+   "filename": "sdk/src/rhesis/sdk/cli/tool_command.py",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 2,
+   "patch": "@@ -49,9 +49,33 @@ def _call(api: Api, method: str, params: dict[str, Any]) -> dict[str, Any]:\n     return answer[\"result\"]\n \n \n+def _list_tools(api: Api) -> list[dict[str, Any]]:\n+    \"\"\"Fetch all tools across MCP `tools/list` pagination.\"\"\"\n+    tools: list[dict[str, Any]] = []\n+    seen_names: set[str] = set()\n+    cursor: str | None = None\n+    seen_cursors: set[str] = set()\n+    while True:\n+        params: dict[str, Any] = {\"cursor\": cursor} if cursor is not None else {}\n+        result = _call(api, \"tools/list\", params)\n+        for tool in result.get(\"tools\", []):\n+            name = tool.get(\"name\")\n+            if name is not None and name in seen_names:\n+                continue\n+            if name is not None:\n+                seen_names.add(name)\n+            tools.append(tool)\n+        next_cursor = result.get(\"nextCursor\")\n+        if not next_cursor or next_cursor in seen_cursors:\n+            break\n+        seen_cursors.add(next_cursor)\n+        cursor = next_cursor\n+    return tools\n+\n+\n def _describe(api: Api, name: str) -> int:\n     \"\"\"The tool's description and input schema, so a shell-only agent knows what to pass.\"\"\"\n-    tools = {t[\"name\"]: t for t in _call(api, \"tools/list\", {}).get(\"tools\", [])}\n+    tools = {t[\"name\"]: t for t in _list_tools(api)}\n     tool = tools.get(name)\n     if tool is None:\n         raise CliError(f\"No tool named {name}.\", \"Run `rhesis tool` to list the tools.\")\n@@ -63,7 +87,7 @@ def _describe(api: Api, name: str) -> int:\n def cmd_tool(args: argparse.Namespace) -> int:\n     api = Api()\n     if args.name is None:\n-        tools = _call(api, \"tools/list\", {}).get(\"tools\", [])\n+        tools = _list_tools(api)\n         for tool in sorted(tools, key=lambda t: t[\"name\"]):\n             print(tool[\"name\"])\n         return 0"
+  },
+  {
+   "filename": "tests/sdk/cli/test_tool_command.py",
+   "status": "modified",
+   "additions": 42,
+   "deletions": 0,
+   "patch": "@@ -79,3 +79,45 @@ def test_an_event_stream_is_read_as_utf8(api, api_key, repo, capsys):\n     assert main([\"tool\", \"create_metric\", \"--describe\"]) == 0\n \n     assert capsys.readouterr().out.startswith(\"Rules — not judges — first. 21 €.\\n\")\n+\n+\n+def test_lists_tools_follows_next_cursor(api, api_key, repo, capsys):\n+    def handle(req):\n+        cursor = req.json[\"params\"].get(\"cursor\")\n+        if cursor is None:\n+            return _answer({\"tools\": [{\"name\": \"c_tool\"}], \"nextCursor\": \"page-2\"})\n+        if cursor == \"page-2\":\n+            return _answer({\"tools\": [{\"name\": \"a_tool\"}, {\"name\": \"b_tool\"}]})\n+        raise AssertionError(f\"unexpected cursor: {cursor}\")\n+\n+    api.route(\"POST\", \"/mcp/\", handle)\n+\n+    assert main([\"tool\"]) == 0\n+    assert capsys.readouterr().out.split() == [\"a_tool\", \"b_tool\", \"c_tool\"]\n+    calls = api.calls(\"POST\", \"/mcp/\")\n+    assert [c.json[\"params\"] for c in calls] == [{}, {\"cursor\": \"page-2\"}]\n+\n+\n+def test_describe_follows_next_cursor(api, api_key, repo, capsys):\n+    schema = {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"string\"}}}\n+    second_tool = {\"name\": \"second_page_tool\", \"description\": \"On page 2.\", \"inputSchema\": schema}\n+\n+    def handle(req):\n+        cursor = req.json[\"params\"].get(\"cursor\")\n+        if cursor is None:\n+            return _answer({\"tools\": [{\"name\": \"first_page_tool\"}], \"nextCursor\": \"p2\"})\n+        return _answer({\"tools\": [second_tool]})\n+\n+    api.route(\"POST\", \"/mcp/\", handle)\n+\n+    assert main([\"tool\", \"second_page_tool\", \"--describe\"]) == 0\n+    out = capsys.readouterr().out\n+    assert out.startswith(\"On page 2.\\n\") and json.loads(out.split(\"\\n\", 1)[1]) == schema\n+\n+\n+def test_lists_tools_stops_on_repeated_cursor(api, api_key, repo, capsys):\n+    api.route(\"POST\", \"/mcp/\", _answer({\"tools\": [{\"name\": \"only_tool\"}], \"nextCursor\": \"loop\"}))\n+\n+    assert main([\"tool\"]) == 0\n+    assert capsys.readouterr().out.split() == [\"only_tool\"]\n+    assert len(api.calls(\"POST\", \"/mcp/\")) == 2"
+  }
+ ],
+ "test_files": [
+  "tests/sdk/cli/test_tool_command.py"
+ ]
+}

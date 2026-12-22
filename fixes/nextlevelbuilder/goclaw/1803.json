@@ -1,0 +1,33 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1803,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1803",
+ "title": "fix(providers): report usage details and SSE errors in Codex native image generation",
+ "merged_at": "2026-12-19T04:13:36Z",
+ "files": [
+  {
+   "filename": "internal/providers/codex.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -392,6 +392,16 @@ func (p *CodexProvider) processSSEEvent(event *codexSSEEvent, result *ChatRespon\n \t\t\t}\n \t\t}\n \n+\tcase \"response.failed\", \"error\":\n+\t\treturn codexStreamError(event)\n+\t}\n+\treturn nil\n+}\n+\n+// codexStreamError converts a \"response.failed\" or \"error\" SSE event into an error.\n+// It returns nil for any other event type.\n+func codexStreamError(event *codexSSEEvent) error {\n+\tswitch event.Type {\n \tcase \"response.failed\":\n \t\terrMsg := \"codex: response failed during generation\"\n \t\tif event.Response != nil && event.Response.Error != nil {"
+  },
+  {
+   "filename": "internal/providers/codex_native_image.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 17,
+   "patch": "@@ -139,15 +139,7 @@ func parseNativeImageResponse(data []byte) (*NativeImageResult, error) {\n \t\t\t\treturn nil, fmt.Errorf(\"codex native image: decode base64: %w\", err)\n \t\t\t}\n \t\t\tmime := mimeFromFormat(item.OutputFormat)\n-\t\t\tvar usage *Usage\n-\t\t\tif resp.Usage != nil {\n-\t\t\t\tusage = &Usage{\n-\t\t\t\t\tPromptTokens:     resp.Usage.InputTokens,\n-\t\t\t\t\tCompletionTokens: resp.Usage.OutputTokens,\n-\t\t\t\t\tTotalTokens:      resp.Usage.TotalTokens,\n-\t\t\t\t}\n-\t\t\t}\n-\t\t\treturn &NativeImageResult{MimeType: mime, Data: raw, Usage: usage}, nil\n+\t\t\treturn &NativeImageResult{MimeType: mime, Data: raw, Usage: usageFromCodexUsage(resp.Usage)}, nil\n \t\t}\n \t}\n \n@@ -191,14 +183,11 @@ func parseNativeImageSSE(data []byte) (*NativeImageResult, error) {\n \t\t\t\t\t\toutputFormat = item.OutputFormat\n \t\t\t\t\t}\n \t\t\t\t}\n-\t\t\t\tif event.Response.Usage != nil {\n-\t\t\t\t\tu := event.Response.Usage\n-\t\t\t\t\tusage = &Usage{\n-\t\t\t\t\t\tPromptTokens:     u.InputTokens,\n-\t\t\t\t\t\tCompletionTokens: u.OutputTokens,\n-\t\t\t\t\t\tTotalTokens:      u.TotalTokens,\n-\t\t\t\t\t}\n-\t\t\t\t}\n+\t\t\t\tusage = usageFromCodexUsage(event.Response.Usage)\n+\t\t\t}\n+\t\tcase \"response.failed\", \"error\":\n+\t\t\tif err := codexStreamError(&event); err != nil {\n+\t\t\t\treturn nil, fmt.Errorf(\"codex native image: %w\", err)\n \t\t\t}\n \t\t}\n \t}"
+  },
+  {
+   "filename": "internal/providers/codex_native_image_usage_test.go",
+   "status": "added",
+   "additions": 51,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,51 @@\n+package providers\n+\n+import (\n+\t\"strings\"\n+\t\"testing\"\n+)\n+\n+func TestParseNativeImageResponse_UsageDetails(t *testing.T) {\n+\tconst usage = `{\"input_tokens\":100,\"output_tokens\":40,\"total_tokens\":140,\"input_tokens_details\":{\"cached_tokens\":60},\"output_tokens_details\":{\"reasoning_tokens\":25}}`\n+\tconst item = `{\"type\":\"image_generation_call\",\"output_format\":\"png\",\"result\":\"aW1n\"}`\n+\tbodies := map[string]string{\n+\t\t\"json\": `{\"output\":[` + item + `],\"usage\":` + usage + `}`,\n+\t\t\"sse\":  \"data: \" + `{\"type\":\"response.completed\",\"response\":{\"output\":[` + item + `],\"usage\":` + usage + `}}` + \"\\n\\n\",\n+\t}\n+\tfor name, body := range bodies {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\tres, err := parseNativeImageResponse([]byte(body))\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatalf(\"unexpected error: %v\", err)\n+\t\t\t}\n+\t\t\tif res.Usage == nil {\n+\t\t\t\tt.Fatal(\"Usage is nil\")\n+\t\t\t}\n+\t\t\tif res.Usage.CacheReadTokens != 60 || res.Usage.ThinkingTokens != 25 || !res.Usage.PromptTokensIncludeCachedSegments {\n+\t\t\t\tt.Errorf(\"CacheReadTokens=%d ThinkingTokens=%d IncludeCached=%v, want 60 25 true\",\n+\t\t\t\t\tres.Usage.CacheReadTokens, res.Usage.ThinkingTokens, res.Usage.PromptTokensIncludeCachedSegments)\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n+func TestParseNativeImageResponse_SSEErrors(t *testing.T) {\n+\tcases := map[string]struct{ event, want string }{\n+\t\t\"response.failed\": {\n+\t\t\tevent: `{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"moderation_blocked\",\"message\":\"request was rejected by the safety system\"}}}`,\n+\t\t\twant:  \"codex: response failed: request was rejected by the safety system\",\n+\t\t},\n+\t\t\"error\": {\n+\t\t\tevent: `{\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"Rate limit reached\"}`,\n+\t\t\twant:  \"codex: stream error: Rate limit reached\",\n+\t\t},\n+\t}\n+\tfor name, tc := range cases {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\t_, err := parseNativeImageResponse([]byte(\"data: \" + tc.event + \"\\n\\n\"))\n+\t\t\tif err == nil || !strings.Contains(err.Error(), tc.want) {\n+\t\t\t\tt.Errorf(\"error = %v, want it to contain %q\", err, tc.want)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/providers/codex_native_image_usage_test.go"
+ ]
+}

@@ -1,0 +1,42 @@
+{
+ "repo": "LearningCircuit/local-deep-research",
+ "number": 11256,
+ "url": "https://github.com/LearningCircuit/local-deep-research/pull/11256",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "owner",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-18T23:40:03Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "owner",
+   "created_at": "2026-12-18T20:09:42Z",
+   "body": "At `b0a859825d02`, the compatibility concern in `test_llm_wrapper_pure_logic.py:405–414` also applies to the two methods being added. For callers of the exported `create_rate_limited_llm_wrapper` factory, `bind()` and `with_config()` previously returned the underlying Runnable binding. At `wrapper.py:572–592` both now return a plain `RateLimitedLLMWrapper`. That class has `invoke` but is neither a Runnable nor callable, so `prompt | wrapper.bind(...)` and the configured equivalent fail at composition time.\n\nI checked the protocol with the pinned langchain-core 1.7.4. Both real bindings composed in a small offline probe. A plain forwarding object with the same interface worked for direct invocation but raised TypeError in the pipe. This concerns the standalone factory. The outer `ProcessingLLMWrapper` has its own contract.\n\nPlease keep the new per-call behavior behind a Runnable-compatible result. Add a real `RunnableLambda` pipeline case for each method alongside the direct-call assertions, checking that the argument or config reaches the model and the wrapper still handles the result.\n\n- **Impact** Direct calls retain provider and research context, but existing pipelines can fail before the first call.\n- **Risk** Consumers using the exported factory can lose working composition even with successful provider responses.\n- **SimpleQA benchmark impact** No score change expected in the default path. Affected custom pipelines could stop before answering.\n- **Architecture** A shared derivation helper makes sense. Its return type needs to preserve the binding interface.\n\n**Decision: CHANGES REQUESTED**"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-18T21:43:24Z",
+   "body": "Thanks for catching that! Updated `RateLimitedLLMWrapper` to subclass `langchain_core.runnables.Runnable` so derived wrappers from `bind()` and `with_config()` (as well as the wrapper itself) compose in LCEL pipes while preserving rate-limiting and error-scrubbing behavior.\n\n- Added `test_bind_composes_in_runnable_lambda_pipeline` and `test_with_config_composes_in_runnable_lambda_pipeline` using real `RunnableLambda` pipelines to verify both that bound kwargs / `RunnableConfig` reach the underlying model and that 429 errors are still converted to `RateLimitError`.\n- Updated `test_derivation_surface_defined_on_wrapper_not_getattr` to reflect that `with_retry`, `with_fallbacks`, `with_listeners`, `with_alisteners`, and `with_types` are now inherited from `Runnable` and wrap `self` directly.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "owner",
+   "created_at": "2026-12-18T22:07:01Z",
+   "body": "At `67f7ee3f75e8`, the new `RunnableLambda` tests cover both pipelines I asked about. They check bound arguments or config on the actual call and verify that a 429 still becomes `RateLimitError`. The selected CI run passed 91 tests. That resolves my composition blocker.\n\nOne optional compatibility improvement at `wrapper.py:70,611` is to forward the underlying model’s schema getters explicitly. In an offline langchain-core 1.7.4 probe, `FakeListChatModel` bindings from both methods rejected `None` through `get_input_schema().model_validate()`. An unparameterized `Runnable` with the same forwarding pattern accepted it. The inherited schema methods win before `__getattr__` runs. A typed echo also lost the output type at the end of a pipe.\n\n- **Impact** Bound and configured calls keep the wrapper through pipeline execution.\n- **Risk** External schema consumers can see a less specific model. I found no such caller in the application.\n- **SimpleQA benchmark impact** No score change expected from preserving the call wrapper. The underlying model and prompts are unchanged.\n- **Architecture** The shared derivation helper keeps provider and cancellation context in one place. A typed schema assertion would protect the remaining interface.\n\n**Decision: APPROVED — OPTIONAL CHANGES**"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-18T23:17:43Z",
+   "body": "Thanks, I took the optional suggestion: `RateLimitedLLMWrapper` now forwards `InputType`, `OutputType`, `get_input_schema` and `get_output_schema` to the underlying model, with a schema assertion for both `bind()` and `with_config()`.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "owner",
+   "created_at": "2026-12-18T23:32:35Z",
+   "body": "The schema fix at `eedb5b82c94f` resolves my remaining suggestion. In `wrapper.py:613–632`, the type properties and schema getters now reach the underlying Runnable through both `bind()` and `with_config()`.\n\nI repeated the comparison with langchain-core 1.7.4 using the wrapper methods in isolation. Both fake chat bindings now reject `None` and match the underlying input and output JSON schemas. A typed echo also kept its string input and integer output at the ends of a pipeline. The previous revision lost both types. The new test at `test_llm_wrapper_pure_logic.py:572–586` covers the chat case.\n\n- **Impact** Callers inspecting a derived model now see its original schema constraints.\n- **Risk** The non-Runnable fallback kept its previous behavior in the same check. Hosted checks were still running.\n- **SimpleQA benchmark impact** No score change expected from forwarding metadata. Model invocation is unchanged by this revision.\n- **Architecture** Explicit forwarding handles the inherited Runnable methods that bypass attribute delegation.\n\n**Decision: APPROVED**"
+  }
+ ]
+}

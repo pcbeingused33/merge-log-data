@@ -1,0 +1,26 @@
+{
+ "repo": "FalkorDB/GraphRAG-SDK",
+ "number": 526,
+ "url": "https://github.com/FalkorDB/GraphRAG-SDK/pull/526",
+ "title": "fix(ingestion): retract empty list cells in structured pipeline",
+ "merged_at": "2026-12-20T16:35:02Z",
+ "files": [
+  {
+   "filename": "graphrag_sdk/src/graphrag_sdk/ingestion/structured_pipeline.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -1037,7 +1037,10 @@ async def _retract_blank_cells(self, nodes: list[GraphNode]) -> int:\n         blank: dict[tuple[str, str], list[str]] = {}\n         for node in nodes:\n             for prop, value in node.properties.items():\n-                if value is None:\n+                if value is None or (\n+                    isinstance(value, list)\n+                    and not any(isinstance(item, str | int | float | bool) for item in value)\n+                ):\n                     blank.setdefault((node.label, prop), []).append(node.id)\n         removed = 0\n         for (label, prop), ids in blank.items():"
+  },
+  {
+   "filename": "graphrag_sdk/tests/test_structured_pipeline.py",
+   "status": "modified",
+   "additions": 37,
+   "deletions": 0,
+   "patch": "@@ -203,6 +203,43 @@ async def test_an_empty_cell_takes_the_column_off_the_row(\n             (\"Person\", \"employees__age\", (compute_entity_id(\"Bob Jones\", \"Person\"),)),\n         }\n \n+    async def test_an_empty_list_cell_takes_the_column_off_the_row(self, ctx: Context):\n+        \"\"\"``_clean_properties`` omits empty lists, so ``_retract_blank_cells``\n+        must drop them too; otherwise updating a LIST column to ``[]`` leaves\n+        the previous value on the node.\"\"\"\n+        mapping = record_mapping_for(\n+            TableMapping(\n+                source=\"items\",\n+                label=\"Item\",\n+                key=\"item_id\",\n+                name=\"item_name\",\n+                properties={\"tags\": Column(\"tags\", \"LIST\")},\n+            )\n+        )\n+        rows = [\n+            {\"item_id\": \"I-1\", \"item_name\": \"Alpha\", \"tags\": []},\n+            {\"item_id\": \"I-2\", \"item_name\": \"Beta\", \"tags\": [\"red\"]},\n+        ]\n+\n+        class ListLoader(CsvRecordLoader):\n+            async def load_records(self, source, ctx):\n+                return RecordBatch(\n+                    open_records=lambda: iter(rows),\n+                    columns=list(rows[0]),\n+                    document_info=DocumentInfo(uid=\"items\", path=source),\n+                )\n+\n+        store = RecordingGraphStore()\n+        removed = AsyncMock(return_value=1)\n+        store.drop_node_property = removed\n+        pipe = StructuredIngestionPipeline(loader=ListLoader(), graph_store=store)\n+        await pipe.run(\"items\", mapping, ctx)\n+\n+        calls = {(c.args[0], c.args[1], tuple(c.kwargs[\"ids\"])) for c in removed.call_args_list}\n+        assert calls == {\n+            (\"Item\", \"items__tags\", (compute_entity_id(\"Alpha\", \"Item\"),)),\n+        }\n+\n     async def test_identity_comes_from_the_name(self, pipeline, employees_csv, ctx: Context):\n         \"\"\"One identity scheme for both halves. A row's id is derived from its\n         name exactly as a prose mention's is, so \"Alice Smith\" in a PDF and"
+  }
+ ],
+ "test_files": [
+  "graphrag_sdk/tests/test_structured_pipeline.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 5236,
+ "url": "https://github.com/dagucloud/dagu/pull/5236",
+ "title": "fix(kubernetes): resolve relative kubeconfig paths against step WorkingDir",
+ "merged_at": "2026-12-19T10:31:51Z",
+ "files": [
+  {
+   "filename": "internal/runtime/builtin/kubernetes/executor.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -16,6 +16,7 @@ import (\n \t\"github.com/dagucloud/dagu/v2/internal/executor/registry\"\n \t\"github.com/dagucloud/dagu/v2/internal/ir\"\n \t\"github.com/dagucloud/dagu/v2/internal/runtime\"\n+\t\"github.com/dagucloud/dagu/v2/internal/runtime/builtin/internal/workpath\"\n \t\"github.com/dagucloud/dagu/v2/internal/runtime/executor\"\n )\n \n@@ -262,7 +263,7 @@ func (e *kubernetesExecutor) deleteJob(ctx context.Context, client jobClient) er\n \treturn client.DeleteJob(cleanupCtx)\n }\n \n-func newKubernetes(_ context.Context, step ir.Step) (executor.Executor, error) {\n+func newKubernetes(ctx context.Context, step ir.Step) (executor.Executor, error) {\n \texecCfg := step.ExecutorConfig\n \n \tif len(execCfg.Config) == 0 {\n@@ -274,6 +275,8 @@ func newKubernetes(_ context.Context, step ir.Step) (executor.Executor, error) {\n \t\treturn nil, fmt.Errorf(\"failed to load kubernetes config: %w\", err)\n \t}\n \n+\tcfg.Kubeconfig = workpath.Resolve(runtime.GetEnv(ctx).WorkingDir, cfg.Kubeconfig)\n+\n \treturn &kubernetesExecutor{\n \t\tcfg:    cfg,\n \t\tstep:   step,"
+  },
+  {
+   "filename": "internal/runtime/builtin/kubernetes/executor_test.go",
+   "status": "modified",
+   "additions": 55,
+   "deletions": 0,
+   "patch": "@@ -8,11 +8,15 @@ import (\n \t\"errors\"\n \t\"io\"\n \t\"os\"\n+\t\"path/filepath\"\n \t\"testing\"\n \n \t\"github.com/dagucloud/dagu/v2/internal/ir\"\n+\t\"github.com/dagucloud/dagu/v2/internal/runtime\"\n \t\"github.com/stretchr/testify/assert\"\n \t\"github.com/stretchr/testify/require\"\n+\t\"k8s.io/client-go/tools/clientcmd\"\n+\tclientcmdapi \"k8s.io/client-go/tools/clientcmd/api\"\n )\n \n type stubJobClient struct {\n@@ -309,3 +313,54 @@ func TestKubernetesExecutorPodSchedulingFailureRespectsCleanupPolicy(t *testing.\n \t\t})\n \t}\n }\n+\n+// A relative with.kubeconfig names a file under the step working directory.\n+// An empty value keeps default discovery.\n+func TestNewKubernetesKubeconfigPath(t *testing.T) {\n+\tworkDir := t.TempDir()\n+\tkubeconfigPath := filepath.Join(workDir, \"kube\", \"config\")\n+\trequire.NoError(t, os.MkdirAll(filepath.Dir(kubeconfigPath), 0o750))\n+\n+\tapiCfg := clientcmdapi.NewConfig()\n+\tapiCfg.Clusters[\"test-cluster\"] = &clientcmdapi.Cluster{Server: \"https://k8s.example.com:6443\"}\n+\tapiCfg.Contexts[\"test-ctx\"] = &clientcmdapi.Context{Cluster: \"test-cluster\"}\n+\tapiCfg.CurrentContext = \"test-ctx\"\n+\trequire.NoError(t, clientcmd.WriteToFile(*apiCfg, kubeconfigPath))\n+\n+\tdag := &ir.DAG{Name: \"k8s-test\", WorkingDir: workDir, WorkingDirExplicit: true}\n+\n+\ttests := []struct {\n+\t\tname       string\n+\t\tkubeconfig string\n+\t\twant       string\n+\t}{\n+\t\t{\"Relative\", filepath.Join(\"kube\", \"config\"), kubeconfigPath},\n+\t\t{\"Absolute\", kubeconfigPath, kubeconfigPath},\n+\t\t{\"Empty\", \"\", \"\"},\n+\t}\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tstep := ir.Step{\n+\t\t\t\tName: \"run-in-k8s\",\n+\t\t\t\tExecutorConfig: ir.ExecutorConfig{\n+\t\t\t\t\tType:   \"kubernetes\",\n+\t\t\t\t\tConfig: map[string]any{\"image\": \"busybox\", \"kubeconfig\": tt.kubeconfig},\n+\t\t\t\t},\n+\t\t\t}\n+\t\t\tctx := runtime.NewContext(context.Background(), dag, \"run-1\", \"\")\n+\t\t\tctx = runtime.WithEnv(ctx, runtime.NewEnv(ctx, step))\n+\n+\t\t\texec, err := newKubernetes(ctx, step)\n+\t\t\trequire.NoError(t, err)\n+\t\t\tcfg := exec.(*kubernetesExecutor).cfg\n+\t\t\tassert.Equal(t, tt.want, cfg.Kubeconfig)\n+\t\t\tif tt.want == \"\" {\n+\t\t\t\treturn\n+\t\t\t}\n+\n+\t\t\trestCfg, err := buildRESTConfig(cfg)\n+\t\t\trequire.NoError(t, err)\n+\t\t\tassert.Equal(t, \"https://k8s.example.com:6443\", restCfg.Host)\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/runtime/builtin/kubernetes/executor_test.go"
+ ]
+}

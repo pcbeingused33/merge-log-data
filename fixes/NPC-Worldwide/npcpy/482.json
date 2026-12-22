@@ -1,0 +1,26 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 482,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/482",
+ "title": "fix(serve): don't leak usage-only chunks into /v1/chat/completions stream",
+ "merged_at": "2026-12-18T09:31:50Z",
+ "files": [
+  {
+   "filename": "npcpy/serve.py",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 3,
+   "patch": "@@ -6361,9 +6361,16 @@ def generate_stream():\n                     for chunk in response:\n                         if isinstance(chunk, str):\n                             delta_content = chunk\n-                        elif hasattr(chunk, 'choices') and chunk.choices:\n-                            delta = chunk.choices[0].delta\n-                            delta_content = getattr(delta, 'content', '') or ''\n+                        elif isinstance(chunk, dict):\n+                            # llama.cpp and qllm chunks are dicts; usage records have no choices or content\n+                            choices = chunk.get('choices')\n+                            if choices:\n+                                delta_content = choices[0].get('delta', {}).get('content') or ''\n+                            else:\n+                                delta_content = chunk.get('content') or ''\n+                        elif hasattr(chunk, 'choices'):\n+                            # usage-only chunks come with an empty choices list\n+                            delta_content = (getattr(chunk.choices[0].delta, 'content', '') or '') if chunk.choices else ''\n                         elif hasattr(chunk, 'message'):\n                             delta_content = getattr(chunk.message, 'content', '') or ''\n                         else:"
+  },
+  {
+   "filename": "tests/test_serve_openai_stream.py",
+   "status": "modified",
+   "additions": 93,
+   "deletions": 0,
+   "patch": "@@ -49,3 +49,96 @@ def fake_llm_response(prompt, **kwargs):\n     chunks = [json.loads(e) for e in events[:-1]]\n     content = [c[\"choices\"][0][\"delta\"].get(\"content\") for c in chunks]\n     assert content == [\"Hel\", \"lo\", None]\n+\n+\n+def test_stream_does_not_leak_usage_only_chunks(monkeypatch, tmp_path):\n+    def fake_llm_response(prompt, **kwargs):\n+        return {\n+            \"response\": iter(\n+                [\n+                    _litellm_chunk(\"Hel\"),\n+                    _litellm_chunk(\"lo\"),\n+                    NS(choices=[]),\n+                    {\"type\": \"usage\", \"input_tokens\": 3, \"output_tokens\": 2},\n+                ]\n+            ),\n+            \"messages\": [],\n+        }\n+\n+    monkeypatch.setattr(serve, \"get_llm_response\", fake_llm_response)\n+\n+    resp = serve.app.test_client().post(\n+        \"/v1/chat/completions\",\n+        json={\n+            \"model\": \"m\",\n+            \"stream\": True,\n+            \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}],\n+        },\n+        headers={\"X-Current-Path\": str(tmp_path)},\n+    )\n+\n+    events = [\n+        line[len(\"data: \") :]\n+        for line in resp.get_data(as_text=True).splitlines()\n+        if line.startswith(\"data: \")\n+    ]\n+    content = [json.loads(e)[\"choices\"][0][\"delta\"].get(\"content\") for e in events[:-1]]\n+    assert content == [\"Hel\", \"lo\", None]\n+\n+\n+def test_stream_relays_dict_delta_content(monkeypatch, tmp_path):\n+    def fake_llm_response(prompt, **kwargs):\n+        return {\n+            \"response\": iter([{\"choices\": [{\"delta\": {\"content\": \"Hello\"}}]}]),\n+            \"messages\": [],\n+        }\n+\n+    monkeypatch.setattr(serve, \"get_llm_response\", fake_llm_response)\n+\n+    resp = serve.app.test_client().post(\n+        \"/v1/chat/completions\",\n+        json={\n+            \"model\": \"m\",\n+            \"provider\": \"llamacpp\",\n+            \"stream\": True,\n+            \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}],\n+        },\n+        headers={\"X-Current-Path\": str(tmp_path)},\n+    )\n+\n+    events = [\n+        line[len(\"data: \") :]\n+        for line in resp.get_data(as_text=True).splitlines()\n+        if line.startswith(\"data: \")\n+    ]\n+    content = [json.loads(e)[\"choices\"][0][\"delta\"].get(\"content\") for e in events[:-1]]\n+    assert content == [\"Hello\", None]\n+\n+\n+def test_stream_relays_qllm_dict_content(monkeypatch, tmp_path):\n+    def fake_llm_response(prompt, **kwargs):\n+        return {\n+            \"response\": iter([{\"content\": \"Hello\"}]),\n+            \"messages\": [],\n+        }\n+\n+    monkeypatch.setattr(serve, \"get_llm_response\", fake_llm_response)\n+\n+    resp = serve.app.test_client().post(\n+        \"/v1/chat/completions\",\n+        json={\n+            \"model\": \"m\",\n+            \"provider\": \"qllm\",\n+            \"stream\": True,\n+            \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}],\n+        },\n+        headers={\"X-Current-Path\": str(tmp_path)},\n+    )\n+\n+    events = [\n+        line[len(\"data: \") :]\n+        for line in resp.get_data(as_text=True).splitlines()\n+        if line.startswith(\"data: \")\n+    ]\n+    content = [json.loads(e)[\"choices\"][0][\"delta\"].get(\"content\") for e in events[:-1]]\n+    assert content == [\"Hello\", None]"
+  }
+ ],
+ "test_files": [
+  "tests/test_serve_openai_stream.py"
+ ]
+}

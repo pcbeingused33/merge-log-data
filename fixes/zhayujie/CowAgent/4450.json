@@ -1,0 +1,26 @@
+{
+ "repo": "zhayujie/CowAgent",
+ "number": 4450,
+ "url": "https://github.com/zhayujie/CowAgent/pull/4450",
+ "title": "fix(memory): escape SQL LIKE wildcards in MemoryStorage._search_like",
+ "merged_at": "2026-12-21T09:57:24Z",
+ "files": [
+  {
+   "filename": "agent/memory/storage.py",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 8,
+   "patch": "@@ -1093,12 +1093,20 @@ def _search_like(\n \n         scope_placeholders = ','.join('?' * len(scopes))\n \n-        # Build LIKE conditions for each word (case-insensitive for ASCII)\n-        like_conditions = []\n-        params = []\n-        for word in words:\n-            like_conditions.append(\"LOWER(text) LIKE ?\")\n-            params.append(f'%{word.lower()}%')\n+        # Build LIKE conditions for each word (case-insensitive for ASCII).\n+        # Escape SQL LIKE wildcards (\\, %, _) so identifiers such as \"user_id\"\n+        # match literally instead of letting wildcard hits displace real rows.\n+        escaped_patterns = [\n+            \"%\"\n+            + word.lower()\n+            .replace(\"\\\\\", \"\\\\\\\\\")\n+            .replace(\"%\", \"\\\\%\")\n+            .replace(\"_\", \"\\\\_\")\n+            + \"%\"\n+            for word in words\n+        ]\n+        like_conditions = [\"LOWER(text) LIKE ? ESCAPE '\\\\'\" for _ in words]\n+        params = list(escaped_patterns)\n         \n         where_clause = ' OR '.join(like_conditions)\n \n@@ -1108,11 +1116,12 @@ def _search_like(\n         # single word keeps the early-exit LIMIT: every row ranks the same.\n         if len(words) > 1:\n             score_expr = \" + \".join(\n-                \"(CASE WHEN LOWER(text) LIKE ? THEN 1 ELSE 0 END)\" for _ in words\n+                \"(CASE WHEN LOWER(text) LIKE ? ESCAPE '\\\\' THEN 1 ELSE 0 END)\"\n+                for _ in words\n             )\n             select = f\"SELECT {columns}, ({score_expr}) AS matched_words\"\n             order_by = \"ORDER BY matched_words DESC\"\n-            score_params = [f'%{word.lower()}%' for word in words]\n+            score_params = list(escaped_patterns)\n         else:\n             select = f\"SELECT {columns}\"\n             order_by = \"\""
+  },
+  {
+   "filename": "tests/test_memory_keyword_like_fallback.py",
+   "status": "modified",
+   "additions": 45,
+   "deletions": 0,
+   "patch": "@@ -69,3 +69,48 @@ def test_the_best_matching_chunk_survives_a_small_limit(storage):\n     assert results[0].path == \"memory/shared/best.md\", (\n         \"the two-word match was cut by the storage-order LIMIT\"\n     )\n+\n+\n+def test_underscore_in_query_is_matched_literally_not_as_wildcard(storage):\n+    \"\"\"'_' in a LIKE query must not match arbitrary characters and displace real hits.\"\"\"\n+    for i in range(5):\n+        storage.save_chunk(MemoryChunk(\n+            id=f\"false-{i}\", user_id=None, scope=\"shared\", source=\"memory\",\n+            path=f\"memory/shared/false-{i}.md\", start_line=1, end_line=1,\n+            text=f\"Noise {i} mentions user-id and userXid only.\",\n+            embedding=None, hash=f\"hf{i}\",\n+        ))\n+    storage.save_chunk(MemoryChunk(\n+        id=\"exact\", user_id=None, scope=\"shared\", source=\"memory\",\n+        path=\"memory/shared/exact.md\", start_line=1, end_line=1,\n+        text=\"The actual field name is user_id.\",\n+        embedding=None, hash=\"hexact\",\n+    ))\n+    storage.conn.commit()\n+\n+    results = storage._search_like(\"user_id\", None, [\"shared\"], 2)\n+\n+    assert [r.path for r in results] == [\"memory/shared/exact.md\"]\n+\n+\n+def test_multi_word_underscore_scoring_does_not_rank_wildcard_matches_above_exact(storage):\n+    \"\"\"Multi-word LIKE scoring must escape '_' so false matches don't inflate matched_words.\"\"\"\n+    for i in range(5):\n+        storage.save_chunk(MemoryChunk(\n+            id=f\"mfalse-{i}\", user_id=None, scope=\"shared\", source=\"memory\",\n+            path=f\"memory/shared/mfalse-{i}.md\", start_line=1, end_line=1,\n+            text=f\"Noise {i} has user-id and token.\",\n+            embedding=None, hash=f\"hmf{i}\",\n+        ))\n+    storage.save_chunk(MemoryChunk(\n+        id=\"mexact\", user_id=None, scope=\"shared\", source=\"memory\",\n+        path=\"memory/shared/mexact.md\", start_line=1, end_line=1,\n+        text=\"Both user_id and token appear here.\",\n+        embedding=None, hash=\"hmexact\",\n+    ))\n+    storage.conn.commit()\n+\n+    results = storage._search_like(\"user_id token\", None, [\"shared\"], 2)\n+\n+    assert results, \"the LIKE fallback found nothing\"\n+    assert results[0].path == \"memory/shared/mexact.md\""
+  }
+ ],
+ "test_files": [
+  "tests/test_memory_keyword_like_fallback.py"
+ ]
+}

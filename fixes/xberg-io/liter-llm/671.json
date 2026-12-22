@@ -1,0 +1,66 @@
+{
+ "repo": "xberg-io/liter-llm",
+ "number": 671,
+ "url": "https://github.com/xberg-io/liter-llm/pull/671",
+ "title": "fix(providers): treat blank Azure, Vertex and Bedrock env vars as unset",
+ "merged_at": "2026-12-21T05:06:48Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n \n ### Fixed\n \n+- Azure, Vertex AI and Bedrock: an empty or whitespace-only endpoint, API version, project, location or region\n+  environment variable now counts as unset, so the next variable or the default applies instead of producing an\n+  invalid URL.\n - Vertex AI: the `us` and `eu` multi-region locations now use `aiplatform.{location}.rep.googleapis.com` instead of\n   `{location}-aiplatform.googleapis.com`.\n - Gemini and Vertex AI: the `IMAGE_PROHIBITED_CONTENT`, `IMAGE_RECITATION` and `MODEL_ARMOR` finish reasons map to"
+  },
+  {
+   "filename": "crates/liter-llm/src/provider/azure.rs",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 3,
+   "patch": "@@ -54,8 +54,8 @@ impl AzureProvider {\n     ///   `2025-02-01-preview`).\n     #[must_use]\n     pub fn new() -> Self {\n-        let base_url = std::env::var(\"AZURE_OPENAI_ENDPOINT\")\n-            .or_else(|_| std::env::var(\"AZURE_ENDPOINT\"))\n+        let base_url = super::non_blank_env(\"AZURE_OPENAI_ENDPOINT\")\n+            .or_else(|| super::non_blank_env(\"AZURE_ENDPOINT\"))\n             .unwrap_or_default()\n             .trim_end_matches('/')\n             .to_owned();\n@@ -73,7 +73,7 @@ impl AzureProvider {\n     #[must_use]\n     pub fn with_base_url(base_url: impl Into<String>) -> Self {\n         let base_url = base_url.into().trim_end_matches('/').to_owned();\n-        let api_version = std::env::var(\"AZURE_API_VERSION\").unwrap_or_else(|_| \"2025-02-01-preview\".to_owned());\n+        let api_version = super::non_blank_env(\"AZURE_API_VERSION\").unwrap_or_else(|| \"2025-02-01-preview\".to_owned());\n         Self { base_url, api_version }\n     }\n }\n@@ -788,4 +788,29 @@ mod tests {\n             \"url = {url}\"\n         );\n     }\n+\n+    #[test]\n+    #[serial_test::serial(env)]\n+    fn blank_env_values_count_as_unset() {\n+        const VARS: [&str; 3] = [\"AZURE_OPENAI_ENDPOINT\", \"AZURE_ENDPOINT\", \"AZURE_API_VERSION\"];\n+        let prior = VARS.map(std::env::var_os);\n+        // ~keep SAFETY: env vars are process-global; `#[serial(env)]` keeps other env writers and the DNS test out.\n+        unsafe {\n+            std::env::set_var(\"AZURE_OPENAI_ENDPOINT\", \"\");\n+            std::env::set_var(\"AZURE_ENDPOINT\", \"https://fallback.openai.azure.com/\");\n+            std::env::set_var(\"AZURE_API_VERSION\", \"  \");\n+        }\n+        let provider = AzureProvider::new();\n+        for (name, value) in VARS.into_iter().zip(prior) {\n+            // ~keep SAFETY: see above.\n+            unsafe {\n+                match value {\n+                    Some(value) => std::env::set_var(name, value),\n+                    None => std::env::remove_var(name),\n+                }\n+            }\n+        }\n+        assert_eq!(provider.base_url, \"https://fallback.openai.azure.com\");\n+        assert_eq!(provider.api_version, \"2025-02-01-preview\");\n+    }\n }"
+  },
+  {
+   "filename": "crates/liter-llm/src/provider/bedrock.rs",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 5,
+   "patch": "@@ -170,9 +170,9 @@ impl BedrockProvider {\n     /// Reads `AWS_DEFAULT_REGION` then `AWS_REGION`.\n     #[must_use]\n     pub fn from_env() -> Self {\n-        let region = std::env::var(\"AWS_DEFAULT_REGION\")\n-            .or_else(|_| std::env::var(\"AWS_REGION\"))\n-            .unwrap_or_else(|_| DEFAULT_REGION.to_owned());\n+        let region = super::non_blank_env(\"AWS_DEFAULT_REGION\")\n+            .or_else(|| super::non_blank_env(\"AWS_REGION\"))\n+            .unwrap_or_else(|| DEFAULT_REGION.to_owned());\n         Self::new(region)\n     }\n \n@@ -193,8 +193,8 @@ impl BedrockProvider {\n         session_token: Option<String>,\n     ) -> Self {\n         let region = region\n-            .or_else(|| std::env::var(\"AWS_DEFAULT_REGION\").ok())\n-            .or_else(|| std::env::var(\"AWS_REGION\").ok())\n+            .or_else(|| super::non_blank_env(\"AWS_DEFAULT_REGION\"))\n+            .or_else(|| super::non_blank_env(\"AWS_REGION\"))\n             .unwrap_or_else(|| DEFAULT_REGION.to_owned());\n         Self::new(region)\n             .with_cross_region_prefix(cross_region_prefix)"
+  },
+  {
+   "filename": "crates/liter-llm/src/provider/bedrock/tests.rs",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 0,
+   "patch": "@@ -1805,3 +1805,20 @@ fn transform_request_keeps_json_schema_tool_parameters() {\n         schema\n     );\n }\n+\n+#[test]\n+#[serial(bedrock_env, env)]\n+fn blank_env_region_falls_back_to_next_source() {\n+    // ~keep SAFETY: env vars are process-global; `#[serial(bedrock_env, env)]` keeps other env writers and the DNS test out.\n+    unsafe { std::env::set_var(\"AWS_DEFAULT_REGION\", \"\") };\n+    unsafe { std::env::set_var(\"AWS_REGION\", \"eu-west-1\") };\n+    let from_env = BedrockProvider::from_env();\n+    let from_config = BedrockProvider::from_config(None, None, None, None, None);\n+    unsafe { std::env::set_var(\"AWS_REGION\", \"  \") };\n+    let both_blank = BedrockProvider::from_env();\n+    unsafe { std::env::remove_var(\"AWS_DEFAULT_REGION\") };\n+    unsafe { std::env::remove_var(\"AWS_REGION\") };\n+    assert_eq!(from_env.region(), \"eu-west-1\");\n+    assert_eq!(from_config.region(), \"eu-west-1\");\n+    assert_eq!(both_blank.region(), DEFAULT_REGION);\n+}"
+  },
+  {
+   "filename": "crates/liter-llm/src/provider/mod.rs",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -7,6 +7,11 @@ use web_time::{SystemTime, UNIX_EPOCH};\n \n use crate::error::{LiterLlmError, Result};\n \n+/// Reads an environment variable, treating an empty or whitespace-only value as unset.\n+fn non_blank_env(name: &str) -> Option<String> {\n+    std::env::var(name).ok().filter(|value| !value.trim().is_empty())\n+}\n+\n /// Return the current Unix epoch timestamp in seconds.\n ///\n /// Used by provider transformers to populate the `created` field in"
+  },
+  {
+   "filename": "crates/liter-llm/src/provider/outbound_policy.rs",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -1158,6 +1158,7 @@ mod tests {\n     use super::*;\n \n     #[tokio::test]\n+    #[serial(env, outbound_policy)]\n     #[cfg(all(feature = \"native-http\", not(target_arch = \"wasm32\")))]\n     async fn policy_resolver_applies_its_own_policy_not_the_process_wide_one() {\n         use reqwest::dns::Resolve as _;"
+  },
+  {
+   "filename": "crates/liter-llm/src/provider/vertex.rs",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -160,8 +160,8 @@ impl VertexAiProvider {\n     /// [`validate`] will return an error.\n     #[must_use]\n     pub fn from_env() -> Self {\n-        let project = std::env::var(\"VERTEXAI_PROJECT\").unwrap_or_default();\n-        let location = std::env::var(\"VERTEXAI_LOCATION\").unwrap_or_else(|_| DEFAULT_LOCATION.to_owned());\n+        let project = super::non_blank_env(\"VERTEXAI_PROJECT\").unwrap_or_default();\n+        let location = super::non_blank_env(\"VERTEXAI_LOCATION\").unwrap_or_else(|| DEFAULT_LOCATION.to_owned());\n         if project.is_empty() {\n             return Self {\n                 base_url: String::new(),"
+  },
+  {
+   "filename": "crates/liter-llm/src/provider/vertex/tests.rs",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -1375,6 +1375,33 @@ fn transform_request_rejects_a_recursive_tool_parameters_ref() {\n     );\n }\n \n+#[test]\n+#[serial_test::serial(env)]\n+fn from_env_treats_blank_values_as_unset() {\n+    const VARS: [&str; 2] = [\"VERTEXAI_PROJECT\", \"VERTEXAI_LOCATION\"];\n+    let prior = VARS.map(std::env::var_os);\n+    // ~keep SAFETY: env vars are process-global; `#[serial(env)]` keeps other env writers and the DNS test out.\n+    unsafe {\n+        std::env::set_var(\"VERTEXAI_PROJECT\", \"test-project\");\n+        std::env::set_var(\"VERTEXAI_LOCATION\", \"\");\n+    }\n+    let blank_location = VertexAiProvider::from_env();\n+    // ~keep SAFETY: see above.\n+    unsafe { std::env::set_var(\"VERTEXAI_PROJECT\", \"  \") };\n+    let blank_project = VertexAiProvider::from_env();\n+    for (name, value) in VARS.into_iter().zip(prior) {\n+        // ~keep SAFETY: see above.\n+        unsafe {\n+            match value {\n+                Some(value) => std::env::set_var(name, value),\n+                None => std::env::remove_var(name),\n+            }\n+        }\n+    }\n+    assert_eq!(blank_location.base_url(), provider().base_url());\n+    assert_eq!(blank_project.base_url(), \"\");\n+}\n+\n #[test]\n fn gemini_stream_reports_a_reply_without_an_image_as_other() {\n     for reason in [\"IMAGE_OTHER\", \"NO_IMAGE\"] {"
+  }
+ ],
+ "test_files": []
+}

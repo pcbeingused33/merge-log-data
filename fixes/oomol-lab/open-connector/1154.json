@@ -1,0 +1,26 @@
+{
+ "repo": "oomol-lab/open-connector",
+ "number": 1154,
+ "url": "https://github.com/oomol-lab/open-connector/pull/1154",
+ "title": "fix(textrazor): preserve non-JSON error bodies in readTextrazorError",
+ "merged_at": "2026-12-19T03:52:08Z",
+ "files": [
+  {
+   "filename": "src/providers/textrazor/runtime.test.ts",
+   "status": "added",
+   "additions": 69,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,69 @@\n+import { describe, expect, it, vi } from \"vitest\";\n+import { ProviderRequestError } from \"../provider-runtime.ts\";\n+import { textrazorActionHandlers, validateTextrazorApiKey } from \"./runtime.ts\";\n+\n+describe(\"textrazor runtime error handling\", () => {\n+  it(\"preserves non-JSON error bodies instead of falling back after consuming the stream\", async () => {\n+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(\n+      new Response(\"<html>502 Bad Gateway</html>\", {\n+        status: 502,\n+        headers: { \"content-type\": \"text/html\" },\n+      }),\n+    );\n+\n+    await expect(textrazorActionHandlers.account_info({}, { apiKey: \"tr-test-key\", fetcher })).rejects.toMatchObject({\n+      status: 502,\n+      message: \"<html>502 Bad Gateway</html>\",\n+      details: \"<html>502 Bad Gateway</html>\",\n+    });\n+  });\n+\n+  it(\"extracts structured JSON error messages and preserves the parsed payload\", async () => {\n+    const payload = { error: \"Invalid API key\" };\n+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(\n+      new Response(JSON.stringify(payload), {\n+        status: 401,\n+        headers: { \"content-type\": \"application/json\" },\n+      }),\n+    );\n+\n+    await expect(validateTextrazorApiKey({ apiKey: \"bad-key\", fetcher })).rejects.toSatisfy((err: unknown) => {\n+      expect(err).toBeInstanceOf(ProviderRequestError);\n+      expect(err).toMatchObject({\n+        status: 400,\n+        message: \"Invalid API key\",\n+        details: payload,\n+      });\n+      return true;\n+    });\n+  });\n+\n+  it(\"falls back to status message when the error body is empty\", async () => {\n+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(\n+      new Response(\"\", {\n+        status: 503,\n+      }),\n+    );\n+\n+    await expect(textrazorActionHandlers.account_info({}, { apiKey: \"tr-test-key\", fetcher })).rejects.toMatchObject({\n+      status: 503,\n+      message: \"textrazor request failed with 503\",\n+      details: \"textrazor request failed with 503\",\n+    });\n+  });\n+\n+  it(\"falls back to status message for non-object JSON error payloads\", async () => {\n+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(\n+      new Response(\"null\", {\n+        status: 500,\n+        headers: { \"content-type\": \"application/json\" },\n+      }),\n+    );\n+\n+    await expect(textrazorActionHandlers.account_info({}, { apiKey: \"tr-test-key\", fetcher })).rejects.toMatchObject({\n+      status: 500,\n+      message: \"textrazor request failed with 500\",\n+      details: \"textrazor request failed with 500\",\n+    });\n+  });\n+});"
+  },
+  {
+   "filename": "src/providers/textrazor/runtime.ts",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 9,
+   "patch": "@@ -1,7 +1,7 @@\n import type { ProviderActionHandlers, ApiKeyProviderContext } from \"../provider-executors.ts\";\n \n import { compactObject, optionalInteger, optionalRecord, optionalString } from \"../../core/cast.ts\";\n-import { providerUserAgent, ProviderRequestError } from \"../provider-runtime.ts\";\n+import { providerUserAgent, ProviderRequestError, readProviderErrorTextBody } from \"../provider-runtime.ts\";\n \n export const textrazorApiBaseUrl: string = \"https://api.textrazor.com\";\n const defaultAnalyzeExtractors = [\n@@ -449,20 +449,24 @@ async function readTextrazorJson(response: Response) {\n }\n \n async function readTextrazorError(response: Response) {\n+  const fallback = `textrazor request failed with ${response.status}`;\n+  const rawText = (await readProviderErrorTextBody(response, \"textrazor error response\")).trim();\n+\n+  if (!rawText) {\n+    return { message: fallback, raw: fallback };\n+  }\n   try {\n-    const payload = (await response.json()) as Record<string, unknown>;\n+    const payload = optionalRecord(JSON.parse(rawText));\n+    if (!payload) {\n+      return { message: fallback, raw: fallback };\n+    }\n     return {\n       message:\n-        optionalString(payload.error) ??\n-        optionalString(payload.message) ??\n-        optionalString(payload.detail) ??\n-        `textrazor request failed with ${response.status}`,\n+        optionalString(payload.error) ?? optionalString(payload.message) ?? optionalString(payload.detail) ?? fallback,\n       raw: payload,\n     };\n   } catch {\n-    const text =\n-      optionalString(await response.text().catch(() => \"\")) ?? `textrazor request failed with ${response.status}`;\n-    return { message: text, raw: text };\n+    return { message: rawText, raw: rawText };\n   }\n }\n "
+  }
+ ],
+ "test_files": [
+  "src/providers/textrazor/runtime.test.ts"
+ ]
+}

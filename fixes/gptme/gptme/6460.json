@@ -1,0 +1,34 @@
+{
+ "repo": "gptme/gptme",
+ "number": 6460,
+ "url": "https://github.com/gptme/gptme/pull/6460",
+ "title": "fix(logmanager): capture rewrite cursor from temp file fstat before os.replace",
+ "merged_at": "2026-12-17T16:46:54Z",
+ "files": [
+  {
+   "filename": "gptme/logmanager/manager.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 5,
+   "patch": "@@ -1378,6 +1378,7 @@ def rewritten_rows() -> Iterator[str]:\n                         else:\n                             os.chmod(temp_path, existing_mode)\n                     os.fsync(temp.fileno())\n+                    written = os.fstat(temp.fileno())\n \n                 def drifted() -> bool:\n                     if not guard:\n@@ -1443,16 +1444,15 @@ def drifted() -> bool:\n             finally:\n                 if temp_path is not None:\n                     temp_path.unlink(missing_ok=True)\n-        # An append cursor belongs to the handle we wrote, not a replacement\n-        # that may have landed after the inode check. Keep later drift visible.\n-        info = written if append_safe else output.stat()\n+        # The cursor belongs to the handle we wrote, not a later append or\n+        # replacement that may have landed on the path. Keep later drift visible.\n         return self.replace(\n             loaded=None,\n             messages=messages,\n             persisted=tuple(messages),\n             persisted_path=output.resolve(),\n-            persisted_size=info.st_size,\n-            persisted_file_id=(info.st_dev, info.st_ino),\n+            persisted_size=written.st_size,\n+            persisted_file_id=(written.st_dev, written.st_ino),\n             _retry=_TranscriptRetry(),\n         )\n "
+  },
+  {
+   "filename": "tests/test_logmanager_append_during_rewrite.py",
+   "status": "modified",
+   "additions": 30,
+   "deletions": 0,
+   "patch": "@@ -763,3 +763,33 @@ def test_resume_append_does_not_seal_partial_row(tmp_path: Path) -> None:\n     with pytest.raises(BlockingIOError, match=\"transcript changed\"):\n         stale._resume_append(path, [stale[-1]])\n     assert path.read_bytes() == data\n+\n+\n+def test_append_right_after_replace_survives(\n+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch\n+) -> None:\n+    path = tmp_path / \"conversation.jsonl\"\n+    stale = Log([Message(\"user\", c) for c in \"axb\"]).write_jsonl(path)\n+    Log.read_jsonl(path).append(Message(\"user\", \"c\")).write_jsonl(path, append=True)\n+    edited = stale.replace(messages=[stale[0], stale[2]])\n+\n+    real_replace = manager_module.os.replace\n+    armed = True\n+\n+    def replace_then_append(\n+        src: str | os.PathLike[str], dst: str | os.PathLike[str]\n+    ) -> None:\n+        nonlocal armed\n+        real_replace(src, dst)\n+        if armed and Path(dst) == path.resolve():\n+            armed = False\n+            _foreign_line(Path(dst), \"late\")\n+\n+    monkeypatch.setattr(manager_module.os, \"replace\", replace_then_append)\n+    saved = edited.write_jsonl(path, append=True)\n+    monkeypatch.undo()\n+    assert not armed\n+\n+    saved = saved.append(Message(\"user\", \"d\")).write_jsonl(path, append=True)\n+    saved.replace(messages=saved.messages[1:]).write_jsonl(path, append=True)\n+    assert \"late\" in _contents(Log.read_jsonl(path))"
+  },
+  {
+   "filename": "tests/test_logmanager_append_race.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 2,
+   "patch": "@@ -75,8 +75,10 @@ def test_write_jsonl_replace_after_inode_check_keeps_written_cursor(\n \n     def capture_fstat(fd):\n         nonlocal written\n-        written = real_fstat(fd)\n-        return written\n+        info = real_fstat(fd)\n+        if not raced:\n+            written = info\n+        return info\n \n     def racing_stat(path, *args, **kwargs):\n         nonlocal raced"
+  }
+ ],
+ "test_files": [
+  "tests/test_logmanager_append_during_rewrite.py",
+  "tests/test_logmanager_append_race.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "oomol-lab/open-connector",
+ "number": 1153,
+ "url": "https://github.com/oomol-lab/open-connector/pull/1153",
+ "title": "fix(twilio): preserve non-JSON error response bodies in readTwilioError",
+ "merged_at": "2026-12-19T03:51:47Z",
+ "files": [
+  {
+   "filename": "src/providers/twilio/runtime.test.ts",
+   "status": "modified",
+   "additions": 61,
+   "deletions": 0,
+   "patch": "@@ -111,4 +111,65 @@ describe(\"Twilio call actions\", () => {\n       twilioActionHandlers.create_call({ to: \"+14155551212\", from: \"+14155550100\" }, { ...context, fetcher }),\n     ).rejects.toMatchObject({ status: 400 });\n   });\n+\n+  it(\"preserves non-JSON error response bodies\", async () => {\n+    const fetcher: ProviderFetch = async () =>\n+      new Response(\"upstream gateway timeout\", {\n+        status: 504,\n+        headers: { \"content-type\": \"text/plain\" },\n+      });\n+\n+    await expect(twilioActionHandlers.get_account({}, { ...context, fetcher })).rejects.toMatchObject({\n+      status: 504,\n+      message: \"upstream gateway timeout\",\n+    });\n+  });\n+\n+  it(\"extracts structured JSON error messages and codes\", async () => {\n+    const fetcher: ProviderFetch = async () =>\n+      new Response(JSON.stringify({ message: \"Authenticate\", code: \"20003\" }), {\n+        status: 401,\n+        headers: { \"content-type\": \"application/json\" },\n+      });\n+\n+    await expect(twilioActionHandlers.get_account({}, { ...context, fetcher })).rejects.toMatchObject({\n+      status: 401,\n+      message: \"Authenticate (20003)\",\n+    });\n+  });\n+\n+  it(\"falls back to status message when error response body is empty\", async () => {\n+    const fetcher: ProviderFetch = async () => new Response(\"\", { status: 503 });\n+\n+    await expect(twilioActionHandlers.get_account({}, { ...context, fetcher })).rejects.toMatchObject({\n+      status: 503,\n+      message: \"Twilio request failed with 503\",\n+    });\n+  });\n+\n+  it(\"preserves numeric Twilio error codes and falls back for non-object JSON bodies\", async () => {\n+    const numericCodeFetcher: ProviderFetch = async () =>\n+      new Response(JSON.stringify({ message: \"Authenticate\", code: 20003 }), {\n+        status: 401,\n+        headers: { \"content-type\": \"application/json\" },\n+      });\n+\n+    await expect(\n+      twilioActionHandlers.get_account({}, { ...context, fetcher: numericCodeFetcher }),\n+    ).rejects.toMatchObject({\n+      status: 401,\n+      message: \"Authenticate (20003)\",\n+    });\n+\n+    const nullJsonFetcher: ProviderFetch = async () =>\n+      new Response(\"null\", {\n+        status: 500,\n+        headers: { \"content-type\": \"application/json\" },\n+      });\n+\n+    await expect(twilioActionHandlers.get_account({}, { ...context, fetcher: nullJsonFetcher })).rejects.toMatchObject({\n+      status: 500,\n+      message: \"Twilio request failed with 500\",\n+    });\n+  });\n });"
+  },
+  {
+   "filename": "src/providers/twilio/runtime.ts",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 9,
+   "patch": "@@ -2,8 +2,13 @@ import type { CredentialValidationResult } from \"../../core/types.ts\";\n import type { ProviderActionHandlers } from \"../provider-executors.ts\";\n import type { ProviderFetch } from \"../provider-runtime.ts\";\n \n-import { optionalInteger, optionalString, optionalStringArray } from \"../../core/cast.ts\";\n-import { ProviderRequestError, providerUserAgent, requiredInputString } from \"../provider-runtime.ts\";\n+import { optionalInteger, optionalRecord, optionalString, optionalStringArray } from \"../../core/cast.ts\";\n+import {\n+  ProviderRequestError,\n+  providerUserAgent,\n+  readProviderErrorTextBody,\n+  requiredInputString,\n+} from \"../provider-runtime.ts\";\n \n export const twilioApiBaseUrl: string = \"https://api.twilio.com/2010-04-01\";\n \n@@ -379,16 +384,24 @@ function appendTwilioBodyField(body: URLSearchParams, key: string, value: string\n }\n \n async function readTwilioError(response: Response): Promise<string> {\n+  const fallback = `Twilio request failed with ${response.status}`;\n+  const rawText = (await readProviderErrorTextBody(response, \"Twilio error response\")).trim();\n+  if (!rawText) {\n+    return fallback;\n+  }\n   try {\n-    const payload = (await response.json()) as { message?: unknown; detail?: unknown; code?: unknown };\n-    const message =\n-      optionalString(payload.message) ??\n-      optionalString(payload.detail) ??\n-      `Twilio request failed with ${response.status}`;\n-    const code = optionalString(payload.code);\n+    const payload = optionalRecord(JSON.parse(rawText));\n+    if (!payload) {\n+      return fallback;\n+    }\n+    const message = optionalString(payload.message) ?? optionalString(payload.detail) ?? fallback;\n+    const code =\n+      typeof payload.code === \"number\" && Number.isFinite(payload.code)\n+        ? String(payload.code)\n+        : optionalString(payload.code);\n     return code ? `${message} (${code})` : message;\n   } catch {\n-    return (await response.text().catch(() => \"\")) || `Twilio request failed with ${response.status}`;\n+    return rawText;\n   }\n }\n "
+  }
+ ],
+ "test_files": [
+  "src/providers/twilio/runtime.test.ts"
+ ]
+}

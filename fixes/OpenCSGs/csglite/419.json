@@ -1,0 +1,26 @@
+{
+ "repo": "OpenCSGs/csglite",
+ "number": 419,
+ "url": "https://github.com/OpenCSGs/csglite/pull/419",
+ "title": "fix(server): preserve routed error status on streaming /v1/audio/speech",
+ "merged_at": "2026-12-20T04:20:34Z",
+ "files": [
+  {
+   "filename": "internal/server/handlers_speech.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -152,6 +152,10 @@ func (s *Server) streamAudioSpeech(w http.ResponseWriter, r *http.Request, eng t\n \t\tif writeSpeechRequestFault(w, err) {\n \t\t\treturn\n \t\t}\n+\t\tif isRoutedEngine(eng) {\n+\t\t\twriteOpenAIInferenceError(w, err)\n+\t\t\treturn\n+\t\t}\n \t\ts.closeTTSEngine(req.Model)\n \t\twriteOpenAIError(w, http.StatusInternalServerError, \"server_error\", err.Error())\n \t\treturn"
+  },
+  {
+   "filename": "internal/server/handlers_speech_routed_test.go",
+   "status": "added",
+   "additions": 36,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,36 @@\n+package server\n+\n+import (\n+\t\"context\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/opencsgs/csglite/internal/inference\"\n+\t\"github.com/opencsgs/csglite/internal/tts\"\n+\t\"github.com/opencsgs/csglite/pkg/api\"\n+)\n+\n+type failingRoutedSpeechEngine struct{ gatewaySpeechEngine }\n+\n+func (*failingRoutedSpeechEngine) RoutedNode() (string, string) { return \"node-1\", \"worker\" }\n+\n+func (*failingRoutedSpeechEngine) SpeakStream(context.Context, api.OpenAIAudioSpeechRequest, func(tts.Chunk) error) error {\n+\treturn inference.NewHTTPStatusError(http.StatusForbidden, \"model is not shared by this node\")\n+}\n+\n+func TestStreamAudioSpeechRoutedErrorKeepsStatusAndLocalEngine(t *testing.T) {\n+\ts := newLocalAuxiliaryProtocolTestServer(t)\n+\tw := httptest.NewRecorder()\n+\tr := httptest.NewRequest(http.MethodPost, \"/v1/audio/speech\", nil)\n+\n+\ts.streamAudioSpeech(w, r, &failingRoutedSpeechEngine{}, api.OpenAIAudioSpeechRequest{Model: \"org/speech\", ResponseFormat: \"mp3\", Stream: true})\n+\n+\tif w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), \"not shared\") {\n+\t\tt.Fatalf(\"upstream error not preserved: %d %s\", w.Code, w.Body.String())\n+\t}\n+\tif _, ok := s.ttsEngines[\"org/speech\"]; !ok {\n+\t\tt.Fatal(\"routed failure evicted the local speech engine\")\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/server/handlers_speech_routed_test.go"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "gptme/gptme-contrib",
+ "number": 3449,
+ "url": "https://github.com/gptme/gptme-contrib/pull/3449",
+ "title": "fix(gptme-rag): use git ls-files -z to preserve non-ASCII filenames",
+ "merged_at": "2026-12-19T06:39:21Z",
+ "files": [
+  {
+   "filename": "packages/gptme-rag/src/gptme_rag/indexing/indexer.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 3,
+   "patch": "@@ -1,6 +1,7 @@\n import hashlib\n import json\n import logging\n+import os\n import re\n import subprocess\n import time\n@@ -2251,22 +2252,23 @@ def _get_valid_files(\n                 check=True,\n             )\n \n-            # Get list of tracked files\n+            # Get list of tracked files (-z: NUL-separated, unquoted paths so\n+            # non-ASCII names are not C-quoted when core.quotepath=true).\n             result = subprocess.run(\n                 [\n                     \"git\",\n                     \"-C\",\n                     str(path),\n                     \"ls-files\",\n+                    \"-z\",\n                     \"--cached\",\n                     \"--others\",\n                     \"--exclude-standard\",\n                 ],\n                 capture_output=True,\n-                text=True,\n                 check=True,\n             )\n-            files = [path / line for line in result.stdout.splitlines()]\n+            files = [path / os.fsdecode(p) for p in result.stdout.split(b\"\\0\") if p]\n             gitignore_patterns = None  # No need for gitignore in git mode\n             logger.debug(\"Using git ls-files for file listing\")\n         except subprocess.CalledProcessError:"
+  },
+  {
+   "filename": "packages/gptme-rag/tests/test_git_listing.py",
+   "status": "added",
+   "additions": 42,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,42 @@\n+\"\"\"Tests for git ls-files path handling in Indexer._get_valid_files.\"\"\"\n+\n+from __future__ import annotations\n+\n+import shutil\n+import subprocess\n+\n+import pytest\n+\n+from gptme_rag.indexing.indexer import Indexer\n+\n+\n+@pytest.mark.skipif(shutil.which(\"git\") is None, reason=\"git not installed\")\n+def test_get_valid_files_includes_non_ascii_names_in_git_repo(tmp_path):\n+    \"\"\"git ls-files -z must preserve non-ASCII filenames when core.quotepath=true.\"\"\"\n+    repo = tmp_path / \"repo\"\n+    repo.mkdir()\n+    subprocess.run([\"git\", \"-C\", str(repo), \"init\", \"-q\"], check=True)\n+    subprocess.run([\"git\", \"-C\", str(repo), \"config\", \"core.quotepath\", \"true\"], check=True)\n+\n+    tracked = repo / \"café.py\"\n+    tracked.write_text(\"print('hello')\\n\", encoding=\"utf-8\")\n+    plain = repo / \"plain.py\"\n+    plain.write_text(\"print('plain')\\n\", encoding=\"utf-8\")\n+    nested_dir = repo / \"données\"\n+    nested_dir.mkdir()\n+    nested = nested_dir / \"résumé.txt\"\n+    nested.write_text(\"summary\\n\", encoding=\"utf-8\")\n+    subprocess.run([\"git\", \"-C\", str(repo), \"add\", \".\"], check=True)\n+\n+    # Also test an untracked non-ASCII file (--others --exclude-standard).\n+    untracked = repo / \"naïve.md\"\n+    untracked.write_text(\"# Notes\\n\", encoding=\"utf-8\")\n+\n+    indexer = Indexer.__new__(Indexer)\n+    files = indexer._get_valid_files(repo, \"**/*.*\", 100_000)\n+    names = {p.name for p in files}\n+\n+    assert \"plain.py\" in names\n+    assert \"café.py\" in names\n+    assert \"résumé.txt\" in names\n+    assert \"naïve.md\" in names"
+  }
+ ],
+ "test_files": [
+  "packages/gptme-rag/tests/test_git_listing.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "frain-dev/convoy",
+ "number": 2925,
+ "url": "https://github.com/frain-dev/convoy/pull/2925",
+ "title": "fix(dataplane): keep number precision in form-urlencoded webhook bodies",
+ "merged_at": "2026-12-21T08:28:58Z",
+ "files": [
+  {
+   "filename": "net/content_converter_test.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -36,6 +36,13 @@ func TestContentTypeConverters(t *testing.T) {\n \t\t\texpected:    \"key=value&null_key=\",\n \t\t\tcontentType: \"application/x-www-form-urlencoded\",\n \t\t},\n+\t\t{\n+\t\t\tname:        \"Form URL encoded converter preserves number precision\",\n+\t\t\tconverter:   FormURLEncodedConverter{},\n+\t\t\tinput:       json.RawMessage(`{\"amount\": 19.99, \"id\": 9007199254740993, \"items\": [{\"id\": 9007199254740993}], \"rate\": 0.5}`),\n+\t\t\texpected:    \"amount=19.99&id=9007199254740993&items=%5B%7B%22id%22%3A9007199254740993%7D%5D&rate=0.5\",\n+\t\t\tcontentType: \"application/x-www-form-urlencoded\",\n+\t\t},\n \t}\n \n \tfor _, tt := range tests {"
+  },
+  {
+   "filename": "net/dispatcher.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 3,
+   "patch": "@@ -70,17 +70,24 @@ type FormURLEncodedConverter struct{}\n \n func (f FormURLEncodedConverter) Convert(jsonData json.RawMessage) ([]byte, error) {\n \tvar data map[string]interface{}\n-\tif err := json.Unmarshal(jsonData, &data); err != nil {\n+\t// Keep numbers as json.Number: float64 loses integer precision above 2^53.\n+\tdecoder := json.NewDecoder(bytes.NewReader(jsonData))\n+\tdecoder.UseNumber()\n+\tif err := decoder.Decode(&data); err != nil {\n \t\treturn nil, fmt.Errorf(\"failed to unmarshal JSON data: %w\", err)\n \t}\n+\t// Decode stops after the first value, so reject anything that follows it.\n+\tif _, err := decoder.Token(); !errors.Is(err, io.EOF) {\n+\t\treturn nil, errors.New(\"failed to unmarshal JSON data: unexpected data after top-level value\")\n+\t}\n \n \tvalues := url.Values{}\n \tfor key, value := range data {\n \t\tswitch v := value.(type) {\n \t\tcase string:\n \t\t\tvalues.Set(key, v)\n-\t\tcase float64:\n-\t\t\tvalues.Set(key, fmt.Sprintf(\"%.0f\", v))\n+\t\tcase json.Number:\n+\t\t\tvalues.Set(key, v.String())\n \t\tcase bool:\n \t\t\tvalues.Set(key, fmt.Sprintf(\"%t\", v))\n \t\tcase nil:"
+  }
+ ],
+ "test_files": [
+  "net/content_converter_test.go"
+ ]
+}

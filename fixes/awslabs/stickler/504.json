@@ -1,0 +1,33 @@
+{
+ "repo": "awslabs/stickler",
+ "number": 504,
+ "url": "https://github.com/awslabs/stickler/pull/504",
+ "title": "docs: fix the filter that silences the auroc_confidence_metric warning",
+ "merged_at": "2026-12-21T21:39:10Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -24,6 +24,14 @@ Each release links to full notes on the\n   verdict gets its reason from `ThresholdHelper.match_reason`\n   ([#462](https://github.com/awslabs/stickler/issues/462)).\n \n+### Documentation\n+\n+- The docs recipe for silencing the `auroc_confidence_metric`\n+  `DeprecationWarning` never matched it (it filtered on the comparison engine\n+  module). It now filters by message, adds the pytest `filterwarnings` form, and\n+  names the second `UserWarning` that `compare_with(add_confidence_metrics=True)`\n+  emits.\n+\n ## [1.1.0] - 2026-12-04\n \n ### Added"
+  },
+  {
+   "filename": "docs/docs/Guides/Evaluation/confidence-evaluation.md",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 3,
+   "patch": "@@ -128,19 +128,39 @@ See [Bulk Evaluation: Map/Reduce](bulk-evaluation.md#mapreduce-single-doc-compar\n \n ## Silencing the legacy AUROC deprecation warning\n \n-The legacy single-document `auroc_confidence_metric` result key emits a `DeprecationWarning` to point callers at the structured `confidence_metrics[\"overall\"][\"auroc\"][\"value\"]` shape. If you've already migrated and want to silence the warning until it's removed, target it by module:\n+`compare_with(add_confidence_metrics=True)` also writes a legacy `auroc_confidence_metric` key and emits a `DeprecationWarning`, whether or not you read that key. Read `confidence_metrics[\"overall\"][\"auroc\"][\"value\"]` instead, and silence the warning by its message:\n \n ```python\n import warnings\n \n warnings.filterwarnings(\n     \"ignore\",\n+    message=\"The 'auroc_confidence_metric' result key is deprecated\",\n     category=DeprecationWarning,\n-    module=\"stickler.structured_object_evaluator.models.comparison_engine\",\n )\n ```\n \n-This is scoped to the comparison engine, so unrelated `DeprecationWarning`s from other libraries (or other parts of stickler) still surface.\n+Under pytest, a `warnings.filterwarnings(...)` call at module import time is overridden by pytest's per-test filters. Set the filter inside a test or a function-scoped fixture (pytest restores the filters after each test, so a session- or module-scoped fixture covers only the first test in its scope), or use the pytest configuration below (including the separate `UserWarning` filter explained next):\n+\n+```toml\n+[tool.pytest.ini_options]\n+filterwarnings = [\n+    \"ignore:The 'auroc_confidence_metric' result key is deprecated:DeprecationWarning\",\n+    \"ignore:Single-document confidence metrics are a quick sanity check:UserWarning\",\n+]\n+```\n+\n+The same call also emits a `UserWarning` (\"Single-document confidence metrics are a quick sanity check...\"). The AUROC Python filter above does not cover it; silence it with its own filter:\n+\n+```python\n+warnings.filterwarnings(\n+    \"ignore\",\n+    message=\"Single-document confidence metrics are a quick sanity check\",\n+    category=UserWarning,\n+)\n+```\n+\n+Filtering by message keeps unrelated `DeprecationWarning`s from other libraries (or other parts of stickler) visible.\n \n ## Further Reading\n "
+  },
+  {
+   "filename": "tests/test_confidence_warning_filter.py",
+   "status": "added",
+   "additions": 56,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,56 @@\n+\"\"\"The warning filters documented in confidence-evaluation.md must silence the warnings.\"\"\"\n+\n+import warnings\n+\n+import pytest\n+\n+from stickler import StructuredModel\n+from stickler.utils import deprecation\n+\n+\n+class _Doc(StructuredModel):\n+    a: str = \"x\"\n+\n+\n+@pytest.fixture(autouse=True)\n+def _fresh_sentinels(monkeypatch):\n+    monkeypatch.setattr(deprecation, \"_warned\", set())\n+\n+\n+def _recorded(*filters):\n+    with warnings.catch_warnings(record=True) as caught:\n+        warnings.simplefilter(\"always\")\n+        for kwargs in filters:\n+            warnings.filterwarnings(\"ignore\", **kwargs)\n+        _Doc().compare_with(_Doc(), add_confidence_metrics=True)\n+    return caught\n+\n+\n+# Keep these filters aligned with docs/docs/Guides/Evaluation/\n+# confidence-evaluation.md, \"Silencing the legacy AUROC deprecation warning\".\n+AUROC = {\n+    \"message\": \"The 'auroc_confidence_metric' result key is deprecated\",\n+    \"category\": DeprecationWarning,\n+}\n+SINGLE_DOC = {\n+    \"message\": \"Single-document confidence metrics are a quick sanity check\",\n+    \"category\": UserWarning,\n+}\n+\n+\n+def test_without_filters_both_warnings_are_emitted():\n+    messages = [str(w.message) for w in _recorded()]\n+    for warning_filter in (AUROC, SINGLE_DOC):\n+        assert any(m.startswith(warning_filter[\"message\"]) for m in messages)\n+\n+\n+def test_documented_filters_silence_both_warnings():\n+    messages = [str(w.message) for w in _recorded(AUROC, SINGLE_DOC)]\n+    for warning_filter in (AUROC, SINGLE_DOC):\n+        assert not any(m.startswith(warning_filter[\"message\"]) for m in messages)\n+\n+\n+def test_auroc_filter_leaves_the_user_warning():\n+    messages = [str(w.message) for w in _recorded(AUROC)]\n+    assert not any(m.startswith(AUROC[\"message\"]) for m in messages)\n+    assert any(m.startswith(SINGLE_DOC[\"message\"]) for m in messages)"
+  }
+ ],
+ "test_files": [
+  "tests/test_confidence_warning_filter.py"
+ ]
+}

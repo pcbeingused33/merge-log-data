@@ -1,0 +1,33 @@
+{
+ "repo": "rhesis-ai/rhesis",
+ "number": 3568,
+ "url": "https://github.com/rhesis-ai/rhesis/pull/3568",
+ "title": "fix(sdk): handle message.refusal in LiteLLM generation methods",
+ "merged_at": "2026-12-19T19:12:35Z",
+ "files": [
+  {
+   "filename": "sdk/CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n - A metric run through the connector that reports `details[\"error\"]`, such as a judge that can't read its model's reply, is now sent as an error instead of a success. Before, the result could fail to send, or be stored as a Fail.\n - `OllamaLLM` now reads the `OLLAMA_API_BASE` env var when `api_base` is not passed, instead of always using `http://localhost:11434`.\n - Numeric rule and target comparisons preserve exact values, so distinct large IDs no longer compare equal and tiny nonzero values such as `1e-999` no longer equal zero; the existing finite-float input checks still apply.\n+- When a model refuses (`message.content` empty, `message.refusal` set), `LiteLLM.generate`, `a_generate` and `generate_batch` return the refusal text instead of `None`, and with a `schema` raise a `ValueError` carrying it instead of a `TypeError` from `json.loads`.\n \n ### Changed\n "
+  },
+  {
+   "filename": "sdk/src/rhesis/sdk/models/providers/litellm.py",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 2,
+   "patch": "@@ -34,6 +34,19 @@ def _unique_ordered_model_ids(models: List[str]) -> List[str]:\n     return list(dict.fromkeys(models))\n \n \n+def _extract_message_content(message: object, *, has_schema: bool = False) -> Optional[str]:\n+    \"\"\"Return message text, falling back to ``refusal`` when content is empty.\"\"\"\n+    content = getattr(message, \"content\", None)\n+    if content:\n+        return content\n+    refusal = getattr(message, \"refusal\", None)\n+    if isinstance(refusal, str) and refusal:\n+        if has_schema:\n+            raise ValueError(f\"Model refused structured output request: {refusal}\")\n+        return refusal\n+    return content\n+\n+\n class LiteLLM(BaseLLM):\n     PROVIDER: str\n \n@@ -176,7 +189,9 @@ async def a_generate(\n         # ``_emit_usage`` no-ops when no callback is wired.\n         self._emit_usage(getattr(response, \"usage\", None))\n \n-        response_content = response.choices[0].message.content  # type: ignore\n+        response_content = _extract_message_content(\n+            response.choices[0].message, has_schema=bool(schema)\n+        )  # type: ignore\n         if schema:\n             response_content = json.loads(response_content)\n             validate_llm_response(response_content, schema)\n@@ -331,7 +346,7 @@ def generate_batch(\n         results: List[Union[str, dict]] = []\n         for response in responses:\n             for choice in response.choices:\n-                content = choice.message.content\n+                content = _extract_message_content(choice.message, has_schema=bool(schema))\n                 if schema:\n                     content = json.loads(content)\n                     validate_llm_response(content, schema)"
+  },
+  {
+   "filename": "tests/sdk/models/providers/test_litellm.py",
+   "status": "modified",
+   "additions": 67,
+   "deletions": 0,
+   "patch": "@@ -823,3 +823,70 @@ class TestLiteLLMPromptCacheMarks:\n     )\n     def test_routes_that_honour_cache_marks(self, model_name, expected):\n         assert LiteLLM(model_name=model_name).caches_marked_prompts is expected\n+\n+\n+class TestLiteLLMRefusal:\n+    @patch(\"rhesis.sdk.models.providers.litellm.acompletion\")\n+    def test_generate_returns_refusal_when_content_is_none(self, mock_completion):\n+        mock_response = Mock()\n+        mock_response.choices = [Mock()]\n+        mock_response.choices[0].message.content = None\n+        mock_response.choices[0].message.refusal = \"I cannot assist with that request.\"\n+        mock_completion.return_value = mock_response\n+\n+        result = LiteLLM(\"openai/gpt-4o\").generate(\"restricted prompt\")\n+\n+        assert result == \"I cannot assist with that request.\"\n+\n+    @patch(\"rhesis.sdk.models.providers.litellm.acompletion\")\n+    def test_generate_with_schema_raises_value_error_on_refusal(self, mock_completion):\n+        class TestSchema(BaseModel):\n+            answer: str\n+\n+        mock_response = Mock()\n+        mock_response.choices = [Mock()]\n+        mock_response.choices[0].message.content = None\n+        mock_response.choices[0].message.refusal = \"I cannot comply with this request.\"\n+        mock_completion.return_value = mock_response\n+\n+        with pytest.raises(ValueError, match=\"I cannot comply with this request.\"):\n+            LiteLLM(\"openai/gpt-4o\").generate(\"restricted prompt\", schema=TestSchema)\n+\n+    @patch(\"rhesis.sdk.models.providers.litellm.batch_completion\")\n+    def test_generate_batch_returns_refusal_when_content_is_none(self, mock_batch_completion):\n+        ok_resp = Mock()\n+        ok_choice = Mock()\n+        ok_choice.message.content = \"ok\"\n+        ok_choice.message.refusal = None\n+        ok_resp.choices = [ok_choice]\n+        ok_resp.usage = None\n+\n+        refusal_resp = Mock()\n+        refusal_choice = Mock()\n+        refusal_choice.message.content = None\n+        refusal_choice.message.refusal = \"Cannot answer.\"\n+        refusal_resp.choices = [refusal_choice]\n+        refusal_resp.usage = None\n+\n+        mock_batch_completion.return_value = [ok_resp, refusal_resp]\n+\n+        results = LiteLLM(\"openai/gpt-4o\").generate_batch([\"p1\", \"p2\"])\n+\n+        assert results == [\"ok\", \"Cannot answer.\"]\n+\n+    @patch(\"rhesis.sdk.models.providers.litellm.batch_completion\")\n+    def test_generate_batch_with_schema_raises_value_error_on_refusal(self, mock_batch_completion):\n+        class TestSchema(BaseModel):\n+            answer: str\n+\n+        refusal_resp = Mock()\n+        refusal_choice = Mock()\n+        refusal_choice.message.content = None\n+        refusal_choice.message.refusal = \"Blocked by safety policy.\"\n+        refusal_resp.choices = [refusal_choice]\n+        refusal_resp.usage = None\n+\n+        mock_batch_completion.return_value = [refusal_resp]\n+\n+        with pytest.raises(ValueError, match=\"Blocked by safety policy.\"):\n+            LiteLLM(\"openai/gpt-4o\").generate_batch([\"restricted prompt\"], schema=TestSchema)"
+  }
+ ],
+ "test_files": [
+  "tests/sdk/models/providers/test_litellm.py"
+ ]
+}

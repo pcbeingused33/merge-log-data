@@ -1,0 +1,54 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1818,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1818",
+ "title": "fix(sqlitestore): truncate LIKE search queries by runes instead of bytes",
+ "merged_at": "2026-12-19T22:13:52Z",
+ "files": [
+  {
+   "filename": "internal/store/sqlitestore/agent-links.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 3,
+   "patch": "@@ -307,9 +307,7 @@ func (s *SQLiteAgentLinkStore) SearchDelegateTargets(ctx context.Context, fromAg\n \tif limit <= 0 {\n \t\tlimit = 5\n \t}\n-\tif len(query) > 500 {\n-\t\tquery = query[:500] // F10: cap query length\n-\t}\n+\tquery = truncateRunes(query, 500) // F10: cap query length\n \tlikePattern := \"%\" + escapeLike(strings.ToLower(query)) + \"%\"\n \ttenantFilter := delegateTenantFilter(ctx)\n \tif !store.IsCrossTenant(ctx) {"
+  },
+  {
+   "filename": "internal/store/sqlitestore/episodic_search.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 3,
+   "patch": "@@ -16,9 +16,7 @@ import (\n // Scoring: 1.0 base, +0.2 if l0_abstract matches, +0.1 if key_topics matches.\n func (s *SQLiteEpisodicStore) Search(ctx context.Context, query string, agentID, userID string, opts store.EpisodicSearchOptions) ([]store.EpisodicSearchResult, error) {\n \t// F10: cap query to prevent degenerate LIKE patterns\n-\tif len(query) > 500 {\n-\t\tquery = query[:500]\n-\t}\n+\tquery = truncateRunes(query, 500)\n \n \tmaxResults := opts.MaxResults\n \tif maxResults <= 0 {"
+  },
+  {
+   "filename": "internal/store/sqlitestore/kg_entities.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 3,
+   "patch": "@@ -147,9 +147,7 @@ func (s *SQLiteKnowledgeGraphStore) ListEntities(ctx context.Context, agentID, u\n }\n \n func (s *SQLiteKnowledgeGraphStore) SearchEntities(ctx context.Context, agentID, userID, query string, limit int) ([]store.Entity, error) {\n-\tif len(query) > 500 {\n-\t\tquery = query[:500]\n-\t}\n+\tquery = truncateRunes(query, 500)\n \tif limit <= 0 {\n \t\tlimit = 20\n \t}"
+  },
+  {
+   "filename": "internal/store/sqlitestore/like_utf8_truncate_test.go",
+   "status": "added",
+   "additions": 132,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,132 @@\n+//go:build sqlite || sqliteonly\n+\n+package sqlitestore\n+\n+import (\n+\t\"context\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/nextlevelbuilder/goclaw/internal/store\"\n+)\n+\n+func TestSQLiteLikeSearch_LongUTF8QueryDoesNotSplitRune(t *testing.T) {\n+\t// 200 3-byte UTF-8 runes = 600 bytes (> 500 bytes, <= 500 runes).\n+\t// Slicing at byte 500 splits rune #167 mid-sequence and breaks LIKE matching.\n+\tquery200 := strings.Repeat(\"あ\", 200)\n+\t// 510 3-byte UTF-8 runes = 1530 bytes (> 500 runes); should truncate cleanly to 500 runes.\n+\tquery510 := strings.Repeat(\"あ\", 510)\n+\n+\tt.Run(\"episodic_search\", func(t *testing.T) {\n+\t\tdb := newHookTestDB(t)\n+\t\ttenantID, agentID := seedHookTenantAgent(t, db)\n+\t\tctx := store.WithTenantID(context.Background(), tenantID)\n+\t\ts := NewSQLiteEpisodicStore(db)\n+\n+\t\tep := &store.EpisodicSummary{\n+\t\t\tTenantID:   tenantID,\n+\t\t\tAgentID:    agentID,\n+\t\t\tUserID:     \"u1\",\n+\t\t\tSessionKey: \"sess-utf8\",\n+\t\t\tSummary:    query510,\n+\t\t\tKeyTopics:  []string{\"utf8\"},\n+\t\t\tSourceType: \"session\",\n+\t\t\tSourceID:   \"utf8-1\",\n+\t\t}\n+\t\tif err := s.Create(ctx, ep); err != nil {\n+\t\t\tt.Fatalf(\"Create: %v\", err)\n+\t\t}\n+\n+\t\tfor _, q := range []string{query200, query510} {\n+\t\t\tgot, err := s.Search(ctx, q, agentID.String(), \"u1\", store.EpisodicSearchOptions{MaxResults: 10})\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatalf(\"Search(len=%d): %v\", len(q), err)\n+\t\t\t}\n+\t\t\tif len(got) != 1 {\n+\t\t\t\tt.Fatalf(\"Search(len=%d) returned %d results, want 1\", len(q), len(got))\n+\t\t\t}\n+\t\t}\n+\t})\n+\n+\tt.Run(\"agent_links\", func(t *testing.T) {\n+\t\tlinkStore, db, ctx, agentA, agentB, _ := newSQLiteLinkFixture(t)\n+\t\tif _, err := db.Exec(`UPDATE agents SET display_name = ? WHERE id = ?`, query510, agentB.String()); err != nil {\n+\t\t\tt.Fatalf(\"update display_name: %v\", err)\n+\t\t}\n+\t\tif err := linkStore.CreateLink(ctx, sqliteLink(agentA, agentB, store.LinkDirectionOutbound)); err != nil {\n+\t\t\tt.Fatalf(\"CreateLink: %v\", err)\n+\t\t}\n+\n+\t\tfor _, q := range []string{query200, query510} {\n+\t\t\tgot, err := linkStore.SearchDelegateTargets(ctx, agentA, q, 5)\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatalf(\"SearchDelegateTargets(len=%d): %v\", len(q), err)\n+\t\t\t}\n+\t\t\tif len(got) != 1 {\n+\t\t\t\tt.Fatalf(\"SearchDelegateTargets(len=%d) returned %d results, want 1\", len(q), len(got))\n+\t\t\t}\n+\t\t}\n+\t})\n+\n+\tt.Run(\"vault_documents\", func(t *testing.T) {\n+\t\tdb := newHookTestDB(t)\n+\t\ttenantID, _ := seedHookTenantAgent(t, db)\n+\t\tctx := context.Background()\n+\t\tvs := NewSQLiteVaultStore(db)\n+\n+\t\tdoc := &store.VaultDocument{\n+\t\t\tTenantID: tenantID.String(),\n+\t\t\tScope:    \"shared\",\n+\t\t\tPath:     \"notes/utf8.md\",\n+\t\t\tTitle:    query510,\n+\t\t\tDocType:  \"note\",\n+\t\t}\n+\t\tif err := vs.UpsertDocument(ctx, doc); err != nil {\n+\t\t\tt.Fatalf(\"UpsertDocument: %v\", err)\n+\t\t}\n+\n+\t\tfor _, q := range []string{query200, query510} {\n+\t\t\tgot, err := vs.Search(ctx, store.VaultSearchOptions{\n+\t\t\t\tTenantID:   tenantID.String(),\n+\t\t\t\tQuery:      q,\n+\t\t\t\tMaxResults: 10,\n+\t\t\t})\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatalf(\"Search(len=%d): %v\", len(q), err)\n+\t\t\t}\n+\t\t\tif len(got) != 1 {\n+\t\t\t\tt.Fatalf(\"Search(len=%d) returned %d results, want 1\", len(q), len(got))\n+\t\t\t}\n+\t\t}\n+\t})\n+\n+\tt.Run(\"kg_entities\", func(t *testing.T) {\n+\t\tdb := newHookTestDB(t)\n+\t\ttenantID, agentID := seedHookTenantAgent(t, db)\n+\t\tctx := store.WithSharedKG(sqliteTenantCtx(tenantID))\n+\t\tkg := NewSQLiteKnowledgeGraphStore(db)\n+\n+\t\tentity := &store.Entity{\n+\t\t\tAgentID:     agentID.String(),\n+\t\t\tUserID:      \"u1\",\n+\t\t\tExternalID:  \"utf8-entity\",\n+\t\t\tName:        query510,\n+\t\t\tEntityType:  \"concept\",\n+\t\t\tDescription: \"multibyte test\",\n+\t\t\tConfidence:  0.9,\n+\t\t}\n+\t\tif err := kg.UpsertEntity(ctx, entity); err != nil {\n+\t\t\tt.Fatalf(\"UpsertEntity: %v\", err)\n+\t\t}\n+\n+\t\tfor _, q := range []string{query200, query510} {\n+\t\t\tgot, err := kg.SearchEntities(ctx, agentID.String(), \"u1\", q, 10)\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatalf(\"SearchEntities(len=%d): %v\", len(q), err)\n+\t\t\t}\n+\t\t\tif len(got) != 1 {\n+\t\t\t\tt.Fatalf(\"SearchEntities(len=%d) returned %d results, want 1\", len(q), len(got))\n+\t\t\t}\n+\t\t}\n+\t})\n+}"
+  },
+  {
+   "filename": "internal/store/sqlitestore/memory_search.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -131,3 +131,18 @@ func escapeLike(s string) string {\n \ts = strings.ReplaceAll(s, `_`, `\\_`)\n \treturn s\n }\n+\n+// truncateRunes caps s to at most maxRunes UTF-8 runes without splitting multi-byte characters.\n+func truncateRunes(s string, maxRunes int) string {\n+\tif len(s) <= maxRunes {\n+\t\treturn s\n+\t}\n+\tn := 0\n+\tfor i := range s {\n+\t\tif n == maxRunes {\n+\t\t\treturn s[:i]\n+\t\t}\n+\t\tn++\n+\t}\n+\treturn s\n+}"
+  },
+  {
+   "filename": "internal/store/sqlitestore/vault_documents.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 4,
+   "patch": "@@ -362,10 +362,7 @@ func (s *SQLiteVaultStore) ListDocsNeedingBodyIndex(ctx context.Context, tenantI\n \n // Search performs LIKE-based search on vault documents (no FTS/vector in lite).\n func (s *SQLiteVaultStore) Search(ctx context.Context, opts store.VaultSearchOptions) ([]store.VaultSearchResult, error) {\n-\tquery := opts.Query\n-\tif len(query) > 500 {\n-\t\tquery = query[:500] // F10: query length cap\n-\t}\n+\tquery := truncateRunes(opts.Query, 500) // F10: query length cap\n \tif query == \"\" {\n \t\treturn nil, nil\n \t}"
+  }
+ ],
+ "test_files": [
+  "internal/store/sqlitestore/like_utf8_truncate_test.go"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "braintrustdata/braintrust-sdk-python",
+ "number": 1323,
+ "url": "https://github.com/braintrustdata/braintrust-sdk-python/pull/1323",
+ "title": "fix(huggingface_hub): preserve token detail metrics on chat_completion spans",
+ "merged_at": "2026-12-17T21:53:41Z",
+ "files": [
+  {
+   "filename": "py/src/braintrust/integrations/huggingface_hub/test_huggingface_hub.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -241,6 +241,8 @@ def test_wrap_huggingface_hub_chat_completion_streaming(memory_logger):\n     metrics = span[\"metrics\"]\n     assert metrics[\"start\"] <= metrics[\"end\"]\n     assert start <= metrics[\"start\"] <= metrics[\"end\"] <= end\n+    assert metrics[\"prompt_cached_tokens\"] == 0\n+    assert metrics[\"completion_reasoning_tokens\"] == 0\n \n \n @pytest.mark.vcr\n@@ -344,6 +346,8 @@ def test_wrap_huggingface_hub_chat_completion_tool_calls(memory_logger):\n     fn = first_tc.function if hasattr(first_tc, \"function\") else first_tc[\"function\"]\n     name = fn.name if hasattr(fn, \"name\") else fn[\"name\"]\n     assert name == \"get_weather\"\n+    assert span[\"metrics\"][\"prompt_cached_tokens\"] == 256\n+    assert span[\"metrics\"][\"completion_reasoning_tokens\"] == 0\n \n \n @pytest.mark.vcr"
+  },
+  {
+   "filename": "py/src/braintrust/integrations/huggingface_hub/tracing.py",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 11,
+   "patch": "@@ -31,6 +31,7 @@\n     _log_and_end_span,\n     _log_error_and_end_span,\n     _normalize_chat_messages,\n+    _parse_openai_usage_metrics,\n     _tensor_shape,\n     _timing_metrics,\n )\n@@ -213,24 +214,38 @@ def _extract_response_metadata(result: Any) -> dict[str, Any]:\n     return metadata\n \n \n-def _parse_usage_metrics(result: Any) -> dict[str, float]:\n+_USAGE_NAME_MAP = {\n+    \"prompt_tokens\": \"prompt_tokens\",\n+    \"input_tokens\": \"prompt_tokens\",\n+    \"completion_tokens\": \"completion_tokens\",\n+    \"output_tokens\": \"completion_tokens\",\n+    \"total_tokens\": \"tokens\",\n+}\n+_USAGE_PREFIX_MAP = {\n+    \"input\": \"prompt\",\n+    \"output\": \"completion\",\n+}\n+\n+\n+def _parse_usage_metrics(result: Any) -> dict[str, Any]:\n     \"\"\"Extract token usage from a chat or text-generation response.\"\"\"\n     if result is None:\n         return {}\n \n-    usage = result.get(\"usage\")\n+    usage = getattr(result, \"usage\", None)\n+    if usage is None and isinstance(result, dict):\n+        usage = result.get(\"usage\")\n     if usage is None:\n         return {}\n \n-    metrics: dict[str, float] = {}\n-    for key, metric in (\n-        (\"prompt_tokens\", \"prompt_tokens\"),\n-        (\"completion_tokens\", \"completion_tokens\"),\n-        (\"total_tokens\", \"tokens\"),\n-    ):\n-        value = usage.get(key)\n-        if is_numeric(value):\n-            metrics[metric] = float(value)\n+    metrics = _parse_openai_usage_metrics(\n+        usage,\n+        token_name_map=_USAGE_NAME_MAP,\n+        token_prefix_map=_USAGE_PREFIX_MAP,\n+    )\n+    cache_write_tokens = metrics.pop(\"prompt_cache_write_tokens\", None)\n+    if cache_write_tokens is not None:\n+        metrics.setdefault(\"prompt_cache_creation_tokens\", cache_write_tokens)\n \n     if \"tokens\" not in metrics and \"prompt_tokens\" in metrics and \"completion_tokens\" in metrics:\n         metrics[\"tokens\"] = metrics[\"prompt_tokens\"] + metrics[\"completion_tokens\"]"
+  }
+ ],
+ "test_files": [
+  "py/src/braintrust/integrations/huggingface_hub/test_huggingface_hub.py"
+ ]
+}

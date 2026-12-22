@@ -1,0 +1,26 @@
+{
+ "repo": "ENTERPILOT/GoModel",
+ "number": 1825,
+ "url": "https://github.com/ENTERPILOT/GoModel/pull/1825",
+ "title": "fix(bedrock): preserve 64-bit integer precision in tool call arguments",
+ "merged_at": "2026-12-19T16:04:56Z",
+ "files": [
+  {
+   "filename": "internal/providers/bedrock/bedrock_test.go",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -1042,3 +1042,36 @@ func TestBuildConverseParts_StopSequences(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestConvertAssistantMessage_PreservesInt64ToolArgs(t *testing.T) {\n+\tmsg := core.Message{\n+\t\tRole: \"assistant\",\n+\t\tToolCalls: []core.ToolCall{\n+\t\t\t{\n+\t\t\t\tID:   \"call_1\",\n+\t\t\t\tType: \"function\",\n+\t\t\t\tFunction: core.FunctionCall{\n+\t\t\t\t\tName:      \"lookup\",\n+\t\t\t\t\tArguments: `{\"id\": 1234567890123456789, \"nested\": {\"ids\": [9007199254740993, -9223372036854775808]}}`,\n+\t\t\t\t},\n+\t\t\t},\n+\t\t},\n+\t}\n+\n+\tblocks, err := convertAssistantMessage(msg)\n+\trequire.NoError(t, err)\n+\trequire.Len(t, blocks, 1)\n+\n+\ttoolUse, ok := blocks[0].(*brtypes.ContentBlockMemberToolUse)\n+\trequire.True(t, ok)\n+\trequire.NotNil(t, toolUse.Value.Input)\n+\n+\tgot, err := toolUse.Value.Input.MarshalSmithyDocument()\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, `{\"id\":1234567890123456789,\"nested\":{\"ids\":[9007199254740993,-9223372036854775808]}}`, string(got))\n+\n+\tt.Run(\"rejects trailing JSON tokens\", func(t *testing.T) {\n+\t\t_, err := decodeToolArgs(`{\"id\":1} {\"extra\":2}`)\n+\t\trequire.Error(t, err)\n+\t})\n+}"
+  },
+  {
+   "filename": "internal/providers/bedrock/chat.go",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 2,
+   "patch": "@@ -4,6 +4,7 @@ import (\n \t\"context\"\n \t\"errors\"\n \t\"fmt\"\n+\t\"io\"\n \t\"math\"\n \t\"net/http\"\n \t\"strings\"\n@@ -15,6 +16,7 @@ import (\n \t\"github.com/aws/aws-sdk-go-v2/service/bedrockruntime\"\n \tbrdoc \"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/document\"\n \tbrtypes \"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types\"\n+\tsmithydoc \"github.com/aws/smithy-go/document\"\n \n \t\"github.com/enterpilot/gomodel/internal/core\"\n )\n@@ -517,11 +519,39 @@ func decodeToolArgs(raw string) (any, error) {\n \tif trimmed == \"\" {\n \t\treturn map[string]any{}, nil\n \t}\n+\tdec := json.NewDecoder(strings.NewReader(trimmed))\n+\tdec.UseNumber()\n \tvar out any\n-\tif err := json.Unmarshal([]byte(trimmed), &out); err != nil {\n+\tif err := dec.Decode(&out); err != nil {\n \t\treturn nil, core.NewInvalidRequestError(\"tool_call.function.arguments must be valid JSON: \"+err.Error(), err)\n \t}\n-\treturn out, nil\n+\tvar extra any\n+\tif err := dec.Decode(&extra); err != io.EOF {\n+\t\tif err == nil {\n+\t\t\terr = errors.New(\"unexpected trailing JSON token\")\n+\t\t}\n+\t\treturn nil, core.NewInvalidRequestError(\"tool_call.function.arguments must be valid JSON: \"+err.Error(), err)\n+\t}\n+\treturn normalizeSmithyNumbers(out), nil\n+}\n+\n+func normalizeSmithyNumbers(v any) any {\n+\tswitch val := v.(type) {\n+\tcase json.Number:\n+\t\treturn smithydoc.Number(val)\n+\tcase map[string]any:\n+\t\tfor k, elem := range val {\n+\t\t\tval[k] = normalizeSmithyNumbers(elem)\n+\t\t}\n+\t\treturn val\n+\tcase []any:\n+\t\tfor i, elem := range val {\n+\t\t\tval[i] = normalizeSmithyNumbers(elem)\n+\t\t}\n+\t\treturn val\n+\tdefault:\n+\t\treturn v\n+\t}\n }\n \n func convertConverseOutput(model string, out *bedrockruntime.ConverseOutput) *core.ChatResponse {"
+  }
+ ],
+ "test_files": [
+  "internal/providers/bedrock/bedrock_test.go"
+ ]
+}

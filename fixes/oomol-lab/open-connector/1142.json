@@ -1,0 +1,33 @@
+{
+ "repo": "oomol-lab/open-connector",
+ "number": 1142,
+ "url": "https://github.com/oomol-lab/open-connector/pull/1142",
+ "title": "fix(perplexity): forward abort signal and preserve non-JSON error bodies",
+ "merged_at": "2026-12-18T03:35:45Z",
+ "files": [
+  {
+   "filename": "src/providers/perplexity/executors.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -16,7 +16,7 @@ export const proxy: ProviderProxyExecutor = defineProviderProxy({\n });\n \n export const credentialValidators: CredentialValidators = {\n-  apiKey(input, { fetcher }) {\n-    return validatePerplexityCredential({ apiKey: input.apiKey, ...input.values }, fetcher);\n+  apiKey(input, { fetcher, signal }) {\n+    return validatePerplexityCredential({ apiKey: input.apiKey, ...input.values }, fetcher, signal);\n   },\n };"
+  },
+  {
+   "filename": "src/providers/perplexity/runtime.test.ts",
+   "status": "added",
+   "additions": 71,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,71 @@\n+import type { ExecutionContext, ResolvedCredential } from \"../../core/types.ts\";\n+\n+import { afterEach, beforeEach, describe, expect, it, vi } from \"vitest\";\n+import { setDefaultGuardedFetchDnsLookup } from \"../../core/guarded-fetch.ts\";\n+import { credentialValidators, executors } from \"./executors.ts\";\n+\n+const apiKeyCredential: ResolvedCredential = {\n+  authType: \"api_key\",\n+  apiKey: \"pplx-test-key\",\n+  values: { apiKey: \"pplx-test-key\" },\n+  metadata: {},\n+  profile: { accountId: \"perplexity\", displayName: \"Perplexity API Key\", grantedScopes: [] },\n+};\n+\n+function createContext(signal?: AbortSignal): ExecutionContext {\n+  return {\n+    signal,\n+    getCredential: async () => apiKeyCredential,\n+  } as unknown as ExecutionContext;\n+}\n+\n+beforeEach(() => {\n+  setDefaultGuardedFetchDnsLookup(async () => [{ address: \"93.184.216.34\", family: 4 }]);\n+});\n+\n+afterEach(() => {\n+  vi.unstubAllGlobals();\n+  setDefaultGuardedFetchDnsLookup(null);\n+});\n+\n+describe(\"perplexity provider runtime\", () => {\n+  it(\"preserves non-JSON error response bodies\", async () => {\n+    vi.stubGlobal(\n+      \"fetch\",\n+      vi.fn(async () => new Response(\"502 Bad Gateway from upstream proxy\", { status: 502 })),\n+    );\n+\n+    const result = await executors[\"perplexity.list_models\"]!({}, createContext());\n+\n+    expect(result).toMatchObject({ ok: false, error: { message: \"502 Bad Gateway from upstream proxy\" } });\n+  });\n+\n+  it(\"forwards context.signal to fetcher for actions\", async () => {\n+    const controller = new AbortController();\n+    let seenSignal: AbortSignal | null | undefined;\n+    vi.stubGlobal(\n+      \"fetch\",\n+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {\n+        seenSignal = init?.signal;\n+        return Response.json({ data: [] });\n+      }),\n+    );\n+\n+    await executors[\"perplexity.list_models\"]!({}, createContext(controller.signal));\n+\n+    expect(seenSignal).toBe(controller.signal);\n+  });\n+\n+  it(\"forwards signal to fetcher during API key credential validation\", async () => {\n+    const controller = new AbortController();\n+    let seenSignal: AbortSignal | null | undefined;\n+    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {\n+      seenSignal = init?.signal;\n+      return Response.json({ data: [] });\n+    });\n+\n+    await credentialValidators.apiKey!({ apiKey: \"pplx-test-key\", values: {} }, { fetcher, signal: controller.signal });\n+\n+    expect(seenSignal).toBe(controller.signal);\n+  });\n+});"
+  },
+  {
+   "filename": "src/providers/perplexity/runtime.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 3,
+   "patch": "@@ -32,6 +32,7 @@ export const executors: ProviderExecutors = defineApiKeyProviderExecutors(\"perpl\n export async function validatePerplexityCredential(\n   input: Record<string, string>,\n   fetcher: typeof fetch,\n+  signal?: AbortSignal,\n ): Promise<CredentialValidationResult> {\n   const payload = await perplexityRequest(\n     \"/v1/models\",\n@@ -40,6 +41,7 @@ export async function validatePerplexityCredential(\n     {\n       apiKey: input.apiKey,\n       fetcher,\n+      signal,\n     },\n     \"validate\",\n   );\n@@ -74,6 +76,7 @@ async function perplexityRequest(\n       method,\n       headers: perplexityHeaders(context.apiKey),\n       body: method === \"POST\" ? JSON.stringify(compactObject(input)) : undefined,\n+      signal: context.signal,\n     });\n   } catch (error) {\n     throw new ProviderRequestError(\n@@ -143,8 +146,9 @@ async function readPerplexityError(response: Response): Promise<{\n   code?: string;\n   message: string;\n }> {\n+  const rawText = await response.text().catch(() => \"\");\n   try {\n-    const payload = optionalRecord(await response.json());\n+    const payload = optionalRecord(JSON.parse(rawText));\n     const nestedError = optionalRecord(payload?.error);\n \n     return {\n@@ -158,10 +162,9 @@ async function readPerplexityError(response: Response): Promise<{\n         `perplexity request failed with ${response.status}`,\n     };\n   } catch {\n-    const message = (await response.text().catch(() => \"\")) || `perplexity request failed with ${response.status}`;\n     return {\n       type: \"provider_error\",\n-      message,\n+      message: rawText.trim() || `perplexity request failed with ${response.status}`,\n     };\n   }\n }"
+  }
+ ],
+ "test_files": [
+  "src/providers/perplexity/runtime.test.ts"
+ ]
+}

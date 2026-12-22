@@ -1,0 +1,33 @@
+{
+ "repo": "FalkorDB/GraphRAG-SDK",
+ "number": 528,
+ "url": "https://github.com/FalkorDB/GraphRAG-SDK/pull/528",
+ "title": "fix(backfill): fail chunk on short relationship writes in backfill_relation_pattern",
+ "merged_at": "2026-12-20T18:36:13Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n \n ### Fixed\n \n+- **`backfill_relation_pattern()` no longer marks a chunk done when its edge writes fail.** The chunk is listed in `failed_chunks` and a later run retries it.\n - **`ingest(files=...)` takes a file path as given**\n   ([#465](https://github.com/FalkorDB/GraphRAG-SDK/issues/465)). Leading and\n   trailing spaces were stripped, so the listed ` report.txt` read its sibling"
+  },
+  {
+   "filename": "graphrag_sdk/src/graphrag_sdk/api/main.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -2047,7 +2047,12 @@ async def _merge(parsed: list[dict[str, Any]], ctx: ChunkContext) -> BackfillMer\n                 )\n                 filled += 1\n             if new_edges:\n-                await self._graph_store.upsert_relationships(new_edges)\n+                written = await self._graph_store.upsert_relationships(new_edges)\n+                if _reported_short(written, len(new_edges)):\n+                    raise DatabaseError(\n+                        f\"backfill wrote {written} of {len(new_edges)} {rel_label} edges \"\n+                        f\"for chunk {ctx.chunk_id}\"\n+                    )\n             return BackfillMergeStats(values_filled=filled, values_skipped=skipped)\n \n         executor = BackfillExecutor(self.llm, self._graph_store, concurrency=concurrency)"
+  },
+  {
+   "filename": "graphrag_sdk/tests/test_backfill.py",
+   "status": "modified",
+   "additions": 75,
+   "deletions": 0,
+   "patch": "@@ -692,6 +692,81 @@ async def test_links_recognised_pairs(self, rag):\n         assert rel.start_node_id == \"alice\"\n         assert rel.end_node_id == \"acme\"\n \n+    @pytest.mark.asyncio\n+    async def test_failed_relationship_write_marks_chunk_failed_and_unmarked(self, rag):\n+        rag.llm = MockLLM(\n+            responses=[\n+                json.dumps(\n+                    {\"links\": [{\"src\": \"Alice\", \"tgt\": \"Acme\", \"description\": \"joined 2020\"}]}\n+                )\n+            ]\n+        )\n+        rag._graph_store.list_chunks_for_relation_pattern_backfill = AsyncMock(\n+            return_value=[\n+                {\n+                    \"chunk_id\": \"c1\",\n+                    \"chunk_text\": \"Alice joined Acme.\",\n+                    \"pairs\": [\n+                        {\n+                            \"src_id\": \"alice\",\n+                            \"src_name\": \"Alice\",\n+                            \"tgt_id\": \"acme\",\n+                            \"tgt_name\": \"Acme\",\n+                        }\n+                    ],\n+                }\n+            ]\n+        )\n+        rag._graph_store.upsert_relationships = AsyncMock(return_value=0)\n+        result = await rag.backfill_relation_pattern(\"WORKS_AT\", \"Person\", \"Company\")\n+        assert result.values_filled == 0\n+        assert result.chunks_scanned == 0\n+        assert result.failed_chunks == [\"c1\"]\n+        rag._graph_store.mark_chunk_extracted.assert_not_awaited()\n+\n+    @pytest.mark.asyncio\n+    async def test_partial_relationship_write_marks_chunk_failed_and_unmarked(self, rag):\n+        rag.llm = MockLLM(\n+            responses=[\n+                json.dumps(\n+                    {\n+                        \"links\": [\n+                            {\"src\": \"Alice\", \"tgt\": \"Acme\", \"description\": \"first\"},\n+                            {\"src\": \"Alice\", \"tgt\": \"Globex\", \"description\": \"second\"},\n+                        ]\n+                    }\n+                )\n+            ]\n+        )\n+        rag._graph_store.list_chunks_for_relation_pattern_backfill = AsyncMock(\n+            return_value=[\n+                {\n+                    \"chunk_id\": \"c1\",\n+                    \"chunk_text\": \"Alice worked at Acme and Globex.\",\n+                    \"pairs\": [\n+                        {\n+                            \"src_id\": \"alice\",\n+                            \"src_name\": \"Alice\",\n+                            \"tgt_id\": \"acme\",\n+                            \"tgt_name\": \"Acme\",\n+                        },\n+                        {\n+                            \"src_id\": \"alice\",\n+                            \"src_name\": \"Alice\",\n+                            \"tgt_id\": \"globex\",\n+                            \"tgt_name\": \"Globex\",\n+                        },\n+                    ],\n+                }\n+            ]\n+        )\n+        rag._graph_store.upsert_relationships = AsyncMock(return_value=1)\n+        result = await rag.backfill_relation_pattern(\"WORKS_AT\", \"Person\", \"Company\")\n+        assert result.values_filled == 0\n+        assert result.chunks_scanned == 0\n+        assert result.failed_chunks == [\"c1\"]\n+        rag._graph_store.mark_chunk_extracted.assert_not_awaited()\n+\n \n # Under the strict alignment design, retype_attribute and the\n # backfill_attribute_semantic that supported it are gone. Type changes"
+  }
+ ],
+ "test_files": [
+  "graphrag_sdk/tests/test_backfill.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "oomol-lab/open-connector",
+ "number": 1160,
+ "url": "https://github.com/oomol-lab/open-connector/pull/1160",
+ "title": "fix(giphy): preserve non-JSON error response bodies",
+ "merged_at": "2026-12-21T01:49:36Z",
+ "files": [
+  {
+   "filename": "src/providers/giphy/runtime.test.ts",
+   "status": "added",
+   "additions": 42,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,42 @@\n+import { describe, expect, it, vi } from \"vitest\";\n+import { giphyActionHandlers, validateGiphyCredential } from \"./runtime.ts\";\n+\n+describe(\"giphy runtime error handling\", () => {\n+  it(\"preserves non-JSON error bodies\", async () => {\n+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(\n+      new Response(\"<html>502 Bad Gateway</html>\", {\n+        status: 502,\n+        headers: { \"content-type\": \"text/html\" },\n+      }),\n+    );\n+\n+    await expect(giphyActionHandlers.list_trending_gifs({}, { apiKey: \"test-key\", fetcher })).rejects.toMatchObject({\n+      status: 502,\n+      message: \"<html>502 Bad Gateway</html>\",\n+    });\n+  });\n+\n+  it(\"extracts the message and response id from JSON error bodies\", async () => {\n+    const fetcher = vi\n+      .fn<typeof fetch>()\n+      .mockResolvedValue(Response.json({ meta: { msg: \"Unauthorized\", response_id: \"abc123\" } }, { status: 401 }));\n+\n+    await expect(validateGiphyCredential({ apiKey: \"bad-key\" }, fetcher)).rejects.toMatchObject({\n+      status: 400,\n+      message: \"Unauthorized\",\n+      details: \"abc123\",\n+    });\n+  });\n+\n+  it.each([\"\", \"x\".repeat(65_537)])(\n+    \"falls back to the status for empty or oversized bodies (case %#)\",\n+    async (body) => {\n+      const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response(body, { status: 503 }));\n+\n+      await expect(giphyActionHandlers.list_trending_gifs({}, { apiKey: \"test-key\", fetcher })).rejects.toMatchObject({\n+        status: 503,\n+        message: \"giphy request failed with 503\",\n+      });\n+    },\n+  );\n+});"
+  },
+  {
+   "filename": "src/providers/giphy/runtime.ts",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 33,
+   "patch": "@@ -10,7 +10,7 @@ import {\n   optionalString,\n   stringArray,\n } from \"../../core/cast.ts\";\n-import { providerUserAgent, ProviderRequestError } from \"../provider-runtime.ts\";\n+import { providerUserAgent, ProviderRequestError, readProviderErrorBody } from \"../provider-runtime.ts\";\n \n export const giphyApiBaseUrl = \"https://api.giphy.com/v1\";\n const giphyValidationPath = \"/gifs/trending\";\n@@ -356,46 +356,27 @@ function toPagination(value: unknown, count: number): Record<string, number> {\n }\n \n async function normalizeGiphyError(response: Response, mode: \"validate\" | \"execute\"): Promise<ProviderRequestError> {\n-  const error = await readGiphyError(response);\n+  const payload = await readProviderErrorBody(response, \"giphy\");\n+  const record = optionalRecord(payload);\n+  const meta = optionalRecord(record?.meta);\n+  const message =\n+    optionalString(record?.message) ??\n+    optionalString(meta?.msg) ??\n+    optionalString(payload) ??\n+    `giphy request failed with ${response.status}`;\n+  const responseId = optionalString(meta?.response_id);\n \n   if (response.status === 429) {\n-    return new ProviderRequestError(429, error.message, error.responseId);\n+    return new ProviderRequestError(429, message, responseId);\n   }\n   if (mode === \"validate\" && [400, 401, 403].includes(response.status)) {\n-    return new ProviderRequestError(400, error.message, error.responseId);\n+    return new ProviderRequestError(400, message, responseId);\n   }\n   if (mode === \"execute\" && [400, 404, 422].includes(response.status)) {\n-    return new ProviderRequestError(400, error.message, error.responseId);\n+    return new ProviderRequestError(400, message, responseId);\n   }\n \n-  return new ProviderRequestError(response.status || 502, error.message, error.responseId);\n-}\n-\n-async function readGiphyError(response: Response): Promise<{ message: string; responseId?: string }> {\n-  try {\n-    const payload = (await response.json()) as {\n-      message?: unknown;\n-      meta?: {\n-        msg?: unknown;\n-        response_id?: unknown;\n-      };\n-    };\n-\n-    return {\n-      message:\n-        typeof payload.message === \"string\"\n-          ? payload.message\n-          : typeof payload.meta?.msg === \"string\"\n-            ? payload.meta.msg\n-            : `giphy request failed with ${response.status}`,\n-      responseId: typeof payload.meta?.response_id === \"string\" ? payload.meta.response_id : undefined,\n-    };\n-  } catch {\n-    const message = (await response.text().catch(() => \"\")) || `giphy request failed with ${response.status}`;\n-    return {\n-      message,\n-    };\n-  }\n+  return new ProviderRequestError(response.status || 502, message, responseId);\n }\n \n async function readGiphyJson<T>(response: Response): Promise<T> {"
+  }
+ ],
+ "test_files": [
+  "src/providers/giphy/runtime.test.ts"
+ ]
+}

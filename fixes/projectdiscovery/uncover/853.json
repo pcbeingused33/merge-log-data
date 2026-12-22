@@ -1,0 +1,41 @@
+{
+ "repo": "projectdiscovery/uncover",
+ "number": 853,
+ "url": "https://github.com/projectdiscovery/uncover/pull/853",
+ "title": "fix(agents): URL-escape base64 query parameters in FOFA and HunterHow",
+ "merged_at": "2026-12-18T16:17:01Z",
+ "files": [
+  {
+   "filename": "sources/agent/fofa/fofa.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -8,6 +8,7 @@ import (\n \t\"fmt\"\n \t\"io\"\n \t\"net/http\"\n+\t\"net/url\"\n \t\"strconv\"\n \n \t\"github.com/projectdiscovery/gologger\"\n@@ -71,7 +72,7 @@ func (agent *Agent) Query(ctx context.Context, session *sources.Session, query *\n \n func (agent *Agent) queryURL(ctx context.Context, session *sources.Session, URL string, fofaRequest *FofaRequest) (*http.Response, error) {\n \tbase64Query := base64.StdEncoding.EncodeToString([]byte(fofaRequest.Query))\n-\tfofaURL := fmt.Sprintf(URL, session.Keys.FofaKey, base64Query, Fields, fofaRequest.Page, fofaRequest.Size, fofaRequest.Full)\n+\tfofaURL := fmt.Sprintf(URL, session.Keys.FofaKey, url.QueryEscape(base64Query), Fields, fofaRequest.Page, fofaRequest.Size, fofaRequest.Full)\n \trequest, err := sources.NewHTTPRequest(ctx, http.MethodGet, fofaURL, nil)\n \tif err != nil {\n \t\treturn nil, err"
+  },
+  {
+   "filename": "sources/agent/fofa/fofa_test.go",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 0,
+   "patch": "@@ -2,6 +2,7 @@ package fofa\n \n import (\n \t\"context\"\n+\t\"encoding/base64\"\n \t\"fmt\"\n \t\"net/http\"\n \t\"net/http/httptest\"\n@@ -72,3 +73,34 @@ func TestQueryHonorsLimitWithinPage(t *testing.T) {\n \t}\n \trequire.Equal(t, 7, n)\n }\n+\n+func TestQueryURLEscapesBase64(t *testing.T) {\n+\t// Contains bytes whose base64.StdEncoding output includes '+', '/', and '='.\n+\trawQuery := `body=\">>>\" && title=\">>?\"`\n+\texpectedB64 := base64.StdEncoding.EncodeToString([]byte(rawQuery))\n+\trequire.Contains(t, expectedB64, \"+\")\n+\n+\tvar gotQBase64 string\n+\tts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tgotQBase64 = r.URL.Query().Get(\"qbase64\")\n+\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\t_, _ = fmt.Fprint(w, `{\"error\":false,\"size\":0,\"results\":[]}`)\n+\t}))\n+\tt.Cleanup(ts.Close)\n+\n+\toriginalURL := URL\n+\tURL = ts.URL + \"/?key=%s&qbase64=%s&fields=%s&page=%d&size=%d&full=%t\"\n+\tt.Cleanup(func() { URL = originalURL })\n+\n+\tsession, err := sources.NewSession(&sources.Keys{FofaEmail: \"a@b.c\", FofaKey: \"k\"}, 0, 5, 60, []string{\"fofa\"}, time.Second, \"\")\n+\trequire.NoError(t, err)\n+\tch, err := (&Agent{}).Query(context.Background(), session, &sources.Query{Query: rawQuery, Limit: 1})\n+\trequire.NoError(t, err)\n+\tfor range ch {\n+\t}\n+\n+\trequire.Equal(t, expectedB64, gotQBase64)\n+\tdecoded, err := base64.StdEncoding.DecodeString(gotQBase64)\n+\trequire.NoError(t, err)\n+\trequire.Equal(t, rawQuery, string(decoded))\n+}"
+  },
+  {
+   "filename": "sources/agent/hunterhow/hunterhow_test.go",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 0,
+   "patch": "@@ -2,9 +2,11 @@ package hunterhow\n \n import (\n \t\"context\"\n+\t\"encoding/base64\"\n \t\"fmt\"\n \t\"net/http\"\n \t\"net/http/httptest\"\n+\t\"net/url\"\n \t\"strings\"\n \t\"sync/atomic\"\n \t\"testing\"\n@@ -78,3 +80,20 @@ func TestQueryWithoutLimitStopsOnEmptyPage(t *testing.T) {\n \trequire.Equal(t, 6, n)\n \trequire.EqualValues(t, 4, atomic.LoadInt32(&pages))\n }\n+\n+func TestBuildURLQueryEscapesBase64(t *testing.T) {\n+\t// Contains bytes whose base64.StdEncoding output includes '+', '/', and '='.\n+\trawQuery := `body=\">>>\" && title=\">>?\"`\n+\texpectedB64 := base64.StdEncoding.EncodeToString([]byte(rawQuery))\n+\trequire.Contains(t, expectedB64, \"+\")\n+\n+\treq := &Request{Query: rawQuery, Page: 1, PageSize: 10}\n+\tparsed, err := url.Parse(req.buildURL(\"test-key\"))\n+\trequire.NoError(t, err)\n+\n+\tgotQuery := parsed.Query().Get(\"query\")\n+\trequire.Equal(t, expectedB64, gotQuery)\n+\tdecoded, err := base64.StdEncoding.DecodeString(gotQuery)\n+\trequire.NoError(t, err)\n+\trequire.Equal(t, rawQuery, string(decoded))\n+}"
+  },
+  {
+   "filename": "sources/agent/hunterhow/request.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -2,6 +2,7 @@ package hunterhow\n \n import (\n \t\"encoding/base64\"\n+\t\"net/url\"\n \t\"strconv\"\n \t\"time\"\n )\n@@ -21,7 +22,7 @@ func (r *Request) buildURL(key string) string {\n \n \tqueryStr := baseURL +\n \t\tbaseEndpoint + \"?api-key=\" + key +\n-\t\t\"&query=\" + base64.StdEncoding.EncodeToString([]byte(r.Query)) +\n+\t\t\"&query=\" + url.QueryEscape(base64.StdEncoding.EncodeToString([]byte(r.Query))) +\n \t\t\"&start_time=\" + startTimeStr +\n \t\t\"&end_time=\" + endTimeStr +\n \t\t\"&page_size=\" + strconv.Itoa(r.PageSize) +"
+  }
+ ],
+ "test_files": [
+  "sources/agent/fofa/fofa_test.go",
+  "sources/agent/hunterhow/hunterhow_test.go"
+ ]
+}

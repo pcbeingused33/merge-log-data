@@ -1,0 +1,52 @@
+{
+ "repo": "Muvon/octolib",
+ "number": 87,
+ "url": "https://github.com/Muvon/octolib/pull/87",
+ "title": "fix(llm): surface refusal text in OpenAI, xAI, and OpenAI-compat responses",
+ "merged_at": "2026-12-19T09:15:17Z",
+ "files": [
+  {
+   "filename": "src/llm/providers/openai.rs",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 7,
+   "patch": "@@ -979,9 +979,11 @@ struct ResponseOutput {\n #[derive(Deserialize, Debug)]\n struct ResponseContent {\n \t#[serde(rename = \"type\")]\n-\tcontent_type: String, // \"output_text\"\n+\tcontent_type: String, // \"output_text\" | \"refusal\"\n \t#[serde(default)]\n \ttext: Option<String>,\n+\t#[serde(default)]\n+\trefusal: Option<String>,\n }\n \n #[derive(Deserialize, Debug)]\n@@ -1183,13 +1185,16 @@ pub(super) fn parse_responses_api_response(\n \t\t\t\"message\" => {\n \t\t\t\tif let Some(content_array) = &output.content {\n \t\t\t\t\tfor content_item in content_array {\n-\t\t\t\t\t\tif content_item.content_type == \"output_text\" {\n-\t\t\t\t\t\t\tif let Some(text) = &content_item.text {\n-\t\t\t\t\t\t\t\tif !content.is_empty() {\n-\t\t\t\t\t\t\t\t\tcontent.push('\\n');\n-\t\t\t\t\t\t\t\t}\n-\t\t\t\t\t\t\t\tcontent.push_str(text);\n+\t\t\t\t\t\tlet piece = match content_item.content_type.as_str() {\n+\t\t\t\t\t\t\t\"output_text\" => content_item.text.as_deref(),\n+\t\t\t\t\t\t\t\"refusal\" => content_item.refusal.as_deref(),\n+\t\t\t\t\t\t\t_ => None,\n+\t\t\t\t\t\t};\n+\t\t\t\t\t\tif let Some(text) = piece {\n+\t\t\t\t\t\t\tif !content.is_empty() {\n+\t\t\t\t\t\t\t\tcontent.push('\\n');\n \t\t\t\t\t\t\t}\n+\t\t\t\t\t\t\tcontent.push_str(text);\n \t\t\t\t\t\t}\n \t\t\t\t\t}\n \t\t\t\t}"
+  },
+  {
+   "filename": "src/llm/providers/openai_compat.rs",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -716,6 +716,8 @@ struct OpenAiCompatResponseMessage {\n \t#[serde(default)]\n \tcontent: Option<String>,\n \t#[serde(default)]\n+\trefusal: Option<String>,\n+\t#[serde(default)]\n \ttool_calls: Option<Vec<OpenAiCompatToolCall>>,\n \t#[serde(default)]\n \treasoning_details: Option<serde_json::Value>,\n@@ -1145,7 +1147,10 @@ async fn execute_request(\n \t\treturn Err(anyhow::anyhow!(\"No choices/message in response\"));\n \t};\n \n-\tlet content = message.content.clone().unwrap_or_default();\n+\tlet content = match message.content.as_deref() {\n+\t\tSome(c) if !c.is_empty() => c.to_string(),\n+\t\t_ => message.refusal.clone().unwrap_or_default(),\n+\t};\n \n \tlet reasoning_details = &message.reasoning_details;\n \tlet (content, mut thinking) = if uses_google_thought_summaries(config.provider_name, &params.model) {"
+  },
+  {
+   "filename": "src/llm/providers/openai_compat_tests.rs",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -1738,6 +1738,7 @@ fn an_unknown_role_is_dropped_from_the_request() {\n fn reasoning_details_become_one_thinking_block() {\n \tlet message = |details: serde_json::Value| OpenAiCompatResponseMessage {\n \t\tcontent: Some(\"answer\".to_owned()),\n+\t\trefusal: None,\n \t\ttool_calls: None,\n \t\treasoning_details: Some(details),\n \t\treasoning: None,\n@@ -1843,6 +1844,32 @@ async fn a_native_ollama_reply_is_read_from_message() {\n \tassert!(error.to_string().contains(\"No choices/message in response\"), \"{error}\");\n }\n \n+#[tokio::test]\n+async fn refusal_is_surfaced_when_content_is_null_or_empty() {\n+\tuse crate::test_support::mock_http::MockHttp;\n+\tlet body = r#\"{\"id\":\"chatcmpl-1\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"refusal\":\"I cannot assist with that.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\"#;\n+\tlet mock = MockHttp::start(vec![(200, body.to_string())]);\n+\tlet mut params = ChatCompletionParams::new(&[Message::user(\"hi\")], \"gpt-4o\", 10);\n+\tparams.max_retries = 0;\n+\tlet response = chat_completion(\n+\t\tOpenAiCompatConfig {\n+\t\t\tprovider_name: \"local\",\n+\t\t\tusage_fallback_cost: None,\n+\t\t\tuse_response_cost: false,\n+\t\t\tenforces_response_schema: false,\n+\t\t\tsupports_required_tool_choice: false,\n+\t\t\tsupports_parallel_tool_calls: true,\n+\t\t\tcache_marker: None,\n+\t\t},\n+\t\t\"test-key\".to_string(),\n+\t\tmock.url.clone(),\n+\t\tparams,\n+\t)\n+\t.await\n+\t.unwrap();\n+\tassert_eq!(response.content, \"I cannot assist with that.\");\n+}\n+\n /// A tool call of a type other than function is dropped, and the turn's\n /// usable calls still come through.\n #[tokio::test]"
+  },
+  {
+   "filename": "src/llm/providers/openai_responses_parser_tests.rs",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 1,
+   "patch": "@@ -49,7 +49,7 @@ fn message_outputs_join_with_newlines_and_set_content() {\n fn non_text_content_items_are_ignored() {\n \tlet response = json!({\n \t\t\"output\": [\n-\t\t\t{\"type\": \"message\", \"content\": [{\"type\": \"refusal\", \"refusal\": \"no\"}]}\n+\t\t\t{\"type\": \"message\", \"content\": [{\"type\": \"output_audio\", \"data\": \"abc\"}]}\n \t\t],\n \t\t\"usage\": usage_json(1, 1, 2)\n \t});\n@@ -60,6 +60,21 @@ fn non_text_content_items_are_ignored() {\n \tassert_eq!(parsed.content, \"\");\n }\n \n+#[test]\n+fn refusal_content_items_are_surfaced() {\n+\tlet response = json!({\n+\t\t\"output\": [\n+\t\t\t{\"type\": \"message\", \"content\": [{\"type\": \"refusal\", \"refusal\": \"I cannot assist with that.\"}]}\n+\t\t],\n+\t\t\"usage\": usage_json(1, 1, 2)\n+\t});\n+\n+\tlet parsed =\n+\t\tparse_responses_api_response(json!({\"model\": \"gpt-4o\"}), response, \"openai\", 0, HashMap::new(), None).unwrap();\n+\n+\tassert_eq!(parsed.content, \"I cannot assist with that.\");\n+}\n+\n #[test]\n fn unknown_output_types_are_skipped() {\n \tlet response = json!({"
+  },
+  {
+   "filename": "src/llm/providers/xai.rs",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 4,
+   "patch": "@@ -455,10 +455,13 @@ fn text_from_output(output: &[Value]) -> String {\n \t{\n \t\tif let Some(parts) = item.get(\"content\").and_then(Value::as_array) {\n \t\t\tfor part in parts {\n-\t\t\t\tif part.get(\"type\").and_then(Value::as_str) == Some(\"output_text\") {\n-\t\t\t\t\tif let Some(value) = part.get(\"text\").and_then(Value::as_str) {\n-\t\t\t\t\t\ttext.push(value);\n-\t\t\t\t\t}\n+\t\t\t\tlet piece = match part.get(\"type\").and_then(Value::as_str) {\n+\t\t\t\t\tSome(\"output_text\") => part.get(\"text\").and_then(Value::as_str),\n+\t\t\t\t\tSome(\"refusal\") => part.get(\"refusal\").and_then(Value::as_str),\n+\t\t\t\t\t_ => None,\n+\t\t\t\t};\n+\t\t\t\tif let Some(value) = piece {\n+\t\t\t\t\ttext.push(value);\n \t\t\t\t}\n \t\t\t}\n \t\t}"
+  },
+  {
+   "filename": "src/llm/providers/xai_tests.rs",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 0,
+   "patch": "@@ -229,6 +229,15 @@ fn rebased_history_replays_encrypted_reasoning_before_function_calls() {\n \tassert_eq!(input[2][\"type\"], \"function_call\");\n }\n \n+#[test]\n+fn text_from_output_surfaces_refusal() {\n+\tlet output = vec![json!({\n+\t\t\"type\": \"message\",\n+\t\t\"content\": [{\"type\": \"refusal\", \"refusal\": \"I cannot assist with that.\"}]\n+\t})];\n+\tassert_eq!(text_from_output(&output), \"I cannot assist with that.\");\n+}\n+\n #[test]\n fn xai_ids_gate_automatic_stateful_continuation() {\n \tlet mut assistant = Message::assistant(\"\");"
+  }
+ ],
+ "test_files": []
+}

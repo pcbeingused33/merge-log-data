@@ -1,0 +1,40 @@
+{
+ "repo": "docker/docker-agent",
+ "number": 5258,
+ "url": "https://github.com/docker/docker-agent/pull/5258",
+ "title": "fix(anthropic): preserve large integers in replayed tool call inputs",
+ "merged_at": "2026-12-18T21:27:08Z",
+ "files": [
+  {
+   "filename": "pkg/model/provider/anthropic/beta_converter.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 6,
+   "patch": "@@ -2,7 +2,6 @@ package anthropic\n \n import (\n \t\"context\"\n-\t\"encoding/json\"\n \t\"errors\"\n \t\"fmt\"\n \t\"strings\"\n@@ -101,14 +100,10 @@ func (c *Client) convertBetaMessagesWithDeferred(ctx context.Context, messages [\n \t\t\t// Add tool calls\n \t\t\tif len(msg.ToolCalls) > 0 {\n \t\t\t\tfor _, toolCall := range msg.ToolCalls {\n-\t\t\t\t\tvar inpts map[string]any\n-\t\t\t\t\tif err := json.Unmarshal([]byte(toolCall.Function.Arguments), &inpts); err != nil {\n-\t\t\t\t\t\tinpts = map[string]any{}\n-\t\t\t\t\t}\n \t\t\t\t\tcontentBlocks = append(contentBlocks, anthropic.BetaContentBlockParamUnion{\n \t\t\t\t\t\tOfToolUse: &anthropic.BetaToolUseBlockParam{\n \t\t\t\t\t\t\tID:    toolCall.ID,\n-\t\t\t\t\t\t\tInput: inpts,\n+\t\t\t\t\t\t\tInput: toolUseInput(toolCall.Function.Arguments),\n \t\t\t\t\t\t\tName:  toolCall.Function.Name,\n \t\t\t\t\t\t},\n \t\t\t\t\t})"
+  },
+  {
+   "filename": "pkg/model/provider/anthropic/client.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 5,
+   "patch": "@@ -474,14 +474,10 @@ func (c *Client) convertMessagesWithDeferred(ctx context.Context, messages []cha\n \t\t\t\t\toffset = 1\n \t\t\t\t}\n \t\t\t\tfor j, toolCall := range msg.ToolCalls {\n-\t\t\t\t\tvar inpts map[string]any\n-\t\t\t\t\tif err := json.Unmarshal([]byte(toolCall.Function.Arguments), &inpts); err != nil {\n-\t\t\t\t\t\tinpts = map[string]any{}\n-\t\t\t\t\t}\n \t\t\t\t\ttoolUseBlocks[len(contentBlocks)+j+offset] = anthropic.ContentBlockParamUnion{\n \t\t\t\t\t\tOfToolUse: &anthropic.ToolUseBlockParam{\n \t\t\t\t\t\t\tID:    toolCall.ID,\n-\t\t\t\t\t\t\tInput: inpts,\n+\t\t\t\t\t\t\tInput: toolUseInput(toolCall.Function.Arguments),\n \t\t\t\t\t\t\tName:  toolCall.Function.Name,\n \t\t\t\t\t\t},\n \t\t\t\t\t}"
+  },
+  {
+   "filename": "pkg/model/provider/anthropic/client_test.go",
+   "status": "modified",
+   "additions": 45,
+   "deletions": 0,
+   "patch": "@@ -632,3 +632,48 @@ func TestExtractSystemBlocks_EmptyContentWithCacheControl(t *testing.T) {\n \tblocks := extractSystemBlocks(msgs)\n \tassert.Empty(t, blocks)\n }\n+\n+func TestConvertMessages_ToolUseInputKeepsLargeIntegers(t *testing.T) {\n+\tt.Parallel()\n+\n+\ttests := []struct {\n+\t\tname, arguments, want string\n+\t}{\n+\t\t{\"large integers\", `{\"id\":9007199254740993,\"nested\":{\"ids\":[1234567890123456789]}}`, `{\"id\":9007199254740993,\"nested\":{\"ids\":[1234567890123456789]}}`},\n+\t\t{\"not an object\", `[1]`, `{}`},\n+\t\t{\"trailing data\", `{\"a\":1} x`, `{}`},\n+\t\t{\"null\", `null`, `{}`},\n+\t\t{\"empty\", ``, `{}`},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\t\t\tmsgs := []chat.Message{\n+\t\t\t\t{Role: chat.MessageRoleUser, Content: \"go\"},\n+\t\t\t\t{Role: chat.MessageRoleAssistant, ToolCalls: []tools.ToolCall{{\n+\t\t\t\t\tID:       \"call_1\",\n+\t\t\t\t\tFunction: tools.FunctionCall{Name: \"get\", Arguments: tt.arguments},\n+\t\t\t\t}}},\n+\t\t\t\t{Role: chat.MessageRoleTool, ToolCallID: \"call_1\", Content: \"ok\"},\n+\t\t\t}\n+\n+\t\t\tout, err := testClient().convertMessages(t.Context(), msgs)\n+\t\t\trequire.NoError(t, err)\n+\t\t\trequire.Len(t, out, 3)\n+\t\t\tbeta, err := testClient().convertBetaMessages(t.Context(), msgs)\n+\t\t\trequire.NoError(t, err)\n+\t\t\trequire.Len(t, beta, 3)\n+\n+\t\t\tfor _, block := range []any{out[1].Content[0], beta[1].Content[0]} {\n+\t\t\t\tdata, err := json.Marshal(block)\n+\t\t\t\trequire.NoError(t, err)\n+\t\t\t\tvar got struct {\n+\t\t\t\t\tInput json.RawMessage `json:\"input\"`\n+\t\t\t\t}\n+\t\t\t\trequire.NoError(t, json.Unmarshal(data, &got))\n+\t\t\t\tassert.Equal(t, tt.want, string(got.Input))\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "pkg/model/provider/anthropic/response_content.go",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -164,6 +164,19 @@ func toolUseMatches(call tools.ToolCall, b rawBlock) bool {\n \treturn call.ID == b.ID && call.Function.Name == b.Name && reflect.DeepEqual(toolInput(call.Function.Arguments), toolInput(string(b.Input)))\n }\n \n+// toolUseInput is the input of a replayed tool_use block: the arguments object,\n+// or an empty one when raw is not a JSON object. It is returned already encoded\n+// so integers above 2^53 are not rounded (the SDK encoder would send a\n+// json.Number as a string).\n+func toolUseInput(raw string) json.RawMessage {\n+\tif v, ok := toolInput(raw).(map[string]any); ok && json.Valid([]byte(raw)) {\n+\t\tif data, err := json.Marshal(v); err == nil {\n+\t\t\treturn data\n+\t\t}\n+\t}\n+\treturn json.RawMessage(`{}`)\n+}\n+\n // toolInput decodes tool arguments the way the converters send them: invalid\n // or empty JSON becomes an empty object.\n func toolInput(raw string) any {"
+  }
+ ],
+ "test_files": [
+  "pkg/model/provider/anthropic/client_test.go"
+ ]
+}

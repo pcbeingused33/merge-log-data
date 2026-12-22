@@ -1,0 +1,27 @@
+{
+ "repo": "OpenCSGs/csghub-sdk",
+ "number": 163,
+ "url": "https://github.com/OpenCSGs/csghub-sdk/pull/163",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-21T14:31:36Z",
+   "body": "lgtm"
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-20T02:02:50Z",
+   "body": "[Automated Review]\n\n**结论**：修复方向正确，新增的离线回归测试能复现原缺陷（在 main 上 4/5 失败，在本分支 5/5 通过），整体可以合并。建议一并处理下面第 1、2 点，其余为可选优化。\n\n## 验证情况\n\n- 本地 checkout 本 PR head（6f60f11）跑 `pycsghub/test/cache_local_dir_test.py`：**5 passed**；把同一测试文件放到 main 上跑：**4 failed / 1 passed**，说明测试确实覆盖了原问题，不是空转。\n- 现有离线用例 `cache_test.py`、`cache_commit_resolution_test.py`、`snapshot_dry_run_test.py`、`file_download_test.py`：24 passed。`snapshot_download_test.py` 的 4 个失败是仓库里遗留的占位/联网用例（main 上同样失败），与本 PR 无关。\n\n## 主要问题\n\n**1. `get_file_by_path` / `get_file_by_path_and_commit_id` / `get_file_by_info` 仍然拼错根目录，并且会把合法的 scoped 条目删掉**\n\n这三个方法仍用 `os.path.join(self.cache_root_location, ...)` 拼路径，而设置了 `local_dir` 后文件实际在 `local_dir` 下，所以必然找不到文件；本次新增的 `elif 'LocalDir' in cached_file: self.remove_key(cached_file)` 就会把刚写入的、合法的 scoped 条目从索引里删掉。实测：\n\n```python\nc = ModelFileSystemCache(cache_dir, \"o\", \"n\", local_dir=d)\nc.put_file(info, src)              # 文件写到 d/a.txt，.msc 写入 scoped 条目\nc.get_file_by_path(\"a.txt\")        # -> None，且该条目被删除\n```\n\n仓库内目前没有调用点，但它们是公开方法。建议改成 `os.path.join(self.get_root_location(), ...)`（`get_file_by_info` 里的 `orig_path` 同理）。这是旧 bug，不过本 PR 正好改到了这几行，顺手修成本很低，也能和新的 scoping 语义保持一致。\n\n**2. legacy 条目不再被清理，会长期残留并继续影响其它 `local_dir`**\n\n`remove_if_exists()` 现在只匹配 `LocalDir == target` 的条目，所以升级后第一次往某个 `local_dir` 下载时，旧的无 `LocalDir` 条目不会被移除，`put_file()` 再追加一条 scoped 条目。实测 `.msc` 中同一 `Path` 会同时存在 legacy + scoped 两条：\n\n```\n[{'Path': 'config.json', 'Revision': 'main'},\n {'Path': 'config.json', 'Revision': 'main', 'LocalDir': '.../dir_a', 'CommitSHA': '...'}]\n```\n\n对当前目录，legacy 条目会被 `get_cached_files()` 里的 `scoped_paths` 遮蔽；但其它 `local_dir` 仍能看到它——当其它目录里恰好有同名文件时，`exists()` / `file_download(local_files_only=True)` 仍会误判命中，也就是本 PR 想消除的那类问题在 legacy 条目上依然存在，而且这些条目永远不会被清理。建议：写入 scoped 条目时顺带移除同 `Path` 的 legacy 条目（或提供一次性迁移/清理），并在注释/文档里明确 legacy 的语义与已知局限。\n\n**3. `include_legacy='CommitSHA' not in key` 语义不直观**\n\n这个表达式的效果是：知道 CommitSHA 时完全忽略 legacy 条目，即使 legacy 条目里记录了相同的 CommitSHA（旧版本是会把 CommitSHA 写进 key 的）。所以升级后第一次在线下载会把本来已缓存的文件重下一遍。从测试看这应该是有意的保守策略，但代码里看不出来，建议抽成具名变量或加注释说明。\n\n## 次要建议\n\n- `put_file()` 先 `os.remove(cache_full_path)` 再 `move()`：如果 `move` 失败（例如跨文件系统拷贝失败），旧文件已删除、索引条目也已移除，等于丢缓存；另外 `cache_full_path` 若是目录会抛 `IsADirectoryError`。可考虑先 move 到同目录临时文件再 `os.replace`。\n- `get_cached_files()` 每次调用都重新 `realpath` 并重建列表，而 `snapshot_download` 每个文件都会调一次 `exists()`，大仓库下是 O(n²) 且常数变大，可在实例上缓存 key。\n- `snapshot_download` 用 `ThreadPoolExecutor` 并发调用 `put_file()`，而 `put_file()` 会修改 `self.cached_files` 并整体重写 `.msc`，存在竞态（旧问题），本 PR 动了索引逻辑，建议至少加注释或加锁。\n- `os.path.normcase` 在 macOS（默认大小写不敏感文件系统）上是 no-op，同一目录的不同大小写写法会得到不同 key，影响很小，知悉即可。\n\n## 测试建议\n\n- 补 `_get_local_dir_key` 的归一化用例：相对路径、symlink 指向同一目录应得到同一个 key。\n- 显式断言下载到两个 `local_dir` 后 `.msc` 中存在两条 scoped 条目，以及 `put_file` 不会删除另一个 `local_dir` 的文件。\n- 补 legacy 条目被 scoped 条目遮蔽（`get_cached_files()` 不返回 legacy）以及 legacy 残留清理行为的用例。\n- 可加一个 `get_file_by_path(..., local_dir=...)` 的用例，正好覆盖上面第 1 点。\n\n## 安全\n\n未发现新增安全风险；`.msc` 只存本地绝对路径，不会外泄；`entry['Path']` 直接拼接到 `local_dir` 属旧有的路径穿越风险，本 PR 未改变。\n\n**建议**：修掉第 1 点，并明确第 2 点 legacy 残留的处理方式后合并；其余可按需处理。\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-20T02:26:57Z",
+   "body": "\nThanks for the detailed review, @HaiHui886! Addressed your points in the latest commit:\n\n1. **Lookup helpers (`get_file_by_path`, `get_file_by_path_and_commit_id`, `get_file_by_info`)**: switched path resolution from `self.cache_root_location` to `self.get_root_location()` so `local_dir`-scoped files are found instead of evicting their valid `.msc` entries.\n2. **Legacy entry cleanup**: `put_file()` now removes any unscoped legacy index entries for the same `Path` when writing a `LocalDir`-scoped entry, preventing lingering legacy entries from leaking into other `local_dir` queries.\n3. **Readability & caching**: extracted `allow_legacy = 'CommitSHA' not in key` with a comment explaining why online/CommitSHA-aware checks ignore legacy entries, and cached the normalized `_get_local_dir_key()` per root location.\n4. **Tests**: added offline regression tests in `pycsghub/test/cache_local_dir_test.py` covering the lookup helpers with `local_dir`, legacy cleanup on revalidation, and relative/symlink `local_dir` normalization + two scoped `.msc` entries.\n\nKnown limitation of point 2: a legacy entry does not record which directory it belongs to, so after the same `Path` is downloaded into one `local_dir`, an older pre-upgrade copy elsewhere (including the default cache root) is no longer matched offline until it is downloaded again online. The files themselves are not deleted. This supersedes the description's note about not evicting legacy entries from unrelated directories.\n\nThe other optional items (temp file + `os.replace` in `put_file()`, locking around the index under `max_workers`) are left out of this PR.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

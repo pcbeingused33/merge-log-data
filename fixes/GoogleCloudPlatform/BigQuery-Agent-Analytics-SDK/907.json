@@ -1,0 +1,33 @@
+{
+ "repo": "GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK",
+ "number": 907,
+ "url": "https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK/pull/907",
+ "title": "fix(bigframes): select no sessions for an empty session_ids list",
+ "merged_at": "2026-12-18T06:18:37Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -65,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n \n ### Fixed\n \n+- **`BigFramesEvaluator.extract_facets(session_ids=[])` selects no sessions\n+  (#860)** — an empty list was treated like `None`, so up to `max_sessions`\n+  unrelated sessions were sent to `AI.GENERATE`. It now returns an empty\n+  frame; `None` keeps the previous default.\n - `build_embeddings_index()` writes the index to `embeddings_table`, the\n   table `EmbeddingSearchClient.search()` reads, instead of\n   `{embeddings_table}_indexed`, adds `PARTITION BY DATE(timestamp)"
+  },
+  {
+   "filename": "src/bigquery_agent_analytics/bigframes_evaluator.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 4,
+   "patch": "@@ -182,7 +182,8 @@ def extract_facets(\n \n     Args:\n         session_ids: Optional list of session IDs.  If ``None``,\n-            the most recent *max_sessions* are used.\n+            the most recent *max_sessions* are used.  An empty list\n+            selects no sessions.\n         max_sessions: Maximum sessions when *session_ids* is\n             ``None``.\n \n@@ -196,7 +197,11 @@ def extract_facets(\n     import bigframes.bigquery as bbq\n     import bigframes.pandas as bpd\n \n-    if session_ids:\n+    if session_ids is None:\n+      where = \"TRUE\"\n+    elif not session_ids:\n+      where = \"FALSE\"\n+    else:\n       import re\n \n       _SESSION_ID_RE = re.compile(r\"^[\\w\\-\\.]+$\")\n@@ -209,8 +214,6 @@ def extract_facets(\n           )\n       ids_str = \", \".join(f\"'{s}'\" for s in session_ids)\n       where = f\"session_id IN ({ids_str})\"\n-    else:\n-      where = \"TRUE\"\n \n     query = (\n         \"SELECT session_id, STRING_AGG(\""
+  },
+  {
+   "filename": "tests/test_bigframes_evaluator.py",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 3,
+   "patch": "@@ -14,6 +14,7 @@\n \n \"\"\"Tests for BigFrames evaluator.\"\"\"\n \n+import itertools\n import sys\n from unittest.mock import MagicMock\n from unittest.mock import patch\n@@ -428,6 +429,19 @@ def test_extract_facets_no_session_ids(self):\n       assert mock_result.call_order == [\"cache\", \"explode\"]\n       assert out[\"session_id\"] == [\"s1\"]\n \n+  @pytest.mark.parametrize(\"session_ids\", [[], ()])\n+  def test_extract_facets_empty_session_ids_selects_nothing(self, session_ids):\n+    \"\"\"An empty ID list must not fall back to the unfiltered query.\"\"\"\n+    modules, mock_bpd, _ = _install_mock_bigframes()\n+\n+    with patch.dict(sys.modules, modules):\n+      ev = BigFramesEvaluator(project_id=\"proj\", dataset_id=\"ds\")\n+      ev.extract_facets(session_ids=session_ids)\n+\n+      query = mock_bpd.read_gbq.call_args.args[0]\n+      assert \"WHERE FALSE \" in query\n+      assert \"WHERE TRUE\" not in query\n+\n \n class TestBigFramesEvaluatorSqlPlan:\n   \"\"\"SQL-level regression tests using BigFrames' real query planner.\"\"\"\n@@ -460,10 +474,13 @@ def _get_table(table_ref, **kwargs):\n         return t\n       return default_table\n \n+    job_ids = itertools.count(1)\n+\n     def _query(sql, job_config=None, **kwargs):\n-      executed_sqls.append(sql)\n+      if getattr(job_config, \"dry_run\", False) is not True:\n+        executed_sqls.append(sql)\n       job = MagicMock(spec=bigquery.QueryJob)\n-      job.job_id = f\"mock-job-{len(executed_sqls)}\"\n+      job.job_id = f\"mock-job-{next(job_ids)}\"\n       job.destination = (\n           job_config.destination\n           if job_config and job_config.destination\n@@ -511,7 +528,7 @@ def test_returned_dataframe_reads_cached_table_without_ai_generate(\n     with patch.object(bpd, \"read_gbq\", return_value=df):\n       out = getattr(ev, method_name)()\n \n-    assert any(sql.count(\"AI.GENERATE(\") == 1 for sql in executed_sqls)\n+    assert sum(sql.count(\"AI.GENERATE(\") for sql in executed_sqls) == 1\n     compiled_sql = out.sql\n     assert \"cached_eval_table\" in compiled_sql\n     assert compiled_sql.count(\"AI.GENERATE(\") == 0"
+  }
+ ],
+ "test_files": [
+  "tests/test_bigframes_evaluator.py"
+ ]
+}

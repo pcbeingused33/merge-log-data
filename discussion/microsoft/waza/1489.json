@@ -1,0 +1,83 @@
+{
+ "repo": "microsoft/waza",
+ "number": 1489,
+ "url": "https://github.com/microsoft/waza/pull/1489",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-18T22:25:30Z",
+   "body": "<!-- ccr-overview-v2 -->\n\n### 🟡 Changes recommended\n\nConstant-series charts still produce duplicate tick labels for valid duration and token values, requiring formatter-aware padding or tick counts and regression tests.\n\n<details open>\n<summary><strong>1 open issue</strong></summary>\n\n- <picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://github.githubassets.com/static/images/icons/copilot-code-review/medium-v2-dark.svg\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://github.githubassets.com/static/images/icons/copilot-code-review/medium-v2-light.svg\"><img src=\"https://github.githubassets.com/static/images/icons/copilot-code-review/medium-v2-light.png\" alt=\"Medium severity\" width=\"62\" height=\"18\" align=\"texttop\"></picture> [Constant series still produces duplicate axis labels](https://github.com/microsoft/waza/pull/1489#discussion_r4984032874) · New\n</details>\n\n<details>\n<summary><strong>What changed in this PR</strong></summary>\n\nAddresses #1475 by adding metric-specific y-axis bounds and proportional padding for constant Trends series.\n\n**Changes:**\n- Extracts axis-domain calculation with optional bounds.\n- Sets valid bounds for pass rate and non-negative metrics.\n- Adds regression coverage for pass-rate limits and constant-token labels.\n\n| File | Description |\r\n| ---- | ----------- |\r\n| `web/​src/​components/​TrendsPage.tsx` | Supplies metric-specific axis bounds. |\r\n| `web/​src/​components/​TrendChart.tsx` | Computes bounded domains and proportional constant-series padding. |\r\n| `web/​e2e/​trend-chart-scaling.spec.ts` | Tests pass-rate clamping and distinct constant-token ticks. |\n</details>\n\n<sub>Review effort: Balanced (adaptive)</sub>"
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-18T22:52:51Z",
+   "body": "Thanks, the pass-rate clamp and the non-negative floor look right. An independent review (mai-code-2) of head `aff908d4` found that constant series can still produce duplicate tick labels, which #1475 calls out:\n\n- web/src/components/TrendChart.tsx:55 - For a constant series the padding is 10% of the value, but the axis formatters do not have enough precision for that range. A constant 1,000 tokens gives ticks 900/950/1000/1050/1100, labeled `900, 950, 1.0K, 1.1K, 1.1K`. An all-zero duration series gives 0/0.25/0.5/0.75/1, labeled `0s, <1s, <1s, <1s, 1s`. Choose the domain and tick step so the formatted labels are distinct (for example, round the padded range to a step the formatter can represent, or collapse to a single tick when the labels would repeat).\n\nRegression expectation: the new spec uses `tokens: 22_200`, whose abbreviated ticks happen to stay distinct. Please add constant-series cases at 1,000 tokens and all-zero duration (plus a constant credits series), and assert the tick labels are unique.\n\nCI is green on this head. There are no other open findings.\r\n"
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-19T01:08:24Z",
+   "body": "Re-review (mai-code-2) of head `2efc8ee7`: the duplicate-tick issue is fixed. Constant series now get distinct labels. For example, 1,000 tokens gives `800, 900, 1.0K, 1.1K, 1.2K`, all-zero duration gives `0s, 1s, 2s, 3s, 4s`, and pass rate stays within 0-100%. The new e2e cases (trend-chart-scaling.spec.ts:167-212) cover constant tokens, zero and sub-second durations, and constant credits, and they would fail on the previous head.\n\nNo new blocking issues. Optional follow-up, not required for this PR: `formatNumber` prints raw floats, so a constant 999-token series shows a tick like `949.0500000000001`. Rounding axis labels for small values would tidy that up. CI is green on this head. Thanks for the fix.\r\n"
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-19T01:08:39Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "bot",
+   "path": "web/src/components/TrendChart.tsx",
+   "created_at": "2026-12-18T22:25:29Z",
+   "body": "Proportional padding still produces duplicate labels for valid constant series. A constant 0.5-second duration gets a 0.45–0.55 domain and five identical `<1s` labels; 1,000 tokens produces `900`, `950`, `1.0K`, `1.1K`, `1.1K`. Account for the formatter's resolution when selecting padding or tick count, and add regression cases for these values so the constant-series defect is fully addressed."
+  },
+  {
+   "role": "member",
+   "path": "web/src/components/TrendChart.tsx",
+   "created_at": "2026-12-19T01:08:39Z",
+   "body": "Fixed in 2efc8ee7: constant series now produce distinct labels (1,000 tokens: 800, 900, 1.0K, 1.1K, 1.2K; 0.5s and all-zero durations no longer repeat), covered by the new e2e cases at trend-chart-scaling.spec.ts:167-212."
+  }
+ ],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-18T23:18:10Z",
+   "body": "Thanks for the review! Updated `computeYAxisDomain` in `web/src/components/TrendChart.tsx` to take `formatValue` into account:\n\n- When a constant series produces duplicate formatted tick labels, the padding is iteratively doubled (while respecting `minDomain`/`maxDomain`) until all formatted labels are distinct, with a deduplication fallback if the domain bounds or formatter still collapse labels.\n- Added Playwright E2E regression tests in `web/e2e/trend-chart-scaling.spec.ts` covering constant `1,000` tokens, all-zero duration, constant AI credits (`2.5`), and constant sub-second duration (`0.5s`), asserting unique non-negative tick labels on each.\n\nOn the previous head (`aff908d4`) the two new cases fail (`2 failed, 6 passed`); with this change `npm run lint`, `npm run build` and `npx playwright test e2e/trend-chart-scaling.spec.ts --project=chromium` pass (`8 passed`). For reference, the resulting ticks are `800, 900, 1.0K, 1.1K, 1.2K` for constant 1,000 tokens and `0s, 1s, 2s, 3s, 4s` for all-zero duration.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "none",
+   "created_at": "2026-12-21T17:22:29Z",
+   "body": "## [Codecov](https://app.codecov.io/gh/microsoft/waza/pull/1489?dropdown=coverage&src=pr&el=h1&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=microsoft) Report\n:white_check_mark: All modified and coverable lines are covered by tests.\n:warning: Please [upload](https://docs.codecov.com/docs/codecov-uploader) report for BASE (`main@d705220`). [Learn more](https://docs.codecov.io/docs/error-reference?utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=microsoft#section-missing-base-commit) about missing BASE report.\n\n<details><summary>Additional details and impacted files</summary>\n\n\n\n```diff\n@@           Coverage Diff           @@\n##             main    #1489   +/-   ##\n=======================================\n  Coverage        ?   85.53%           \n=======================================\n  Files           ?      585           \n  Lines           ?    74212           \n  Branches        ?        0           \n=======================================\n  Hits            ?    63479           \n  Misses          ?    10731           \n  Partials        ?        2           \n```\n\n| [Flag](https://app.codecov.io/gh/microsoft/waza/pull/1489/flags?src=pr&el=flags&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=microsoft) | Coverage Δ | |\n|---|---|---|\n| [go-implementation](https://app.codecov.io/gh/microsoft/waza/pull/1489/flags?src=pr&el=flag&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=microsoft) | `85.53% <ø> (?)` | |\n\nFlags with carried forward coverage won't be shown. [Click here](https://docs.codecov.io/docs/carryforward-flags?utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=microsoft#carryforward-flags-in-the-pull-request-comment) to find out more.\n</details>\n\n[:umbrella: View full report in Codecov by Harness](https://app.codecov.io/gh/microsoft/waza/pull/1489?dropdown=coverage&src=pr&el=continue&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=microsoft).   \n:loudspeaker: Have feedback on the report? [Share it here](https://about.codecov.io/codecov-pr-comment-feedback/?utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=microsoft).\n<details><summary> :rocket: New features to boost your workflow: </summary>\n\n- :snowflake: [Test Analytics](https://docs.codecov.com/docs/test-analytics): Detect flaky tests, report on failures, and find test suite problems.\n- :package: [JS Bundle Analysis](https://docs.codecov.com/docs/javascript-bundle-analysis): Save yourself from yourself by tracking and limiting bundle sizes in JS merges.\n</details>"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-21T17:27:20Z",
+   "body": "waza-review-author-v1 93551ed3e1ca468e89bd4673f8f80c5bdc7f0a87 gemini-3.1-pro"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-21T18:01:51Z",
+   "body": "Route A evidence for #1489. The original fix is by @pcbeingused33 (Gemini 3.1 Pro, disclosed). Maintainer commits 9df7d9a9 and d8f84d52 address the independent review finding from run 50857966757. Duplicate formatted ticks are dropped instead of widening the domain, a constant sub-second case is added to e2e/trend-chart-scaling.spec.ts (it fails on 93551ed3 and passes now), and the trends screenshots are refreshed. Both commits were authored by claude-opus-5.5 and pre-reviewed by mai-code-2. The single attestation names the original author model. Both families take mai-code-2 as reviewer.\r\n"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-21T18:14:44Z",
+   "body": "waza-review-author-v1 d8f84d526ba78dc4aa5ce23aca296d012ebfd1e0 gemini-3.1-pro"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-21T18:33:21Z",
+   "body": "Route A evidence for #1489, head a42d2e09. The three trends.png screenshots are restored to main's bytes because the review gate refuses binary diffs (#1573). The screenshot refresh moves to the v0.43.0 docs pass. The net diff is TrendChart.tsx, TrendsPage.tsx and trend-chart-scaling.spec.ts. Maintainer commits by claude-opus-5.5 (model verified from the maintainer session usage records). Pre-review ran one repo-pr-pre-review pass with mai-code-2, with no HIGH or MEDIUM findings. The single attestation names the primary author model (gemini-3.1-pro).\r\n"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-21T18:44:06Z",
+   "body": "waza-review-author-v1 a42d2e098b853937c129ac9144d8918f00e3be4b gemini-3.1-pro"
+  }
+ ]
+}

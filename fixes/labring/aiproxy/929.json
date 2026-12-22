@@ -1,0 +1,26 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 929,
+ "url": "https://github.com/labring/aiproxy/pull/929",
+ "title": "fix(ali): report a failed TTS task after audio instead of completing the stream",
+ "merged_at": "2026-12-21T09:27:17Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/ali/tts.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 8,
+   "patch": "@@ -558,25 +558,27 @@ func (s *ttsResponseState) handleTextMessage(\n \t\treturn true, adaptor.DoResponseResult{Usage: finalUsage.ToModelUsage()}, nil\n \tcase \"task-failed\":\n \t\tpartialUsage := s.usage.toTTSUsage(s.preferTokens, 0)\n-\t\tif s.sseFormat && s.wroteAudio {\n-\t\t\trender.OpenaiAudioDone(s.c, partialUsage)\n-\t\t\treturn true, adaptor.DoResponseResult{Usage: partialUsage.ToModelUsage()}, nil\n-\t\t}\n-\n \t\terrMsg := firstNonEmpty(\n \t\t\tmsg.Header.ErrorMessage,\n \t\t\tmsg.Header.ErrorCode,\n \t\t\t\"ali tts task failed\",\n \t\t)\n \t\terrCode := firstNonEmpty(msg.Header.ErrorCode, \"ali_tts_task_failed\")\n \n-\t\treturn true, adaptor.DoResponseResult{\n-\t\t\tUsage: partialUsage.ToModelUsage(),\n-\t\t}, relaymodel.WrapperOpenAIErrorWithMessage(\n+\t\ttaskErr := relaymodel.WrapperOpenAIErrorWithMessage(\n \t\t\terrMsg,\n \t\t\terrCode,\n \t\t\tttsTaskFailedStatusCode(msg.Header.ErrorCode),\n \t\t)\n+\n+\t\t// The SSE response is already under way: send the error as an event\n+\t\t// instead of completing the stream with speech.audio.done.\n+\t\tif s.sseFormat && s.wroteAudio {\n+\t\t\t_ = render.OpenaiObjectData(s.c, taskErr)\n+\t\t\treturn true, adaptor.DoResponseResult{Usage: partialUsage.ToModelUsage()}, nil\n+\t\t}\n+\n+\t\treturn true, adaptor.DoResponseResult{Usage: partialUsage.ToModelUsage()}, taskErr\n \tdefault:\n \t\treturn false, adaptor.DoResponseResult{}, nil\n \t}"
+  },
+  {
+   "filename": "core/relay/adaptor/ali/tts_test.go",
+   "status": "modified",
+   "additions": 56,
+   "deletions": 0,
+   "patch": "@@ -602,6 +602,62 @@ func TestTTSSSEResponseAndTaskFailed(t *testing.T) {\n \t\tassert.Contains(t, body, `\"usage\":{\"input_tokens\":12,\"output_tokens\":0,\"total_tokens\":12}`)\n \t})\n \n+\tt.Run(\"sse reports task-failed after audio as an error\", func(t *testing.T) {\n+\t\tt.Parallel()\n+\n+\t\tupstream := httptest.NewServer(\n+\t\t\thttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\t\t\tconn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)\n+\t\t\t\trequire.NoError(t, err)\n+\n+\t\t\t\tdefer conn.Close()\n+\n+\t\t\t\tvar runMsg ali.TTSMessage\n+\t\t\t\trequire.NoError(t, conn.ReadJSON(&runMsg))\n+\t\t\t\trequire.NoError(t, conn.WriteMessage(websocket.BinaryMessage, []byte(\"audio\")))\n+\t\t\t\trequire.NoError(t, conn.WriteMessage(\n+\t\t\t\t\twebsocket.TextMessage,\n+\t\t\t\t\t[]byte(\n+\t\t\t\t\t\t`{\"header\":{\"event\":\"task-failed\",\"error_code\":\"InternalError\",\"error_message\":\"synthesis failed\"}}`,\n+\t\t\t\t\t),\n+\t\t\t\t))\n+\n+\t\t\t\tfor {\n+\t\t\t\t\tif _, _, err := conn.ReadMessage(); err != nil {\n+\t\t\t\t\t\treturn\n+\t\t\t\t\t}\n+\t\t\t\t}\n+\t\t\t}),\n+\t\t)\n+\t\tdefer upstream.Close()\n+\n+\t\tmt := meta.NewMeta(\n+\t\t\t&model.Channel{BaseURL: upstream.URL, Key: \"channel-key\"},\n+\t\t\tmode.AudioSpeech,\n+\t\t\t\"qwen-audio-3.1-tts-plus\",\n+\t\t\tmodel.ModelConfig{},\n+\t\t)\n+\t\trecorder := httptest.NewRecorder()\n+\t\tc, _ := gin.CreateTestContext(recorder)\n+\t\tc.Request = httptest.NewRequestWithContext(\n+\t\t\tt.Context(),\n+\t\t\thttp.MethodPost,\n+\t\t\t\"/v1/audio/speech\",\n+\t\t\tstrings.NewReader(\n+\t\t\t\t`{\"model\":\"qwen-audio-3.1-tts-plus\",\"voice\":\"longanlingxin_v3.1\",\"input\":\"hello\",\"stream_format\":\"sse\"}`,\n+\t\t\t),\n+\t\t)\n+\t\tc.Request.Header.Set(\"Content-Type\", \"application/json\")\n+\n+\t\t_, _, relayErr := controller.DoHelper(&ali.Adaptor{}, c, mt, nil)\n+\t\trequire.Nil(t, relayErr)\n+\n+\t\tbody := recorder.Body.String()\n+\t\tassert.Contains(t, body, `\"type\":\"speech.audio.delta\"`)\n+\t\tassert.Contains(t, body, \"synthesis failed\")\n+\t\tassert.NotContains(t, body, `\"type\":\"speech.audio.done\"`)\n+\t})\n+\n \tt.Run(\"dual usage payload respects token vs character billed models\", func(t *testing.T) {\n \t\tt.Parallel()\n "
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/ali/tts_test.go"
+ ]
+}

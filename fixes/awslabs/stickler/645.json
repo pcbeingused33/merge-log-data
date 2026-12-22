@@ -1,0 +1,40 @@
+{
+ "repo": "awslabs/stickler",
+ "number": 645,
+ "url": "https://github.com/awslabs/stickler/pull/645",
+ "title": "fix: read LLMComparator verdict from text blocks only",
+ "merged_at": "2026-12-21T21:37:59Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -14,6 +14,10 @@ Each release links to full notes on the\n \n ### Fixed\n \n+- **`LLMComparator` no longer raises `KeyError: 'text'` when the reply does not\n+  start with a text block**, as with a reasoning model that sends\n+  `reasoningContent` first. The verdict is read from the reply's text blocks; a\n+  reply with none still raises, now as a `ValueError` that says so.\n - A `field_comparisons` row that meets its threshold only through the `1e-10`\n   allowance now reads `within threshold tolerance (<score> vs <threshold>)` for a\n   top-level or nested-model field too, where it read `above threshold` (or"
+  },
+  {
+   "filename": "docs/docs/Guides/Comparators/llm-as-a-judge.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -151,8 +151,8 @@ The `LLMComparator` sends both values to a Large Language Model and asks it to d\n 1. A prompt is constructed with both values and optional evaluation guidelines using a Jinja2 template.\n 2. The prompt is sent to an LLM via the `strands-agents` library and AWS Bedrock.\n 3. The LLM is asked to reply with one word, `true` or `false`.\n-4. The reply is normalized: surrounding whitespace, quotes, backticks and markdown emphasis (`*`, `_`) and any trailing `.` `,` `;` `:` `!` `?` are stripped, and case is ignored. Exactly `true` scores 1.0 and exactly `false` scores 0.0, so `**True**.` and `\"false\"` are read as verdicts.\n-5. Any other reply, such as `untrue`, `Not true` or `True, they are equivalent.`, scores 0.0 and emits a `UserWarning` showing the start of the reply. It does not raise, so one verbose reply does not stop a bulk run.\n+4. Only the reply's text blocks are read, so a reasoning model's reasoning is skipped. The reply is normalized: surrounding whitespace, quotes, backticks and markdown emphasis (`*`, `_`) and any trailing `.` `,` `;` `:` `!` `?` are stripped, and case is ignored. Exactly `true` scores 1.0 and exactly `false` scores 0.0, so `**True**.` and `\"false\"` are read as verdicts.\n+5. Any other reply, such as `untrue`, `Not true` or `True, they are equivalent.`, scores 0.0 and emits a `UserWarning` showing the start of the reply. It does not raise, so one verbose reply does not stop a bulk run. A reply with no text block, including one that holds only reasoning, raises `ValueError` from `compare()` and from `compare_with()`.\n \n ### Setup\n \n@@ -188,7 +188,7 @@ comparator = LLMComparator(\n )\n ```\n \n-Guidelines should only shape the judgment, not the reply format: the model must still answer with one word, and a reply that adds reasoning scores 0.0 with a warning (see step 5 above).\n+Guidelines should only shape the judgment, not the reply format: the model must still answer with one word, and a reply whose text adds reasoning scores 0.0 with a warning (see step 5 above).\n \n ### Example\n "
+  },
+  {
+   "filename": "src/stickler/comparators/llm.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 2,
+   "patch": "@@ -222,13 +222,18 @@ def _invoke_agent(self, prompt: str) -> str:\n             prompt: The formatted prompt string to send to the LLM.\n \n         Returns:\n-            str: The text response from the LLM.\n+            str: The reply's text blocks, joined. Other blocks, such as the\n+                ``reasoningContent`` a reasoning model sends first, are skipped.\n \n         Raises:\n             Exception: If the agent call fails or response format is unexpected.\n         \"\"\"\n         result = self.agent(prompt)\n-        return result.message[\"content\"][0][\"text\"]\n+        content = result.message[\"content\"]\n+        texts = [block[\"text\"] for block in content if \"text\" in block]\n+        if not texts:\n+            raise ValueError(\"LLM reply has no text content block\")\n+        return \"\".join(texts)\n \n     def _compare(self, value1: Any, value2: Any) -> float:\n         \"\"\"Compare two values using LLM-based semantic analysis."
+  },
+  {
+   "filename": "tests/common/comparators/test_llm.py",
+   "status": "modified",
+   "additions": 34,
+   "deletions": 2,
+   "patch": "@@ -111,6 +111,19 @@ def test_client_initialization(self):\n         )\n         assert new_comp.agent is self.mock_agent_class.return_value\n \n+    def test_compare_skips_non_text_blocks(self):\n+        \"\"\"A reasoning model puts a ``reasoningContent`` block before the text.\"\"\"\n+        mock_result = MagicMock()\n+        mock_result.message = {\n+            \"content\": [\n+                {\"reasoningContent\": {\"reasoningText\": {\"text\": \"false?\"}}},\n+                {\"text\": \"true\"},\n+            ]\n+        }\n+        self.mock_agent.return_value = mock_result\n+\n+        assert self.comparator.compare(\"St.\", \"Street\") == 1.0\n+\n     @pytest.mark.parametrize(\n         \"response\", [\"true\", \"TRUE\", \"True\", \" true \", \"  TRUE  \"]\n     )\n@@ -519,7 +532,7 @@ def test_malformed_response_empty_content_array(self):\n         mock_result.message = {\"content\": []}\n         self.mock_agent.return_value = mock_result\n \n-        with pytest.raises(Exception):\n+        with pytest.raises(ValueError, match=\"no text content block\"):\n             self.comparator.compare(\"value1\", \"value2\")\n \n     def test_malformed_response_missing_text_key(self):\n@@ -528,9 +541,28 @@ def test_malformed_response_missing_text_key(self):\n         mock_result.message = {\"content\": [{\"no_text\": \"value\"}]}\n         self.mock_agent.return_value = mock_result\n \n-        with pytest.raises(Exception):\n+        with pytest.raises(ValueError, match=\"no text content block\"):\n             self.comparator.compare(\"value1\", \"value2\")\n \n+    def test_compare_reasoning_only_raises(self):\n+        \"\"\"A reply that holds only a reasoning block has no text to read.\"\"\"\n+        mock_result = MagicMock()\n+        mock_result.message = {\n+            \"content\": [\n+                {\"reasoningContent\": {\"reasoningText\": {\"text\": \"maybe\"}}},\n+            ]\n+        }\n+        self.mock_agent.return_value = mock_result\n+\n+        with pytest.raises(ValueError, match=\"no text content block\"):\n+            self.comparator.compare(\"St.\", \"Street\")\n+\n+        details = self.comparator.get_comparison_details(\"St.\", \"Street\")\n+        assert details == {\n+            \"error\": \"LLM reply has no text content block\",\n+            \"comparison_result\": False,\n+        }\n+\n     def test_get_comparison_details_comprehensive_error_handling(self):\n         \"\"\"Test comprehensive error handling in get_comparison_details.\"\"\"\n         # Test NoCredentialsError"
+  }
+ ],
+ "test_files": [
+  "tests/common/comparators/test_llm.py"
+ ]
+}

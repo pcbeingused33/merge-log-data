@@ -1,0 +1,33 @@
+{
+ "repo": "dynamiq-ai/dynamiq",
+ "number": 1239,
+ "url": "https://github.com/dynamiq-ai/dynamiq/pull/1239",
+ "title": "fix(memory): escape LIKE/ILIKE wildcards in SQLite and PostgreSQL search",
+ "merged_at": "2026-12-21T15:42:43Z",
+ "files": [
+  {
+   "filename": "dynamiq/memory/backends/postgresql.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 2,
+   "patch": "@@ -341,8 +341,11 @@ def _build_where_clause(self, query: str | None, filters: dict | None) -> tuple[\n                     where_clauses.append(SQL(\"({})\").format(SQL(\" OR \").join(conditions)))\n \n         if query:\n-            where_clauses.append(SQL(\"{content_col} ILIKE %s\").format(content_col=Identifier(self.content_col)))\n-            params.append(f\"%{query}%\")\n+            escaped_query = query.replace(\"\\\\\", \"\\\\\\\\\").replace(\"%\", \"\\\\%\").replace(\"_\", \"\\\\_\")\n+            where_clauses.append(\n+                SQL(r\"{content_col} ILIKE %s ESCAPE '\\'\").format(content_col=Identifier(self.content_col))\n+            )\n+            params.append(f\"%{escaped_query}%\")\n \n         if not where_clauses:\n             return SQL(\"\"), []"
+  },
+  {
+   "filename": "dynamiq/memory/backends/sqlite.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -226,8 +226,9 @@ def search(self, query: str | None = None, limit: int = 10, filters: dict | None\n             params = []\n \n             if query:\n-                where_clauses.append(\"content LIKE ?\")\n-                params.append(f\"%{query}%\")\n+                escaped_query = query.replace(\"\\\\\", \"\\\\\\\\\").replace(\"%\", \"\\\\%\").replace(\"_\", \"\\\\_\")\n+                where_clauses.append(r\"content LIKE ? ESCAPE '\\'\")\n+                params.append(f\"%{escaped_query}%\")\n \n             if filters:\n                 for key, value in filters.items():"
+  },
+  {
+   "filename": "tests/unit/memory/test_sql_like_escape.py",
+   "status": "added",
+   "additions": 55,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,55 @@\n+\"\"\"SQLite and PostgreSQL memory search must escape LIKE/ILIKE wildcards in query.\"\"\"\n+\n+from types import SimpleNamespace\n+\n+import pytest\n+\n+from dynamiq.memory.backends.postgresql import PostgreSQL\n+from dynamiq.memory.backends.sqlite import SQLite\n+from dynamiq.prompts import Message, MessageRole\n+\n+\n+@pytest.fixture\n+def sqlite_backend(tmp_path):\n+    backend = SQLite(db_path=str(tmp_path / \"memory.db\"))\n+    backend.add(Message(role=MessageRole.USER, content=\"discount is 50% off\", metadata={}))\n+    backend.add(Message(role=MessageRole.USER, content=\"discount is 500 dollars\", metadata={}))\n+    backend.add(Message(role=MessageRole.USER, content=\"column user_id is set\", metadata={}))\n+    backend.add(Message(role=MessageRole.USER, content=\"column userXid is set\", metadata={}))\n+    backend.add(Message(role=MessageRole.USER, content=r\"path C:\\temp\\file\", metadata={}))\n+    backend.add(Message(role=MessageRole.USER, content=\"path C:tempfile\", metadata={}))\n+    return backend\n+\n+\n+def _contents(messages):\n+    return sorted(message.content for message in messages)\n+\n+\n+def test_sqlite_search_escapes_percent(sqlite_backend):\n+    assert _contents(sqlite_backend.search(query=\"50%\")) == [\"discount is 50% off\"]\n+\n+\n+def test_sqlite_search_escapes_underscore(sqlite_backend):\n+    assert _contents(sqlite_backend.search(query=\"user_id\")) == [\"column user_id is set\"]\n+\n+\n+def test_sqlite_search_escapes_backslash(sqlite_backend):\n+    assert _contents(sqlite_backend.search(query=r\"C:\\temp\")) == [r\"path C:\\temp\\file\"]\n+\n+\n+@pytest.mark.parametrize(\n+    \"query, expected_param\",\n+    [\n+        (\"50%\", r\"%50\\%%\"),\n+        (\"user_id\", r\"%user\\_id%\"),\n+        (r\"C:\\temp\", r\"%C:\\\\temp%\"),\n+        (r\"50%_a\\b\", r\"%50\\%\\_a\\\\b%\"),\n+    ],\n+)\n+def test_postgresql_where_clause_escapes_like_wildcards(query, expected_param):\n+    clause, params = PostgreSQL._build_where_clause(\n+        SimpleNamespace(metadata_col=\"metadata\", content_col=\"content\"), query, None\n+    )\n+    sql = clause.as_string(None)\n+    assert sql == \"\"\"WHERE \"content\" ILIKE %s ESCAPE '\\\\'\"\"\"\n+    assert params == [expected_param]"
+  }
+ ],
+ "test_files": [
+  "tests/unit/memory/test_sql_like_escape.py"
+ ]
+}

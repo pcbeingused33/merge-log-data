@@ -1,0 +1,26 @@
+{
+ "repo": "gptme/gptme-contrib",
+ "number": 3468,
+ "url": "https://github.com/gptme/gptme-contrib/pull/3468",
+ "title": "fix(gptme-rag): match index glob patterns against POSIX relative paths",
+ "merged_at": "2026-12-20T00:26:32Z",
+ "files": [
+  {
+   "filename": "packages/gptme-rag/src/gptme_rag/indexing/indexer.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 5,
+   "patch": "@@ -1515,7 +1515,8 @@ def _matches_paths(\n         # Check pattern matches if filters are specified\n         if path_filters:\n             # Get both the full path and relative components for matching\n-            source_str = str(source_path)\n+            # Globs split on \"/\", so Windows separators have to be converted\n+            source_str = source_path.as_posix()\n             source_name = source_path.name\n             source_parts = source_path.parts\n \n@@ -1534,15 +1535,17 @@ def _matches_paths(\n                     # Convert pattern to parts for matching\n                     pattern_path = Path(pattern)\n                     pattern_parts = pattern_path.parts\n+                    glob_pattern = pattern.replace(os.sep, \"/\")\n \n                     # Try different matching strategies\n                     if (\n-                        _segment_glob_match(source_str, pattern)\n-                        or _segment_glob_match(source_str, f\"**/{pattern}\")\n+                        _segment_glob_match(source_str, glob_pattern)\n+                        or _segment_glob_match(source_str, f\"**/{glob_pattern}\")\n                         or (\n                             len(pattern_parts) <= len(source_parts)\n                             and _segment_glob_match(\n-                                str(Path(*source_parts[-len(pattern_parts) :])), pattern\n+                                Path(*source_parts[-len(pattern_parts) :]).as_posix(),\n+                                glob_pattern,\n                             )\n                         )\n                     ):\n@@ -2284,7 +2287,7 @@ def _get_valid_files(\n             if gitignore_patterns and self._is_ignored(f, gitignore_patterns):\n                 continue\n \n-            rel_path = str(f.relative_to(path))\n+            rel_path = f.relative_to(path).as_posix()\n             if not _glob_match_path(rel_path, glob_pattern):\n                 continue\n "
+  },
+  {
+   "filename": "packages/gptme-rag/tests/test_windows_glob.py",
+   "status": "added",
+   "additions": 53,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,53 @@\n+\"\"\"Glob patterns must match Windows-style relative paths.\"\"\"\n+\n+from __future__ import annotations\n+\n+from pathlib import Path, PureWindowsPath\n+\n+import pytest\n+\n+from gptme_rag.indexing import indexer as indexer_module\n+from gptme_rag.indexing.document import Document\n+from gptme_rag.indexing.indexer import Indexer\n+\n+\n+def test_get_valid_files_matches_pattern_with_windows_separators(tmp_path, monkeypatch):\n+    \"\"\"str() of a Windows relative path uses backslashes; the glob needs POSIX.\"\"\"\n+    nested = tmp_path / \"src\" / \"pkg\" / \"foo.py\"\n+    nested.parent.mkdir(parents=True)\n+    nested.write_text(\"print('foo')\\n\", encoding=\"utf-8\")\n+\n+    relative_to = Path.relative_to\n+\n+    def windows_relative_to(self, *args, **kwargs):\n+        return PureWindowsPath(relative_to(self, *args, **kwargs).as_posix())\n+\n+    monkeypatch.setattr(Path, \"relative_to\", windows_relative_to)\n+\n+    indexer = Indexer.__new__(Indexer)\n+    indexer.persist_directory = None\n+    files = indexer._get_valid_files(tmp_path, \"src/**/*.py\")\n+\n+    assert files == {nested.resolve()}\n+\n+\n+@pytest.mark.parametrize(\"pattern\", [\"src/**/*.py\", \"**/src/**/*.py\", \"pkg/*.py\"])\n+def test_matches_paths_matches_windows_source(monkeypatch, pattern):\n+    \"\"\"Search-side path filters must see the same \"/\" separators as indexing.\"\"\"\n+    monkeypatch.setattr(indexer_module, \"Path\", PureWindowsPath)\n+    doc = Document(content=\"\", metadata={\"source\": r\"C:\\repo\\src\\pkg\\foo.py\"})\n+\n+    indexer = Indexer.__new__(Indexer)\n+\n+    assert indexer._matches_paths(doc, path_filters=(pattern,))\n+    assert not indexer._matches_paths(doc, path_filters=(\"docs/**/*.py\",))\n+\n+\n+def test_matches_paths_keeps_backslash_patterns_on_windows(monkeypatch):\n+    monkeypatch.setattr(indexer_module, \"Path\", PureWindowsPath)\n+    monkeypatch.setattr(indexer_module.os, \"sep\", \"\\\\\")\n+    doc = Document(content=\"\", metadata={\"source\": r\"C:\\repo\\src\\pkg\\foo.py\"})\n+\n+    indexer = Indexer.__new__(Indexer)\n+\n+    assert indexer._matches_paths(doc, path_filters=(r\"pkg\\*.py\",))"
+  }
+ ],
+ "test_files": [
+  "packages/gptme-rag/tests/test_windows_glob.py"
+ ]
+}
