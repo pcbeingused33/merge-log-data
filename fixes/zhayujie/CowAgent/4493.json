@@ -1,0 +1,54 @@
+{
+ "repo": "zhayujie/CowAgent",
+ "number": 4493,
+ "url": "https://github.com/zhayujie/CowAgent/pull/4493",
+ "title": "fix: guard against null usage in call_vision",
+ "merged_at": "2026-12-22T15:50:33Z",
+ "files": [
+  {
+   "filename": "models/deepseek/deepseek_bot.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -763,7 +763,7 @@ def call_vision(self, image_url: str, question: str,\n             if \"error\" in data:\n                 return {\"error\": True, \"message\": data[\"error\"].get(\"message\", str(data[\"error\"]))}\n             content = data.get(\"choices\", [{}])[0].get(\"message\", {}).get(\"content\", \"\")\n-            usage = data.get(\"usage\", {})\n+            usage = data.get(\"usage\") if isinstance(data.get(\"usage\"), dict) else {}\n             return {\n                 \"model\": vision_model,\n                 \"content\": content,"
+  },
+  {
+   "filename": "models/doubao/doubao_bot.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -184,7 +184,7 @@ def call_vision(self, image_url: str, question: str,\n             if \"error\" in data:\n                 return {\"error\": True, \"message\": data[\"error\"].get(\"message\", str(data[\"error\"]))}\n             content = data.get(\"choices\", [{}])[0].get(\"message\", {}).get(\"content\", \"\")\n-            usage = data.get(\"usage\", {})\n+            usage = data.get(\"usage\") if isinstance(data.get(\"usage\"), dict) else {}\n             return {\n                 \"model\": vision_model,\n                 \"content\": content,"
+  },
+  {
+   "filename": "models/mimo/mimo_bot.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -711,7 +711,7 @@ def call_vision(self, image_url: str, question: str,\n             choice = data.get(\"choices\", [{}])[0].get(\"message\", {})\n             # 部分模型在多模态下会把答案塞在 reasoning_content 而非 content\n             content = choice.get(\"content\") or choice.get(\"reasoning_content\") or \"\"\n-            usage = data.get(\"usage\", {})\n+            usage = data.get(\"usage\") if isinstance(data.get(\"usage\"), dict) else {}\n             return {\n                 \"model\": vision_model,\n                 \"content\": content,"
+  },
+  {
+   "filename": "models/minimax/minimax_bot.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -247,7 +247,7 @@ def call_vision(self, image_url: str, question: str,\n             if \"error\" in data:\n                 return {\"error\": True, \"message\": data[\"error\"].get(\"message\", str(data[\"error\"]))}\n             content = data.get(\"choices\", [{}])[0].get(\"message\", {}).get(\"content\", \"\")\n-            usage = data.get(\"usage\", {})\n+            usage = data.get(\"usage\") if isinstance(data.get(\"usage\"), dict) else {}\n             return {\n                 \"model\": vision_model,\n                 \"content\": content,"
+  },
+  {
+   "filename": "models/moonshot/moonshot_bot.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -224,7 +224,7 @@ def call_vision(self, image_url: str, question: str,\n             if \"error\" in data:\n                 return {\"error\": True, \"message\": data[\"error\"].get(\"message\", str(data[\"error\"]))}\n             content = data.get(\"choices\", [{}])[0].get(\"message\", {}).get(\"content\", \"\")\n-            usage = data.get(\"usage\", {})\n+            usage = data.get(\"usage\") if isinstance(data.get(\"usage\"), dict) else {}\n             return {\n                 \"model\": vision_model,\n                 \"content\": content,"
+  },
+  {
+   "filename": "tests/test_call_vision_null_usage.py",
+   "status": "added",
+   "additions": 113,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,113 @@\n+\"\"\"call_vision must survive a 200 response whose ``usage`` is JSON null.\n+\n+OpenAI-compatible proxies/gateways may return ``\"usage\": null``. ``dict.get``\n+only defaults when the key is absent, so ``data.get(\"usage\", {})`` yields\n+``None`` and ``usage.get(...)`` raises AttributeError, discarding the parsed\n+content. The parsed content with zeroed usage counts must be returned instead.\n+\"\"\"\n+from unittest.mock import MagicMock\n+\n+from common import const\n+from models.deepseek import deepseek_bot\n+from models.doubao import doubao_bot\n+from models.mimo import mimo_bot\n+from models.minimax import minimax_bot\n+from models.moonshot import moonshot_bot\n+\n+\n+def _fake_post(monkeypatch, module, payload):\n+    response = MagicMock()\n+    response.status_code = 200\n+    response.json.return_value = payload\n+    response.text = \"\"\n+    monkeypatch.setattr(module.requests, \"post\", lambda *args, **kwargs: response)\n+\n+\n+def _payload(usage):\n+    return {\"choices\": [{\"message\": {\"content\": \"A cat\"}}], \"usage\": usage}\n+\n+\n+def _assert_zeroed(result, model):\n+    assert result == {\n+        \"model\": model,\n+        \"content\": \"A cat\",\n+        \"usage\": {\"prompt_tokens\": 0, \"completion_tokens\": 0, \"total_tokens\": 0},\n+    }\n+\n+\n+def test_doubao_call_vision_null_usage(monkeypatch):\n+    monkeypatch.setattr(doubao_bot, \"conf\", lambda: {\n+        \"model\": \"doubao-test\", \"ark_api_key\": \"k\",\n+        \"ark_base_url\": \"https://ark.example/v3\",\n+    })\n+    _fake_post(monkeypatch, doubao_bot, _payload(None))\n+    bot = doubao_bot.DoubaoBot.__new__(doubao_bot.DoubaoBot)\n+    bot.args = {\"model\": \"doubao-test\"}\n+\n+    _assert_zeroed(bot.call_vision(\"https://example.com/img.png\", \"describe\"), \"doubao-test\")\n+\n+\n+def test_moonshot_call_vision_null_usage(monkeypatch):\n+    monkeypatch.setattr(moonshot_bot, \"conf\", lambda: {\n+        \"model\": \"kimi-k2.6\", \"moonshot_api_key\": \"k\",\n+        \"moonshot_base_url\": \"https://api.moonshot.cn/v1\",\n+    })\n+    _fake_post(monkeypatch, moonshot_bot, _payload(None))\n+    bot = moonshot_bot.MoonshotBot.__new__(moonshot_bot.MoonshotBot)\n+    bot.args = {\"model\": \"kimi-k2.6\"}\n+\n+    _assert_zeroed(bot.call_vision(\"https://example.com/img.png\", \"describe\"), \"kimi-k2.6\")\n+\n+\n+def test_minimax_call_vision_null_usage(monkeypatch):\n+    monkeypatch.setattr(minimax_bot, \"conf\", lambda: {\n+        \"model\": const.MINIMAX_M3_1_FLASH, \"minimax_api_key\": \"k\",\n+        \"minimax_api_base\": \"https://api.minimaxi.com/v1\",\n+    })\n+    _fake_post(monkeypatch, minimax_bot, _payload(None))\n+    bot = minimax_bot.MinimaxBot.__new__(minimax_bot.MinimaxBot)\n+    bot.args = {\"model\": const.MINIMAX_M3_1_FLASH}\n+\n+    _assert_zeroed(\n+        bot.call_vision(\"https://example.com/img.png\", \"describe\"),\n+        const.MINIMAX_M3_1_FLASH,\n+    )\n+\n+\n+def test_mimo_call_vision_null_usage(monkeypatch):\n+    monkeypatch.setattr(mimo_bot, \"conf\", lambda: {\n+        \"model\": const.MIMO_V2_6_PRO, \"mimo_api_key\": \"k\",\n+        \"mimo_api_base\": \"https://api.xiaomimimo.com/v1\",\n+    })\n+    _fake_post(monkeypatch, mimo_bot, _payload(None))\n+    bot = mimo_bot.MimoBot.__new__(mimo_bot.MimoBot)\n+    bot.args = {\"model\": const.MIMO_V2_6_PRO}\n+\n+    _assert_zeroed(bot.call_vision(\"https://example.com/img.png\", \"describe\"), const.MIMO_V2_6_PRO)\n+\n+\n+def test_deepseek_call_vision_null_usage(monkeypatch):\n+    monkeypatch.setattr(deepseek_bot, \"conf\", lambda: {\n+        \"model\": const.DEEPSEEK_FLASH, \"deepseek_api_key\": \"k\",\n+        \"deepseek_api_base\": \"https://api.deepseek.com/v1\",\n+    })\n+    _fake_post(monkeypatch, deepseek_bot, _payload(None))\n+    bot = deepseek_bot.DeepSeekBot.__new__(deepseek_bot.DeepSeekBot)\n+    bot.args = {\"model\": const.DEEPSEEK_FLASH}\n+\n+    _assert_zeroed(bot.call_vision(\"https://example.com/img.png\", \"describe\"), const.DEEPSEEK_FLASH)\n+\n+\n+def test_doubao_call_vision_real_usage_still_used(monkeypatch):\n+    monkeypatch.setattr(doubao_bot, \"conf\", lambda: {\n+        \"model\": \"doubao-test\", \"ark_api_key\": \"k\",\n+        \"ark_base_url\": \"https://ark.example/v3\",\n+    })\n+    _fake_post(monkeypatch, doubao_bot, _payload(\n+        {\"prompt_tokens\": 11, \"completion_tokens\": 7, \"total_tokens\": 18}))\n+    bot = doubao_bot.DoubaoBot.__new__(doubao_bot.DoubaoBot)\n+    bot.args = {\"model\": \"doubao-test\"}\n+\n+    assert bot.call_vision(\"https://example.com/img.png\", \"describe\")[\"usage\"] == {\n+        \"prompt_tokens\": 11, \"completion_tokens\": 7, \"total_tokens\": 18,\n+    }"
+  }
+ ],
+ "test_files": [
+  "tests/test_call_vision_null_usage.py"
+ ]
+}

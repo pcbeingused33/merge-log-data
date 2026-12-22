@@ -1,0 +1,26 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1838,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1838",
+ "title": "fix(skills): use adaptive thinking in skill-creator description optimizer",
+ "merged_at": "2026-12-22T16:13:32Z",
+ "files": [
+  {
+   "filename": "skills/skill-creator/scripts/improve_description.py",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 8,
+   "patch": "@@ -16,6 +16,23 @@\n from scripts.utils import parse_skill_md\n \n \n+def _thinking_config(model: str) -> dict:\n+    \"\"\"Return the thinking parameter the model accepts.\n+\n+    Claude Opus 4.7+ and the Claude 5 family reject a manual token budget with\n+    HTTP 400. Their display defaults to \"omitted\", so ask for the summary that\n+    goes into the transcript.\n+    \"\"\"\n+    # The minor version is at most two digits, so dated IDs such as\n+    # claude-sonnet-4-20250514 are not read as 4.20250514.\n+    if re.search(\n+        r\"claude-(fable|mythos|(opus|sonnet|haiku)-([5-9]|\\d\\d)(?!\\d)|(opus|sonnet)-4-([7-9]|\\d\\d)(?!\\d))\",\n+        model.lower(),\n+    ):\n+        return {\"type\": \"adaptive\", \"display\": \"summarized\"}\n+    return {\"type\": \"enabled\", \"budget_tokens\": 10000}\n+\n+\n def improve_description(\n     client: anthropic.Anthropic,\n     skill_name: str,\n@@ -114,10 +131,7 @@ def improve_description(\n     response = client.messages.create(\n         model=model,\n         max_tokens=16000,\n-        thinking={\n-            \"type\": \"enabled\",\n-            \"budget_tokens\": 10000,\n-        },\n+        thinking=_thinking_config(model),\n         messages=[{\"role\": \"user\", \"content\": prompt}],\n     )\n \n@@ -151,10 +165,7 @@ def improve_description(\n         shorten_response = client.messages.create(\n             model=model,\n             max_tokens=16000,\n-            thinking={\n-                \"type\": \"enabled\",\n-                \"budget_tokens\": 10000,\n-            },\n+            thinking=_thinking_config(model),\n             messages=[\n                 {\"role\": \"user\", \"content\": prompt},\n                 {\"role\": \"assistant\", \"content\": text},"
+  },
+  {
+   "filename": "skills/skill-creator/scripts/test_improve_description.py",
+   "status": "added",
+   "additions": 62,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,62 @@\n+\"\"\"Run from the skill root: python3 -m unittest scripts.test_improve_description\"\"\"\n+\n+import sys\n+import types\n+import unittest\n+\n+# The request shape is what is under test; no SDK or network is needed.\n+sys.modules.setdefault(\"anthropic\", types.SimpleNamespace(Anthropic=object))\n+\n+from scripts.improve_description import improve_description\n+\n+ENABLED = {\"type\": \"enabled\", \"budget_tokens\": 10000}\n+ADAPTIVE = {\"type\": \"adaptive\", \"display\": \"summarized\"}\n+\n+\n+class FakeClient:\n+    \"\"\"Returns an over-long first answer so the shorten request is sent too.\"\"\"\n+\n+    def __init__(self):\n+        self.messages = self\n+        self.thinking = []\n+\n+    def create(self, **kwargs):\n+        self.thinking.append(kwargs[\"thinking\"])\n+        length = 2000 if len(self.thinking) == 1 else 10\n+        block = types.SimpleNamespace(type=\"text\", text=\"x\" * length)\n+        return types.SimpleNamespace(content=[block])\n+\n+\n+def thinking_sent(model):\n+    client = FakeClient()\n+    results = {\"results\": [], \"summary\": {\"passed\": 0, \"total\": 0}}\n+    improve_description(client, \"demo\", \"body\", \"old\", results, [], model)\n+    return client.thinking\n+\n+\n+class ThinkingConfigTest(unittest.TestCase):\n+    def test_adaptive_models(self):\n+        for model in (\n+            \"claude-sonnet-5-5\",\n+            \"claude-opus-4-7\",\n+            \"claude-opus-5\",\n+            \"claude-haiku-5-5\",\n+            \"claude-fable-5\",\n+        ):\n+            with self.subTest(model=model):\n+                self.assertEqual(thinking_sent(model), [ADAPTIVE, ADAPTIVE])\n+\n+    def test_budget_models(self):\n+        for model in (\n+            \"claude-sonnet-4-5\",\n+            \"claude-sonnet-4-20250514\",\n+            \"claude-opus-4-6\",\n+            \"claude-haiku-4-5-20251001\",\n+            \"claude-3-7-sonnet-latest\",\n+        ):\n+            with self.subTest(model=model):\n+                self.assertEqual(thinking_sent(model), [ENABLED, ENABLED])\n+\n+\n+if __name__ == \"__main__\":\n+    unittest.main()"
+  }
+ ],
+ "test_files": [
+  "skills/skill-creator/scripts/test_improve_description.py"
+ ]
+}

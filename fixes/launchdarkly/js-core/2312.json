@@ -1,0 +1,33 @@
+{
+ "repo": "launchdarkly/js-core",
+ "number": 2312,
+ "url": "https://github.com/launchdarkly/js-core/pull/2312",
+ "title": "fix: send AI Config tools in the chat completions format in the OpenAI provider",
+ "merged_at": "2026-12-22T17:06:40Z",
+ "files": [
+  {
+   "filename": "packages/ai-providers/server-ai-openai/__tests__/OpenAIModelRunner.test.ts",
+   "status": "modified",
+   "additions": 42,
+   "deletions": 0,
+   "patch": "@@ -52,6 +52,48 @@ describe('OpenAIModelRunner', () => {\n       expect(result.parsed).toBeUndefined();\n     });\n \n+    it('sends AI Config tools in the chat completions function tool shape', async () => {\n+      (mockOpenAI.chat.completions.create as jest.Mock).mockResolvedValue({\n+        choices: [{ message: { content: 'ok' } }],\n+      } as any);\n+\n+      const nestedTool = { type: 'function', function: { name: 'nested' } };\n+      const schema = { type: 'object', properties: {}, required: [] };\n+      const r = new OpenAIModelRunner(mockOpenAI, {\n+        ...baseConfig,\n+        model: {\n+          name: 'gpt-4',\n+          parameters: {\n+            tools: [\n+              {\n+                name: 'search',\n+                type: 'function',\n+                description: 'Search the web',\n+                parameters: schema,\n+                customParameters: { priority: 'high' },\n+              },\n+              { name: 'ping' },\n+              nestedTool,\n+            ],\n+          },\n+        },\n+      });\n+      await r.run('Hi');\n+      await r.run('Hi', schema);\n+\n+      const expectedTools = [\n+        {\n+          type: 'function',\n+          function: { name: 'search', description: 'Search the web', parameters: schema },\n+        },\n+        { type: 'function', function: { name: 'ping' } },\n+        nestedTool,\n+      ];\n+      const { calls } = (mockOpenAI.chat.completions.create as jest.Mock).mock;\n+      expect(calls[0][0].tools).toStrictEqual(expectedTools);\n+      expect(calls[1][0].tools).toStrictEqual(expectedTools);\n+    });\n+\n     it('prepends config messages before the user prompt', async () => {\n       const mockResponse = {\n         choices: [{ message: { content: 'reply' } }],"
+  },
+  {
+   "filename": "packages/ai-providers/server-ai-openai/src/OpenAIHelper.ts",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -27,6 +27,27 @@ export function convertMessagesToOpenAI(messages: LDMessage[]): OpenAIChatMessag\n   return messages.map((msg) => ({ role: msg.role, content: msg.content }));\n }\n \n+/**\n+ * Convert flat AI Config tool definitions (`{ type: 'function', name, ... }`) to the\n+ * Chat Completions shape (`{ type: 'function', function: { name, ... } }`).\n+ * Entries in any other shape are returned unchanged.\n+ */\n+export function convertToolsToOpenAI(tools: any[]): any[] {\n+  return tools.map((definition) => {\n+    const isFlatFunction =\n+      definition?.name && !definition.function && (definition.type ?? 'function') === 'function';\n+    if (!isFlatFunction) {\n+      return definition;\n+    }\n+    const { name, description, parameters, strict } = definition;\n+    // Round-trip through JSON to leave out the fields the definition does not set.\n+    return {\n+      type: 'function',\n+      function: JSON.parse(JSON.stringify({ name, description, parameters, strict })),\n+    };\n+  });\n+}\n+\n /**\n  * Extract token usage from an OpenAI response.\n  */"
+  },
+  {
+   "filename": "packages/ai-providers/server-ai-openai/src/OpenAIModelRunner.ts",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 1,
+   "patch": "@@ -8,7 +8,11 @@ import type {\n   RunnerResult,\n } from '@launchdarkly/server-sdk-ai';\n \n-import { convertMessagesToOpenAI, getAIMetricsFromResponse } from './OpenAIHelper';\n+import {\n+  convertMessagesToOpenAI,\n+  convertToolsToOpenAI,\n+  getAIMetricsFromResponse,\n+} from './OpenAIHelper';\n \n /**\n  * Runner implementation for OpenAI chat completions.\n@@ -33,6 +37,9 @@ export class OpenAIModelRunner implements Runner {\n     this._client = client;\n     this._modelName = config.model?.name ?? '';\n     this._parameters = { ...(config.model?.parameters ?? {}) };\n+    if (Array.isArray(this._parameters.tools)) {\n+      this._parameters.tools = convertToolsToOpenAI(this._parameters.tools);\n+    }\n     this._history = [...(config.messages ?? [])];\n     this._multiTurn = multiTurn;\n     this._logger = logger;"
+  }
+ ],
+ "test_files": [
+  "packages/ai-providers/server-ai-openai/__tests__/OpenAIModelRunner.test.ts"
+ ]
+}

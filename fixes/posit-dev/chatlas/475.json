@@ -1,0 +1,33 @@
+{
+ "repo": "posit-dev/chatlas",
+ "number": 475,
+ "url": "https://github.com/posit-dev/chatlas/pull/475",
+ "title": "fix(mistral): keep seed=0 and the caller's extra_body",
+ "merged_at": "2026-12-22T22:34:11Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -108,6 +108,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n * `content_image_file(resize=\"200x200!\")` no longer errors on images larger than the target size, and `content_image_url()` no longer ignores `detail` for `data:` URLs. (#433, #467)\n * `ChatAnthropic()` citations now point to the right source when a tool returns documents as-is. (#381)\n * `ChatGoogle()` now reports the same `finish_reason` values as other providers (e.g. `\"content_filter\"` and `\"tool_use\"`) instead of raw Gemini values. (#473)\n+* `ChatMistral(seed=0)` now sends the seed instead of silently dropping it, and setting a seed no longer discards other `extra_body` options such as `safe_prompt`. (#475)\n * Cancelled (`StreamController.cancel()`) or interrupted (e.g. an abandoned stream, Ctrl-C) requests and tool calls are now marked as errors in OpenTelemetry traces, with an `error.type`, instead of looking like successes. (#470)\n * The Inspect integration (e.g. `chat.to_solver()`) no longer crashes on conversations that include thinking content. (#493)\n * `params(top_k=)` is no longer sent as `top_logprobs` to OpenAI-based providers. (#412)"
+  },
+  {
+   "filename": "chatlas/_provider_mistral.py",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 5,
+   "patch": "@@ -1,7 +1,7 @@\n from __future__ import annotations\n \n import os\n-from typing import TYPE_CHECKING, Callable, Optional\n+from typing import TYPE_CHECKING, Any, Callable, Optional, cast\n \n from ._chat import Chat\n from ._model import Model, as_model\n@@ -170,12 +170,16 @@ def _chat_perform_args(\n             del kwargs2[\"stream_options\"]\n \n         # Mistral wants random_seed, not seed\n-        if seed := kwargs2.pop(\"seed\", None):\n-            if isinstance(seed, int):\n-                kwargs2[\"extra_body\"] = {\"random_seed\": seed}\n-            elif seed is not None:\n+        seed = kwargs2.pop(\"seed\", None)\n+        if seed is not None:\n+            if not isinstance(seed, int):\n                 raise ValueError(\n                     \"MistralProvider only accepts an integer seed, or None.\"\n                 )\n+            extra_body: dict[str, Any] = dict(\n+                cast(\"dict[str, Any]\", kwargs2.get(\"extra_body\") or {})\n+            )\n+            extra_body[\"random_seed\"] = seed\n+            kwargs2[\"extra_body\"] = extra_body\n \n         return kwargs2"
+  },
+  {
+   "filename": "tests/test_provider_mistral.py",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -81,3 +81,24 @@ def test_mistral_model_list():\n     assert len(models) > 0\n     assert \"id\" in models[0]\n     assert all(isinstance(m.get(\"max_context_length\"), int) for m in models)\n+\n+\n+def test_mistral_seed_zero_is_sent_as_random_seed():\n+    chat = ChatMistral(api_key=\"key\", seed=0)\n+    args = chat.provider._chat_perform_args(\n+        False, [], {}, model=chat.get_model_object()\n+    )\n+    assert \"seed\" not in args\n+    assert args[\"extra_body\"] == {\"random_seed\": 0}\n+\n+\n+def test_mistral_seed_keeps_user_extra_body():\n+    chat = ChatMistral(api_key=\"key\", seed=7)\n+    args = chat.provider._chat_perform_args(\n+        False,\n+        [],\n+        {},\n+        kwargs={\"extra_body\": {\"safe_prompt\": True}},\n+        model=chat.get_model_object(),\n+    )\n+    assert args[\"extra_body\"] == {\"safe_prompt\": True, \"random_seed\": 7}"
+  }
+ ],
+ "test_files": [
+  "tests/test_provider_mistral.py"
+ ]
+}

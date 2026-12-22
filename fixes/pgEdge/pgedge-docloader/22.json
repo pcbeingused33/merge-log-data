@@ -1,0 +1,40 @@
+{
+ "repo": "pgEdge/pgedge-docloader",
+ "number": 22,
+ "url": "https://github.com/pgEdge/pgedge-docloader/pull/22",
+ "title": "fix: quote schema-qualified table names correctly",
+ "merged_at": "2026-12-22T15:05:35Z",
+ "files": [
+  {
+   "filename": "docs/changelog.md",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -39,6 +39,11 @@ and this project adheres to\n \n ### Fixed\n \n+- A schema-qualified table name, such as\n+  `--db-table myschema.documents`, now works; previously it\n+  was treated as a single name and the table was not found.\n+  As a result, a table whose own name contains a dot can no\n+  longer be used\n - Database connection settings containing spaces, single\n   quotes or backslashes, such as a password, are now quoted\n   correctly; previously they could break the connection or"
+  },
+  {
+   "filename": "docs/configuration.md",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -112,7 +112,10 @@ Use the following options to specify details about the database connection:\n | db-name    | Yes      | Database name                                                             | —           |\n | db-user    | Yes      | Database username                                                         | —           |\n | db-sslmode | No       | SSL mode (disable, allow, prefer, require, verify-ca, verify-full)        | prefer      |\n-| db-table   | Yes      | Target table name                                                         | —           |\n+| db-table   | Yes      | Target table, as `table` or `schema.table`                                | —           |\n+\n+A dot in `db-table` always separates the schema from the table, so a schema\n+or table whose own name contains a dot is not supported.\n \n Use the following options to specify details about the SSL/TLS configuration:\n "
+  },
+  {
+   "filename": "internal/database/database.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 3,
+   "patch": "@@ -125,7 +125,7 @@ func (c *Client) updateDocument(ctx context.Context, tx pgx.Tx, doc *types.Docum\n \t}\n \n \tcheckQuery := fmt.Sprintf(\"SELECT COUNT(*) FROM %s WHERE %s = $1\",\n-\t\tpgx.Identifier{c.config.DBTable}.Sanitize(),\n+\t\tc.tableIdentifier(),\n \t\tpgx.Identifier{c.config.ColumnFileName}.Sanitize())\n \n \tvar count int\n@@ -222,7 +222,7 @@ func (c *Client) buildInsertQuery(doc *types.Document) (string, []interface{}) {\n \t}\n \n \tquery := fmt.Sprintf(\"INSERT INTO %s (%s) VALUES (%s)\",\n-\t\tpgx.Identifier{c.config.DBTable}.Sanitize(),\n+\t\tc.tableIdentifier(),\n \t\tstrings.Join(columns, \", \"),\n \t\tstrings.Join(placeholders, \", \"))\n \n@@ -283,14 +283,18 @@ func (c *Client) buildUpdateQuery(doc *types.Document) (string, []interface{}) {\n \targs = append(args, doc.FileName)\n \n \tquery := fmt.Sprintf(\"UPDATE %s SET %s WHERE %s = $%d\",\n-\t\tpgx.Identifier{c.config.DBTable}.Sanitize(),\n+\t\tc.tableIdentifier(),\n \t\tstrings.Join(setClauses, \", \"),\n \t\tpgx.Identifier{c.config.ColumnFileName}.Sanitize(),\n \t\targIndex)\n \n \treturn query, args\n }\n \n+func (c *Client) tableIdentifier() string {\n+\treturn pgx.Identifier(strings.Split(c.config.DBTable, \".\")).Sanitize()\n+}\n+\n // buildConnectionString builds a PostgreSQL keyword/value connection\n // string. Every value is passed through quoteConnValue so that one\n // containing spaces or quotes, such as a password, cannot break the"
+  },
+  {
+   "filename": "internal/database/database_test.go",
+   "status": "modified",
+   "additions": 65,
+   "deletions": 0,
+   "patch": "@@ -10,6 +10,8 @@\n package database\n \n import (\n+\t\"context\"\n+\t\"reflect\"\n \t\"testing\"\n \t\"time\"\n \n@@ -285,3 +287,66 @@ func TestBuildUpdateQuery(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+// existenceTx captures the existence query without requiring a PostgreSQL server.\n+type existenceTx struct {\n+\tpgx.Tx\n+\tquery string\n+\targs  []interface{}\n+}\n+\n+func (tx *existenceTx) QueryRow(_ context.Context, query string, args ...interface{}) pgx.Row {\n+\ttx.query, tx.args = query, args\n+\treturn missingDocumentRow{}\n+}\n+\n+type missingDocumentRow struct{}\n+\n+func (missingDocumentRow) Scan(dest ...interface{}) error {\n+\t*dest[0].(*int) = 0\n+\treturn nil\n+}\n+\n+func TestTableNames(t *testing.T) {\n+\ttests := []struct{ name, table, want string }{\n+\t\t{\"unqualified\", \"documents\", `\"documents\"`},\n+\t\t{\"qualified\", \"myschema.documents\", `\"myschema\".\"documents\"`},\n+\t\t{\"mixed case\", \"MySchema.Documents\", `\"MySchema\".\"Documents\"`},\n+\t}\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tclient := &Client{config: &types.Config{\n+\t\t\t\tDBTable: tt.table, ColumnDocTitle: \"doc.title\", ColumnFileName: \"filename\",\n+\t\t\t}}\n+\t\t\tdoc := &types.Document{Title: \"title\", FileName: \"test.md\"}\n+\t\t\tquery, args := client.buildInsertQuery(doc)\n+\t\t\twant := \"INSERT INTO \" + tt.want + ` (\"doc.title\", \"filename\") VALUES ($1, $2)`\n+\t\t\tif query != want {\n+\t\t\t\tt.Errorf(\"insert: got %s, want %s\", query, want)\n+\t\t\t}\n+\t\t\tif !reflect.DeepEqual(args, []interface{}{doc.Title, doc.FileName}) {\n+\t\t\t\tt.Errorf(\"insert args: %v\", args)\n+\t\t\t}\n+\t\t\tquery, args = client.buildUpdateQuery(doc)\n+\t\t\twant = \"UPDATE \" + tt.want + ` SET \"doc.title\" = $1 WHERE \"filename\" = $2`\n+\t\t\tif query != want {\n+\t\t\t\tt.Errorf(\"update: got %s, want %s\", query, want)\n+\t\t\t}\n+\t\t\tif !reflect.DeepEqual(args, []interface{}{doc.Title, doc.FileName}) {\n+\t\t\t\tt.Errorf(\"update args: %v\", args)\n+\t\t\t}\n+\t\t\ttx := &existenceTx{}\n+\t\t\tupdated, err := client.updateDocument(context.Background(), tx, doc)\n+\t\t\tif err != nil || updated {\n+\t\t\t\tt.Fatalf(\"updateDocument = %v, %v\", updated, err)\n+\t\t\t}\n+\t\t\twant = \"SELECT COUNT(*) FROM \" + tt.want + ` WHERE \"filename\" = $1`\n+\t\t\tif tx.query != want {\n+\t\t\t\tt.Errorf(\"existence: got %s, want %s\", tx.query, want)\n+\t\t\t}\n+\t\t\tif !reflect.DeepEqual(tx.args, []interface{}{doc.FileName}) {\n+\t\t\t\tt.Errorf(\"existence args: %v\", tx.args)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/database/database_test.go"
+ ]
+}

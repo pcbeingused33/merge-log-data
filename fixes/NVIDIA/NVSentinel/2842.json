@@ -1,0 +1,26 @@
+{
+ "repo": "NVIDIA/NVSentinel",
+ "number": 2842,
+ "url": "https://github.com/NVIDIA/NVSentinel/pull/2842",
+ "title": "fix(store-client): stop MongoDB watcher retry sleeps on context cancel",
+ "merged_at": "2026-12-22T16:26:55Z",
+ "files": [
+  {
+   "filename": "store-client/pkg/datastore/providers/mongodb/watcher/watch_store.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 2,
+   "patch": "@@ -931,7 +931,14 @@ func (w *ChangeStreamWatcher) MarkProcessed(ctx context.Context, token []byte) e\n \n \t\tslog.Warn(\"Failed to store resume token for client, retrying\",\n \t\t\t\"client\", w.clientName, \"error\", err)\n-\t\ttime.Sleep(w.resumeTokenUpdateInterval)\n+\n+\t\ttimer := time.NewTimer(w.resumeTokenUpdateInterval)\n+\t\tselect {\n+\t\tcase <-ctx.Done():\n+\t\t\ttimer.Stop()\n+\t\t\treturn fmt.Errorf(\"storing resume token for client %s cancelled: %w\", w.clientName, ctx.Err())\n+\t\tcase <-timer.C:\n+\t\t}\n \t}\n }\n \n@@ -1040,7 +1047,13 @@ func confirmConnectivityWithDBAndCollection(ctx context.Context, client *mongo.C\n \t\t\tbreak\n \t\t}\n \n-\t\ttime.Sleep(pingInterval)\n+\t\ttimer := time.NewTimer(pingInterval)\n+\t\tselect {\n+\t\tcase <-ctx.Done():\n+\t\t\ttimer.Stop()\n+\t\t\treturn fmt.Errorf(\"ping to database %s cancelled: %w\", mongoDbName, ctx.Err())\n+\t\tcase <-timer.C:\n+\t\t}\n \t}\n \n \tcoll, err := client.Database(mongoDbName).ListCollectionNames(ctx, bson.D{{Key: \"name\", Value: mongoDbCollection}})"
+  },
+  {
+   "filename": "store-client/pkg/datastore/providers/mongodb/watcher/watch_store_test.go",
+   "status": "modified",
+   "additions": 47,
+   "deletions": 0,
+   "patch": "@@ -33,6 +33,7 @@ import (\n \t\"github.com/stretchr/testify/require\"\n \t\"go.mongodb.org/mongo-driver/v2/bson\"\n \t\"go.mongodb.org/mongo-driver/v2/mongo\"\n+\t\"go.mongodb.org/mongo-driver/v2/mongo/options\"\n \t\"sigs.k8s.io/controller-runtime/pkg/certwatcher\"\n )\n \n@@ -765,3 +766,49 @@ func TestNewChangeStreamWatcher_ValidationErrors(t *testing.T) {\n \t\trequire.Contains(t, err.Error(), \"invalid ping interval value, value must be less than ping timeout\")\n \t})\n }\n+\n+func TestMarkProcessed_ContextCanceledDuringRetrySleep(t *testing.T) {\n+\tclient, err := mongo.Connect(options.Client().ApplyURI(\"mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=50\"))\n+\trequire.NoError(t, err)\n+\tdefer func() {\n+\t\trequire.NoError(t, client.Disconnect(context.Background()))\n+\t}()\n+\n+\ttoken, err := bson.Marshal(bson.M{\"_data\": \"test-token\"})\n+\trequire.NoError(t, err)\n+\n+\tw := &ChangeStreamWatcher{\n+\t\tclientName:                \"test-client\",\n+\t\tresumeTokenCol:            client.Database(\"testdb\").Collection(\"tokens\"),\n+\t\tresumeTokenUpdateTimeout:  5 * time.Second,\n+\t\tresumeTokenUpdateInterval: 2 * time.Second,\n+\t}\n+\n+\tctx, cancel := context.WithCancel(context.Background())\n+\tcancel()\n+\n+\tstart := time.Now()\n+\terr = w.MarkProcessed(ctx, token)\n+\telapsed := time.Since(start)\n+\n+\trequire.ErrorIs(t, err, context.Canceled)\n+\trequire.Less(t, elapsed, 500*time.Millisecond)\n+}\n+\n+func TestConfirmConnectivityWithDBAndCollection_ContextCanceledDuringRetrySleep(t *testing.T) {\n+\tclient, err := mongo.Connect(options.Client().ApplyURI(\"mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=50\"))\n+\trequire.NoError(t, err)\n+\tdefer func() {\n+\t\trequire.NoError(t, client.Disconnect(context.Background()))\n+\t}()\n+\n+\tctx, cancel := context.WithCancel(context.Background())\n+\tcancel()\n+\n+\tstart := time.Now()\n+\terr = confirmConnectivityWithDBAndCollection(ctx, client, \"testdb\", \"testcoll\", 5*time.Second, 2*time.Second)\n+\telapsed := time.Since(start)\n+\n+\trequire.ErrorIs(t, err, context.Canceled)\n+\trequire.Less(t, elapsed, 500*time.Millisecond)\n+}"
+  }
+ ],
+ "test_files": [
+  "store-client/pkg/datastore/providers/mongodb/watcher/watch_store_test.go"
+ ]
+}

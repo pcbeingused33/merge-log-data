@@ -1,0 +1,26 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 941,
+ "url": "https://github.com/labring/aiproxy/pull/941",
+ "title": "fix(openai): report mid-stream read errors in TTS SSE wrapping instead of emitting done",
+ "merged_at": "2026-12-22T15:01:37Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/openai/tts.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -138,7 +138,11 @@ func TTSHandler(\n \tif sseFormat {\n \t\t_, err := io.Copy(render.NewOpenaiAudioDataWriter(c), reader)\n \t\tif err != nil {\n-\t\t\tlog.Warnf(\"write response body failed: %v\", err)\n+\t\t\tlog.Error(\"error reading TTS stream: \" + err.Error())\n+\n+\t\t\t_ = render.OpenaiObjectData(c, streamReadError(meta, err))\n+\n+\t\t\treturn adaptor.DoResponseResult{Usage: usage.ToModelUsage()}, nil\n \t\t}\n \n \t\trender.OpenaiAudioDone(c, usage)"
+  },
+  {
+   "filename": "core/relay/adaptor/openai/tts_test.go",
+   "status": "modified",
+   "additions": 37,
+   "deletions": 0,
+   "patch": "@@ -357,3 +357,40 @@ func TestTTSHandlerForwardsSpeech(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestTTSHandlerSSEMidStreamReadError(t *testing.T) {\n+\tt.Parallel()\n+\n+\trecorder := httptest.NewRecorder()\n+\tc, _ := gin.CreateTestContext(recorder)\n+\tc.Request = httptest.NewRequestWithContext(\n+\t\tt.Context(),\n+\t\thttp.MethodPost,\n+\t\t\"/v1/audio/speech\",\n+\t\tnil,\n+\t)\n+\n+\tmt := meta.NewMeta(nil, mode.AudioSpeech, \"tts-1\", model.ModelConfig{})\n+\tmt.Set(\"stream_format\", \"sse\")\n+\tmt.RequestUsage.InputTokens = 11\n+\n+\tresp := &http.Response{\n+\t\tStatusCode: http.StatusOK,\n+\t\tHeader:     http.Header{\"Content-Type\": {\"audio/mpeg\"}},\n+\t\tBody: io.NopCloser(\n+\t\t\tio.MultiReader(\n+\t\t\t\tstrings.NewReader(\"raw-mp3\"),\n+\t\t\t\t&failingStreamReader{err: io.ErrUnexpectedEOF},\n+\t\t\t),\n+\t\t),\n+\t}\n+\n+\tresult, err := openai.TTSHandler(mt, c, resp)\n+\trequire.Nil(t, err)\n+\tassert.EqualValues(t, 11, result.Usage.TotalTokens)\n+\n+\tbody := recorder.Body.String()\n+\tassert.Contains(t, body, base64.StdEncoding.EncodeToString([]byte(\"raw-mp3\")))\n+\tassert.NotContains(t, body, \"speech.audio.done\")\n+\tassert.Contains(t, body, `\"error\"`)\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/openai/tts_test.go"
+ ]
+}

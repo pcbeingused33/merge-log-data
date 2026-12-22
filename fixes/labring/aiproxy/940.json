@@ -1,0 +1,26 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 940,
+ "url": "https://github.com/labring/aiproxy/pull/940",
+ "title": "fix(openai): preserve upstream status code in DeleteResponseHandler",
+ "merged_at": "2026-12-22T15:01:18Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/openai/response.go",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 3,
+   "patch": "@@ -990,9 +990,22 @@ func DeleteResponseHandler(\n \n \tdefer resp.Body.Close()\n \n-\tc.Writer.Header().Set(\"Content-Type\", resp.Header.Get(\"Content-Type\"))\n-\tc.Writer.Header().Set(\"Content-Length\", resp.Header.Get(\"Content-Length\"))\n-\tc.Status(http.StatusNoContent)\n+\tif resp.StatusCode == http.StatusNoContent {\n+\t\tc.Status(http.StatusNoContent)\n+\t\tc.Writer.WriteHeaderNow()\n+\n+\t\treturn adaptor.DoResponseResult{}, nil\n+\t}\n+\n+\tif contentType := resp.Header.Get(\"Content-Type\"); contentType != \"\" {\n+\t\tc.Writer.Header().Set(\"Content-Type\", contentType)\n+\t}\n+\n+\tif contentLength := resp.Header.Get(\"Content-Length\"); contentLength != \"\" {\n+\t\tc.Writer.Header().Set(\"Content-Length\", contentLength)\n+\t}\n+\n+\tc.Status(resp.StatusCode)\n \t_, _ = io.Copy(c.Writer, resp.Body)\n \n \treturn adaptor.DoResponseResult{}, nil"
+  },
+  {
+   "filename": "core/relay/adaptor/openai/response_test.go",
+   "status": "modified",
+   "additions": 65,
+   "deletions": 0,
+   "patch": "@@ -1436,3 +1436,68 @@ func TestConvertResponseRequestStoresImageGenerationFlag(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestDeleteResponseHandler(t *testing.T) {\n+\tt.Parallel()\n+\tgin.SetMode(gin.TestMode)\n+\n+\tt.Run(\"preserves 200 OK status and JSON body\", func(t *testing.T) {\n+\t\tt.Parallel()\n+\n+\t\tbody := `{\"id\":\"resp_123\",\"object\":\"response.deleted\",\"deleted\":true}`\n+\t\trecorder := httptest.NewRecorder()\n+\t\tctx, _ := gin.CreateTestContext(recorder)\n+\t\tresp := &http.Response{\n+\t\t\tStatusCode: http.StatusOK,\n+\t\t\tHeader: http.Header{\n+\t\t\t\t\"Content-Type\":   {\"application/json\"},\n+\t\t\t\t\"Content-Length\": {\"60\"},\n+\t\t\t},\n+\t\t\tBody: io.NopCloser(strings.NewReader(body)),\n+\t\t}\n+\n+\t\t_, err := DeleteResponseHandler(&meta.Meta{Mode: mode.ResponsesDelete}, ctx, resp)\n+\t\trequire.Nil(t, err)\n+\t\tassert.Equal(t, http.StatusOK, recorder.Code)\n+\t\tassert.Equal(t, \"application/json\", recorder.Header().Get(\"Content-Type\"))\n+\t\tassert.Equal(t, \"60\", recorder.Header().Get(\"Content-Length\"))\n+\t\tassert.Equal(t, body, recorder.Body.String())\n+\t})\n+\n+\tt.Run(\"preserves 204 No Content without body\", func(t *testing.T) {\n+\t\tt.Parallel()\n+\n+\t\trecorder := httptest.NewRecorder()\n+\t\tctx, _ := gin.CreateTestContext(recorder)\n+\t\tresp := &http.Response{\n+\t\t\tStatusCode: http.StatusNoContent,\n+\t\t\tHeader:     make(http.Header),\n+\t\t\tBody:       io.NopCloser(http.NoBody),\n+\t\t}\n+\n+\t\t_, err := DeleteResponseHandler(&meta.Meta{Mode: mode.ResponsesDelete}, ctx, resp)\n+\t\trequire.Nil(t, err)\n+\t\tassert.Equal(t, http.StatusNoContent, recorder.Code)\n+\t\tassert.Empty(t, recorder.Header().Get(\"Content-Type\"))\n+\t\tassert.Empty(t, recorder.Header().Get(\"Content-Length\"))\n+\t\tassert.Empty(t, recorder.Body.String())\n+\t})\n+\n+\tt.Run(\"returns error on non-success status\", func(t *testing.T) {\n+\t\tt.Parallel()\n+\n+\t\trecorder := httptest.NewRecorder()\n+\t\tctx, _ := gin.CreateTestContext(recorder)\n+\t\tresp := &http.Response{\n+\t\t\tStatusCode: http.StatusNotFound,\n+\t\t\tHeader: http.Header{\n+\t\t\t\t\"Content-Type\": {\"application/json\"},\n+\t\t\t},\n+\t\t\tBody: io.NopCloser(strings.NewReader(`{\"error\":{\"message\":\"not found\"}}`)),\n+\t\t}\n+\n+\t\t_, err := DeleteResponseHandler(&meta.Meta{Mode: mode.ResponsesDelete}, ctx, resp)\n+\t\trequire.NotNil(t, err)\n+\t\tassert.Equal(t, http.StatusNotFound, err.StatusCode())\n+\t})\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/openai/response_test.go"
+ ]
+}

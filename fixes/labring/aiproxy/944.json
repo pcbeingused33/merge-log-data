@@ -1,0 +1,48 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 944,
+ "url": "https://github.com/labring/aiproxy/pull/944",
+ "title": "fix(anthropic): omit sampling params for Claude Opus 4.7+ in OpenAI and Gemini conversion",
+ "merged_at": "2026-12-22T15:04:43Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/anthropic/gemini.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 5,
+   "patch": "@@ -140,11 +140,7 @@ func ConvertGeminiRequestToStruct(\n \t}\n \n \tapplyThinkingConstraints(&claudeReq, toolChoiceType, maxTokensWithoutThinking)\n-\n-\tif claudeReq.Temperature != nil && claudeReq.TopP != nil {\n-\t\t// Claude does not allow both temperature and top_p to be specified\n-\t\tclaudeReq.TopP = nil\n-\t}\n+\tapplySamplingConstraints(resolvedModel, &claudeReq)\n \n \treturn &claudeReq, nil\n }"
+  },
+  {
+   "filename": "core/relay/adaptor/anthropic/gemini_test.go",
+   "status": "modified",
+   "additions": 48,
+   "deletions": 0,
+   "patch": "@@ -329,6 +329,54 @@ func TestConvertGeminiRequestToStruct_NormalizesThinkingForAdaptiveModels(t *tes\n \t}\n }\n \n+func TestConvertGeminiRequestToStruct_Opus47OmitsSamplingParams(t *testing.T) {\n+\trequestJSON := `{\n+\t\t\"contents\": [\n+\t\t\t{\n+\t\t\t\t\"role\": \"user\",\n+\t\t\t\t\"parts\": [{\"text\": \"Hello\"}]\n+\t\t\t}\n+\t\t],\n+\t\t\"generationConfig\": {\n+\t\t\t\"temperature\": 0.7,\n+\t\t\t\"topP\": 0.9\n+\t\t}\n+\t}`\n+\n+\treq, err := http.NewRequestWithContext(\n+\t\tcontext.Background(),\n+\t\thttp.MethodPost,\n+\t\t\"/v1beta/models/claude-opus-4-7:generateContent\",\n+\t\tstrings.NewReader(requestJSON),\n+\t)\n+\tif err != nil {\n+\t\tt.Fatalf(\"failed to create request: %v\", err)\n+\t}\n+\n+\treq.Header.Set(\"Content-Type\", \"application/json\")\n+\n+\tm := &meta.Meta{\n+\t\tActualModel: \"claude-opus-4-7\",\n+\t}\n+\n+\tclaudeReq, err := anthropic.ConvertGeminiRequestToStruct(m, req)\n+\tif err != nil {\n+\t\tt.Fatalf(\"ConvertGeminiRequestToStruct failed: %v\", err)\n+\t}\n+\n+\tif claudeReq.Temperature != nil {\n+\t\tt.Fatalf(\"expected Temperature to be nil, got %v\", *claudeReq.Temperature)\n+\t}\n+\n+\tif claudeReq.TopP != nil {\n+\t\tt.Fatalf(\"expected TopP to be nil, got %v\", *claudeReq.TopP)\n+\t}\n+\n+\tif claudeReq.TopK != 0 {\n+\t\tt.Fatalf(\"expected TopK to be 0, got %d\", claudeReq.TopK)\n+\t}\n+}\n+\n func TestClaudeGeminiUsageIncludesCache(t *testing.T) {\n \tm := &meta.Meta{ActualModel: \"claude-sonnet-4\"}\n \tusage := relaymodel.ClaudeUsage{"
+  },
+  {
+   "filename": "core/relay/adaptor/anthropic/openai.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 5,
+   "patch": "@@ -213,11 +213,7 @@ func openAIConvertRequest(\n \t}\n \n \tapplyThinkingConstraints(&claudeRequest, toolChoiceType, maxTokensWithoutThinking)\n-\n-\tif claudeRequest.Temperature != nil && claudeRequest.TopP != nil {\n-\t\t// Claude does not allow both temperature and top_p to be specified\n-\t\tclaudeRequest.TopP = nil\n-\t}\n+\tapplySamplingConstraints(resolvedModel, &claudeRequest)\n \n \tdisableAutoImageURLToBase64 := autoImageURLToBase64Disabled(meta, adaptorConfig)\n "
+  },
+  {
+   "filename": "core/relay/adaptor/anthropic/openai_test.go",
+   "status": "modified",
+   "additions": 120,
+   "deletions": 0,
+   "patch": "@@ -635,6 +635,126 @@ func TestOpenAIConvertRequest_UsesOriginModelNameFirst(t *testing.T) {\n \tassert.Equal(t, \"low\", *claudeReq.OutputConfig.Effort)\n }\n \n+func TestOpenAIConvertRequest_Opus47OmitsSamplingParams(t *testing.T) {\n+\tt.Run(\"without thinking\", func(t *testing.T) {\n+\t\tm := &meta.Meta{\n+\t\t\tActualModel: \"claude-opus-4-7\",\n+\t\t\tOriginModel: \"claude-opus-4-7\",\n+\t\t\tMode:        mode.ChatCompletions,\n+\t\t}\n+\n+\t\treqBody := relaymodel.ClaudeOpenAIRequest{\n+\t\t\tModel:       \"claude-opus-4-7\",\n+\t\t\tTemperature: new(0.7),\n+\t\t\tTopP:        new(0.9),\n+\t\t\tTopK:        40,\n+\t\t\tMessages: []*relaymodel.ClaudeOpenaiMessage{\n+\t\t\t\t{\n+\t\t\t\t\tMessage: relaymodel.Message{\n+\t\t\t\t\t\tRole:    relaymodel.RoleUser,\n+\t\t\t\t\t\tContent: \"hello\",\n+\t\t\t\t\t},\n+\t\t\t\t},\n+\t\t\t},\n+\t\t}\n+\n+\t\tdata, err := sonic.Marshal(reqBody)\n+\t\trequire.NoError(t, err)\n+\n+\t\treq, err := http.NewRequestWithContext(\n+\t\t\tt.Context(),\n+\t\t\thttp.MethodPost,\n+\t\t\t\"http://localhost/v1/chat/completions\",\n+\t\t\tbytes.NewBuffer(data),\n+\t\t)\n+\t\trequire.NoError(t, err)\n+\n+\t\tclaudeReq, err := anthropic.OpenAIConvertRequest(m, req)\n+\t\trequire.NoError(t, err)\n+\t\tassert.Nil(t, claudeReq.Temperature)\n+\t\tassert.Nil(t, claudeReq.TopP)\n+\t\tassert.Equal(t, 0, claudeReq.TopK)\n+\t})\n+\n+\tt.Run(\"with adaptive thinking and high top_p\", func(t *testing.T) {\n+\t\tm := &meta.Meta{\n+\t\t\tActualModel: \"claude-opus-4-7\",\n+\t\t\tOriginModel: \"claude-opus-4-7\",\n+\t\t\tMode:        mode.ChatCompletions,\n+\t\t}\n+\n+\t\treqBody := relaymodel.ClaudeOpenAIRequest{\n+\t\t\tModel:           \"claude-opus-4-7\",\n+\t\t\tReasoningEffort: new(\"low\"),\n+\t\t\tTopP:            new(0.98),\n+\t\t\tMessages: []*relaymodel.ClaudeOpenaiMessage{\n+\t\t\t\t{\n+\t\t\t\t\tMessage: relaymodel.Message{\n+\t\t\t\t\t\tRole:    relaymodel.RoleUser,\n+\t\t\t\t\t\tContent: \"hello\",\n+\t\t\t\t\t},\n+\t\t\t\t},\n+\t\t\t},\n+\t\t}\n+\n+\t\tdata, err := sonic.Marshal(reqBody)\n+\t\trequire.NoError(t, err)\n+\n+\t\treq, err := http.NewRequestWithContext(\n+\t\t\tt.Context(),\n+\t\t\thttp.MethodPost,\n+\t\t\t\"http://localhost/v1/chat/completions\",\n+\t\t\tbytes.NewBuffer(data),\n+\t\t)\n+\t\trequire.NoError(t, err)\n+\n+\t\tclaudeReq, err := anthropic.OpenAIConvertRequest(m, req)\n+\t\trequire.NoError(t, err)\n+\t\tassert.Nil(t, claudeReq.Temperature)\n+\t\tassert.Nil(t, claudeReq.TopP)\n+\t\tassert.Equal(t, 0, claudeReq.TopK)\n+\t})\n+\n+\tt.Run(\"older model keeps sampling params\", func(t *testing.T) {\n+\t\tm := &meta.Meta{\n+\t\t\tActualModel: \"claude-opus-4-6\",\n+\t\t\tOriginModel: \"claude-opus-4-6\",\n+\t\t\tMode:        mode.ChatCompletions,\n+\t\t}\n+\n+\t\treqBody := relaymodel.ClaudeOpenAIRequest{\n+\t\t\tModel:       \"claude-opus-4-6\",\n+\t\t\tTemperature: new(0.7),\n+\t\t\tTopK:        40,\n+\t\t\tMessages: []*relaymodel.ClaudeOpenaiMessage{\n+\t\t\t\t{\n+\t\t\t\t\tMessage: relaymodel.Message{\n+\t\t\t\t\t\tRole:    relaymodel.RoleUser,\n+\t\t\t\t\t\tContent: \"hello\",\n+\t\t\t\t\t},\n+\t\t\t\t},\n+\t\t\t},\n+\t\t}\n+\n+\t\tdata, err := sonic.Marshal(reqBody)\n+\t\trequire.NoError(t, err)\n+\n+\t\treq, err := http.NewRequestWithContext(\n+\t\t\tt.Context(),\n+\t\t\thttp.MethodPost,\n+\t\t\t\"http://localhost/v1/chat/completions\",\n+\t\t\tbytes.NewBuffer(data),\n+\t\t)\n+\t\trequire.NoError(t, err)\n+\n+\t\tclaudeReq, err := anthropic.OpenAIConvertRequest(m, req)\n+\t\trequire.NoError(t, err)\n+\t\trequire.NotNil(t, claudeReq.Temperature)\n+\t\tassert.InDelta(t, 0.7, *claudeReq.Temperature, 1e-9)\n+\t\tassert.Equal(t, 40, claudeReq.TopK)\n+\t})\n+}\n+\n func TestResponse2OpenAI_StopReasonMapping(t *testing.T) {\n \tcases := map[string]string{\n \t\t\"end_turn\":                      \"stop\","
+  },
+  {
+   "filename": "core/relay/adaptor/anthropic/utils.go",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 0,
+   "patch": "@@ -268,6 +268,24 @@ func applyThinkingConstraints(\n \t}\n }\n \n+// applySamplingConstraints clears sampling parameters that Claude rejects on\n+// models where custom sampling is unsupported (Opus 4.7+) and drops top_p when\n+// both temperature and top_p are set.\n+func applySamplingConstraints(model string, request *relaymodel.ClaudeRequest) {\n+\tif isClaudeAdaptiveOnlyModel(model) {\n+\t\trequest.Temperature = nil\n+\t\trequest.TopP = nil\n+\t\trequest.TopK = 0\n+\n+\t\treturn\n+\t}\n+\n+\tif request.Temperature != nil && request.TopP != nil {\n+\t\t// Claude does not allow both temperature and top_p to be specified\n+\t\trequest.TopP = nil\n+\t}\n+}\n+\n // adjustThinkingBudgetTokens adjusts thinking.budget_tokens to ensure it's less than max_tokens\n // according to the following rules:\n // 1. If budget_tokens is 0 or >= max_tokens, set it to max_tokens / 2"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/anthropic/gemini_test.go",
+  "core/relay/adaptor/anthropic/openai_test.go"
+ ]
+}

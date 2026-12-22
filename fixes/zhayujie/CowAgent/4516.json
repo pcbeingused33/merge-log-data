@@ -1,0 +1,48 @@
+{
+ "repo": "zhayujie/CowAgent",
+ "number": 4516,
+ "url": "https://github.com/zhayujie/CowAgent/pull/4516",
+ "title": "fix: adapt versioned DashScope and MiniMax api_base in embeddings and image generation",
+ "merged_at": "2026-12-22T15:50:23Z",
+ "files": [
+  {
+   "filename": "agent/memory/embedding/factory.py",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -15,6 +15,7 @@\n \n import hashlib\n import os\n+import re\n import threading\n import time\n \n@@ -291,6 +292,16 @@ def _resolve_api_base(provider_key: str, default_base: str) -> str:\n         from models.cowagent_provider import resolve_cowagent_credentials\n         return resolve_cowagent_credentials()[1]\n \n+    # `dashscope_api_base` is the SDK form used by chat (`<root>/api/v1`), while\n+    # embeddings are served by the OpenAI-compatible route on the same host.\n+    if provider_key == \"dashscope\":\n+        raw_base = conf().get(\"dashscope_api_base\")\n+        value = raw_base.strip().rstrip(\"/\") if isinstance(raw_base, str) else \"\"\n+        if not value:\n+            return default_base\n+        root = re.sub(r\"/(api|compatible-mode)/v1$\", \"\", value)\n+        return f\"{root}/compatible-mode/v1\"\n+\n     base_map = {\n         \"openai\":    \"open_ai_api_base\",\n         \"linkai\":    \"linkai_api_base\","
+  },
+  {
+   "filename": "config.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 5,
+   "patch": "@@ -656,11 +656,11 @@ def _quarantine_corrupted_config(config_path):\n })\n \n # Variables this module writes from config but never reads back into it.\n-# skills/image-generation/scripts/generate.py treats DASHSCOPE_API_BASE and\n-# MINIMAX_API_BASE as host roots and appends `/api/v1`, `/v1` itself, while\n-# dashscope_bot / minimax_bot expect the versioned base already in the value.\n-# The two consumers disagree on the format, so importing one would break chat\n-# for whoever exported it in the skill's shape.\n+# skills/image-generation/scripts/generate.py accepts DASHSCOPE_API_BASE and\n+# MINIMAX_API_BASE with or without the version path, but dashscope_bot /\n+# minimax_bot expect the versioned base already in the value. A bare host root\n+# is valid for the skill only, so importing one would break chat for whoever\n+# exported it in that shape.\n EXPORT_ONLY_ENV = frozenset({\n     \"dashscope_api_base\",\n     \"minimax_api_base\","
+  },
+  {
+   "filename": "skills/image-generation/scripts/generate.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 2,
+   "patch": "@@ -891,7 +891,9 @@ class QwenProvider(ImageProvider):\n \n     def __init__(self, api_key: str, api_base: str, model: str):\n         self.api_key = api_key\n-        self.api_base = api_base.rstrip(\"/\")\n+        # The configured base may already carry the SDK's `/api/v1` (the form\n+        # chat needs) or the compatible-mode path; generate() adds its own.\n+        self.api_base = re.sub(r\"/(api|compatible-mode)/v1$\", \"\", api_base.rstrip(\"/\"))\n         self.model = _QWEN_MODEL_ALIASES.get((model or \"\").lower(), model or self.DEFAULT_MODEL)\n \n     def generate(\n@@ -1007,7 +1009,8 @@ class MinimaxProvider(ImageProvider):\n \n     def __init__(self, api_key: str, api_base: str, model: str):\n         self.api_key = api_key\n-        self.api_base = api_base.rstrip(\"/\")\n+        # The configured base may already end in `/v1` (the form chat uses).\n+        self.api_base = re.sub(r\"/v1$\", \"\", api_base.rstrip(\"/\"))\n         self.model = _MINIMAX_MODEL_ALIASES.get((model or \"\").lower(), model or self.DEFAULT_MODEL)\n \n     def generate("
+  },
+  {
+   "filename": "tests/test_config_env_key_registry.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -22,8 +22,8 @@\n   writes them back out on every startup -- a value saved in config.json reverted\n   on the next `load_config()`.\n * `DASHSCOPE_API_BASE` / `MINIMAX_API_BASE` are written but never read back, as\n-  `skills/image-generation/scripts/generate.py` takes them as host roots and\n-  appends `/api/v1` itself while the bots expect the versioned base.\n+  `skills/image-generation/scripts/generate.py` also accepts a bare host root\n+  while the bots expect the versioned base.\n \"\"\"\n import json\n import os\n@@ -100,7 +100,7 @@ def test_every_endpoint_in_the_table_can_be_set_from_the_environment(tmp_path, m\n \n \n def test_the_skill_facing_bases_are_exported_but_never_imported(tmp_path, monkeypatch):\n-    \"\"\"`generate.py` appends `/api/v1` to the host root it reads; the bots don't.\"\"\"\n+    \"\"\"`generate.py` also accepts a bare host root; the bots don't.\"\"\"\n     for name in (\"DASHSCOPE_API_BASE\", \"MINIMAX_API_BASE\"):\n         monkeypatch.setenv(name, \"\")\n     _load_saved(tmp_path, monkeypatch, {"
+  },
+  {
+   "filename": "tests/test_dashscope_api_base_consumers.py",
+   "status": "added",
+   "additions": 76,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,76 @@\n+\"\"\"`dashscope_api_base` holds the SDK form (`https://<host>/api/v1`), which\n+memory embeddings and the image-generation skill have to adapt to their own\n+endpoints. The skill's MiniMax provider has the same issue with a `/v1` base.\"\"\"\n+\n+import importlib.util\n+from pathlib import Path\n+\n+import pytest\n+\n+import config\n+from agent.memory.embedding import factory\n+\n+_SCRIPT = Path(__file__).resolve().parents[1] / \"skills\" / \"image-generation\" / \"scripts\" / \"generate.py\"\n+_spec = importlib.util.spec_from_file_location(\"image_generate_dashscope_base\", _SCRIPT)\n+generate = importlib.util.module_from_spec(_spec)\n+_spec.loader.exec_module(generate)\n+\n+HOST = \"https://dashscope-intl.aliyuncs.com\"\n+DEFAULT = \"https://dashscope.aliyuncs.com/compatible-mode/v1\"\n+\n+\n+@pytest.mark.parametrize(\"configured, expected\", [\n+    (\"\", DEFAULT),\n+    (None, DEFAULT),\n+    (f\"{HOST}/api/v1\", f\"{HOST}/compatible-mode/v1\"),\n+    (f\" {HOST}/api/v1/ \", f\"{HOST}/compatible-mode/v1\"),\n+    (f\"{HOST}/compatible-mode/v1\", f\"{HOST}/compatible-mode/v1\"),\n+    (HOST, f\"{HOST}/compatible-mode/v1\"),\n+])\n+def test_embedding_base_follows_dashscope_api_base(monkeypatch, configured, expected):\n+    monkeypatch.setattr(config, \"config\", config.Config({\"dashscope_api_base\": configured}))\n+\n+    assert factory._resolve_api_base(\"dashscope\", DEFAULT) == expected\n+\n+\n+@pytest.mark.parametrize(\"configured\", [\n+    HOST,\n+    f\"{HOST}/api/v1\",\n+    f\"{HOST}/api/v1/\",\n+    f\"{HOST}/compatible-mode/v1\",\n+])\n+def test_qwen_image_url_has_one_api_version_segment(monkeypatch, configured):\n+    urls = []\n+\n+    def fake_post(url, **kwargs):\n+        urls.append(url)\n+        raise RuntimeError(\"stop after the request\")\n+\n+    monkeypatch.setattr(generate, \"_HAS_REQUESTS\", True)\n+    monkeypatch.setattr(generate, \"requests\", type(\"R\", (), {\"post\": staticmethod(fake_post)}), raising=False)\n+\n+    with pytest.raises(RuntimeError):\n+        generate.QwenProvider(\"key\", configured, \"\").generate(\"a cat\")\n+\n+    assert urls == [f\"{HOST}/api/v1/services/aigc/multimodal-generation/generation\"]\n+\n+\n+@pytest.mark.parametrize(\"configured\", [\n+    \"https://api.minimaxi.com\",\n+    \"https://api.minimaxi.com/v1\",\n+    \"https://api.minimaxi.com/v1/\",\n+])\n+def test_minimax_image_url_has_one_api_version_segment(monkeypatch, configured):\n+    urls = []\n+\n+    def fake_post(url, **kwargs):\n+        urls.append(url)\n+        raise RuntimeError(\"stop after the request\")\n+\n+    monkeypatch.setattr(generate, \"_HAS_REQUESTS\", True)\n+    monkeypatch.setattr(generate, \"requests\", type(\"R\", (), {\"post\": staticmethod(fake_post)}), raising=False)\n+\n+    with pytest.raises(RuntimeError):\n+        generate.MinimaxProvider(\"key\", configured, \"\").generate(\"a cat\")\n+\n+    assert urls == [\"https://api.minimaxi.com/v1/image_generation\"]"
+  }
+ ],
+ "test_files": [
+  "tests/test_config_env_key_registry.py",
+  "tests/test_dashscope_api_base_consumers.py"
+ ]
+}

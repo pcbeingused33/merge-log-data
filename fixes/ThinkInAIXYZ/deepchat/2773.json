@@ -1,0 +1,41 @@
+{
+ "repo": "ThinkInAIXYZ/deepchat",
+ "number": 2773,
+ "url": "https://github.com/ThinkInAIXYZ/deepchat/pull/2773",
+ "title": "fix(ui): ignore IME Enter in two inputs",
+ "merged_at": "2026-12-22T14:29:24Z",
+ "files": [
+  {
+   "filename": "src/renderer/settings/components/SettingsOverview.vue",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -277,7 +277,8 @@ const openActivity = (activity: SettingsActivityRecord) => {\n   })\n }\n \n-const openFirstSearchResult = () => {\n+const openFirstSearchResult = (event: KeyboardEvent) => {\n+  if (event.isComposing || event.keyCode === 229) return\n   const first = searchResults.value[0]\n   if (first) {\n     openRoute(first.routeName)"
+  },
+  {
+   "filename": "src/renderer/src/components/chat/ChatToolInteractionOverlay.vue",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 1,
+   "patch": "@@ -110,7 +110,7 @@\n             :placeholder=\"t('components.messageBlockQuestionRequest.customPlaceholder')\"\n             :aria-label=\"t('components.messageBlockQuestionRequest.customPlaceholder')\"\n             class=\"h-8 min-w-0 flex-1 rounded-md border border-input bg-background px-2.5 text-xs outline-none transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50\"\n-            @keydown.enter.prevent=\"onCustomSubmit\"\n+            @keydown.enter=\"onCustomEnter\"\n           />\n           <DcButton\n             :disabled=\"processing || !customAnswer.trim()\"\n@@ -405,4 +405,10 @@ const onCustomSubmit = () => {\n   if (!answer || props.processing) return\n   emit('respond', { kind: 'question_custom', answerText: answer })\n }\n+\n+const onCustomEnter = (event: KeyboardEvent) => {\n+  if (event.isComposing || event.keyCode === 229) return\n+  event.preventDefault()\n+  onCustomSubmit()\n+}\n </script>"
+  },
+  {
+   "filename": "test/renderer/components/SettingsOverview.test.ts",
+   "status": "added",
+   "additions": 54,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,54 @@\n+import { flushPromises, shallowMount } from '@vue/test-utils'\n+import { defineComponent } from 'vue'\n+import { describe, expect, it, vi } from 'vitest'\n+import SettingsOverview from '../../../src/renderer/settings/components/SettingsOverview.vue'\n+\n+const push = vi.hoisted(() => vi.fn())\n+\n+vi.mock('vue-router', () => ({\n+  useRouter: () => ({ push, hasRoute: () => false }),\n+  useRoute: () => ({ query: {} })\n+}))\n+vi.mock('vue-i18n', () => ({\n+  useI18n: () => ({ t: (key: string) => key, locale: { value: 'en-US' } })\n+}))\n+vi.mock('@api/SettingsClient', () => ({\n+  createSettingsClient: () => ({ listRecentActivity: async () => [] })\n+}))\n+vi.mock('@api/runtime', () => ({\n+  getRuntimeArch: () => 'x64',\n+  getRuntimePlatform: () => 'linux'\n+}))\n+vi.mock('@/stores/providerStore', () => ({ useProviderStore: () => ({ providers: [] }) }))\n+vi.mock('@/stores/modelStore', () => ({ useModelStore: () => ({ enabledModels: [] }) }))\n+vi.mock('@/stores/sync', () => ({ useSyncStore: () => ({}) }))\n+vi.mock('@/stores/ui/agent', () => ({\n+  useAgentStore: () => ({ enabledAgents: [], fetchAgents: async () => {} })\n+}))\n+\n+const passthrough = defineComponent({ template: '<div><slot /></div>' })\n+\n+describe('SettingsOverview search', () => {\n+  it('does not navigate on Enter while an IME composition is active', async () => {\n+    const wrapper = shallowMount(SettingsOverview, {\n+      global: {\n+        stubs: {\n+          SettingsPageShell: passthrough,\n+          InputGroup: passthrough,\n+          InputGroupInput: defineComponent({ template: '<input />' })\n+        }\n+      }\n+    })\n+    await flushPromises()\n+    const input = wrapper.get('input')\n+    ;(wrapper.vm as unknown as { searchQuery: string }).searchQuery = 'a'\n+    await flushPromises()\n+\n+    await input.trigger('keydown', { key: 'Enter', isComposing: true })\n+    await input.trigger('keydown', { key: 'Enter', keyCode: 229 })\n+    expect(push).not.toHaveBeenCalled()\n+\n+    await input.trigger('keydown', { key: 'Enter' })\n+    expect(push).toHaveBeenCalledTimes(1)\n+  })\n+})"
+  },
+  {
+   "filename": "test/renderer/components/message/MessageBlockBasics.test.ts",
+   "status": "modified",
+   "additions": 30,
+   "deletions": 0,
+   "patch": "@@ -319,3 +319,33 @@ describe('MessageBlock basics', () => {\n     expect(wrapper.text()).toContain('common.error.error429')\n   })\n })\n+\n+describe('ChatToolInteractionOverlay custom answer input', () => {\n+  it('does not submit on Enter while an IME composition is active', async () => {\n+    const wrapper = mount(ChatToolInteractionOverlay, {\n+      props: {\n+        interaction: {\n+          messageId: 'm1',\n+          toolCallId: 'tc1',\n+          actionType: 'question_request',\n+          toolName: 'deepchat_question',\n+          toolArgs: '{}',\n+          block: createBlock({\n+            action_type: 'question_request',\n+            status: 'pending',\n+            extra: { questionText: 'Which one?', questionCustom: true }\n+          })\n+        }\n+      }\n+    })\n+    const input = wrapper.get('input[type=\"text\"]')\n+    await input.setValue('中文')\n+\n+    await input.trigger('keydown', { key: 'Enter', isComposing: true })\n+    await input.trigger('keydown', { key: 'Enter', keyCode: 229 })\n+    expect(wrapper.emitted('respond')).toBeUndefined()\n+\n+    await input.trigger('keydown', { key: 'Enter' })\n+    expect(wrapper.emitted('respond')).toEqual([[{ kind: 'question_custom', answerText: '中文' }]])\n+  })\n+})"
+  }
+ ],
+ "test_files": [
+  "test/renderer/components/SettingsOverview.test.ts",
+  "test/renderer/components/message/MessageBlockBasics.test.ts"
+ ]
+}

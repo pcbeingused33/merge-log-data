@@ -1,0 +1,146 @@
+{
+ "repo": "versity/versitygw",
+ "number": 2771,
+ "url": "https://github.com/versity/versitygw/pull/2771",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-11T00:20:10Z",
+   "body": "Requesting changes to the O_TMPFILE overwrite path: the temporary name needs to be unique across the bucket now that it lives in the shared `.sgwtmp`, and errors from `.sgwtmp` should fall back to the object directory instead of failing or retrying the publish. Details inline."
+  },
+  {
+   "role": "member",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-11T00:22:23Z",
+   "body": "Requesting changes to the O_TMPFILE overwrite path: the temporary name needs to be unique across the bucket now that it lives in the shared .sgwtmp, and errors from .sgwtmp should fall back to the object directory instead of failing or retrying the publish. Details inline."
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-14T10:04:05Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-15T11:24:12Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "DISMISSED",
+   "submitted_at": "2026-12-18T23:03:56Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-22T18:50:54Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "member",
+   "path": "backend/posix/with_otmpfile.go",
+   "created_at": "2026-12-11T00:20:10Z",
+   "body": "With this change the temporary name is linked in the bucket's shared `.sgwtmp`, but it's still built from `basename` alone. Before, the name lived in the object's own directory, so only concurrent overwrites of the same key could collide. Now concurrent overwrites of `a/k`, `b/k`, `x/y/k`, ... all compete for `.k.sgwtmp.<ns>` in one directory.\n\nData stays safe (`linkat` never replaces, and each caller only renames a name it linked), but there are only `maxTmpFileNameRetries = 3` immediate retries. On a coarse clock, or with common basenames (`index.html`, `part-00000`) overwritten in parallel across prefixes, a PUT can fail with `cannot find free temporary file: file exists`.\n\nThe O_TMPFILE overwrite case needs a name that is unique within the bucket's namespace, for example the hash of the full object name (as `openMkTemp` already does with `sha256(obj)`) plus a random suffix:\n\n```go\ntmpName := fmt.Sprintf(\".%x.sgwtmp.%d\", sha256.Sum256([]byte(objname)), rand.Uint64())\n```\n\n(`objname` would need to be passed in from `link()`.)\n\nA fixed-length hash also fixes an existing problem: a basename longer than about 226 bytes makes `.<basename>.sgwtmp.<19 digits>` exceed `NAME_MAX`, so overwriting such a key fails with `ENAMETOOLONG` even though creating it works."
+  },
+  {
+   "role": "member",
+   "path": "backend/posix/with_otmpfile.go",
+   "created_at": "2026-12-11T00:20:10Z",
+   "body": "Only `ENOENT` falls back here. Any other `open(tmpDir)` error now fails an overwrite that previously succeeded in the object's directory:\n\n- `EACCES` or `ELOOP` fail the PUT outright.\n- `ENOTDIR` or `ESTALE` are wrapped with `%w`, so `publishInDir` treats them as a missing parent directory (`isParentDirGone` in `dir_unix.go`). It then runs `MkdirAll` on the object's directory, which already exists, retries with backoff up to `maxDirRecreateRetries`, and finally fails with a misleading error.\n\nSince linking in `tmpDir` is only an improvement over the existing path, I think any error opening `tmpDir` should return `errReplaceInObjectDir` rather than an error. Then only errors from the object's directory can drive `publishInDir`'s retry."
+  },
+  {
+   "role": "member",
+   "path": "backend/posix/with_otmpfile.go",
+   "created_at": "2026-12-11T00:20:11Z",
+   "body": "Same issue for `Linkat` into `tmpDir`: only `EXDEV` and `ENOENT` fall back. `ESTALE` (for example on NFS), `EACCES`, `EPERM` or `EMLINK` are returned instead. `ESTALE` and `ENOTDIR` again match `isParentDirGone`, so `publishInDir` recreates the object's directory and retries for an error that came from `.sgwtmp`.\n\nSuggest falling back to the object's directory for any `replaceLinkError` from the `tmpDir` attempt, including running out of `EEXIST` retries, and propagating only the `Renameat` error, which is already cleaned up. It would also help to add a test that makes `.sgwtmp` unusable (for example, replacing it with a file or making it read-only) and checks that the overwrite still succeeds."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/with_otmpfile.go",
+   "created_at": "2026-12-14T10:01:55Z",
+   "body": "This makes an overwrite that races a DELETE of the same key fail with 500. On main it succeeds.\n\nSequence for key `a/b/k`: `Linkat` onto `k` returns `EEXIST`, the temporary name is linked in `.sgwtmp`, the DELETE removes `k` and then `a/b/` (`removeParents`), `Renameat` returns `ENOENT`, and the temporary name is unlinked. `publishInDir` takes that `ENOENT` for a missing parent, recreates it and retries. But Linux links an `O_TMPFILE` only once: after link + unlink, every further `Linkat` returns `ENOENT`. All 10 retries fail (about 0.6 s) and the PUT answers `InternalError`.\n\nOn main the temporary name is in the object's directory, so `removeParents` cannot remove that directory and the rename always has a target.\n\nMeasured on Linux with 4 writers overwriting `a/b/k` against 2 deleters: 35 of 20,000 PUTs answered 500 through the gateway on this branch, 0 on the base commit. A top-level key is not affected, because the bucket directory is never removed.\n\nPlease keep the name once it is linked: remember it on the `tmpfile`, don't unlink it when the rename fails, let the next `publishInDir` attempt rename from it, and remove it only when the publish gives up. I tried that locally: 0 failures in 60,000 PUTs of the same race at the backend API, and no temporary name listed."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/with_otmpfile_list_linux_test.go",
+   "created_at": "2026-12-14T10:02:12Z",
+   "body": "All the tests write a top-level key, so the object's directory is always the bucket directory. Please add a nested key (for example `a/b/k`) to this test, and a test that overwrites a nested key while another goroutine deletes it and requires every PUT to succeed. That second test fails on this branch today (see the comment on `linkReplaceNameIn`).\n\nFor a nested key, the `os.ReadDir(dir)` check has to read the object's directory, not the bucket's."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/with_otmpfile_list_linux_test.go",
+   "created_at": "2026-12-14T10:02:33Z",
+   "body": "Could you also cover this in the integration tests? Both belong in `tests/integration/posix.go`, registered in `TestPosix` inside the `!ts.conf.windowsTests` block:\n\n- `ListObjectsV2_race_with_overwrite`: overwrite one key in a loop while listing the bucket, and fail on any key other than the one written.\n- `PutObject_race_with_delete_same_key`: overwrite a nested key while deleting it, and fail on any PUT error. Gate it with `!ts.conf.sidecarTests`: with sidecar metadata this race already returns 500 on main, for a reason unrelated to this PR."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/with_otmpfile.go",
+   "created_at": "2026-12-14T10:02:53Z",
+   "body": "`errReplaceInObjectDir` and `replaceLinkError` exist only because one function does both the link and the rename, so the caller has to work out afterwards which of the two failed. If the link step and the rename step are separate (link in `.sgwtmp`, or in the object's directory when that fails, then rename), neither the sentinel nor the error type is needed. `linkatOTmpfile` would also not need six positional arguments; it could be a `tmpfile` method."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/with_otmpfile_list_linux_test.go",
+   "created_at": "2026-12-14T10:03:14Z",
+   "body": "As root, `chmod 0555` does not stop the link, so this case passes without taking the fallback. Please skip it when `os.Geteuid() == 0`, as `TestInheritDefaultACLWriteOnlyDir` does."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/with_otmpfile.go",
+   "created_at": "2026-12-14T10:03:43Z",
+   "body": "Every overwrite in a bucket now links into one shared directory and does a cross-directory rename, which Linux serializes per filesystem. In a backend-only microbenchmark (4-byte objects, each writer overwriting its own key in its own directory) I see no consistent difference at 1 and 8 writers. At 32 writers it drops from 139k–149k to 110k overwrites/s on tmpfs, and from about 31.7k to 27.4k on overlayfs. The `--disableotmp` path already pays this cost, so I think it is acceptable, but it is worth a line in the description."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/with_otmpfile_list_linux_test.go",
+   "created_at": "2026-12-15T11:22:31Z",
+   "body": "This test rarely catches the bug it guards. Against the previous commit's `with_otmpfile.go` (the code that answered 500) it passed 74 of 100 runs, and 56 of 100 with `-race`: 800 PUTs are too few for that window.\n\nA hook makes it deterministic. Make the rename a package variable, like `openat` (`var renameat = unix.Renameat`), and have the test's first call run `p.DeleteObject` on the key before calling the real rename. The overwrite must succeed, the object must hold the new body, and `.sgwtmp` must hold no temporary name. I tried this: it passes 20 of 20 runs on this commit and fails 20 of 20 on the previous one.\n\nThe same hook returning `EIO` would also cover the new cleanup branch in `link()`, which no test reaches today: the PUT fails and no temporary name stays in `.sgwtmp`."
+  },
+  {
+   "role": "contributor",
+   "path": "tests/integration/posix.go",
+   "created_at": "2026-12-15T11:23:19Z",
+   "body": "As written this test does not catch the listing bug: against a gateway built from the base commit, which still lists the temporary name, it passed 40 of 40 runs. One writer, one lister and 100 overwrites almost never hit the window.\n\nWith 4 writers, each overwriting its own key under one prefix (`a/b/k0` to `a/b/k3`), 4 listers and 500 overwrites per writer, it failed 10 of 10 runs on the base commit in about 0.5 s per run. On this commit that shape listed no other key and had no PUT errors, with both xattr and sidecar metadata.\n\nPlease also give both new tests a doc comment, as the other race tests in this file have."
+  },
+  {
+   "role": "contributor",
+   "path": "tests/integration/group-tests.go",
+   "created_at": "2026-12-15T11:23:37Z",
+   "body": "Both tests also need an entry in the `GetIntTests()` map further down in this file, next to `GetObject_etag_race_with_put`. Without it they cannot be run on their own: `versitygw test ... ListObjectsV2_race_with_overwrite` answers `No help topic`."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/with_otmpfile.go",
+   "created_at": "2026-12-15T11:24:05Z",
+   "body": "Nit: `err` is declared three times here (the function's, the `if` initializer's and the inner one). It works, but it is easy to misread. Different names, or a small helper that returns the linked path, would be clearer."
+  }
+ ],
+ "comments": [
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-10T19:52:06Z",
+   "body": "This won't automatically run in continuous integration without approval. A member of the Versity organization must allow it."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-11T01:22:00Z",
+   "body": "The temporary name of an O_TMPFILE overwrite is now `.%x.sgwtmp.%d`, with sha256 of the full object key and a random suffix (`overwriteTempName`). Overwrites of `a/k` and `b/k` no longer share a name in the bucket `.sgwtmp`, and a basename near `NAME_MAX` no longer makes the temporary name exceed `NAME_MAX`.\n\nAny error opening `.sgwtmp` returns `errReplaceInObjectDir`, and any `replaceLinkError` from the `Linkat` there does too, including exhausted `EEXIST` retries. The `Renameat` error is still returned, after the temporary name is removed. `ENOTDIR` and `ESTALE` from opening `.sgwtmp` or from `Linkat` into it no longer reach `publishInDir`.\n\n`TestOverwriteWhenSgwtmpUnusable` replaces `.sgwtmp` with a file, a self-referential symlink, or mode 0555 and checks the overwrite still publishes the object. `TestOverwriteLongBasename` overwrites a 240-byte key. `TestOverwriteTempName` checks the hash prefix and the length.\n\nThis comment was drafted with the help of an AI coding assistant.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-14T22:13:02Z",
+   "body": "\nAddressed all review comments:\n\n- **Keep linked temp name across `publishInDir` retries**: `tmpfile` now remembers `linkedPath` once the `O_TMPFILE` is linked for an overwrite, does not unlink it on `Renameat` failure so subsequent `publishInDir` attempts rename from it directly, and unlinks it only if `publishInDir` gives up.\n- **Simplify `linkatOTmpfile`**: made it a `(*tmpfile)` method with separate link (`linkTempName`) and rename steps, removing `errReplaceInObjectDir` and `replaceLinkError`.\n- **Unit tests**: added a nested key (`a/b/k`) subtest to `TestOverwriteTempNameHiddenFromList` (reading the object's directory), added `TestOverwriteNestedRaceWithDelete`, and skipped the `readonly` subtest in `TestOverwriteWhenSgwtmpUnusable` when `os.Geteuid() == 0`.\n- **Integration tests**: added `ListObjectsV2_race_with_overwrite` and `PutObject_race_with_delete_same_key` to `tests/integration/posix.go` and registered them in `TestPosix` under `!ts.conf.windowsTests` (with `PutObject_race_with_delete_same_key` also gated on `!ts.conf.sidecarTests`).\n- **PR description**: noted the cross-directory rename serialization trade-off (matching `--disableotmp`).\n\nThis comment was drafted with the help of an AI coding assistant (Gemini).\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-16T17:09:49Z",
+   "body": "\n- `TestOverwriteNestedRaceWithDelete` now uses a `renameat` hook: the first call deletes the key, then does the real rename. A second case returns `EIO` and checks that the PUT fails, the old object is intact and no temporary name stays in `.sgwtmp`. With the previous `with_otmpfile.go` (717f876b, plus the variable) the delete case fails 20 of 20; on this commit both cases pass 20 of 20 with `-race`.\n- `ListObjectsV2_race_with_overwrite` now runs 4 writers on `a/b/k0` to `a/b/k3`, 4 listers and 500 overwrites per writer. It passes on this branch and fails against a gateway built from the merge base (listed `a/b/.k2.sgwtmp.1797440158235143828`). Both integration tests have doc comments.\n- Both tests are in `GetIntTests()`; each runs on its own with `versitygw test`.\n- Moved the link into `.sgwtmp` to a `linkInTmpDir` helper that returns the linked path, so `err` is no longer shadowed there.\n\nThis comment was drafted with the help of an AI coding assistant (Claude).\n"
+  }
+ ]
+}

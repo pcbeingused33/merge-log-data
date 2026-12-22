@@ -1,0 +1,48 @@
+{
+ "repo": "LottieFiles/dotlottie-ios",
+ "number": 159,
+ "url": "https://github.com/LottieFiles/dotlottie-ios/pull/159",
+ "title": "fix: don't treat lottiefiles.com JSON URLs as dotLottie",
+ "merged_at": "2026-12-22T14:12:42Z",
+ "files": [
+  {
+   "filename": "Sources/DotLottie/Public/DotLottieAnimation.swift",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -96,7 +96,7 @@ public final class DotLottieAnimation: ObservableObject {\n             await MainActor.run { [weak self] in\n                 guard let self else { return }\n                 do {\n-                    if urlString.contains(\".lottie\") {\n+                    if hasZipSignature(data) || isDotLottieURL(urlString) {\n                         try self.loadDotLottie(data: data)\n                     } else {\n                         let dataAsString = String(decoding: data, as: UTF8.self)"
+  },
+  {
+   "filename": "Sources/DotLottie/Public/DotLottieWebGPUView.swift",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 4,
+   "patch": "@@ -337,9 +337,9 @@ public class DotLottieWebGPUView: PlatformBase {\n     /// Load a .json or .lottie animation from a remote URL.\n     ///\n     /// The file is fetched asynchronously; once downloaded it is handed to the\n-    /// existing load path (which defers until the WebGPU canvas is ready). The\n-    /// extension is inferred from the URL: a path containing `.lottie` is loaded\n-    /// as dotLottie data, otherwise the body is treated as Lottie JSON.\n+    /// existing load path (which defers until the WebGPU canvas is ready). A body\n+    /// that is a ZIP archive, or one fetched from a `.lottie` path, is loaded as\n+    /// dotLottie data; otherwise the body is treated as Lottie JSON.\n     ///\n     /// - Returns: `true` if the URL was valid and a fetch was started; the actual\n     ///   load result is delivered through the player's `Observer` (`onLoad` /\n@@ -357,7 +357,7 @@ public class DotLottieWebGPUView: PlatformBase {\n             }\n             await MainActor.run { [weak self] in\n                 guard let self else { return }\n-                if webURL.contains(\".lottie\") {\n+                if hasZipSignature(data) || isDotLottieURL(webURL) {\n                     self.loadDotlottie(data: data)\n                 } else {\n                     self.loadAnimationData(String(decoding: data, as: UTF8.self))"
+  },
+  {
+   "filename": "Sources/DotLottie/Public/Utils/Utils.swift",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 0,
+   "patch": "@@ -138,6 +138,29 @@ func getAnimationWidthHeight(animationData: String) throws -> (UInt32, UInt32) {\n }\n \n \n+/// Whether `data` begins with the ZIP local file header, as every .lottie file does.\n+func hasZipSignature(_ data: Data) -> Bool {\n+    data.starts(with: [0x50, 0x4B, 0x03, 0x04])\n+}\n+\n+/// Whether the body fetched from a web URL should be loaded as dotLottie (zip) data.\n+///\n+/// The host is ignored: `assets.lottiefiles.com` contains `.lottie` but serves JSON too.\n+/// - Parameter url: Web URL.\n+func isDotLottieURL(_ url: String) -> Bool {\n+    guard let url = URL(string: url) else { return false }\n+\n+    switch url.pathExtension.lowercased() {\n+    case \"lottie\":\n+        return true\n+    case \"json\":\n+        return false\n+    default:\n+        // e.g. `/download?file=animation.lottie`\n+        return url.path.contains(\".lottie\") || url.query?.contains(\".lottie\") == true\n+    }\n+}\n+\n /// Verifies if the URL is valid.\n /// - Parameter url: Web URL.\n /// - Throws: invalidFileExtension"
+  },
+  {
+   "filename": "Tests/DotLottieTests/UtilsTests.swift",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 0,
+   "patch": "@@ -65,4 +65,26 @@ final class UtilsTests: XCTestCase {\n         XCTAssertThrowsError(try verifyUrlType(url: \"https://example.com/a.gif\"))\n         XCTAssertThrowsError(try verifyUrlType(url: \"https://example.com/noextension\"))\n     }\n+\n+    // MARK: - isDotLottieURL\n+\n+    func testIsDotLottieURLIgnoresHost() {\n+        XCTAssertFalse(isDotLottieURL(\"https://assets1.lottiefiles.com/packages/a.json\"))\n+        XCTAssertFalse(isDotLottieURL(\"https://assets.lottiefiles.com/packages/noextension\"))\n+        XCTAssertFalse(isDotLottieURL(\"https://example.com/a.json?source=b.lottie\"))\n+    }\n+\n+    func testHasZipSignature() {\n+        XCTAssertTrue(hasZipSignature(Fixtures.coffeeLottie))\n+        XCTAssertFalse(hasZipSignature(Data(Fixtures.flowJSON.utf8)))\n+        XCTAssertFalse(hasZipSignature(Data([0x50, 0x4B])))\n+        XCTAssertFalse(hasZipSignature(Data()))\n+    }\n+\n+    func testIsDotLottieURLDetectsDotLottie() {\n+        XCTAssertTrue(isDotLottieURL(\"https://assets.lottiefiles.com/packages/a.lottie\"))\n+        XCTAssertTrue(isDotLottieURL(\"https://example.com/a.lottie?token=1\"))\n+        XCTAssertTrue(isDotLottieURL(\"https://example.com/A.LOTTIE\"))\n+        XCTAssertTrue(isDotLottieURL(\"https://example.com/download?file=a.lottie\"))\n+    }\n }"
+  },
+  {
+   "filename": "Tests/DotLottieTests/WebURLLoadingTests.swift",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -52,6 +52,21 @@ final class WebURLLoadingTests: XCTestCase {\n         XCTAssertGreaterThan(animation.totalFrames(), 0)\n     }\n \n+    func testWebURLLoadsDotLottieWithoutExtension() {\n+        StubURLProtocol.response = .init(status: 200, data: Fixtures.coffeeLottie)\n+        let animation = DotLottieAnimation(webURL: \"https://stub.test/download/123\", config: AnimationConfig())\n+        XCTAssertTrue(waitUntilLoaded(animation), \"a .lottie body should load whatever the URL looks like\")\n+        XCTAssertFalse(animation.error())\n+        XCTAssertGreaterThan(animation.totalFrames(), 0)\n+    }\n+\n+    func testWebURLLoadsJSONFromLottieFilesHost() {\n+        StubURLProtocol.response = .init(status: 200, data: Data(Fixtures.flowJSON.utf8))\n+        let animation = DotLottieAnimation(webURL: \"https://stub.test/assets.lottiefiles/animation.json\", config: AnimationConfig())\n+        XCTAssertTrue(waitUntilLoaded(animation), \"a JSON body should load when the URL contains .lottie outside the extension\")\n+        XCTAssertFalse(animation.error())\n+    }\n+\n     func testWebURLServerErrorSetsErrorFlag() {\n         StubURLProtocol.response = .init(status: 500, data: Data())\n         let animation = DotLottieAnimation(webURL: \"https://stub.test/missing.json\", config: AnimationConfig())"
+  }
+ ],
+ "test_files": [
+  "Tests/DotLottieTests/UtilsTests.swift",
+  "Tests/DotLottieTests/WebURLLoadingTests.swift"
+ ]
+}

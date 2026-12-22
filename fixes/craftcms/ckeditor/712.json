@@ -1,0 +1,33 @@
+{
+ "repo": "craftcms/ckeditor",
+ "number": 712,
+ "url": "https://github.com/craftcms/ckeditor/pull/712",
+ "title": "[5.x] Keep oembed tags that have no embed code",
+ "merged_at": "2026-12-22T16:23:08Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -5,6 +5,7 @@\n - Added “Email”, “Phone”, and “SMS” link types. ([#646](https://github.com/craftcms/ckeditor/issues/646))\n - Added `craft\\ckeditor\\events\\DefineLinkOptionsEvent::$textLinkOptions`. ([#646](https://github.com/craftcms/ckeditor/issues/646))\n - Fixed a fatal error that occurred when comparing CKEditor field values from different elements. ([#706](https://github.com/craftcms/ckeditor/issues/706))\n+- Fixed a bug where media embeds could be removed or left unconverted in CKEditor fields with “Parse embeds” enabled. ([#712](https://github.com/craftcms/ckeditor/pull/712))\n \n ## 5.11.2 - 2026-12-08\n "
+  },
+  {
+   "filename": "src/data/FieldData.php",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 8,
+   "patch": "@@ -19,7 +19,6 @@\n use craft\\helpers\\Html;\n use craft\\htmlfield\\HtmlFieldData;\n use Embed\\Embed;\n-use Embed\\Extractor;\n use Embed\\Http\\Crawler;\n use Illuminate\\Support\\Collection;\n use IteratorAggregate;\n@@ -257,14 +256,21 @@ private function parseEmbeds(string $content): string\n         $crawler = new Crawler(Craft::createGuzzleClient());\n         $embed = new Embed($crawler);\n \n-        try {\n-            $infos = $embed->getMulti(...$urls);\n-            $html = array_map(fn(Extractor $info) => $info->code->html, $infos);\n-            return str_replace(array_keys($urls), $html, $content);\n-        } catch (Throwable $e) {\n-            Craft::$app->getErrorHandler()->logException($e);\n-            return $content;\n+        foreach ($urls as $tag => $url) {\n+            try {\n+                // Not every URL has embed code; leave those tags as they are\n+                $code = $embed->get($url)->code;\n+            } catch (Throwable $e) {\n+                Craft::$app->getErrorHandler()->logException($e);\n+                continue;\n+            }\n+\n+            if ($code !== null) {\n+                $content = str_replace($tag, $code->html, $content);\n+            }\n         }\n+\n+        return $content;\n     }\n \n     private function addContentChunk(string $content): void"
+  },
+  {
+   "filename": "tests/unit/ParseEmbedsTest.php",
+   "status": "added",
+   "additions": 63,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,63 @@\n+<?php\n+\n+namespace craftcms\\ckeditortests\\unit;\n+\n+use CkeditorTestHelpers;\n+use Codeception\\Test\\Unit;\n+use Craft;\n+use craft\\ckeditor\\data\\FieldData;\n+use GuzzleHttp\\Client;\n+use GuzzleHttp\\Exception\\ConnectException;\n+use GuzzleHttp\\Promise\\Create;\n+use GuzzleHttp\\Psr7\\Response;\n+use Psr\\Http\\Message\\RequestInterface;\n+\n+class ParseEmbedsTest extends Unit\n+{\n+    use CkeditorTestHelpers;\n+\n+    private const VIDEO = '<oembed url=\"https://video.test/watch\"></oembed>';\n+    private const PAGE = '<oembed url=\"https://page.test/about\"></oembed>';\n+    private const DOWN = '<oembed url=\"https://down.test/clip\"></oembed>';\n+\n+    protected function _before(): void\n+    {\n+        $handler = function(RequestInterface $request) {\n+            return match ($request->getUri()->getHost()) {\n+                'video.test' => Create::promiseFor(new Response(200, ['Content-Type' => 'text/html'], '<meta property=\"og:video\" content=\"https://video.test/clip.mp4\">')),\n+                'down.test' => Create::rejectionFor(new ConnectException('Could not resolve host', $request)),\n+                default => Create::promiseFor(new Response(200, ['Content-Type' => 'text/html'], '<title>About</title>')),\n+            };\n+        };\n+\n+        Craft::$container->set(Client::class, fn() => new Client(['handler' => $handler]));\n+    }\n+\n+    protected function _after(): void\n+    {\n+        Craft::$container->clear(Client::class);\n+    }\n+\n+    public function testKeepsTagsThatHaveNoEmbedCode(): void\n+    {\n+        $html = $this->render(self::VIDEO . self::PAGE);\n+\n+        self::assertStringContainsString('<video src=\"https://video.test/clip.mp4\"', $html);\n+        self::assertStringContainsString(self::PAGE, $html);\n+    }\n+\n+    public function testConvertsOtherTagsWhenOneUrlFails(): void\n+    {\n+        $html = $this->render(self::DOWN . self::VIDEO);\n+\n+        self::assertStringContainsString(self::DOWN, $html);\n+        self::assertStringContainsString('<video src=\"https://video.test/clip.mp4\"', $html);\n+    }\n+\n+    private function render(string $content): string\n+    {\n+        $field = $this->createCkeditorField(['parseEmbeds' => true]);\n+\n+        return (string)(new FieldData($content, null, $field));\n+    }\n+}"
+  }
+ ],
+ "test_files": [
+  "tests/unit/ParseEmbedsTest.php"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 943,
+ "url": "https://github.com/labring/aiproxy/pull/943",
+ "title": "fix(openai): forward response_format and repeated fields in STT requests",
+ "merged_at": "2026-12-22T15:01:47Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/openai/stt.go",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 4,
+   "patch": "@@ -69,16 +69,20 @@ func processFormValues(\n \t\t\tcontinue\n \t\t}\n \n-\t\tvalue := values[0]\n-\n \t\tswitch key {\n \t\tcase \"model\":\n \t\t\tif err := writer.WriteField(key, meta.ActualModel); err != nil {\n \t\t\t\treturn fmt.Errorf(\"write model field: %w\", err)\n \t\t\t}\n+\n+\t\t\tcontinue\n \t\tcase \"response_format\":\n-\t\t\tmeta.Set(MetaResponseFormat, value)\n-\t\tdefault:\n+\t\t\t// also needed locally to parse the upstream response\n+\t\t\tmeta.Set(MetaResponseFormat, values[0])\n+\t\t}\n+\n+\t\t// array fields such as timestamp_granularities[] repeat the key\n+\t\tfor _, value := range values {\n \t\t\tif err := writer.WriteField(key, value); err != nil {\n \t\t\t\treturn fmt.Errorf(\"write field %s: %w\", key, err)\n \t\t\t}"
+  },
+  {
+   "filename": "core/relay/adaptor/openai/stt_convert_test.go",
+   "status": "added",
+   "additions": 60,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,60 @@\n+package openai_test\n+\n+import (\n+\t\"bytes\"\n+\t\"context\"\n+\t\"mime\"\n+\t\"mime/multipart\"\n+\t\"net/http\"\n+\t\"testing\"\n+\n+\t\"github.com/labring/aiproxy/core/relay/adaptor/openai\"\n+\t\"github.com/labring/aiproxy/core/relay/meta\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestConvertSTTRequestForwardsFormValues(t *testing.T) {\n+\tt.Parallel()\n+\n+\tvar body bytes.Buffer\n+\n+\twriter := multipart.NewWriter(&body)\n+\tfor _, field := range [][2]string{\n+\t\t{\"model\", \"alias\"},\n+\t\t{\"response_format\", \"verbose_json\"},\n+\t\t{\"timestamp_granularities[]\", \"word\"},\n+\t\t{\"timestamp_granularities[]\", \"segment\"},\n+\t} {\n+\t\trequire.NoError(t, writer.WriteField(field[0], field[1]))\n+\t}\n+\n+\trequire.NoError(t, writer.Close())\n+\n+\treq, err := http.NewRequestWithContext(\n+\t\tcontext.Background(),\n+\t\thttp.MethodPost,\n+\t\t\"/v1/audio/transcriptions\",\n+\t\t&body,\n+\t)\n+\trequire.NoError(t, err)\n+\treq.Header.Set(\"Content-Type\", writer.FormDataContentType())\n+\n+\tm := &meta.Meta{ActualModel: \"whisper-1\"}\n+\n+\tresult, err := openai.ConvertSTTRequest(m, req)\n+\trequire.NoError(t, err)\n+\n+\t_, params, err := mime.ParseMediaType(result.Header.Get(\"Content-Type\"))\n+\trequire.NoError(t, err)\n+\n+\tform, err := multipart.NewReader(result.Body, params[\"boundary\"]).ReadForm(1 << 20)\n+\trequire.NoError(t, err)\n+\n+\tassert.Equal(t, map[string][]string{\n+\t\t\"model\":                     {\"whisper-1\"},\n+\t\t\"response_format\":           {\"verbose_json\"},\n+\t\t\"timestamp_granularities[]\": {\"word\", \"segment\"},\n+\t}, form.Value)\n+\tassert.Equal(t, \"verbose_json\", m.GetString(openai.MetaResponseFormat))\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/openai/stt_convert_test.go"
+ ]
+}

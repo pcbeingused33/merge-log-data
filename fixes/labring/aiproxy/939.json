@@ -1,0 +1,55 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 939,
+ "url": "https://github.com/labring/aiproxy/pull/939",
+ "title": "fix(relay): keep large integers in Gemini and Ollama response tool arguments",
+ "merged_at": "2026-12-22T15:03:48Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/gemini/claude.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -116,7 +116,7 @@ func ClaudeHandler(\n \n \tvar geminiResponse relaymodel.GeminiChatResponse\n \n-\terr := sonic.ConfigDefault.NewDecoder(resp.Body).Decode(&geminiResponse)\n+\terr := utils.NewToolResponseDecoder(resp.Body).Decode(&geminiResponse)\n \tif err != nil {\n \t\treturn adaptor.DoResponseResult{}, relaymodel.WrapperAnthropicError(\n \t\t\terr,\n@@ -232,7 +232,7 @@ func ClaudeStreamHandler(\n \n \t\tvar geminiResponse relaymodel.GeminiChatResponse\n \n-\t\terr := sonic.Unmarshal(data, &geminiResponse)\n+\t\terr := utils.UnmarshalToolResponse(data, &geminiResponse)\n \t\tif err != nil {\n \t\t\tlog.Error(\"error unmarshalling stream response: \" + err.Error())\n \t\t\tcontinue"
+  },
+  {
+   "filename": "core/relay/adaptor/gemini/openai.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -1757,7 +1757,7 @@ func StreamHandler(\n \n \t\tvar geminiResponse relaymodel.GeminiChatResponse\n \n-\t\terr := sonic.Unmarshal(data, &geminiResponse)\n+\t\terr := utils.UnmarshalToolResponse(data, &geminiResponse)\n \t\tif err != nil {\n \t\t\tlog.Error(\"error unmarshalling stream response: \" + err.Error())\n \t\t\tcontinue\n@@ -1886,7 +1886,7 @@ func Handler(\n \n \tvar geminiResponse relaymodel.GeminiChatResponse\n \n-\terr := sonic.ConfigDefault.NewDecoder(resp.Body).Decode(&geminiResponse)\n+\terr := utils.NewToolResponseDecoder(resp.Body).Decode(&geminiResponse)\n \tif err != nil {\n \t\treturn adaptor.DoResponseResult{}, relaymodel.WrapperOpenAIError(\n \t\t\terr,"
+  },
+  {
+   "filename": "core/relay/adaptor/gemini/tool_args_precision_test.go",
+   "status": "added",
+   "additions": 58,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,58 @@\n+package gemini_test\n+\n+import (\n+\t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/gin-gonic/gin\"\n+\t\"github.com/labring/aiproxy/core/relay/adaptor\"\n+\t\"github.com/labring/aiproxy/core/relay/adaptor/gemini\"\n+\t\"github.com/labring/aiproxy/core/relay/meta\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestResponseToolCallArgumentsKeepLargeIntegers(t *testing.T) {\n+\tgin.SetMode(gin.TestMode)\n+\n+\tbody := `{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":` +\n+\t\t`{\"name\":\"get\",\"args\":{\"id\":1234567890123456789}}}]},\"finishReason\":\"STOP\"}]}`\n+\tstream := \"data: \" + body + \"\\n\\n\"\n+\n+\ttype handlerFunc func(\n+\t\t*meta.Meta,\n+\t\t*gin.Context,\n+\t\t*http.Response,\n+\t) (adaptor.DoResponseResult, adaptor.Error)\n+\n+\tcases := []struct {\n+\t\tname    string\n+\t\tbody    string\n+\t\thandler handlerFunc\n+\t\twant    string\n+\t}{\n+\t\t{\"openai\", body, gemini.Handler, `{\\\"id\\\":1234567890123456789}`},\n+\t\t{\"openai stream\", stream, gemini.StreamHandler, `{\\\"id\\\":1234567890123456789}`},\n+\t\t{\"claude\", body, gemini.ClaudeHandler, `{\"id\":1234567890123456789}`},\n+\t\t{\"claude stream\", stream, gemini.ClaudeStreamHandler, `{\\\"id\\\":1234567890123456789}`},\n+\t}\n+\n+\tfor _, tc := range cases {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tw := httptest.NewRecorder()\n+\t\t\tc, _ := gin.CreateTestContext(w)\n+\t\t\tc.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, \"/\", nil)\n+\n+\t\t\t_, err := tc.handler(&meta.Meta{}, c, &http.Response{\n+\t\t\t\tStatusCode: http.StatusOK,\n+\t\t\t\tHeader:     make(http.Header),\n+\t\t\t\tBody:       io.NopCloser(strings.NewReader(tc.body)),\n+\t\t\t})\n+\t\t\trequire.Nil(t, err)\n+\t\t\tassert.Contains(t, w.Body.String(), tc.want)\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "core/relay/adaptor/ollama/main.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -320,7 +320,7 @@ func StreamHandler(\n \n \t\tvar ollamaResponse ChatResponse\n \n-\t\terr := sonic.Unmarshal(data, &ollamaResponse)\n+\t\terr := utils.UnmarshalToolResponse(data, &ollamaResponse)\n \t\tif err != nil {\n \t\t\tlog.Error(\"error unmarshalling stream response: \" + err.Error())\n \t\t\tcontinue\n@@ -523,7 +523,7 @@ func Handler(\n \n \tvar ollamaResponse ChatResponse\n \n-\terr := sonic.ConfigDefault.NewDecoder(resp.Body).Decode(&ollamaResponse)\n+\terr := utils.NewToolResponseDecoder(resp.Body).Decode(&ollamaResponse)\n \tif err != nil {\n \t\treturn adaptor.DoResponseResult{}, relaymodel.WrapperOpenAIError(\n \t\t\terr,"
+  },
+  {
+   "filename": "core/relay/adaptor/ollama/tool_args_precision_test.go",
+   "status": "added",
+   "additions": 55,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,55 @@\n+package ollama_test\n+\n+import (\n+\t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/gin-gonic/gin\"\n+\t\"github.com/labring/aiproxy/core/relay/adaptor\"\n+\t\"github.com/labring/aiproxy/core/relay/adaptor/ollama\"\n+\t\"github.com/labring/aiproxy/core/relay/meta\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestToolCallArgumentsKeepLargeIntegers(t *testing.T) {\n+\tgin.SetMode(gin.TestMode)\n+\n+\tbody := `{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"function\":` +\n+\t\t`{\"name\":\"get\",\"arguments\":{\"id\":1234567890123456789}}}]},\"done\":true}`\n+\n+\ttype handlerFunc func(\n+\t\t*meta.Meta,\n+\t\t*gin.Context,\n+\t\t*http.Response,\n+\t) (adaptor.DoResponseResult, adaptor.Error)\n+\n+\tcases := []struct {\n+\t\tname    string\n+\t\tbody    string\n+\t\thandler handlerFunc\n+\t\twant    string\n+\t}{\n+\t\t{\"non-stream\", body, ollama.Handler, `{\\\"id\\\":1234567890123456789}`},\n+\t\t{\"stream\", body + \"\\n\", ollama.StreamHandler, `{\\\"id\\\":1234567890123456789}`},\n+\t}\n+\n+\tfor _, tc := range cases {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tw := httptest.NewRecorder()\n+\t\t\tc, _ := gin.CreateTestContext(w)\n+\t\t\tc.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, \"/\", nil)\n+\n+\t\t\t_, err := tc.handler(&meta.Meta{}, c, &http.Response{\n+\t\t\t\tStatusCode: http.StatusOK,\n+\t\t\t\tHeader:     make(http.Header),\n+\t\t\t\tBody:       io.NopCloser(strings.NewReader(tc.body)),\n+\t\t\t})\n+\t\t\trequire.Nil(t, err)\n+\t\t\tassert.Contains(t, w.Body.String(), tc.want)\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "core/relay/utils/tool_args.go",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 1,
+   "patch": "@@ -1,6 +1,10 @@\n package utils\n \n-import \"github.com/bytedance/sonic\"\n+import (\n+\t\"io\"\n+\n+\t\"github.com/bytedance/sonic\"\n+)\n \n var toolArgumentsJSON = sonic.Config{UseNumber: true}.Froze()\n \n@@ -10,3 +14,14 @@ var toolArgumentsJSON = sonic.Config{UseNumber: true}.Froze()\n func UnmarshalToolArguments(arguments string, v any) error {\n \treturn toolArgumentsJSON.UnmarshalFromString(arguments, v)\n }\n+\n+// NewToolResponseDecoder decodes a response body whose tool calls carry their\n+// arguments as a JSON object, keeping numbers as UnmarshalToolArguments does.\n+func NewToolResponseDecoder(r io.Reader) sonic.Decoder {\n+\treturn toolArgumentsJSON.NewDecoder(r)\n+}\n+\n+// UnmarshalToolResponse is NewToolResponseDecoder for a single stream chunk.\n+func UnmarshalToolResponse(data []byte, v any) error {\n+\treturn toolArgumentsJSON.Unmarshal(data, v)\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/gemini/tool_args_precision_test.go",
+  "core/relay/adaptor/ollama/tool_args_precision_test.go"
+ ]
+}

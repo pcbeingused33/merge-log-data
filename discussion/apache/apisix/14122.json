@@ -15,6 +15,26 @@
    "role": "author",
    "created_at": "2026-11-29T01:08:48Z",
    "body": "Friendly ping: could someone take a look at this when there's time? Happy to adjust or rebase anything. Thanks!"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-16T03:35:56Z",
+   "body": "Without an `index`, each delta carrying an `id` or function name starts a new call. A single call could be split into multiple blocks if the ID and name arrive separately or if the same ID is repeated on argument deltas. Could you share a minimal sequence of frames from the target upstream and use its actual format in a regression test? Please check the block count, ID, name, and concatenated arguments."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-16T18:13:48Z",
+   "body": "Thanks, you were right: a repeated `id` on an argument delta split one call into several blocks, and so did an `id` and a name arriving in separate deltas.\n\nPushed a fix: index-less deltas with a known `id` continue that call, and `content_block_start` is held back until the name and either the `id` or the first arguments are available.\n\nThe target upstream is Gemini's OpenAI-compatible endpoint. It sends each call whole, without `index`; this is the `tool_calls` delta from gemini-2.5-flash, as reported in https://github.com/milind-soni/OpenMausBot/issues/3540 (a public report, not a capture made for this PR):\n\n```json\n[{\"function\":{\"arguments\":\"{\\\"url\\\":\\\"https://example.com\\\"}\",\"name\":\"open_url\"},\"id\":\"function-call-14076893379878918689\",\"type\":\"function\"},\n {\"function\":{\"arguments\":\"{\\\"url\\\":\\\"https://example.org\\\"}\",\"name\":\"open_url\"},\"id\":\"function-call-14076893379878916096\",\"type\":\"function\"}]\n```\n\nTEST 77 uses that frame as is, plus three constructed sequences for the cases you described (same `id` repeated on argument deltas, `id` before name, name before `id`). Each checks the block count, ID, name and concatenated arguments.\n\nTEST 76 and 77 were run on LuaJIT with `apisix.core` stubbed, not with `prove`, so CI is the first full run. The PR description is updated to match.\n\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-21T08:41:13Z",
+   "body": "Thanks for adding the repeated-ID and split-name cases. I have one remaining question about the event order for calls without an index.\n\nFrom reading the code, if A starts, B starts and closes A, then another argument delta arrives for A, the ID map still points to A's old block. That looks like it could emit a delta after that block's stop event. TEST 77 collects starts and arguments, so it wouldn't catch that ordering. I haven't seen this sequence in a capture from the target upstream.\n\nCould you add an A → B → A case that checks the full start/delta/stop order? If the intended scope is contiguous fragments only, please make that boundary explicit and ensure a late fragment can't write to a closed block."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-22T02:32:24Z",
+   "body": "You are right: after A → B, a late argument delta for A was emitted as a `content_block_delta` on block 0, after its `content_block_stop`.\n\nThe boundary is now explicit: only contiguous fragments of an index-less call are supported, since a closed block cannot be reopened. A late fragment is dropped with a warning, so A's arguments stay as received before B started. `TEST 78` runs A → B → A (with and without the `id` on the late fragment) and checks the full start/delta/stop order. The previous converter fails it with two deltas on block 0 after its stop.\n\nThis only changes the path without `index`. Deltas that carry an `index` behave as on master, where a late fragment is still written to its original block.\n\nThe push also fixes the blank lines between test blocks that `reindex` reports in `t/plugin/ai-proxy-anthropic.t`.\n\n`TEST 78` was run with `resty` and a stubbed `apisix.core`, not with `prove`, so CI is its first full run.\n\nThis comment was drafted with Claude Code.\n"
   }
  ]
 }

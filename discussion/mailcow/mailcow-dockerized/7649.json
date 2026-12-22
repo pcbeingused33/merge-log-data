@@ -2,14 +2,31 @@
  "repo": "mailcow/mailcow-dockerized",
  "number": 7649,
  "url": "https://github.com/mailcow/mailcow-dockerized/pull/7649",
- "state": "open",
- "reviews": [],
+ "state": "closed",
+ "reviews": [
+  {
+   "role": "none",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-13T13:22:35Z",
+   "body": "🟢 **Ready to merge — I support this change.**\n\n**I support merging the fix for #7643.** I reproduced the missing attachment on staging `e69cc3d7` and verified the fix at `5ba25948`.\n\nThe supplied Lupa tests reported three failures against staging and all five tests passed with the patch. I also ran the footer reconstruction block in a local Rspamd 4.2.3 worker on ARM64, using the real lua_mime.add_text_footer function with a fixed footer. I parsed the reconstructed message before task:set_message.\n\nWith two Base64 attachments and no extra newline before the boundaries, staging yielded one attachment and a missing closing boundary. The PR preserved both decoded payloads byte for byte and added the footer. This passed with LF, CRLF and CR, both with and without extra newlines.\n\nOne separate, pre-existing edge case may deserve a follow-up. For an 8bit attachment whose content itself ends in LF or CRLF, both versions dropped that final content newline during reconstruction. A regression test could compare the decoded bytes before and after for that case. I did not run full SMTP delivery."
+  }
+ ],
  "review_comments": [],
  "comments": [
   {
    "role": "author",
    "created_at": "2026-11-26T17:04:28Z",
    "body": "Friendly ping: could someone take a look at this when there's time? I'm happy to adjust anything. Thanks!"
+  },
+  {
+   "role": "contributor",
+   "created_at": "2026-12-19T17:32:55Z",
+   "body": "I tested this on a mailcow instance with a domain-wide footer, on rspamd 4.2.3 (2026-11) and on rspamd 4.3.2 (shipped since 2026-12 via #7787).\n\n**How I tested:** I ran four rspamd containers next to a running mailcow stack:\n- 4.2.3\n- 4.2.3 + this PR\n- 4.3.2 with the staging Lua\n- 4.3.2 with `refs/pull/7649/merge`\n\nThey all used the instance's rspamd config, and the two 4.3.2 containers also got staging's `statistic.conf` and `mime_types.conf`. Each scanned the same 10 hand-built messages as an authenticated sender of the footer domain (`rspamc --mime`). For every result I parsed the message and compared each decoded attachment with the original by sha256.\n\nThe messages:\n- two base64 attachments with no blank line before the boundary (CRLF, LF and CR)\n- a PDF plus a small 7bit text attachment\n- the same as the first, with a blank line before each boundary\n- 7bit and 8bit text attachments whose content ends in CRLF\n- a zero-length attachment\n- multipart/alternative plus attachments\n- a single attachment right before the closing boundary\n- a forwarded message/rfc822 that carries its own attachment\n\nTo check that the harness matches real delivery, I also submitted the 8 CRLF messages over SMTP AUTH through Postfix on the unpatched 4.2.3 stack and fetched them back over IMAP. The delivered bodies are byte-identical to the harness output.\n\n| | 4.2.3 | 4.2.3 + this PR | 4.3.2 | 4.3.2 + this PR |\n|---|---|---|---|---|\n| all attachments intact, no glued boundary | 1/10 | 9/10 | 10/10 | 10/10 |\n\nWhat I found:\n\n1. **On 4.2.3 the bug reaches further than the issue title.** It isn't limited to multiple attachments. A single attachment before the closing boundary, a zero-length attachment, multipart/alternative plus attachments, and forwarded mails all come out with a glued boundary and an unclosed multipart. A base64 attachment directly before a glued closing boundary also decodes with extra bytes at the end.\n2. **On 4.2.3 this PR fixes all of those but one.** For 7bit/8bit text attachments whose content ends in a line break, the final CRLF is still dropped (`line1\\r\\nline2\\r\\n` comes out as `line1\\r\\nline2`). The patch only adds a line break when one is missing, but the CRLF before a delimiter belongs to the delimiter (RFC 2046 5.1.1), so a body that ends in CRLF needs one more. This is the pre-existing case mentioned in the earlier review.\n3. **On 4.3.2 this PR changes nothing.** In rspamd 4.3.2, `lua_mime.add_text_footer` returns `{content, true}` for every non-empty body that is followed by a boundary (the new `body_entry()`), so the existing loop already appends `newline_s`. With 4.3.2, the output with and without this PR is byte-identical for every CRLF and LF message, and 4.3.2 also handles case 2 correctly.\n4. **Small bug for CR-only newlines.** `previous_ends_newline = text:sub(-1) == '\\n'` is never true when `newline_s` is `\"\\r\"`. On 4.3.2 the patch therefore adds an extra `\\r` before every boundary (`...\\r\\r--boundary`). It hardly matters in practice, since SMTP uses CRLF.\n5. **The tests fail once merged.** `tests/rspamd/test_footer.py` passes against this branch (5/5). Against `refs/pull/7649/merge` it errors (`attempt to index a nil value (global 'task')`, 8 errors), because since #7777 the slice it cuts out of `rspamd.local.lua` includes the `task:cache_get` loop. It finds that slice by exact indentation strings, so it is fragile beyond that too. I also couldn't find a workflow that would run it.\n\n**Verdict:** this is a correct fix for 4.2.3, but #7787 superseded it, and that change has shipped since release 2026-12. #7787 also closed #7643 and handles case 2 properly, so I think this PR can be closed.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-20T06:26:58Z",
+   "body": "Thanks @mhupfauer for testing both versions. Since #7787 (rspamd 4.3.2) fixes #7643, this PR is no longer needed, so I'm closing it."
   }
  ]
 }

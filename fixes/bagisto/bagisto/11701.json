@@ -1,0 +1,33 @@
+{
+ "repo": "bagisto/bagisto",
+ "number": 11701,
+ "url": "https://github.com/bagisto/bagisto/pull/11701",
+ "title": "fix: read CSV import rows longer than 4096 bytes as a single row",
+ "merged_at": "2026-12-22T14:19:08Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -2,6 +2,10 @@\n \n This changelog consists of the bug & security fixes and new features being included in the releases listed below.\n \n+## Unreleased\n+\n+- A CSV import now reads a row longer than 4096 bytes as one row, so a product with a long unquoted description no longer fails validation.\n+\n ## **v2.5.3 (21st of December 2026)** - *Release*\n \n - The graph of the sold quantities now counts the sold units, like the total above it, instead of the order lines."
+  },
+  {
+   "filename": "packages/Webkul/Admin/tests/Feature/Settings/DataTransferTest.php",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 1,
+   "patch": "@@ -29,7 +29,7 @@ function createImport(array $attributes = []): Import\n /**\n  * The import fixture's bundle row as a products CSV, every option product at the given quantity.\n  */\n-function bundleImportCsv(int $quantity): string\n+function bundleImportCsv(int $quantity, array $overrides = []): string\n {\n     $fixture = fopen(base_path('packages/Webkul/Admin/tests/e2e-pw/data/data-transfer/products.csv'), 'r');\n \n@@ -50,6 +50,8 @@ function bundleImportCsv(int $quantity): string\n     $product['images'] = '';\n     $product['bundle_options'] = preg_replace('/qty=\\d+/', 'qty='.$quantity, $product['bundle_options']);\n \n+    $product = array_merge($product, $overrides);\n+\n     $csv = fopen('php://temp', 'r+');\n \n     fputcsv($csv, $header, escape: '\\\\');\n@@ -416,6 +418,20 @@ function bundleImportCsv(int $quantity): string\n         ->assertJsonPath('is_valid', true);\n });\n \n+it('should read a CSV row longer than 4096 bytes as a single row', function (): void {\n+    $import = createImport(['file_path' => 'imports/long-row.csv']);\n+\n+    Storage::disk('private')->put($import->file_path, bundleImportCsv(1, ['description' => str_repeat('a', 5000)]));\n+\n+    $this->loginAsAdmin();\n+\n+    getJson(route('admin.settings.data_transfer.imports.validate', $import->id))\n+        ->assertOk()\n+        ->assertJsonPath('is_valid', true)\n+        ->assertJsonPath('import.processed_rows_count', 1)\n+        ->assertJsonPath('import.invalid_rows_count', 0);\n+});\n+\n it('should only accept a bundle row whose option quantities are at least 1', function (int $quantity, bool $isValid): void {\n     $import = createImport(['file_path' => 'imports/bundle-option-quantity.csv']);\n "
+  },
+  {
+   "filename": "packages/Webkul/DataTransfer/src/Helpers/Sources/CSV.php",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 29,
+   "patch": "@@ -20,11 +20,8 @@ public function initialize(): void\n             throw new \\RuntimeException(\"Unable to read the file: '{$this->filePath}'\");\n         }\n \n-        $columnNames = fgetcsv($this->reader, 4096, $this->delimiter);\n+        $columnNames = fgetcsv($this->reader, null, $this->delimiter, escape: '\\\\');\n \n-        /**\n-         * An empty file has no header row to read, which `fgetcsv` reports by returning false.\n-         */\n         if ($columnNames === false) {\n             throw new \\RuntimeException(\"The file carries no header row: '{$this->filePath}'\");\n         }\n@@ -34,28 +31,6 @@ public function initialize(): void\n         $this->totalColumns = count($this->columnNames);\n     }\n \n-    /**\n-     * Read next line from csv.\n-     */\n-    protected function getNextRow(): array\n-    {\n-        $parsed = fgetcsv($this->reader, 4096, $this->delimiter);\n-\n-        if (is_array($parsed) && count($parsed) != $this->totalColumns) {\n-            foreach ($parsed as $element) {\n-                if ($element && strpos($element, \"'\") !== false) {\n-                    $this->foundWrongQuoteFlag = true;\n-\n-                    break;\n-                }\n-            }\n-        } else {\n-            $this->foundWrongQuoteFlag = false;\n-        }\n-\n-        return is_array($parsed) ? $parsed : [];\n-    }\n-\n     /**\n      * Rewind the iterator to the first row.\n      */\n@@ -77,9 +52,6 @@ public function generateErrorReport(array $errors): string\n \n         $sheet = $spreadsheet->getActiveSheet();\n \n-        /**\n-         * Add headers with extra error column.\n-         */\n         $sheet->fromArray(\n             [array_merge($this->getColumnNames(), [\n                 'errors',\n@@ -132,4 +104,32 @@ public function __destruct()\n \n         $this->reader->close();\n     }\n+\n+    /**\n+     * Read next line from csv.\n+     */\n+    protected function getNextRow(): array\n+    {\n+        $parsed = fgetcsv($this->reader, null, $this->delimiter, escape: '\\\\');\n+\n+        if (\n+            is_array($parsed)\n+            && count($parsed) != $this->totalColumns\n+        ) {\n+            foreach ($parsed as $element) {\n+                if (\n+                    $element\n+                    && strpos($element, \"'\") !== false\n+                ) {\n+                    $this->foundWrongQuoteFlag = true;\n+\n+                    break;\n+                }\n+            }\n+        } else {\n+            $this->foundWrongQuoteFlag = false;\n+        }\n+\n+        return is_array($parsed) ? $parsed : [];\n+    }\n }"
+  }
+ ],
+ "test_files": [
+  "packages/Webkul/Admin/tests/Feature/Settings/DataTransferTest.php"
+ ]
+}

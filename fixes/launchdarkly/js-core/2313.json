@@ -1,0 +1,26 @@
+{
+ "repo": "launchdarkly/js-core",
+ "number": 2313,
+ "url": "https://github.com/launchdarkly/js-core/pull/2313",
+ "title": "fix: include root tools map in LangChain agent runner",
+ "merged_at": "2026-12-22T14:48:14Z",
+ "files": [
+  {
+   "filename": "packages/ai-providers/server-ai-langchain/__tests__/LangChainRunnerFactory.test.ts",
+   "status": "modified",
+   "additions": 55,
+   "deletions": 0,
+   "patch": "@@ -90,6 +90,61 @@ describe('LangChainRunnerFactory', () => {\n     expect(runner).toBeInstanceOf(LangChainAgentRunner);\n   });\n \n+  it('passes tools from the root tools map to createAgent', async () => {\n+    const config: LDAIAgentConfig = {\n+      key: 'agent',\n+      enabled: true,\n+      provider: { name: 'openai' },\n+      model: { name: 'gpt-4o' },\n+      tools: { lookup: { name: 'lookup', description: 'looks up a value' } },\n+      createTracker: jest.fn(),\n+    };\n+\n+    await factory.createAgent(config, { lookup: () => 'ok' });\n+\n+    const passed = mockCreateAgent.mock.calls[0][0].tools as any[];\n+    expect(passed.map((t) => [t.name, t.description])).toEqual([['lookup', 'looks up a value']]);\n+  });\n+\n+  it('uses the root definition when a tool is in both parameters.tools and the root tools map', async () => {\n+    const config: LDAIAgentConfig = {\n+      key: 'agent',\n+      enabled: true,\n+      provider: { name: 'openai' },\n+      model: {\n+        name: 'gpt-4o',\n+        parameters: {\n+          tools: [\n+            { name: 'lookup', description: 'lookup from parameters' },\n+            {\n+              type: 'function',\n+              function: { name: 'search', description: 'search from parameters' },\n+            },\n+            { name: 'fetch', description: 'fetch from parameters' },\n+          ],\n+        },\n+      },\n+      tools: {\n+        lookup: { name: 'lookup', description: 'lookup from root' },\n+        search: { name: 'search', description: 'search from root' },\n+      },\n+      createTracker: jest.fn(),\n+    };\n+\n+    await factory.createAgent(config, {\n+      lookup: () => 'ok',\n+      search: () => 'ok',\n+      fetch: () => 'ok',\n+    });\n+\n+    const passed = mockCreateAgent.mock.calls[0][0].tools as any[];\n+    expect(passed.map((t) => [t.name, t.description])).toEqual([\n+      ['fetch', 'fetch from parameters'],\n+      ['lookup', 'lookup from root'],\n+      ['search', 'search from root'],\n+    ]);\n+  });\n+\n   it('passes undefined tools to createAgent when no tool definitions exist', async () => {\n     const config: LDAIAgentConfig = {\n       key: 'agent',"
+  },
+  {
+   "filename": "packages/ai-providers/server-ai-langchain/src/LangChainRunnerFactory.ts",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 3,
+   "patch": "@@ -45,14 +45,22 @@ export class LangChainRunnerFactory extends AIProvider {\n    *\n    * Uses LangChain's `createAgent` to build a compiled agent graph that\n    * handles the tool-calling loop internally. Tool definitions are sourced\n-   * from `config.model.parameters.tools` and matched against the supplied\n-   * `tools` registry.\n+   * from `config.model.parameters.tools` and the root `config.tools` map, and\n+   * matched against the supplied `tools` registry. When a tool name appears in\n+   * both, the root map definition is used.\n    */\n   async createAgent(config: LDAIAgentConfig, tools?: ToolRegistry): Promise<LangChainAgentRunner> {\n     const parameters = { ...(config.model?.parameters || {}) };\n-    const toolDefinitions = (parameters.tools as any[] | undefined) ?? [];\n+    const parameterTools = (parameters.tools as any[] | undefined) ?? [];\n     delete parameters.tools;\n \n+    const rootTools = config.tools ?? {};\n+    const rootToolNames = new Set(Object.keys(rootTools));\n+    const toolDefinitions = [\n+      ...parameterTools.filter((td) => !rootToolNames.has(td?.name ?? td?.function?.name)),\n+      ...Object.entries(rootTools).map(([name, definition]) => ({ ...definition, name })),\n+    ];\n+\n     const configForModel: LDAIConfig = {\n       ...config,\n       model: { ...(config.model ?? { name: '' }), parameters },"
+  }
+ ],
+ "test_files": [
+  "packages/ai-providers/server-ai-langchain/__tests__/LangChainRunnerFactory.test.ts"
+ ]
+}

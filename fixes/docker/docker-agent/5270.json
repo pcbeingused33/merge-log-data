@@ -1,0 +1,26 @@
+{
+ "repo": "docker/docker-agent",
+ "number": 5270,
+ "url": "https://github.com/docker/docker-agent/pull/5270",
+ "title": "fix(gemini): preserve large integers in replayed tool call arguments",
+ "merged_at": "2026-12-22T21:54:14Z",
+ "files": [
+  {
+   "filename": "pkg/model/provider/gemini/client_test.go",
+   "status": "modified",
+   "additions": 61,
+   "deletions": 0,
+   "patch": "@@ -548,3 +548,64 @@ func roundFloats(m map[string]any) map[string]any {\n \t}\n \treturn m\n }\n+\n+func TestConvertMessages_ToolCallArgumentsKeepLargeIntegers(t *testing.T) {\n+\tt.Parallel()\n+\n+\ttests := []struct {\n+\t\tname, arguments, want string\n+\t}{\n+\t\t{\n+\t\t\tname:      \"large integers\",\n+\t\t\targuments: `{\"id\":9007199254740993,\"nested\":{\"ids\":[1234567890123456789]}}`,\n+\t\t\twant:      `{\"id\":9007199254740993,\"nested\":{\"ids\":[1234567890123456789]}}`,\n+\t\t},\n+\t\t{\n+\t\t\tname:      \"empty\",\n+\t\t\targuments: ``,\n+\t\t\twant:      `{}`,\n+\t\t},\n+\t\t{\n+\t\t\tname:      \"unparsable\",\n+\t\t\targuments: `{invalid`,\n+\t\t\twant:      `{}`,\n+\t\t},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\t\t\tmsgs := []chat.Message{\n+\t\t\t\t{Role: chat.MessageRoleUser, Content: \"go\"},\n+\t\t\t\t{Role: chat.MessageRoleAssistant, ToolCalls: []tools.ToolCall{{\n+\t\t\t\t\tID:       \"call_1\",\n+\t\t\t\t\tFunction: tools.FunctionCall{Name: \"get\", Arguments: tt.arguments},\n+\t\t\t\t}}},\n+\t\t\t\t{Role: chat.MessageRoleTool, ToolCallID: \"call_1\", Content: \"ok\"},\n+\t\t\t}\n+\n+\t\t\tconv := convertMessages(t.Context(), msgs, modelinfo.CapsWith(true, true, false, false))\n+\t\t\tbody := newTestClient(latest.ModelConfig{Model: \"gemini-test\"}).newInteraction(conv, nil)\n+\t\t\tdata, err := json.Marshal(operations.NewCreateInteractionRequestBody(body))\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tvar req struct {\n+\t\t\t\tInput []struct {\n+\t\t\t\t\tType      string          `json:\"type\"`\n+\t\t\t\t\tArguments json.RawMessage `json:\"arguments\"`\n+\t\t\t\t} `json:\"input\"`\n+\t\t\t}\n+\t\t\trequire.NoError(t, json.Unmarshal(data, &req))\n+\n+\t\t\tvar got json.RawMessage\n+\t\t\tfor _, step := range req.Input {\n+\t\t\t\tif step.Type == \"function_call\" {\n+\t\t\t\t\tgot = step.Arguments\n+\t\t\t\t\tbreak\n+\t\t\t\t}\n+\t\t\t}\n+\t\t\trequire.NotEmpty(t, got)\n+\t\t\tassert.Equal(t, tt.want, string(got))\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "pkg/model/provider/gemini/input.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -131,8 +131,11 @@ func (c *inputConverter) addAssistant(ctx context.Context, msg *chat.Message) {\n \t\tc.callIndex[call.ID] = i\n \t\targs := map[string]any{}\n \t\tif call.Function.Arguments != \"\" {\n-\t\t\tif err := json.Unmarshal([]byte(call.Function.Arguments), &args); err != nil {\n+\t\t\tdec := json.NewDecoder(strings.NewReader(call.Function.Arguments))\n+\t\t\tdec.UseNumber()\n+\t\t\tif err := dec.Decode(&args); err != nil {\n \t\t\t\tslog.WarnContext(ctx, \"Gemini: replaying tool call with unparsable arguments as empty\", \"tool\", call.Function.Name, \"error\", err)\n+\t\t\t\targs = map[string]any{}\n \t\t\t}\n \t\t}\n \t\tappendStep(c, interactions.FunctionCallStep{ID: nativeCallID(call), Name: call.Function.Name, Arguments: args})"
+  }
+ ],
+ "test_files": [
+  "pkg/model/provider/gemini/client_test.go"
+ ]
+}

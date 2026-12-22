@@ -1,0 +1,33 @@
+{
+ "repo": "bruin-data/bruin",
+ "number": 3348,
+ "url": "https://github.com/bruin-data/bruin/pull/3348",
+ "title": "fix(sqlengine): parse BigQuery WITH PARTITION COLUMNS on external tables",
+ "merged_at": "2026-12-22T15:35:57Z",
+ "files": [
+  {
+   "filename": "pkg/sqlengine/d_bigquery_generator.go",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 1,
+   "patch": "@@ -2,6 +2,7 @@ package sqlengine\n \n import (\n \t\"fmt\"\n+\t\"slices\"\n )\n \n var bigqueryDquotesEscapingJSONFunctions = []string{\"JSON_QUERY\", \"JSON_VALUE\", \"JSON_QUERY_ARRAY\"}\n@@ -415,7 +416,18 @@ func customizeBigQueryGenerator(d *Dialect) {\n \t\t}\n \t\treturn g.fn(name, e.Arg(\"this\"), e.Arg(\"form\"))\n \t}\n-\tT[KPartitionedByProperty] = func(g *Generator, e *Expr) string { return \"PARTITION BY \" + g.sqlKey(e, \"this\") }\n+\tT[KPartitionedByProperty] = func(g *Generator, e *Expr) string {\n+\t\t// A parenthesised PARTITION BY (d) is a schema too; only column definitions, or none at all,\n+\t\t// come from WITH PARTITION COLUMNS.\n+\t\tnotColumnDef := func(column *Expr) bool { return !column.IsA(KColumnDef) }\n+\t\tif columns := e.This(); columns.IsA(KSchema) && !slices.ContainsFunc(columns.Expressions(), notColumnDef) {\n+\t\t\tif len(columns.Expressions()) == 0 {\n+\t\t\t\treturn \"WITH PARTITION COLUMNS\"\n+\t\t\t}\n+\t\t\treturn \"WITH PARTITION COLUMNS \" + g.sql(columns)\n+\t\t}\n+\t\treturn \"PARTITION BY \" + g.sqlKey(e, \"this\")\n+\t}\n \tT[KRegexpExtract] = func(g *Generator, e *Expr) string {\n \t\treturn g.fn(\"REGEXP_EXTRACT\", e.Arg(\"this\"), e.Arg(\"expression\"), e.Arg(\"position\"), e.Arg(\"occurrence\"))\n \t}"
+  },
+  {
+   "filename": "pkg/sqlengine/d_bigquery_parser.go",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 0,
+   "patch": "@@ -376,6 +376,9 @@ func customizeBigQueryParser(d *Dialect) {\n \tP.FUNCTION_PARSERS[\"FORECAST\"] = func(p *Parser) *Expr { return bigqueryParseForecast(p) }\n \n \tP.PROPERTY_PARSERS[\"OPTIONS\"] = noKwargs(func(p *Parser) any { return p.parseWithProperty() })\n+\t// Overriding WITH rather than parseProperty also covers a table with no column list, where the\n+\t// clause follows the table name.\n+\tP.PROPERTY_PARSERS[\"WITH\"] = noKwargs(bigqueryParseWithProperty)\n \n \tP.CONSTRAINT_PARSERS[\"OPTIONS\"] = func(p *Parser) *Expr {\n \t\treturn New(KProperties, \"expressions\", p.parseWithProperty())\n@@ -416,6 +419,20 @@ func bigqueryBitwiseLevel(token TokenType, kind Kind, operand func(*Parser) *Exp\n \t}\n }\n \n+// bigqueryParseWithProperty parses WITH PARTITION COLUMNS [(name type, ...)] of an external table.\n+func bigqueryParseWithProperty(p *Parser) any {\n+\tif !p.matchTextSeq(\"PARTITION\", \"COLUMNS\") {\n+\t\treturn p.parseWithProperty()\n+\t}\n+\n+\t// Without a list the partition columns are inferred from the files: an empty schema.\n+\tcolumns := p.parseSchema(nil)\n+\tif columns == nil {\n+\t\tcolumns = p.expression(New(KSchema))\n+\t}\n+\treturn p.expression(New(KPartitionedByProperty, \"this\", columns))\n+}\n+\n // bigqueryParseProperty parses NOT DETERMINISTIC as a VOLATILE stability property; NOT and\n // DETERMINISTIC are separate tokens, so a bare NOT stays an operator elsewhere.\n func bigqueryParseProperty(p *Parser) any {"
+  },
+  {
+   "filename": "pkg/sqlengine/parser_properties_test.go",
+   "status": "modified",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -59,3 +59,55 @@ func TestPropertyModifierRejected(t *testing.T) {\n \t\t}\n \t}\n }\n+\n+// TestBigQueryExternalPartitionColumns checks that WITH PARTITION COLUMNS is part of the CREATE,\n+// with or without a column list, also inside a scripting block.\n+func TestBigQueryExternalPartitionColumns(t *testing.T) {\n+\tt.Parallel()\n+\td := MustDialect(\"bigquery\")\n+\tconst options = \" OPTIONS (FORMAT='PARQUET', uris=['gs://x/*'])\"\n+\tfor _, sql := range []string{\n+\t\t\"CREATE EXTERNAL TABLE ds.t (a STRING) WITH PARTITION COLUMNS\" + options,\n+\t\t\"CREATE EXTERNAL TABLE ds.t (a STRING) WITH PARTITION COLUMNS (year INT64, month INT64)\" + options,\n+\t\t\"CREATE OR REPLACE EXTERNAL TABLE ds.t WITH PARTITION COLUMNS (year INT64)\" + options,\n+\t\t\"CREATE EXTERNAL TABLE ds.t WITH PARTITION COLUMNS\" + options,\n+\t} {\n+\t\tstmt, err := d.ParseOne(sql, nil)\n+\t\tif err != nil || !stmt.IsA(KCreate) {\n+\t\t\tt.Errorf(\"%s: expected a CREATE, got %v (%v)\", sql, stmt, err)\n+\t\t\tcontinue\n+\t\t}\n+\t\tif got, err := d.Generate(stmt, nil); err != nil || got != sql {\n+\t\t\tt.Errorf(\"round trip:\\n got %q (%v)\\nwant %q\", got, err, sql)\n+\t\t}\n+\t}\n+\n+\t// A parenthesised PARTITION BY also yields a schema, but it declares no columns.\n+\tfor _, sql := range []string{\n+\t\t\"CREATE TABLE ds.t PARTITION BY (d) AS SELECT 1 AS d\",\n+\t\t\"CREATE TABLE ds.t PARTITION BY (DATE(ts)) AS SELECT 1 AS ts\",\n+\t} {\n+\t\tstmt, err := d.ParseOne(sql, nil)\n+\t\tif err != nil {\n+\t\t\tt.Errorf(\"%s: %v\", sql, err)\n+\t\t\tcontinue\n+\t\t}\n+\t\tif got, err := d.Generate(stmt, nil); err != nil || got != sql {\n+\t\t\tt.Errorf(\"round trip:\\n got %q (%v)\\nwant %q\", got, err, sql)\n+\t\t}\n+\t}\n+\n+\tstmts, err := d.Parse(\"BEGIN CREATE EXTERNAL TABLE ds.t WITH PARTITION COLUMNS (year INT64)\"+options+\"; END\", nil)\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tvar columns []string\n+\tfor _, stmt := range stmts {\n+\t\tfor column := range stmt.FindAll(KColumnDef) {\n+\t\t\tcolumns = append(columns, column.Name())\n+\t\t}\n+\t}\n+\tif len(columns) != 1 || columns[0] != \"year\" {\n+\t\tt.Errorf(\"partition columns in a block: got %v, want [year]\", columns)\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "pkg/sqlengine/parser_properties_test.go"
+ ]
+}

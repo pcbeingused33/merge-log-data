@@ -1,0 +1,41 @@
+{
+ "repo": "moov-io/ach",
+ "number": 2108,
+ "url": "https://github.com/moov-io/ach/pull/2108",
+ "title": "fix: honor CheckTransactionCode on ADV entries",
+ "merged_at": "2026-12-22T17:54:42Z",
+ "files": [
+  {
+   "filename": "advEntryDetail.go",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 2,
+   "patch": "@@ -198,8 +198,14 @@ func (ed *ADVEntryDetail) Validate() error {\n \tif err := ed.fieldInclusion(); err != nil {\n \t\treturn err\n \t}\n-\tif err := ed.isTransactionCode(ed.TransactionCode); err != nil {\n-\t\treturn fieldError(\"TransactionCode\", err, strconv.Itoa(ed.TransactionCode))\n+\tif ed.validateOpts != nil && ed.validateOpts.CheckTransactionCode != nil {\n+\t\tif err := ed.validateOpts.CheckTransactionCode(ed.TransactionCode); err != nil {\n+\t\t\treturn fieldError(\"TransactionCode\", err, strconv.Itoa(ed.TransactionCode))\n+\t\t}\n+\t} else {\n+\t\tif err := ed.isTransactionCode(ed.TransactionCode); err != nil {\n+\t\t\treturn fieldError(\"TransactionCode\", err, strconv.Itoa(ed.TransactionCode))\n+\t\t}\n \t}\n \tif ed.Amount < 0 {\n \t\treturn fieldError(\"Amount\", ErrNegativeAmount, ed.Amount)"
+  },
+  {
+   "filename": "advEntryDetail_test.go",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 0,
+   "patch": "@@ -19,6 +19,7 @@ package ach\n \n import (\n \t\"encoding/json\"\n+\t\"fmt\"\n \t\"strconv\"\n \t\"strings\"\n \t\"testing\"\n@@ -378,6 +379,27 @@ func TestADVEntryDetailAmountOverflow(t *testing.T) {\n \trequire.ErrorContains(t, ed.Validate(), \"Amount 1234567890123 does not match formatted value 234567890123\")\n }\n \n+func TestADVEntryDetail__CheckTransactionCode(t *testing.T) {\n+\ted := mockADVEntryDetail()\n+\ted.TransactionCode = 78\n+\ted.SetValidation(&ValidateOpts{\n+\t\tCheckTransactionCode: func(code int) error {\n+\t\t\tif code == 78 {\n+\t\t\t\treturn nil\n+\t\t\t}\n+\t\t\treturn fmt.Errorf(\"unexpected TransactionCode: %d\", code)\n+\t\t},\n+\t})\n+\trequire.NoError(t, ed.Validate())\n+\n+\ted.TransactionCode = CreditForDebitsOriginated\n+\trequire.ErrorContains(t, ed.Validate(), \"unexpected TransactionCode: 81\")\n+\n+\tplain := mockADVEntryDetail()\n+\tplain.TransactionCode = 78\n+\trequire.Error(t, plain.Validate())\n+}\n+\n func TestADVEntryDetailInvalidCheckDigit(t *testing.T) {\n \t// Routing prefix whose calculated check digit is 0 would previously accept\n \t// empty or non-numeric CheckDigit values because strconv.Atoi's error was ignored."
+  },
+  {
+   "filename": "batchADV.go",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 8,
+   "patch": "@@ -71,14 +71,26 @@ func (batch *BatchADV) InvalidEntries() []InvalidEntry {\n \tvar out []InvalidEntry\n \tfor _, entry := range batch.ADVEntries {\n \t\tif entry.Category == CategoryForward {\n-\t\t\tswitch entry.TransactionCode {\n-\t\t\tcase CreditForDebitsOriginated, CreditForCreditsReceived, CreditForCreditsRejected, CreditSummary,\n-\t\t\t\tDebitForCreditsOriginated, DebitForDebitsReceived, DebitForDebitsRejectedBatches, DebitSummary:\n-\t\t\tdefault:\n-\t\t\t\tout = append(out, InvalidEntry{\n-\t\t\t\t\tADVEntry: entry,\n-\t\t\t\t\tError:    batch.Error(\"TransactionCode\", ErrBatchTransactionCode, entry.TransactionCode),\n-\t\t\t\t})\n+\t\t\t// Only the entry's own hook applies, matching ADVEntryDetail.Validate\n+\t\t\t// and checkTranCodeForServiceClassCode. A hook stored only on the\n+\t\t\t// batch is not visible to entry.Validate, which runs first from verify.\n+\t\t\tif entry.validateOpts != nil && entry.validateOpts.CheckTransactionCode != nil {\n+\t\t\t\tif err := entry.validateOpts.CheckTransactionCode(entry.TransactionCode); err != nil {\n+\t\t\t\t\tout = append(out, InvalidEntry{\n+\t\t\t\t\t\tADVEntry: entry,\n+\t\t\t\t\t\tError:    batch.Error(\"TransactionCode\", err, entry.TransactionCode),\n+\t\t\t\t\t})\n+\t\t\t\t}\n+\t\t\t} else {\n+\t\t\t\tswitch entry.TransactionCode {\n+\t\t\t\tcase CreditForDebitsOriginated, CreditForCreditsReceived, CreditForCreditsRejected, CreditSummary,\n+\t\t\t\t\tDebitForCreditsOriginated, DebitForDebitsReceived, DebitForDebitsRejectedBatches, DebitSummary:\n+\t\t\t\tdefault:\n+\t\t\t\t\tout = append(out, InvalidEntry{\n+\t\t\t\t\t\tADVEntry: entry,\n+\t\t\t\t\t\tError:    batch.Error(\"TransactionCode\", ErrBatchTransactionCode, entry.TransactionCode),\n+\t\t\t\t\t})\n+\t\t\t\t}\n \t\t\t}\n \t\t\tif entry.Addenda99 != nil {\n \t\t\t\tout = append(out, InvalidEntry{"
+  },
+  {
+   "filename": "batchADV_test.go",
+   "status": "modified",
+   "additions": 54,
+   "deletions": 0,
+   "patch": "@@ -19,6 +19,7 @@ package ach\n \n import (\n \t\"encoding/json\"\n+\t\"fmt\"\n \t\"testing\"\n \t\"time\"\n \n@@ -227,3 +228,56 @@ func TestBatchADV_InvalidEntriesCreditSummary(t *testing.T) {\n \tbatch.ADVEntries[0].TransactionCode = CreditSummary\n \trequire.Empty(t, batch.InvalidEntries())\n }\n+\n+func TestBatchADV_CheckTransactionCode(t *testing.T) {\n+\taccept78 := func(code int) error {\n+\t\tif code == 78 {\n+\t\t\treturn nil\n+\t\t}\n+\t\treturn fmt.Errorf(\"rejected code %d\", code)\n+\t}\n+\n+\tbatch := mockBatchADV(t)\n+\tentry := batch.GetADVEntries()[0]\n+\tentry.TransactionCode = 78\n+\tentry.SetValidation(&ValidateOpts{CheckTransactionCode: accept78})\n+\trequire.Empty(t, batch.InvalidEntries())\n+\n+\tentry.TransactionCode = CreditForDebitsOriginated\n+\tinvalid := batch.InvalidEntries()\n+\trequire.Len(t, invalid, 1)\n+\trequire.ErrorContains(t, invalid[0].Error, \"rejected code 81\")\n+\n+\t// A hook set only on the batch is not consulted. InvalidEntries uses the\n+\t// entry's own opts, and Validate still rejects the code in entry.Validate.\n+\tbatchOnly := mockBatchADV(t)\n+\tbatchOnly.GetADVEntries()[0].TransactionCode = 78\n+\tbatchOnly.SetValidation(&ValidateOpts{CheckTransactionCode: accept78})\n+\tinvalid = batchOnly.InvalidEntries()\n+\trequire.Len(t, invalid, 1)\n+\trequire.ErrorIs(t, invalid[0].Error, ErrBatchTransactionCode)\n+\trequire.ErrorContains(t, batchOnly.Validate(), \"batch #1 (ADV) FieldError TransactionCode 78 is an invalid Transaction Code\")\n+\n+\t// Without the hook, a non-ADV code is still rejected.\n+\tplain := mockBatchADV(t)\n+\tplain.GetADVEntries()[0].TransactionCode = 78\n+\tinvalid = plain.InvalidEntries()\n+\trequire.Len(t, invalid, 1)\n+\trequire.ErrorIs(t, invalid[0].Error, ErrBatchTransactionCode)\n+\n+\t// BatchADV.Validate must surface the hook. File validation calls it for each batch.\n+\trejected := mockBatchADV(t)\n+\trejected.GetADVEntries()[0].SetValidation(&ValidateOpts{\n+\t\tCheckTransactionCode: func(code int) error {\n+\t\t\treturn fmt.Errorf(\"code %d is invalid\", code)\n+\t\t},\n+\t})\n+\trequire.ErrorContains(t, rejected.Validate(), \"code 81 is invalid\")\n+\n+\tcreated := NewBatchADV(mockBatchADVHeader())\n+\tcustom := mockADVEntryDetail()\n+\tcustom.TransactionCode = 78\n+\tcustom.SetValidation(&ValidateOpts{CheckTransactionCode: accept78})\n+\tcreated.AddADVEntry(custom)\n+\trequire.NoError(t, created.Create())\n+}"
+  }
+ ],
+ "test_files": [
+  "advEntryDetail_test.go",
+  "batchADV_test.go"
+ ]
+}

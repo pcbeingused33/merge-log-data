@@ -1,0 +1,26 @@
+{
+ "repo": "projectdiscovery/uncover",
+ "number": 857,
+ "url": "https://github.com/projectdiscovery/uncover/pull/857",
+ "title": "fix(runner): avoid duplicate stdout JSON output in CheckCredits",
+ "merged_at": "2026-12-22T20:31:21Z",
+ "files": [
+  {
+   "filename": "runner/runner.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -141,7 +141,9 @@ func (r *Runner) CheckCredits(ctx context.Context) error {\n \t\tif r.options.JSON {\n \t\t\tdata, err := json.Marshal(balance)\n \t\t\tif err == nil {\n-\t\t\t\tgologger.Silent().Msg(string(data))\n+\t\t\t\tif r.options.Verbose {\n+\t\t\t\t\tgologger.Silent().Msg(string(data))\n+\t\t\t\t}\n \t\t\t\tr.outputWriter.WriteString(string(data))\n \t\t\t}\n \t\t} else {"
+  },
+  {
+   "filename": "runner/runner_test.go",
+   "status": "modified",
+   "additions": 101,
+   "deletions": 0,
+   "patch": "@@ -3,8 +3,11 @@ package runner\n import (\n \t\"bytes\"\n \t\"context\"\n+\t\"encoding/json\"\n+\t\"io\"\n \t\"os\"\n \t\"path/filepath\"\n+\t\"strings\"\n \t\"testing\"\n \n \t\"github.com/projectdiscovery/uncover\"\n@@ -208,3 +211,101 @@ func TestParseFields(t *testing.T) {\n \t\t}\n \t}\n }\n+\n+type fakeBalanceAgent struct {\n+\tname    string\n+\tbalance *sources.AccountBalance\n+}\n+\n+func (f fakeBalanceAgent) Name() string { return f.name }\n+\n+func (f fakeBalanceAgent) Query(ctx context.Context, session *sources.Session, query *sources.Query) (chan sources.Result, error) {\n+\tch := make(chan sources.Result)\n+\tclose(ch)\n+\treturn ch, nil\n+}\n+\n+func (f fakeBalanceAgent) Balance(ctx context.Context, session *sources.Session) (*sources.AccountBalance, error) {\n+\treturn f.balance, nil\n+}\n+\n+func TestRunner_CheckCredits_JSONSingleLine(t *testing.T) {\n+\tisolateProviderConfig(t)\n+\n+\ttests := []struct {\n+\t\tname           string\n+\t\tverbose        bool\n+\t\twithOutputFile bool\n+\t}{\n+\t\t{name: \"default\", verbose: false, withOutputFile: false},\n+\t\t{name: \"with_output_file\", verbose: false, withOutputFile: true},\n+\t\t{name: \"verbose\", verbose: true, withOutputFile: false},\n+\t\t{name: \"verbose_with_output_file\", verbose: true, withOutputFile: true},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\torigStdout := os.Stdout\n+\t\t\trPipe, wPipe, err := os.Pipe()\n+\t\t\trequire.NoError(t, err)\n+\t\t\tos.Stdout = wPipe\n+\t\t\tt.Cleanup(func() {\n+\t\t\t\tos.Stdout = origStdout\n+\t\t\t\t_ = rPipe.Close()\n+\t\t\t\t_ = wPipe.Close()\n+\t\t\t})\n+\n+\t\t\tvar outPath string\n+\t\t\tif tt.withOutputFile {\n+\t\t\t\toutPath = filepath.Join(t.TempDir(), \"credits.json\")\n+\t\t\t}\n+\n+\t\t\topts := &Options{\n+\t\t\t\tCheckCredits: true,\n+\t\t\t\tJSON:         true,\n+\t\t\t\tVerbose:      tt.verbose,\n+\t\t\t\tOutputFile:   outPath,\n+\t\t\t\tEngine:       []string{\"shodan\"},\n+\t\t\t}\n+\t\t\tr, err := NewRunner(opts)\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\texpected := &sources.AccountBalance{\n+\t\t\t\tEngine:    \"shodan\",\n+\t\t\t\tRemaining: 42,\n+\t\t\t}\n+\t\t\tr.service.Agents = []sources.Agent{\n+\t\t\t\tfakeBalanceAgent{name: \"shodan\", balance: expected},\n+\t\t\t}\n+\n+\t\t\terr = r.Run(context.Background())\n+\t\t\trequire.NoError(t, err)\n+\t\t\tr.Close()\n+\n+\t\t\t_ = wPipe.Close()\n+\t\t\tos.Stdout = origStdout\n+\n+\t\t\tstdoutBytes, err := io.ReadAll(rPipe)\n+\t\t\trequire.NoError(t, err)\n+\t\t\tstdoutLines := strings.Split(strings.TrimSpace(string(stdoutBytes)), \"\\n\")\n+\t\t\trequire.Len(t, stdoutLines, 1, \"expected exactly 1 JSON line on stdout, got: %q\", string(stdoutBytes))\n+\n+\t\t\tvar gotStdout sources.AccountBalance\n+\t\t\trequire.NoError(t, json.Unmarshal([]byte(stdoutLines[0]), &gotStdout))\n+\t\t\trequire.Equal(t, expected.Engine, gotStdout.Engine)\n+\t\t\trequire.Equal(t, expected.Remaining, gotStdout.Remaining)\n+\n+\t\t\tif tt.withOutputFile {\n+\t\t\t\tfileBytes, err := os.ReadFile(outPath)\n+\t\t\t\trequire.NoError(t, err)\n+\t\t\t\tfileLines := strings.Split(strings.TrimSpace(string(fileBytes)), \"\\n\")\n+\t\t\t\trequire.Len(t, fileLines, 1, \"expected exactly 1 JSON line in output file, got: %q\", string(fileBytes))\n+\n+\t\t\t\tvar gotFile sources.AccountBalance\n+\t\t\t\trequire.NoError(t, json.Unmarshal([]byte(fileLines[0]), &gotFile))\n+\t\t\t\trequire.Equal(t, expected.Engine, gotFile.Engine)\n+\t\t\t\trequire.Equal(t, expected.Remaining, gotFile.Remaining)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "runner/runner_test.go"
+ ]
+}

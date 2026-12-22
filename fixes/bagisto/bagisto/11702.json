@@ -1,0 +1,33 @@
+{
+ "repo": "bagisto/bagisto",
+ "number": 11702,
+ "url": "https://github.com/bagisto/bagisto/pull/11702",
+ "title": "fix: count the full previous period on admin reports",
+ "merged_at": "2026-12-22T14:57:09Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -4,6 +4,8 @@ This changelog consists of the bug & security fixes and new features being inclu\n \n ## Unreleased\n \n+- The reports and the dashboard now compare a date range with the whole period before it, so a single-day report no longer always shows a 100% change.\n+\n - A CSV import now reads a row longer than 4096 bytes as one row, so a product with a long unquoted description no longer fails validation.\n \n ## **v2.5.3 (21st of December 2026)** - *Release*"
+  },
+  {
+   "filename": "packages/Webkul/Admin/src/Helpers/Reporting/AbstractReporting.php",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 13,
+   "patch": "@@ -79,7 +79,14 @@ public function setStartDate(?Carbon $startDate = null): self\n      */\n     public function setEndDate(?Carbon $endDate = null): self\n     {\n-        $this->endDate = ($endDate && $endDate->endOfDay() <= now()) ? $endDate->endOfDay() : now();\n+        $this->endDate = now();\n+\n+        if (\n+            $endDate\n+            && $endDate->endOfDay() <= now()\n+        ) {\n+            $this->endDate = $endDate->endOfDay();\n+        }\n \n         $this->setLastEndDate();\n \n@@ -88,8 +95,6 @@ public function setEndDate(?Carbon $endDate = null): self\n \n     /**\n      * Get the start date.\n-     *\n-     * @return \\Carbon\\Carbon\n      */\n     public function getStartDate(): Carbon\n     {\n@@ -98,8 +103,6 @@ public function getStartDate(): Carbon\n \n     /**\n      * Get the end date.\n-     *\n-     * @return \\Carbon\\Carbon\n      */\n     public function getEndDate(): Carbon\n     {\n@@ -108,8 +111,6 @@ public function getEndDate(): Carbon\n \n     /**\n      * Get the last start date.\n-     *\n-     * @return \\Carbon\\Carbon\n      */\n     public function getLastStartDate(): Carbon\n     {\n@@ -118,8 +119,6 @@ public function getLastStartDate(): Carbon\n \n     /**\n      * Get the last end date.\n-     *\n-     * @return \\Carbon\\Carbon\n      */\n     public function getLastEndDate(): Carbon\n     {\n@@ -300,7 +299,7 @@ protected function getIntervalGroupColumn(array $intervals): string\n     }\n \n     /**\n-     * Sets the start date for the last period.\n+     * Sets the previous period to start the same number of calendar days earlier.\n      */\n     private function setLastStartDate(): void\n     {\n@@ -312,14 +311,16 @@ private function setLastStartDate(): void\n             $this->setEndDate(request()->date('end'));\n         }\n \n-        $this->lastStartDate = $this->startDate->clone()->subDays((int) abs($this->startDate->diffInDays($this->endDate)));\n+        $days = (int) abs($this->startDate->clone()->startOfDay()->diffInDays($this->endDate->clone()->startOfDay())) + 1;\n+\n+        $this->lastStartDate = $this->startDate->clone()->subDays($days);\n     }\n \n     /**\n-     * Sets the end date for the last period.\n+     * Sets the previous period to end the day before the current one starts.\n      */\n     private function setLastEndDate(): void\n     {\n-        $this->lastEndDate = $this->startDate->clone();\n+        $this->lastEndDate = $this->startDate->clone()->subDay()->endOfDay();\n     }\n }"
+  },
+  {
+   "filename": "packages/Webkul/Admin/tests/Feature/Reporting/SalesReportTest.php",
+   "status": "modified",
+   "additions": 53,
+   "deletions": 0,
+   "patch": "@@ -239,6 +239,59 @@\n         ->assertJsonPath('statistics.1.total', 1);\n });\n \n+// ============================================================================\n+// Previous Period\n+// ============================================================================\n+\n+it('should count the previous day when the sales report covers a single day', function (): void {\n+    $channel = Channel::factory()->create();\n+\n+    $currentDay = Carbon::parse('2026-01-15')->startOfDay();\n+    $previousDay = $currentDay->copy()->subDay();\n+\n+    $this->createOrder(['channel_id' => $channel->id, 'created_at' => $previousDay->copy()->setTime(12, 0)]);\n+    $this->createOrder(['channel_id' => $channel->id, 'created_at' => $currentDay->copy()->setTime(12, 0)]);\n+\n+    $this->loginAsAdmin();\n+\n+    get(route('admin.reporting.sales.stats', [\n+        'type' => 'total-orders',\n+        'channel' => $channel->code,\n+        'start' => $currentDay->toDateString(),\n+        'end' => $currentDay->toDateString(),\n+    ]))\n+        ->assertOk()\n+        ->assertJsonPath('statistics.orders.previous', 1)\n+        ->assertJsonPath('statistics.orders.current', 1)\n+        ->assertJsonPath('date_range.previous', $previousDay->translatedFormat('d M Y').' - '.$previousDay->translatedFormat('d M Y'))\n+        ->assertJsonPath('date_range.current', $currentDay->translatedFormat('d M Y').' - '.$currentDay->translatedFormat('d M Y'));\n+});\n+\n+it('should count every day of the previous period for a closed sales report range', function (): void {\n+    $channel = Channel::factory()->create();\n+\n+    $start = Carbon::parse('2026-01-08')->startOfDay();\n+    $end = Carbon::parse('2026-01-14')->startOfDay();\n+    $firstPreviousDay = $start->copy()->subDays(7);\n+\n+    $this->createOrder(['channel_id' => $channel->id, 'created_at' => $firstPreviousDay->copy()->setTime(12, 0)]);\n+    $this->createOrder(['channel_id' => $channel->id, 'created_at' => $start->copy()->setTime(12, 0)]);\n+\n+    $this->loginAsAdmin();\n+\n+    get(route('admin.reporting.sales.stats', [\n+        'type' => 'total-orders',\n+        'channel' => $channel->code,\n+        'start' => $start->toDateString(),\n+        'end' => $end->toDateString(),\n+    ]))\n+        ->assertOk()\n+        ->assertJsonPath('statistics.orders.previous', 1)\n+        ->assertJsonPath('statistics.orders.current', 1)\n+        ->assertJsonPath('date_range.previous', $firstPreviousDay->translatedFormat('d M Y').' - '.$start->copy()->subDay()->translatedFormat('d M Y'))\n+        ->assertJsonPath('date_range.current', $start->translatedFormat('d M Y').' - '.$end->translatedFormat('d M Y'));\n+});\n+\n // ============================================================================\n // View\n // ============================================================================"
+  }
+ ],
+ "test_files": [
+  "packages/Webkul/Admin/tests/Feature/Reporting/SalesReportTest.php"
+ ]
+}
