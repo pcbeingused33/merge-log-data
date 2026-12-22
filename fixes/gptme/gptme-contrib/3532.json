@@ -1,0 +1,33 @@
+{
+ "repo": "gptme/gptme-contrib",
+ "number": 3532,
+ "url": "https://github.com/gptme/gptme-contrib/pull/3532",
+ "title": "fix(gptme-coordination): reject non-positive TTL in fact-publish",
+ "merged_at": "2026-12-20T16:40:44Z",
+ "files": [
+  {
+   "filename": "packages/gptme-coordination/src/gptme_coordination/cli.py",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 6,
+   "patch": "@@ -273,12 +273,16 @@ def cmd_fact_publish(args: argparse.Namespace) -> int:\n     db_path = args.db or get_db_path()\n     with CoordinationDB(db_path) as db:\n         bus = FactBus(db)\n-        fact = bus.publish(\n-            args.fact_key,\n-            args.value,\n-            session_id=args.session,\n-            ttl_minutes=args.ttl,\n-        )\n+        try:\n+            fact = bus.publish(\n+                args.fact_key,\n+                args.value,\n+                session_id=args.session,\n+                ttl_minutes=args.ttl,\n+            )\n+        except ValueError as exc:\n+            print(f\"FAILED — {exc}\", file=sys.stderr)\n+            return 1\n         expires_in = int((fact.expires_at - fact.created_at) / 60)\n         print(f\"published {fact.fact_key!r} = {fact.value!r} (ttl {expires_in}m)\")\n         return 0"
+  },
+  {
+   "filename": "packages/gptme-coordination/src/gptme_coordination/fact_bus.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 1,
+   "patch": "@@ -53,7 +53,13 @@ def publish(\n         session_id: str | None = None,\n         ttl_minutes: int = DEFAULT_TTL_MINUTES,\n     ) -> Fact:\n-        \"\"\"Publish or overwrite a fact. Upserts on fact_key conflict.\"\"\"\n+        \"\"\"Publish or overwrite a fact. Upserts on fact_key conflict.\n+\n+        Raises ValueError if ttl_minutes is not positive, since the fact would\n+        already be expired and query() could never return it.\n+        \"\"\"\n+        if ttl_minutes <= 0:\n+            raise ValueError(f\"ttl_minutes must be positive, got {ttl_minutes}\")\n         now = time.time()\n         expires_at = now + ttl_minutes * 60\n         self.db.conn.execute("
+  },
+  {
+   "filename": "packages/gptme-coordination/tests/test_fact_bus.py",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -4,6 +4,7 @@\n from pathlib import Path\n \n import pytest\n+from gptme_coordination.cli import main\n from gptme_coordination.db import CoordinationDB\n from gptme_coordination.fact_bus import FactBus\n \n@@ -44,6 +45,26 @@ def test_custom_ttl(self, bus: FactBus) -> None:\n         expected = fact.created_at + 10 * 60\n         assert abs(fact.expires_at - expected) < 1\n \n+    @pytest.mark.parametrize(\"ttl\", [0, -5])\n+    def test_non_positive_ttl_rejected(self, bus: FactBus, ttl: int) -> None:\n+        bus.publish(\"key:ttl\", \"old\")\n+        with pytest.raises(ValueError, match=\"ttl_minutes must be positive\"):\n+            bus.publish(\"key:ttl\", \"new\", ttl_minutes=ttl)\n+        # The fact already stored under the key stays readable\n+        fact = bus.query(\"key:ttl\")\n+        assert fact is not None\n+        assert fact.value == \"old\"\n+\n+    @pytest.mark.parametrize(\"ttl\", [\"0\", \"-5\"])\n+    def test_cli_non_positive_ttl_fails(\n+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], ttl: str\n+    ) -> None:\n+        args = [\"--db\", str(tmp_path / \"cli.db\"), \"fact-publish\", \"k\", \"v\"]\n+        assert main([*args, \"--ttl\", ttl]) == 1\n+        captured = capsys.readouterr()\n+        assert captured.out == \"\"\n+        assert \"ttl_minutes must be positive\" in captured.err\n+\n \n class TestQuery:\n     def test_query_returns_fact(self, bus: FactBus) -> None:"
+  }
+ ],
+ "test_files": [
+  "packages/gptme-coordination/tests/test_fact_bus.py"
+ ]
+}

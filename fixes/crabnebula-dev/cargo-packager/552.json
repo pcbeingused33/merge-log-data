@@ -1,0 +1,59 @@
+{
+ "repo": "crabnebula-dev/cargo-packager",
+ "number": 552,
+ "url": "https://github.com/crabnebula-dev/cargo-packager/pull/552",
+ "title": "fix(packager/pacman): sort prerelease pkgver before the final release",
+ "merged_at": "2026-12-22T12:34:21Z",
+ "files": [
+  {
+   "filename": ".changes/fix-pacman-pkgver-prerelease-order.md",
+   "status": "added",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,6 @@\n+---\n+\"cargo-packager\": patch\n+\"@crabnebula/packager\": patch\n+---\n+\n+Fixed the `pkgver` of pre-release versions in the generated pacman `PKGBUILD`. It contained hyphens, which `makepkg` rejects. A version such as `1.0.0-beta.1` is now written as `1.0.0beta.1`, which pacman sorts before the final release. Numeric pre-releases such as `1.0.0-1` are written as `1.0.0_1`, which still sorts after it."
+  },
+  {
+   "filename": ".changes/fix-pacman-pkgver-prerelease.md",
+   "status": "removed",
+   "additions": 0,
+   "deletions": 6,
+   "patch": "@@ -1,6 +0,0 @@\n----\n-\"cargo-packager\": patch\n-\"@crabnebula/packager\": patch\n----\n-\n-Fixed the generated pacman `PKGBUILD` using a `pkgver` containing hyphens for prerelease versions (e.g. `1.0.0-beta.1`), which `makepkg` rejects. Hyphens are now replaced with underscores."
+  },
+  {
+   "filename": "bindings/packager/nodejs/schema.json",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -971,7 +971,7 @@\n           }\n         },\n         \"source\": {\n-          \"description\": \"Source of the package to be stored at PKGBUILD.\\nPKGBUILD is a bash script, so version can be referred as ${pkgver}\",\n+          \"description\": \"Source of the package to be stored at PKGBUILD.\\nPKGBUILD is a bash script, so version can be referred as ${pkgver}\\n\\nNote that for pre-releases `${pkgver}` differs from the configured version,\\nwhich is the one used in the package file name:\\n`1.0.0-beta.1` becomes `1.0.0beta.1`, since pacman does not allow hyphens.\",\n           \"type\": [\n             \"array\",\n             \"null\""
+  },
+  {
+   "filename": "bindings/packager/nodejs/src-ts/config.d.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -649,6 +649,10 @@ export interface PacmanConfig {\n   /**\n    * Source of the package to be stored at PKGBUILD.\n    * PKGBUILD is a bash script, so version can be referred as ${pkgver}\n+   *\n+   * Note that for pre-releases `${pkgver}` differs from the configured version,\n+   * which is the one used in the package file name:\n+   * `1.0.0-beta.1` becomes `1.0.0beta.1`, since pacman does not allow hyphens.\n    */\n   source?: string[] | null;\n }"
+  },
+  {
+   "filename": "crates/packager/schema.json",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -971,7 +971,7 @@\n           }\n         },\n         \"source\": {\n-          \"description\": \"Source of the package to be stored at PKGBUILD.\\nPKGBUILD is a bash script, so version can be referred as ${pkgver}\",\n+          \"description\": \"Source of the package to be stored at PKGBUILD.\\nPKGBUILD is a bash script, so version can be referred as ${pkgver}\\n\\nNote that for pre-releases `${pkgver}` differs from the configured version,\\nwhich is the one used in the package file name:\\n`1.0.0-beta.1` becomes `1.0.0beta.1`, since pacman does not allow hyphens.\",\n           \"type\": [\n             \"array\",\n             \"null\""
+  },
+  {
+   "filename": "crates/packager/src/config/mod.rs",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -487,6 +487,10 @@ pub struct PacmanConfig {\n     pub replaces: Option<Vec<String>>,\n     /// Source of the package to be stored at PKGBUILD.\n     /// PKGBUILD is a bash script, so version can be referred as ${pkgver}\n+    ///\n+    /// Note that for pre-releases `${pkgver}` differs from the configured version,\n+    /// which is the one used in the package file name:\n+    /// `1.0.0-beta.1` becomes `1.0.0beta.1`, since pacman does not allow hyphens.\n     pub source: Option<Vec<String>>,\n }\n "
+  },
+  {
+   "filename": "crates/packager/src/package/pacman/mod.rs",
+   "status": "modified",
+   "additions": 57,
+   "deletions": 2,
+   "patch": "@@ -60,6 +60,32 @@ pub(crate) fn package(ctx: &Context) -> crate::Result<Vec<PathBuf>> {\n     Ok(vec![pkg_path])\n }\n \n+/// Converts a version into a valid pacman `pkgver`, which cannot contain hyphens.\n+///\n+/// `vercmp` only sorts a pre-release before its final release when the letters\n+/// follow the version without a separator (`1.0.0beta.1` < `1.0.0` < `1.0.0_beta.1`).\n+/// A numeric pre-release can't be joined that way (`1.0.0-1` would become `1.0.01`),\n+/// so it is written as `1.0.0_1` and still sorts after the final release.\n+fn pacman_version(version: &str) -> String {\n+    match semver::Version::parse(version) {\n+        Ok(v) if v.pre.starts_with(|c: char| c.is_ascii_alphabetic()) => {\n+            let mut pkgver = format!(\n+                \"{}.{}.{}{}\",\n+                v.major,\n+                v.minor,\n+                v.patch,\n+                v.pre.as_str().replace('-', \".\")\n+            );\n+            if !v.build.is_empty() {\n+                pkgver.push('+');\n+                pkgver.push_str(&v.build.as_str().replace('-', \"_\"));\n+            }\n+            pkgver\n+        }\n+        _ => version.replace('-', \"_\"),\n+    }\n+}\n+\n /// Generates the pacman PKGBUILD file.\n /// For more information about the format of this file, see\n /// <https://wiki.archlinux.org/title/PKGBUILD>\n@@ -76,8 +102,7 @@ fn generate_pkgbuild_file(\n         writeln!(file, \"# Maintainer: {}\", authors.join(\", \"))?;\n     }\n     writeln!(file, \"pkgname={}\", AsKebabCase(&config.product_name))?;\n-    // Arch pkgver cannot contain hyphens\n-    writeln!(file, \"pkgver={}\", config.version.replace('-', \"_\"))?;\n+    writeln!(file, \"pkgver={}\", pacman_version(&config.version))?;\n     writeln!(file, \"pkgrel=1\")?;\n     writeln!(file, \"epoch=\")?;\n     writeln!(\n@@ -212,6 +237,36 @@ mod tests {\n         assert!(status.success(), \"bash -n failed on PKGBUILD:\\n{content}\");\n     }\n \n+    #[test]\n+    fn generate_pkgbuild_prerelease_pkgver() {\n+        let dir = tempfile::tempdir().unwrap();\n+        let pkg_path = dir.path().join(\"my-app_1.0.0_x86_64.tar.gz\");\n+        fs::write(&pkg_path, b\"dummy archive\").unwrap();\n+        let pkgbuild_path = dir.path().join(\"PKGBUILD\");\n+\n+        for (version, expected) in [\n+            (\"1.0.0\", \"1.0.0\"),\n+            (\"1.0.0-beta.1\", \"1.0.0beta.1\"),\n+            (\"1.0.0-rc-1\", \"1.0.0rc.1\"),\n+            (\"1.0.0-rc.1+build-5\", \"1.0.0rc.1+build_5\"),\n+            (\"1.0.0+build-5\", \"1.0.0+build_5\"),\n+            (\"1.0.0-1\", \"1.0.0_1\"),\n+            (\"not-semver\", \"not_semver\"),\n+        ] {\n+            let mut config = Config::default();\n+            config.product_name = \"My App\".into();\n+            config.version = version.into();\n+\n+            generate_pkgbuild_file(&config, \"x86_64\", &pkgbuild_path, &pkg_path).unwrap();\n+\n+            let content = fs::read_to_string(&pkgbuild_path).unwrap();\n+            assert!(\n+                content.lines().any(|l| l == format!(\"pkgver={expected}\")),\n+                \"expected pkgver={expected} for {version}:\\n{content}\"\n+            );\n+        }\n+    }\n+\n     #[test]\n     fn generate_pkgbuild_empty_arrays() {\n         let dir = tempfile::tempdir().unwrap();"
+  }
+ ],
+ "test_files": []
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "software-mansion/runntime",
+ "number": 244,
+ "url": "https://github.com/software-mansion/runntime/pull/244",
+ "title": "fix(core): load models in React Native without MessageChannel",
+ "merged_at": "2026-12-21T09:36:53Z",
+ "files": [
+  {
+   "filename": "eslint.config.js",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 12,
+   "patch": "@@ -3,6 +3,17 @@ import tseslint from 'typescript-eslint';\n import prettier from 'eslint-config-prettier';\n import globals from 'globals';\n \n+const noFloat16Array = {\n+  name: 'Float16Array',\n+  message:\n+    'React Native (Hermes) has no Float16Array. Use f16ToF32 or f32ArrayToF16Bits, which work without it.',\n+};\n+const noMessageChannel = {\n+  name: 'MessageChannel',\n+  message:\n+    'React Native (Hermes) has no MessageChannel. Check that it exists, as asyncCompile.ts does.',\n+};\n+\n export default tseslint.config(\n   {\n     // `ignores` must be the only key here, otherwise it stops applying globally\n@@ -32,18 +43,16 @@ export default tseslint.config(\n   },\n   {\n     files: ['packages/runntime/src/**'],\n-    // convert.ts holds the one use, behind a check that the global exists\n-    ignores: ['packages/runntime/src/core/weights/convert.ts'],\n-    rules: {\n-      'no-restricted-globals': [\n-        'error',\n-        {\n-          name: 'Float16Array',\n-          message:\n-            'React Native (Hermes) has no Float16Array. Use f16ToF32 or f32ArrayToF16Bits, which work without it.',\n-        },\n-      ],\n-    },\n+    rules: { 'no-restricted-globals': ['error', noFloat16Array, noMessageChannel] },\n+  },\n+  // each of these holds the one use of a global, behind a check that it exists\n+  {\n+    files: ['packages/runntime/src/core/weights/convert.ts'],\n+    rules: { 'no-restricted-globals': ['error', noMessageChannel] },\n+  },\n+  {\n+    files: ['packages/runntime/src/core/gpu/asyncCompile.ts'],\n+    rules: { 'no-restricted-globals': ['error', noFloat16Array] },\n   },\n   prettier, // must be last — disables formatting rules\n );"
+  },
+  {
+   "filename": "packages/runntime/src/core/gpu/asyncCompile.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -68,9 +68,14 @@ async function compile(pipeline: Pipeline): Promise<void> {\n }\n \n /** Resolves in a later task, so the page handles input and paints first. A\n- *  message, not a timer: a hidden tab runs timers once a second. */\n+ *  message, not a timer: a hidden tab runs timers once a second. React Native\n+ *  (Hermes) has no MessageChannel, so it yields with a timer there. */\n function nextTask(): Promise<void> {\n   return new Promise((resolve) => {\n+    if (typeof MessageChannel === 'undefined') {\n+      setTimeout(resolve, 0);\n+      return;\n+    }\n     const { port1, port2 } = new MessageChannel();\n     port1.onmessage = () => {\n       port1.close();"
+  },
+  {
+   "filename": "packages/runntime/test/core/gpu/asyncCompile.test.ts",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 1,
+   "patch": "@@ -28,7 +28,10 @@ function fakePipeline() {\n   return { pipeline: { initAsync: vi.fn(() => done) }, finish, fail };\n }\n \n-afterEach(() => setAsyncCompile(true));\n+afterEach(() => {\n+  setAsyncCompile(true);\n+  vi.unstubAllGlobals();\n+});\n \n describe('needsAsyncCompile', () => {\n   it('is false outside a warm-up, so a regular call compiles on first use', () => {\n@@ -135,6 +138,17 @@ describe('compilePipelines', () => {\n     await done;\n   });\n \n+  it('compiles every pipeline without the MessageChannel global', async () => {\n+    vi.stubGlobal('MessageChannel', undefined);\n+    const a = fakePipeline();\n+    const b = fakePipeline();\n+    a.finish();\n+    b.finish();\n+    await compilePipelines([a.pipeline, b.pipeline]);\n+    expect(a.pipeline.initAsync).toHaveBeenCalledTimes(1);\n+    expect(b.pipeline.initAsync).toHaveBeenCalledTimes(1);\n+  });\n+\n   it('reports a compile that fails while a later one waits to start', async () => {\n     const a = fakePipeline();\n     const b = fakePipeline();"
+  }
+ ],
+ "test_files": [
+  "packages/runntime/test/core/gpu/asyncCompile.test.ts"
+ ]
+}

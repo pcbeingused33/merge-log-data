@@ -1,0 +1,26 @@
+{
+ "repo": "rossoctl/cortex",
+ "number": 2563,
+ "url": "https://github.com/rossoctl/cortex/pull/2563",
+ "title": "Fix: Don't fail the portable doctor on roots that Go cannot parse",
+ "merged_at": "2026-12-21T21:20:20Z",
+ "files": [
+  {
+   "filename": "cmd/agentop/cli/portable_doctor.go",
+   "status": "modified",
+   "additions": 37,
+   "deletions": 2,
+   "patch": "@@ -1,6 +1,7 @@\n package cli\n \n import (\n+\t\"bytes\"\n \t\"crypto/x509\"\n \t\"encoding/pem\"\n \t\"errors\"\n@@ -155,6 +156,7 @@ func portableDoctorChecks(ui *checklist.UI, now time.Time) (failed bool) {\n // portableDoctorCA checks the CA files the proxy wrote: the certificate agents trust, and the\n // bundle exec hands them.\n func portableDoctorCA(ui *checklist.UI, p portable.Paths) (failed bool) {\n+\tvar ca []byte // what ca.crt holds\n \tfor _, name := range []string{\"ca.crt\", tlsbridge.TrustBundleName} {\n \t\tpath := filepath.Join(p.CADir, name)\n \t\tfi, err := os.Stat(path)\n@@ -176,8 +178,15 @@ func portableDoctorCA(ui *checklist.UI, p portable.Paths) (failed bool) {\n \t\t\treturn true\n \t\t}\n \t\t// A file that opens is not yet a certificate: an emptied ca.crt passed (CodeRabbit on\n-\t\t// #2478). Every PEM block in it must be a certificate that parses, and there must be one.\n-\t\tif why := pemCertificatesProblem(b); why != \"\" {\n+\t\t// #2478). Every PEM block in ca.crt must be a certificate that parses, and there must be\n+\t\t// one; the bundle must hold it.\n+\t\twhy := \"\"\n+\t\tif name == tlsbridge.TrustBundleName {\n+\t\t\twhy = trustBundleProblem(b, ca)\n+\t\t} else {\n+\t\t\tca, why = b, pemCertificatesProblem(b)\n+\t\t}\n+\t\tif why != \"\" {\n \t\t\tui.Fail(\"CA\", path+\" \"+why)\n \t\t\tui.Remedy(\"fix: \", \"remove it, then \"+portableSpell(\"start it again, which writes it: cortex --portable\"))\n \t\t\treturn true\n@@ -271,6 +280,32 @@ func pemCertificatesProblem(b []byte) string {\n \treturn \"\"\n }\n \n+// trustBundleProblem says why b is not a PEM bundle that holds the certificate in ca, or \"\".\n+// It does not parse the platform roots after it: Go refuses some that agents accept, such as\n+// EC-ACC on macOS, whose serial is negative (#2562).\n+func trustBundleProblem(b, ca []byte) string {\n+\twant, _ := pem.Decode(ca)\n+\tif want == nil {\n+\t\treturn \"cannot be checked: ca.crt holds no certificate\"\n+\t}\n+\tholds := false\n+\tfor {\n+\t\tvar blk *pem.Block\n+\t\tblk, b = pem.Decode(b)\n+\t\tif blk == nil {\n+\t\t\tbreak\n+\t\t}\n+\t\tif blk.Type != \"CERTIFICATE\" {\n+\t\t\treturn \"holds a \" + blk.Type + \" block, not a certificate\"\n+\t\t}\n+\t\tholds = holds || bytes.Equal(blk.Bytes, want.Bytes)\n+\t}\n+\tif !holds {\n+\t\treturn \"does not hold the certificate in ca.crt\"\n+\t}\n+\treturn \"\"\n+}\n+\n func orUnknown(s string) string {\n \tif s == \"\" {\n \t\treturn \"an unknown version\""
+  },
+  {
+   "filename": "cmd/agentop/cli/portable_doctor_test.go",
+   "status": "modified",
+   "additions": 36,
+   "deletions": 0,
+   "patch": "@@ -2,8 +2,10 @@ package cli\n \n import (\n \t\"bytes\"\n+\t\"crypto/x509\"\n \t\"encoding/json\"\n \t\"encoding/pem\"\n+\t\"errors\"\n \t\"fmt\"\n \t\"net\"\n \t\"net/http\"\n@@ -220,6 +222,40 @@ func TestPortableDoctor(t *testing.T) {\n \t\t\tt.Errorf(\"failed=%v, output:\\n%s\", failed, out)\n \t\t}\n \t})\n+\tt.Run(\"a root in the bundle that Go refuses\", func(t *testing.T) {\n+\t\t// macOS ships EC-ACC, whose serial is negative (#2562).\n+\t\tports, api, stats := freePortableBlock(t)\n+\t\tp := portableDoctorDir(t, ports, \"\", true)\n+\t\tproxyWithCADir(t, api, stats, p.CADir)\n+\t\troot, _ := pem.Decode(genTestCA(t, \"a platform root\"))\n+\t\t// The serial, 8 bytes, follows the version, which is 2: set its sign bit.\n+\t\troot.Bytes[bytes.Index(root.Bytes, []byte{2, 1, 2, 2, 8})+5] |= 0x80\n+\t\tif _, err := x509.ParseCertificate(root.Bytes); err == nil || !strings.Contains(err.Error(), \"negative serial\") {\n+\t\t\tt.Fatalf(\"the test's root is refused with %v, want a negative serial\", err)\n+\t\t}\n+\t\tf, err := os.OpenFile(filepath.Join(p.CADir, tlsbridge.TrustBundleName), os.O_APPEND|os.O_WRONLY, 0)\n+\t\tif err != nil {\n+\t\t\tt.Fatal(err)\n+\t\t}\n+\t\tif err := errors.Join(pem.Encode(f, root), f.Close()); err != nil {\n+\t\t\tt.Fatal(err)\n+\t\t}\n+\t\tif out, failed := doctorOutput(t); failed {\n+\t\t\tt.Errorf(\"a healthy portable Cortex failed a check:\\n%s\", out)\n+\t\t}\n+\t})\n+\tt.Run(\"a bundle without the CA\", func(t *testing.T) {\n+\t\tports, api, stats := freePortableBlock(t)\n+\t\tp := portableDoctorDir(t, ports, \"\", true)\n+\t\tproxyWithCADir(t, api, stats, p.CADir)\n+\t\tif err := os.WriteFile(filepath.Join(p.CADir, tlsbridge.TrustBundleName), genTestCA(t, \"another CA\"), 0o600); err != nil {\n+\t\t\tt.Fatal(err)\n+\t\t}\n+\t\tout, failed := doctorOutput(t)\n+\t\tif !failed || !strings.Contains(out, \"does not hold the certificate in ca.crt\") {\n+\t\t\tt.Errorf(\"failed=%v, output:\\n%s\", failed, out)\n+\t\t}\n+\t})\n \tt.Run(\"no CA\", func(t *testing.T) {\n \t\tports, api, stats := freePortableBlock(t)\n \t\tp := portableDoctorDir(t, ports, \"\", false)"
+  }
+ ],
+ "test_files": [
+  "cmd/agentop/cli/portable_doctor_test.go"
+ ]
+}

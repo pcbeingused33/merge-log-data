@@ -1,0 +1,26 @@
+{
+ "repo": "nix-community/home-manager",
+ "number": 10299,
+ "url": "https://github.com/nix-community/home-manager/pull/10299",
+ "title": "claude-code: link plugins with a manifest as a whole",
+ "merged_at": "2026-12-22T13:55:31Z",
+ "files": [
+  {
+   "filename": "modules/programs/claude-code/lib.nix",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 22,
+   "patch": "@@ -50,31 +50,24 @@ in\n           lib.strings.sanitizeDerivationName (baseNameOf (toString plugin))\n         );\n \n-      # Wraps a plugin so a manifest can be synthesized for sources that lack\n-      # one. Only top-level entries are linked, leaving each component\n-      # directory a single symlink to the original. `pkgs.symlinkJoin` cannot\n-      # be used here: it mirrors directories and symlinks the leaf files, and\n-      # Claude Code's `agents/` and `commands/` scanners accept only regular\n-      # files, so every agent and command would be dropped.\n+      # A plugin that ships its own manifest is linked as a whole, since Claude\n+      # Code refuses component paths that resolve outside the plugin directory.\n+      # Plugins without a manifest are copied into `$out` so a manifest can be\n+      # synthesized alongside them and all component paths stay inside the\n+      # plugin directory. `pkgs.symlinkJoin` cannot be used here: it symlinks\n+      # leaf files into another store path, which Claude Code refuses and its\n+      # `agents/` and `commands/` scanners drop.\n       mkPluginEntry = name: plugin: {\n         inherit name;\n         source = pkgs.runCommand \"claude-code-${name}\" { } ''\n-          mkdir -p \"$out\"\n-\n-          shopt -s dotglob nullglob\n-          for entry in \"${plugin}\"/*; do\n-            ln -s \"$entry\" \"$out/$(basename \"$entry\")\"\n-          done\n-\n-          if [[ ! -e $out/.claude-plugin/plugin.json ]]; then\n-            # Replace the linked manifest directory with a real one so the\n-            # generated manifest can sit beside any existing contents.\n-            rm -f \"$out/.claude-plugin\"\n-            mkdir -p \"$out/.claude-plugin\"\n-            for entry in \"${plugin}\"/.claude-plugin/*; do\n-              ln -s \"$entry\" \"$out/.claude-plugin/$(basename \"$entry\")\"\n-            done\n-            install -m644 ${\n+          source=${lib.escapeShellArg \"${plugin}\"}\n+          if [[ -e \"$source/.claude-plugin/plugin.json\" ]]; then\n+            ln -s \"$source\" \"$out\"\n+          else\n+            mkdir -p \"$out\"\n+            cp -R \"$source/.\" \"$out/\"\n+            chmod -R u+w \"$out\"\n+            install -Dm644 ${\n               jsonFormat.generate \"claude-code-${name}.json\" {\n                 inherit name;\n               }"
+  },
+  {
+   "filename": "tests/modules/programs/claude-code/plugins.nix",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -73,6 +73,27 @@ in\n       fi\n     done\n \n+    # A plugin with its own manifest must be linked as a whole: Claude Code\n+    # refuses component paths that resolve outside the plugin directory.\n+    pluginRoot=\"$(realpath \"$pluginDir\")\"\n+    for component in .claude-plugin/plugin.json agents commands; do\n+      if [[ \"$(realpath \"$pluginDir/$component\")\" != \"$pluginRoot\"/* ]]; then\n+        echo \"Plugin component '$component' resolves outside the plugin directory\"\n+        exit 1\n+      fi\n+    done\n+\n+    # Manifestless plugins also need components to stay inside the plugin\n+    # directory once copied alongside the synthesized manifest.\n+    manifestlessDir=\"$TESTED/home-files/.claude/skills/manifestless\"\n+    manifestlessRoot=\"$(realpath \"$manifestlessDir\")\"\n+    for component in .claude-plugin/plugin.json commands/test.md; do\n+      if [[ \"$(realpath \"$manifestlessDir/$component\")\" != \"$manifestlessRoot\"/* ]]; then\n+        echo \"Manifestless plugin component '$component' resolves outside the plugin directory\"\n+        exit 1\n+      fi\n+    done\n+\n     assertFileContains \\\n       \"$TESTED/home-files/.claude/skills/package-plugin-one/.claude-plugin/plugin.json\" \\\n       '\"name\":\"package-plugin-one\"'"
+  }
+ ],
+ "test_files": [
+  "tests/modules/programs/claude-code/plugins.nix"
+ ]
+}

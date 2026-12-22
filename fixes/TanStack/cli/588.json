@@ -1,0 +1,33 @@
+{
+ "repo": "TanStack/cli",
+ "number": 588,
+ "url": "https://github.com/TanStack/cli/pull/588",
+ "title": "fix(create): report add-on dependency install failures",
+ "merged_at": "2026-12-22T10:50:46Z",
+ "files": [
+  {
+   "filename": ".changeset/add-install-warning.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"@tanstack/create\": patch\n+---\n+\n+Report failed dependency installation after adding an add-on and show how to retry it."
+  },
+  {
+   "filename": "packages/create/src/add-to-app.ts",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 4,
+   "patch": "@@ -427,15 +427,21 @@ export async function addToApp(\n   })\n   const s = environment.spinner()\n   s.start(`Installing dependencies via ${newOptions.packageManager}...`)\n-  await packageManagerInstall(\n+  const installResult = await packageManagerInstall(\n     environment,\n     newOptions.targetDir,\n     newOptions.packageManager,\n     undefined,\n     { updateLockfile: true },\n   )\n-  s.stop(`Installed dependencies`)\n-  environment.finishStep('install-dependencies', 'Dependencies installed')\n+  const installMessage = installResult.failed\n+    ? `Failed to install dependencies via ${newOptions.packageManager}`\n+    : 'Installed dependencies'\n+  s.stop(installMessage)\n+  environment.finishStep(\n+    'install-dependencies',\n+    installResult.failed ? installMessage : 'Dependencies installed',\n+  )\n \n   // Run any post-init special steps for the new add-ons\n   const postInitSpecialSteps = new Set<string>([])\n@@ -470,5 +476,11 @@ export async function addToApp(\n   writeConfigFileToEnvironment(environment, newOptions)\n   environment.finishStep('write-config-file', 'Config file written')\n \n-  environment.outro(`Add-ons ${addOns.join(', ')} added!`)\n+  const errors = environment.getErrors()\n+  const summary = `Add-ons ${addOns.join(', ')} added!`\n+  environment.outro(\n+    errors.length\n+      ? `${summary}\\n\\nErrors were encountered while adding add-ons:\\n\\n${errors.join('\\n')}`\n+      : summary,\n+  )\n }"
+  },
+  {
+   "filename": "packages/create/tests/add-to-app.test.ts",
+   "status": "modified",
+   "additions": 42,
+   "deletions": 0,
+   "patch": "@@ -477,9 +477,13 @@ describe('addToApp', () => {\n         2,\n       ),\n     )\n+    const stop = vi.fn()\n+    environment.spinner = () => ({ start: vi.fn(), stop })\n     await addToApp(environment, ['test'], '/foo', {\n       forced: true,\n+      intent: false,\n     })\n+    expect(stop).toHaveBeenCalledWith('Installed dependencies')\n     environment.finishRun()\n     expect(output.files).toEqual({\n       'jack.txt': 'foo',\n@@ -499,6 +503,44 @@ describe('addToApp', () => {\n     })\n   })\n \n+  it('reports dependency installation failure and records the add-on', async () => {\n+    const { environment } = createMemoryEnvironment('/foo')\n+    environment.startRun()\n+    environment.writeFile('/foo/.cta.json', JSON.stringify(fakeCTAJSON))\n+    environment.writeFile('/foo/package.json', JSON.stringify({ name: 'test' }))\n+\n+    const installError =\n+      'Command \"npm install\" did not run successfully. Please run this manually in your project.'\n+    const execute = environment.execute\n+    environment.execute = async (command, args, cwd) => {\n+      if (command === 'npm' && args[0] === 'install') {\n+        environment.getErrors().push(installError)\n+        return { stdout: '', failed: true }\n+      }\n+      return execute(command, args, cwd)\n+    }\n+    const stop = vi.fn()\n+    environment.spinner = () => ({ start: vi.fn(), stop })\n+    const finishStep = vi.spyOn(environment, 'finishStep')\n+    const outro = vi.spyOn(environment, 'outro')\n+\n+    await addToApp(environment, ['test'], '/foo', {\n+      forced: true,\n+      intent: false,\n+    })\n+\n+    expect(stop).toHaveBeenCalledWith('Failed to install dependencies via npm')\n+    expect(stop).not.toHaveBeenCalledWith('Installed dependencies')\n+    expect(finishStep).toHaveBeenCalledWith(\n+      'install-dependencies',\n+      'Failed to install dependencies via npm',\n+    )\n+    expect(outro).toHaveBeenCalledWith(expect.stringContaining(installError))\n+    expect(JSON.parse(await environment.readFile('/foo/.cta.json'))).toMatchObject({\n+      chosenAddOns: ['test'],\n+    })\n+  })\n+\n   it('enables Tailwind when an add-on requires it', async () => {\n     const { environment } = createMemoryEnvironment('/foo')\n     environment.startRun()"
+  }
+ ],
+ "test_files": [
+  "packages/create/tests/add-to-app.test.ts"
+ ]
+}

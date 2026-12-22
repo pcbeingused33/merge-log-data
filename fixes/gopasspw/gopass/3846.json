@@ -1,0 +1,26 @@
+{
+ "repo": "gopasspw/gopass",
+ "number": 3846,
+ "url": "https://github.com/gopasspw/gopass/pull/3846",
+ "title": "fix(age): keep the current recipients if .age-ids can't be removed",
+ "merged_at": "2026-12-21T17:09:01Z",
+ "files": [
+  {
+   "filename": "internal/backend/crypto/age/keyring.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -38,19 +38,20 @@ func migrate(ctx context.Context, s backend.Storage) error {\n \t\t}\n \t}\n \n-\tif s.Exists(ctx, OldIDFile) {\n+\t// If the old file could not be removed, it must not replace the current one.\n+\tif s.Exists(ctx, OldIDFile) && !s.Exists(ctx, IDFile) {\n \t\tout.Noticef(ctx, \"Found %s. Migrating to %s.\", OldIDFile, IDFile)\n \t\tbuf, err := s.Get(ctx, OldIDFile)\n \t\tif err != nil {\n \t\t\treturn err\n \t\t}\n \t\tif err := s.Set(ctx, IDFile, buf); err != nil {\n-\t\t\tout.Errorf(ctx, \"Failed to rename %s to %s: %s\", OldIDFile, IDFile, err)\n+\t\t\treturn fmt.Errorf(\"failed to rename %s to %s: %w\", OldIDFile, IDFile, err)\n \t\t}\n \n \t\tdebug.Log(\"Renamed the old IDFile at %s to %s\", OldIDFile, IDFile)\n \t} else {\n-\t\tdebug.Log(\"Old IDFile %s does not exist, nothing to do\", OldIDFile)\n+\t\tdebug.Log(\"No old IDFile %s to migrate, nothing to do\", OldIDFile)\n \t}\n \n \t// create a new instance so we can use decryptFile."
+  },
+  {
+   "filename": "internal/backend/crypto/age/loader_test.go",
+   "status": "modified",
+   "additions": 46,
+   "deletions": 0,
+   "patch": "@@ -1,8 +1,11 @@\n package age\n \n import (\n+\t\"context\"\n+\t\"errors\"\n \t\"testing\"\n \n+\t\"github.com/gopasspw/gopass/internal/backend\"\n \t\"github.com/gopasspw/gopass/internal/store/mockstore/inmem\"\n \t\"github.com/stretchr/testify/assert\"\n \t\"github.com/stretchr/testify/require\"\n@@ -57,6 +60,49 @@ func TestLoader_Handles(t *testing.T) {\n \t})\n }\n \n+// failingStorage can not remove files. If readOnly is set it can not write them either.\n+type failingStorage struct {\n+\tbackend.Storage\n+\treadOnly bool\n+}\n+\n+func (f *failingStorage) Delete(context.Context, string) error {\n+\treturn errors.New(\"delete failed\")\n+}\n+\n+func (f *failingStorage) Set(ctx context.Context, name string, value []byte) error {\n+\tif f.readOnly {\n+\t\treturn errors.New(\"set failed\")\n+\t}\n+\n+\treturn f.Storage.Set(ctx, name, value)\n+}\n+\n+func TestLoader_HandlesStorageErrors(t *testing.T) {\n+\tctx := t.Context()\n+\tl := loader{}\n+\tt.Setenv(\"GOPASS_HOMEDIR\", t.TempDir())\n+\n+\tt.Run(\"current IDFile is kept if the old one can not be removed\", func(t *testing.T) {\n+\t\ts := inmem.New()\n+\t\trequire.NoError(t, s.Set(ctx, OldIDFile, []byte(\"old\")))\n+\t\trequire.NoError(t, s.Set(ctx, IDFile, []byte(\"current\")))\n+\n+\t\trequire.NoError(t, l.Handles(ctx, &failingStorage{Storage: s}))\n+\n+\t\tbuf, err := s.Get(ctx, IDFile)\n+\t\trequire.NoError(t, err)\n+\t\tassert.Equal(t, \"current\", string(buf))\n+\t})\n+\n+\tt.Run(\"failing to write the new IDFile is reported\", func(t *testing.T) {\n+\t\ts := inmem.New()\n+\t\trequire.NoError(t, s.Set(ctx, OldIDFile, []byte(\"old\")))\n+\n+\t\trequire.ErrorContains(t, l.Handles(ctx, &failingStorage{Storage: s, readOnly: true}), \"set failed\")\n+\t})\n+}\n+\n func TestLoader_Priority(t *testing.T) {\n \tl := loader{}\n \tassert.Equal(t, 10, l.Priority())"
+  }
+ ],
+ "test_files": [
+  "internal/backend/crypto/age/loader_test.go"
+ ]
+}

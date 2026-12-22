@@ -1,0 +1,41 @@
+{
+ "repo": "syself/cluster-api-provider-hetzner",
+ "number": 2398,
+ "url": "https://github.com/syself/cluster-api-provider-hetzner/pull/2398",
+ "title": "🌱 Leave load balancer status IPs empty when there is no public address",
+ "merged_at": "2026-12-22T11:29:18Z",
+ "files": [
+  {
+   "filename": "controllers/hetznercluster_controller.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -310,7 +310,7 @@ func reconcileInfrastructure(ctx context.Context, clusterScope *scope.ClusterSco\n \n func processControlPlaneEndpoint(hetznerCluster *infrav1.HetznerCluster) {\n \tif ptr.Deref(hetznerCluster.Spec.ControlPlaneLoadBalancer.Enabled, false) {\n-\t\tif hetznerCluster.Status.ControlPlaneLoadBalancer != nil && hetznerCluster.Status.ControlPlaneLoadBalancer.IPv4 != \"<nil>\" {\n+\t\tif hetznerCluster.Status.ControlPlaneLoadBalancer != nil && hetznerCluster.Status.ControlPlaneLoadBalancer.IPv4 != \"\" {\n \t\t\tdefaultHost := hetznerCluster.Status.ControlPlaneLoadBalancer.IPv4\n \t\t\tdefaultPort := hetznerCluster.Spec.ControlPlaneLoadBalancer.Port\n "
+  },
+  {
+   "filename": "controllers/hetznercluster_controller_test.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -2197,7 +2197,7 @@ func TestSetControlPlaneEndpoint(t *testing.T) {\n \t\t}\n \t})\n \n-\tt.Run(\"return false if load balancer is enabled and IPv4 is '<nil>'. ControlPlaneEndpoint should not change\", func(t *testing.T) {\n+\tt.Run(\"return false if load balancer is enabled and IPv4 is empty. ControlPlaneEndpoint should not change\", func(t *testing.T) {\n \t\thetznerCluster := &infrav1.HetznerCluster{\n \t\t\tSpec: infrav1.HetznerClusterSpec{\n \t\t\t\tControlPlaneLoadBalancer: infrav1.LoadBalancerSpec{\n@@ -2207,7 +2207,7 @@ func TestSetControlPlaneEndpoint(t *testing.T) {\n \t\t\t},\n \t\t\tStatus: infrav1.HetznerClusterStatus{\n \t\t\t\tControlPlaneLoadBalancer: &infrav1.LoadBalancerStatus{\n-\t\t\t\t\tIPv4: \"<nil>\",\n+\t\t\t\t\tIPv4: \"\",\n \t\t\t\t},\n \t\t\t},\n \t\t}"
+  },
+  {
+   "filename": "pkg/services/hcloud/loadbalancer/loadbalancer.go",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 2,
+   "patch": "@@ -22,6 +22,7 @@ import (\n \t\"errors\"\n \t\"fmt\"\n \t\"maps\"\n+\t\"net\"\n \t\"slices\"\n \t\"strings\"\n \t\"time\"\n@@ -1020,6 +1021,15 @@ func (s *Service) ownExistingLoadBalancer(ctx context.Context) (*hcloud.LoadBala\n \treturn lb, nil\n }\n \n+// publicIPString returns \"\" for an address the load balancer does not have. Calling String() on a\n+// nil net.IP would return \"<nil>\" instead.\n+func publicIPString(ip net.IP) string {\n+\tif ip == nil || ip.IsUnspecified() {\n+\t\treturn \"\"\n+\t}\n+\treturn ip.String()\n+}\n+\n // statusFromHCloudLB gets the information of the Hetzner load balancer and returns it in the status object.\n func statusFromHCloudLB(lb *hcloud.LoadBalancer, hasNetwork bool, kubeAPIServicePort int, log logr.Logger) *infrav1.LoadBalancerStatus {\n \tvar internalIP string\n@@ -1057,8 +1067,8 @@ func statusFromHCloudLB(lb *hcloud.LoadBalancer, hasNetwork bool, kubeAPIService\n \n \treturn &infrav1.LoadBalancerStatus{\n \t\tID:                   lb.ID,\n-\t\tIPv4:                 lb.PublicNet.IPv4.IP.String(),\n-\t\tIPv6:                 lb.PublicNet.IPv6.IP.String(),\n+\t\tIPv4:                 publicIPString(lb.PublicNet.IPv4.IP),\n+\t\tIPv6:                 publicIPString(lb.PublicNet.IPv6.IP),\n \t\tInternalIP:           internalIP,\n \t\tTarget:               targetObjects,\n \t\tProtected:            ptr.To(lb.Protection.Delete),"
+  },
+  {
+   "filename": "pkg/services/hcloud/loadbalancer/loadbalancer_test.go",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 0,
+   "patch": "@@ -17,6 +17,7 @@ limitations under the License.\n package loadbalancer\n \n import (\n+\t\"net\"\n \t\"time\"\n \n \t\"github.com/go-logr/logr\"\n@@ -72,6 +73,25 @@ var _ = Describe(\"Loadbalancer\", func() {\n \t\t\tExpect(sts.Protected).To(Equal(ptr.To(protected)))\n \t\t})\n \t})\n+\tContext(\"hcloud load balancer has no public addresses\", func() {\n+\t\tIt(\"leaves the ip addresses empty\", func() {\n+\t\t\tsts := statusFromHCloudLB(&hcloud.LoadBalancer{}, false, 6443, logr.Discard())\n+\t\t\tExpect(sts.IPv4).To(BeEmpty())\n+\t\t\tExpect(sts.IPv6).To(BeEmpty())\n+\t\t})\n+\t\tIt(\"leaves IPv4 empty when it is unspecified (0.0.0.0)\", func() {\n+\t\t\tlbWithUnspecifiedIPv4 := &hcloud.LoadBalancer{\n+\t\t\t\tPublicNet: hcloud.LoadBalancerPublicNet{\n+\t\t\t\t\tIPv4: hcloud.LoadBalancerPublicNetIPv4{\n+\t\t\t\t\t\tIP: net.ParseIP(\"0.0.0.0\"),\n+\t\t\t\t\t},\n+\t\t\t\t},\n+\t\t\t}\n+\t\t\tsts := statusFromHCloudLB(lbWithUnspecifiedIPv4, false, 6443, logr.Discard())\n+\t\t\tExpect(sts.IPv4).To(BeEmpty())\n+\t\t\tExpect(sts.IPv6).To(BeEmpty())\n+\t\t})\n+\t})\n \tContext(\"proxy protocol detection\", func() {\n \t\tIt(\"reports enabled when the kube-API service has proxy protocol on\", func() {\n \t\t\tlbWithProxyProtocol := &hcloud.LoadBalancer{"
+  }
+ ],
+ "test_files": [
+  "controllers/hetznercluster_controller_test.go",
+  "pkg/services/hcloud/loadbalancer/loadbalancer_test.go"
+ ]
+}

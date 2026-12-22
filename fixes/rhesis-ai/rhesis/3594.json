@@ -1,0 +1,26 @@
+{
+ "repo": "rhesis-ai/rhesis",
+ "number": 3594,
+ "url": "https://github.com/rhesis-ai/rhesis/pull/3594",
+ "title": "fix(telemetry-processor): mask database passwords containing ':' or '@' in logs",
+ "merged_at": "2026-12-21T00:58:42Z",
+ "files": [
+  {
+   "filename": "apps/telemetry-processor/src/processor/database/connection.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 9,
+   "patch": "@@ -89,15 +89,14 @@ def _get_database_url(self) -> str:\n \n     def _mask_url(self, url: str) -> str:\n         \"\"\"Mask password in database URL for logging.\"\"\"\n-        if \"@\" in url and \":\" in url:\n-            parts = url.split(\"@\")\n-            if len(parts) == 2:\n-                credentials = parts[0].split(\"://\")\n-                if len(credentials) == 2:\n-                    protocol = credentials[0]\n-                    user_pass = credentials[1].split(\":\")\n-                    if len(user_pass) == 2:\n-                        return f\"{protocol}://{user_pass[0]}:***@{parts[1]}\"\n+        if \"://\" in url:\n+            protocol, rest = url.split(\"://\", 1)\n+            authority, sep, path = rest.partition(\"/\")\n+            if \"@\" in authority:\n+                credentials, host = authority.rsplit(\"@\", 1)\n+                if \":\" in credentials:\n+                    user, _ = credentials.split(\":\", 1)\n+                    return f\"{protocol}://{user}:***@{host}{sep}{path}\"\n         return url\n \n     def get_session(self) -> Session:"
+  },
+  {
+   "filename": "tests/telemetry_processor/test_connection.py",
+   "status": "modified",
+   "additions": 39,
+   "deletions": 2,
+   "patch": "@@ -1,8 +1,10 @@\n \"\"\"Unit tests for telemetry-processor database URL construction.\"\"\"\n \n-from sqlalchemy.engine import make_url\n+import logging\n \n-from processor.database.connection import DRIVER, database_url\n+from processor.database import connection\n+from processor.database.connection import DRIVER, DatabaseManager, database_url\n+from sqlalchemy.engine import make_url\n \n \n def test_database_url_encodes_special_chars_in_password(monkeypatch):\n@@ -76,3 +78,38 @@ def test_database_url_defaults(monkeypatch):\n     assert parsed.host == \"postgres-analytics\"\n     assert parsed.port == 5432\n     assert parsed.database == \"rhesis-analytics\"\n+\n+\n+def test_mask_url_masks_passwords_with_colons_and_at_signs():\n+    manager = object.__new__(DatabaseManager)\n+    expected = \"postgresql+psycopg://analytics-user:***@db.internal:5432/rhesis-analytics\"\n+\n+    for secret in (\"secret\", \"p:ss:word\", \"p@ss\", \"p@ss:word\"):\n+        url = f\"postgresql+psycopg://analytics-user:{secret}@db.internal:5432/rhesis-analytics\"\n+        masked = manager._mask_url(url)\n+        assert masked == expected\n+        assert secret not in masked\n+\n+\n+def test_mask_url_preserves_url_without_password():\n+    manager = object.__new__(DatabaseManager)\n+    url = \"postgresql+psycopg://analytics-user@db.internal:5432/rhesis-analytics\"\n+    assert manager._mask_url(url) == url\n+\n+\n+def test_initialize_engine_logs_masked_url(monkeypatch, caplog):\n+    monkeypatch.setenv(\n+        \"ANALYTICS_DATABASE_URL\",\n+        \"postgresql://analytics-user:p:ss@word\"  # trufflehog:ignore\n+        \"@db.internal:5432/rhesis-analytics\",\n+    )\n+    monkeypatch.setattr(connection, \"create_engine\", lambda *args, **kwargs: object())\n+    monkeypatch.setattr(connection, \"sessionmaker\", lambda *args, **kwargs: object())\n+\n+    manager = object.__new__(DatabaseManager)\n+    with caplog.at_level(logging.INFO, logger=connection.logger.name):\n+        manager._initialize_engine()\n+\n+    expected = \"postgresql+psycopg://analytics-user:***@db.internal:5432/rhesis-analytics\"\n+    assert \"p:ss@word\" not in caplog.text\n+    assert expected in caplog.text"
+  }
+ ],
+ "test_files": [
+  "tests/telemetry_processor/test_connection.py"
+ ]
+}

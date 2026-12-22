@@ -1,0 +1,26 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 5417,
+ "url": "https://github.com/dagucloud/dagu/pull/5417",
+ "title": "fix(api): test remote node connection when api_base_url ends in a slash",
+ "merged_at": "2026-12-22T07:20:44Z",
+ "files": [
+  {
+   "filename": "internal/service/frontend/api/v1/remote_nodes.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 1,
+   "patch": "@@ -320,7 +320,16 @@ func testNodeConnection(ctx context.Context, node *remotenode.RemoteNode) api.Te\n \t\t},\n \t}\n \n-\tprobeURL := fmt.Sprintf(\"%s/dags?limit=1\", node.APIBaseURL)\n+\t// Normalize the stored base URL as the request proxy does, so the probe\n+\t// requests the path that real requests use.\n+\tbaseURL, err := remotenode.ParseAPIBaseURL(node.APIBaseURL)\n+\tif err != nil {\n+\t\treturn api.TestRemoteNodeConnectionResponse{\n+\t\t\tSuccess: false,\n+\t\t\tError:   ptrOf(fmt.Sprintf(\"Connection failed: %s\", err.Error())),\n+\t\t}\n+\t}\n+\tprobeURL := baseURL.String() + \"/dags?limit=1\"\n \n \tstatus, err := probeRemoteNode(ctx, client, probeURL, node)\n \tif err != nil {"
+  },
+  {
+   "filename": "internal/service/frontend/api/v1/remote_nodes_test.go",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -63,6 +63,34 @@ func TestTestNodeConnection(t *testing.T) {\n \t\tassert.Contains(t, *result.Message, \"credentials accepted\")\n \t})\n \n+\t// Base URLs are stored as typed, so the probe must normalize them as the\n+\t// request proxy does.\n+\tt.Run(\"UnnormalizedBaseURL\", func(t *testing.T) {\n+\t\tt.Parallel()\n+\n+\t\t// Like the API router, this remote does not serve a doubled slash.\n+\t\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\t\tif r.URL.Path != \"/api/v1/dags\" {\n+\t\t\t\tw.WriteHeader(http.StatusNotFound)\n+\t\t\t\treturn\n+\t\t\t}\n+\t\t\tw.WriteHeader(http.StatusOK)\n+\t\t}))\n+\t\tt.Cleanup(srv.Close)\n+\n+\t\tfor _, baseURL := range []string{\n+\t\t\tsrv.URL + \"/api/v1/\",\n+\t\t\t\" \" + srv.URL + \"/api/v1/ \",\n+\t\t} {\n+\t\t\tresult := testNodeConnection(context.Background(), &remotenode.RemoteNode{\n+\t\t\t\tAPIBaseURL: baseURL,\n+\t\t\t\tAuthType:   remotenode.AuthTypeNone,\n+\t\t\t})\n+\n+\t\t\tassert.True(t, result.Success, \"base URL %q: %s\", baseURL, valueOf(result.Error))\n+\t\t}\n+\t})\n+\n \t// The regression: probing /health passed a node whose every real request 401s.\n \tt.Run(\"RejectedTokenFails\", func(t *testing.T) {\n \t\tt.Parallel()"
+  }
+ ],
+ "test_files": [
+  "internal/service/frontend/api/v1/remote_nodes_test.go"
+ ]
+}

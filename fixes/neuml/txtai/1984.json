@@ -1,0 +1,26 @@
+{
+ "repo": "neuml/txtai",
+ "number": 1984,
+ "url": "https://github.com/neuml/txtai/pull/1984",
+ "title": "fix(agent): paginate MCP tools/list responses in MCPTool.load",
+ "merged_at": "2026-12-22T11:00:49Z",
+ "files": [
+  {
+   "filename": "src/python/txtai/agent/tool/mcp.py",
+   "status": "modified",
+   "additions": 30,
+   "deletions": 3,
+   "patch": "@@ -14,6 +14,7 @@\n     from mcp.client.sse import sse_client\n     from mcp.client.streamable_http import streamable_http_client\n     from mcp.shared._httpx_utils import create_mcp_http_client\n+    from mcp.types import PaginatedRequestParams\n \n     MCP = True\n except ImportError:\n@@ -103,11 +104,37 @@ def load(url, headers=None):\n         # Streamable HTTP is the current transport. Servers that don't accept it are tried with the\n         # HTTP+SSE transport it replaced, as the MCP specification recommends for backwards compatibility.\n         try:\n-            transport, tools = \"streamable-http\", MCPTool.run(url, \"streamable-http\", lambda session: session.list_tools(), headers)\n+            transport, tools = \"streamable-http\", MCPTool.run(url, \"streamable-http\", MCPTool.listtools, headers)\n         except Exception:  # pylint: disable=W0718\n-            transport, tools = \"sse\", MCPTool.run(url, \"sse\", lambda session: session.list_tools(), headers)\n+            transport, tools = \"sse\", MCPTool.run(url, \"sse\", MCPTool.listtools, headers)\n \n-        return [MCPTool(url, tool, transport, headers) for tool in tools.tools]\n+        return [MCPTool(url, tool, transport, headers) for tool in tools]\n+\n+    @staticmethod\n+    async def listtools(session):\n+        \"\"\"\n+        Lists all tools from a MCP client session, following pagination cursors when present.\n+\n+        Args:\n+            session: initialized MCP ClientSession\n+\n+        Returns:\n+            list of MCP tool definitions\n+        \"\"\"\n+\n+        tools, cursor, seen = [], None, set()\n+\n+        while True:\n+            page = await session.list_tools(params=PaginatedRequestParams(cursor=cursor))\n+            tools.extend(page.tools)\n+\n+            cursor = getattr(page, \"nextCursor\", None) or getattr(page, \"next_cursor\", None)\n+            if not cursor or cursor in seen:\n+                break\n+\n+            seen.add(cursor)\n+\n+        return tools\n \n     @staticmethod\n     def authorization(config):"
+  },
+  {
+   "filename": "test/python/testagent/testmcp.py",
+   "status": "modified",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -2,6 +2,7 @@\n Agent MCP tool tests\n \"\"\"\n \n+import asyncio\n import os\n import time\n import unittest\n@@ -21,6 +22,7 @@\n except ImportError:\n     from mcp.server.fastmcp import FastMCP as MCPServer\n \n+from mcp.types import ListToolsResult, Tool as MCPToolSchema\n from txtai.agent.pydanticai.tool import PydanticTool\n from txtai.agent.smolagents import SmolagentsTool\n from txtai.agent.tool import MCPTool, ToolFactory\n@@ -121,6 +123,44 @@ async def asgi(scope, receive, send):\n                 with self.assertRaises(Exception):\n                     ToolFactory.create({\"tools\": [url]})\n \n+    def testToolsMCPPagination(self):\n+        \"\"\"\n+        Test loading tools across multiple paginated list_tools responses\n+        \"\"\"\n+\n+        first = MCPToolSchema(name=\"first\", description=\"First tool\", inputSchema={\"type\": \"object\", \"properties\": {}})\n+        second = MCPToolSchema(name=\"second\", description=\"Second tool\", inputSchema={\"type\": \"object\", \"properties\": {}})\n+        third = MCPToolSchema(name=\"third\", description=\"Third tool\", inputSchema={\"type\": \"object\", \"properties\": {}})\n+\n+        # Supported mcp versions take params=PaginatedRequestParams(cursor=...)\n+        class SessionV2:\n+            \"\"\"\n+            Mock MCP 2.x session returning paginated tool lists.\n+            \"\"\"\n+\n+            def __init__(self):\n+                self.cursors = []\n+\n+            async def list_tools(self, *, params=None):\n+                \"\"\"\n+                Return paginated tools using MCP 2.x params style.\n+                \"\"\"\n+\n+                cursor = params.cursor if params else None\n+                self.cursors.append(cursor)\n+                if cursor is None:\n+                    return ListToolsResult(tools=[first], nextCursor=\"page2\")\n+                if cursor == \"page2\":\n+                    return ListToolsResult(tools=[second], nextCursor=\"page3\")\n+                return ListToolsResult(tools=[third], nextCursor=None)\n+\n+        session = SessionV2()\n+        with patch.object(MCPTool, \"run\", side_effect=lambda url, transport, action, headers=None: asyncio.run(action(session))):\n+            tools = MCPTool.load(\"http://127.0.0.1/mcp\")\n+\n+        self.assertEqual([tool.name for tool in tools], [\"first\", \"second\", \"third\"])\n+        self.assertEqual(session.cursors, [None, \"page2\", \"page3\"])\n+\n     def testToolsMCPStructured(self):\n         \"\"\"\n         Test MCP tools return structured results and declare their output type"
+  }
+ ],
+ "test_files": [
+  "test/python/testagent/testmcp.py"
+ ]
+}

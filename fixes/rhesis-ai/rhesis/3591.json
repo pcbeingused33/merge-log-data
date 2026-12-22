@@ -1,0 +1,41 @@
+{
+ "repo": "rhesis-ai/rhesis",
+ "number": 3591,
+ "url": "https://github.com/rhesis-ai/rhesis/pull/3591",
+ "title": "fix(sdk): read cached tokens from Responses usage",
+ "merged_at": "2026-12-20T17:28:48Z",
+ "files": [
+  {
+   "filename": "packages/rhesis/src/rhesis/telemetry/token_extraction.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 4,
+   "patch": "@@ -12,7 +12,8 @@\n \n OpenAI includes cached prompt tokens in ``prompt_tokens``, and LangChain's\n ``usage_metadata`` includes them in ``input_tokens`` (its ``UsageMetadata`` contract,\n-reported under ``input_token_details``). When those cache details are present, input\n+reported under ``input_token_details``). OpenAI's Responses API also includes them in\n+``input_tokens``, under ``input_tokens_details``. When those cache details are present, input\n tokens are normalized to exclude them and the cache count is returned separately.\n Anthropic's own ``input_tokens`` already excludes cached tokens.\n \n@@ -123,6 +124,7 @@ def _safe_int(value: Any) -> int:\n     \"token_usage\",\n     \"prompt_tokens_details\",\n     \"input_token_details\",\n+    \"input_tokens_details\",  # OpenAI Responses API\n )\n \n \n@@ -300,13 +302,14 @@ def extract_token_usage(usage: Union[Dict, Any]) -> Tuple[int, int, int]:\n     cache_creation_tokens, cache_read_tokens = _cache_counts(usage)\n \n     # OpenAI, LiteLLM, Gemini and LangChain's usage_metadata include their cache\n-    # counts in the input count. Anthropic's own input_tokens does not, and has no\n-    # input_token_details.\n+    # counts in the input count. Anthropic's own input_tokens does not, and has neither\n+    # input_token_details nor input_tokens_details.\n     openai_shape = \"prompt_tokens\" in usage and \"input_tokens\" not in usage\n     gemini_shape = (\n         \"prompt_token_count\" in usage or \"promptTokenCount\" in usage\n     ) and \"input_tokens\" not in usage\n-    if openai_shape or gemini_shape or \"input_token_details\" in usage:\n+    cache_in_input = \"input_token_details\" in usage or \"input_tokens_details\" in usage\n+    if openai_shape or gemini_shape or cache_in_input:\n         input_tokens = max(0, input_tokens - cache_creation_tokens - cache_read_tokens)\n \n     # Extract output tokens (try all common key names)"
+  },
+  {
+   "filename": "sdk/CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n \n ### Fixed\n \n+- Cached prompt tokens in OpenAI Responses API usage (`input_tokens_details.cached_tokens`), as traced for Haystack's `OpenAIResponsesChatGenerator`, are recorded as cache reads instead of full-price input.\n - Gemini's cached prompt tokens (`cached_content_token_count`) are recorded as cache reads instead of full-price input, and its thinking tokens (`thoughts_token_count`) count as output, so totals and costs match what Google bills.\n - A metric run through the connector that reports `details[\"error\"]`, such as a judge that can't read its model's reply, is now sent as an error instead of a success. Before, the result could fail to send, or be stored as a Fail.\n - An empty or whitespace-only provider API key now counts as unset. The next environment variable is tried (a blank `GEMINI_API_KEY` falls back to `GOOGLE_API_KEY`), surrounding whitespace is stripped, and with no key left the model raises `ValueError` when it is created instead of failing on its first call."
+  },
+  {
+   "filename": "tests/sdk/telemetry/integrations/haystack_integration/test_tracer.py",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -180,6 +180,21 @@ def test_normalizes_openai_cached_tokens_for_pricing(self):\n             AIAttributes.LLM_TOKENS_CACHE_READ: 800,\n         }\n \n+    def test_normalizes_responses_api_cached_tokens_for_pricing(self):\n+        assert _sanitize_usage_data(\n+            {\n+                \"input_tokens\": 1000,\n+                \"input_tokens_details\": {\"cached_tokens\": 800},\n+                \"output_tokens\": 50,\n+                \"total_tokens\": 1050,\n+            }\n+        ) == {\n+            AIAttributes.LLM_TOKENS_INPUT: 200,\n+            AIAttributes.LLM_TOKENS_OUTPUT: 50,\n+            AIAttributes.LLM_TOKENS_TOTAL: 1050,\n+            AIAttributes.LLM_TOKENS_CACHE_READ: 800,\n+        }\n+\n     def test_preserves_anthropic_cache_creation_tokens_for_pricing(self):\n         assert _sanitize_usage_data(\n             {"
+  },
+  {
+   "filename": "tests/sdk/telemetry/test_token_extraction.py",
+   "status": "modified",
+   "additions": 30,
+   "deletions": 0,
+   "patch": "@@ -488,3 +488,33 @@ def test_gemini_thoughts_only_output(self):\n         }\n \n         assert extract_token_usage(usage) == (100, 50, 150)\n+\n+\n+class TestOpenAIResponsesCachedTokens:\n+    \"\"\"The Responses API counts cached tokens inside ``input_tokens``.\"\"\"\n+\n+    def test_cached_tokens_are_taken_out_of_input(self):\n+        usage = {\n+            \"input_tokens\": 1000,\n+            \"input_tokens_details\": {\"cached_tokens\": 800},\n+            \"output_tokens\": 50,\n+        }\n+\n+        assert extract_token_usage(usage) == (200, 50, 1050)\n+        assert extract_cache_tokens(usage) == (0, 800)\n+\n+    def test_real_response_usage_object(self):\n+        from openai.types.responses import ResponseUsage\n+\n+        usage = ResponseUsage.model_validate(\n+            {\n+                \"input_tokens\": 1000,\n+                \"input_tokens_details\": {\"cached_tokens\": 800, \"cache_write_tokens\": 0},\n+                \"output_tokens\": 50,\n+                \"output_tokens_details\": {\"reasoning_tokens\": 10},\n+                \"total_tokens\": 1050,\n+            }\n+        )\n+\n+        assert extract_token_usage(usage) == (200, 50, 1050)\n+        assert extract_cache_tokens(usage) == (0, 800)"
+  }
+ ],
+ "test_files": [
+  "tests/sdk/telemetry/integrations/haystack_integration/test_tracer.py",
+  "tests/sdk/telemetry/test_token_extraction.py"
+ ]
+}

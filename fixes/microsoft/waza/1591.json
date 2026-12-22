@@ -1,0 +1,26 @@
+{
+ "repo": "microsoft/waza",
+ "number": 1591,
+ "url": "https://github.com/microsoft/waza/pull/1591",
+ "title": "fix(orchestration): name junctions in ancestor discovery errors (#1501)",
+ "merged_at": "2026-12-21T23:16:18Z",
+ "files": [
+  {
+   "filename": "internal/orchestration/cache_inputs.go",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 1,
+   "patch": "@@ -1146,10 +1146,18 @@ func shouldIncludeWorkspaceDiscoveryEntry(ancestorRoot *os.Root, entryPath strin\n func validateWorkspaceDiscoveryEntry(ancestorRoot *os.Root, entryPath string, entry fs.DirEntry) error {\n \tinfo, err := ancestorRoot.Stat(entryPath)\n \tif err != nil {\n+\t\t// A rooted Stat refuses absolute and escaping links, including every\n+\t\t// Windows junction, which os reports as ModeIrregular rather than\n+\t\t// ModeSymlink. Follow the link only to pick the diagnostic.\n+\t\tif entry.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {\n+\t\t\tif target, statErr := os.Stat(filepath.Join(ancestorRoot.Name(), filepath.FromSlash(entryPath))); statErr == nil && target.IsDir() {\n+\t\t\t\treturn fmt.Errorf(\"workspace discovery entry %q is a directory symlink or junction\", entryPath)\n+\t\t\t}\n+\t\t}\n \t\treturn fmt.Errorf(\"checking workspace discovery entry %q: %w\", entryPath, err)\n \t}\n \tif entry.Type()&fs.ModeSymlink != 0 && info.IsDir() {\n-\t\treturn fmt.Errorf(\"workspace discovery entry %q is a directory symlink\", entryPath)\n+\t\treturn fmt.Errorf(\"workspace discovery entry %q is a directory symlink or junction\", entryPath)\n \t}\n \tif !info.Mode().IsRegular() {\n \t\treturn fmt.Errorf(\"workspace discovery entry %q is not a regular file\", entryPath)"
+  },
+  {
+   "filename": "internal/orchestration/cache_inputs_test.go",
+   "status": "modified",
+   "additions": 60,
+   "deletions": 0,
+   "patch": "@@ -2,7 +2,9 @@ package orchestration\n \n import (\n \t\"encoding/json\"\n+\t\"io/fs\"\n \t\"os\"\n+\t\"os/exec\"\n \t\"path/filepath\"\n \t\"runtime\"\n \t\"strings\"\n@@ -519,8 +521,66 @@ func TestWorkspaceAncestorInputsFailClosedForUnsupportedEntries(t *testing.T) {\n \t\t_, err = loadWorkspaceAncestorInstructions(workspaceRoot)\n \t\trequire.ErrorContains(t, err, \"directory symlink\")\n \t})\n+\n+\tsymlink := func(t *testing.T, target, link string) {\n+\t\tif err := os.Symlink(target, link); err != nil {\n+\t\t\tt.Skipf(\"symlinks unavailable: %v\", err)\n+\t\t}\n+\t}\n+\tjunction := func(t *testing.T, target, link string) {\n+\t\tif runtime.GOOS != \"windows\" {\n+\t\t\tt.Skip(\"junction creation is Windows-only\")\n+\t\t}\n+\t\tout, err := exec.Command(\"cmd\", \"/c\", \"mklink\", \"/J\", link, target).CombinedOutput()\n+\t\trequire.NoError(t, err, \"mklink /J: %s\", out)\n+\t}\n+\tfor _, tt := range []struct {\n+\t\tname   string\n+\t\ttarget string\n+\t\tlink   func(t *testing.T, target, link string)\n+\t}{\n+\t\t{\"external absolute directory symlink\", \"elsewhere/esc-skill\", symlink},\n+\t\t{\"in-tree absolute directory symlink\", \"anc/real\", symlink},\n+\t\t{\"external directory junction\", \"elsewhere/esc-skill\", junction},\n+\t\t{\"in-tree directory junction\", \"anc/real\", junction},\n+\t} {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tbase := t.TempDir()\n+\t\t\tworkspaceRoot := filepath.Join(base, \"anc\", \"ws\")\n+\t\t\ttarget := filepath.Join(base, filepath.FromSlash(tt.target))\n+\t\t\tlink := filepath.Join(base, \"anc\", \".claude\", \"skills\", \"linked\")\n+\t\t\tfor _, dir := range []string{workspaceRoot, target, filepath.Dir(link)} {\n+\t\t\t\trequire.NoError(t, os.MkdirAll(dir, 0o755))\n+\t\t\t}\n+\t\t\ttt.link(t, target, link)\n+\n+\t\t\t_, err := loadWorkspaceAncestorInstructions(workspaceRoot)\n+\t\t\trequire.ErrorContains(t, err, `workspace discovery entry \".claude/skills/linked\" is a directory symlink or junction`)\n+\t\t})\n+\t}\n+\n+\t// Windows reports junctions as ModeIrregular. Pair that mode with an\n+\t// escaping link so the classification is also covered on other platforms.\n+\tt.Run(\"irregular directory link entry\", func(t *testing.T) {\n+\t\troot, target := t.TempDir(), t.TempDir()\n+\t\tlink := filepath.Join(root, \"linked\")\n+\t\tsymlink(t, target, link)\n+\t\tancestorRoot, err := os.OpenRoot(root)\n+\t\trequire.NoError(t, err)\n+\t\tdefer func() { require.NoError(t, ancestorRoot.Close()) }()\n+\n+\t\terr = validateWorkspaceDiscoveryEntry(ancestorRoot, \"linked\", irregularDirEntry{name: \"linked\"})\n+\t\trequire.ErrorContains(t, err, `workspace discovery entry \"linked\" is a directory symlink or junction`)\n+\t})\n }\n \n+type irregularDirEntry struct{ name string }\n+\n+func (e irregularDirEntry) Name() string               { return e.name }\n+func (e irregularDirEntry) IsDir() bool                { return false }\n+func (e irregularDirEntry) Type() fs.FileMode          { return fs.ModeIrregular }\n+func (e irregularDirEntry) Info() (fs.FileInfo, error) { return nil, fs.ErrInvalid }\n+\n func TestWorkspaceAncestorInstructionsRejectImportedPolicy(t *testing.T) {\n \tfor _, imported := range []string{\"@docs/policy.md\", \"@POLICY\"} {\n \t\tt.Run(imported, func(t *testing.T) {"
+  }
+ ],
+ "test_files": [
+  "internal/orchestration/cache_inputs_test.go"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "ThinkInAIXYZ/deepchat",
+ "number": 2742,
+ "url": "https://github.com/ThinkInAIXYZ/deepchat/pull/2742",
+ "title": "fix(workspace): keep non-ASCII file names in git status and diff",
+ "merged_at": "2026-12-21T03:58:14Z",
+ "files": [
+  {
+   "filename": "src/main/workspace/index.ts",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 3,
+   "patch": "@@ -43,6 +43,8 @@ import type {\n import type { WorkspaceEventPublisher, WorkspaceFilePort } from './ports'\n \n const execFileAsync = promisify(execFile)\n+// Keep non-ASCII file names literal instead of C-style octal escapes.\n+const GIT_CONFIG_ARGS = ['-c', 'core.quotePath=false']\n \n const TEXT_LIKE_MIME_TYPES = new Set([\n   'application/json',\n@@ -906,6 +908,7 @@ export class WorkspaceService implements WorkspaceServicePort {\n \n     try {\n       const output = await this.runGitCommand(workspacePath, [\n+        ...GIT_CONFIG_ARGS,\n         'status',\n         '--porcelain=v1',\n         '--branch'\n@@ -973,8 +976,19 @@ export class WorkspaceService implements WorkspaceServicePort {\n \n     try {\n       const [staged, unstaged] = await Promise.all([\n-        this.runGitCommand(workspacePath, ['diff', '--cached', '--find-renames', ...fileArgs]),\n-        this.runGitCommand(workspacePath, ['diff', '--find-renames', ...fileArgs])\n+        this.runGitCommand(workspacePath, [\n+          ...GIT_CONFIG_ARGS,\n+          'diff',\n+          '--cached',\n+          '--find-renames',\n+          ...fileArgs\n+        ]),\n+        this.runGitCommand(workspacePath, [\n+          ...GIT_CONFIG_ARGS,\n+          'diff',\n+          '--find-renames',\n+          ...fileArgs\n+        ])\n       ])\n \n       let resolvedUnstaged = unstaged ?? ''\n@@ -1010,7 +1024,7 @@ export class WorkspaceService implements WorkspaceServicePort {\n     try {\n       const result = await execFileAsync(\n         'git',\n-        ['diff', '--no-index', '--', '/dev/null', relativePath],\n+        [...GIT_CONFIG_ARGS, 'diff', '--no-index', '--', '/dev/null', relativePath],\n         {\n           cwd: workspacePath,\n           windowsHide: true,"
+  },
+  {
+   "filename": "test/main/workspace/workspaceService.test.ts",
+   "status": "modified",
+   "additions": 42,
+   "deletions": 0,
+   "patch": "@@ -320,6 +320,48 @@ describe('WorkspaceService watchers', () => {\n   })\n })\n \n+describe('WorkspaceService git status', () => {\n+  let workspacePath: string\n+  let service: WorkspaceService\n+\n+  beforeEach(async () => {\n+    const { execFile, execFileSync } =\n+      await vi.importActual<typeof import('node:child_process')>('node:child_process')\n+    execFileMock.mockReset()\n+    execFileMock.mockImplementation(\n+      (file: string, args: string[], options: object, callback: (...result: unknown[]) => void) => {\n+        execFile(file, args, { ...options, encoding: 'utf8' }, (error, stdout, stderr) =>\n+          callback(error && Object.assign(error, { stdout }), { stdout, stderr })\n+        )\n+      }\n+    )\n+    workspacePath = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'deepchat-git-')))\n+    execFileSync('git', ['init', '--quiet'], { cwd: workspacePath })\n+    execFileSync('git', ['config', 'core.quotePath', 'true'], { cwd: workspacePath })\n+    service = new WorkspaceService({} as never, createFakeWatcherService().service)\n+    await service.registerWorkspace(workspacePath)\n+  })\n+\n+  afterEach(async () => {\n+    await service.destroy()\n+    fs.rmSync(workspacePath, { recursive: true, force: true })\n+  })\n+\n+  it('reports and diffs files with non-ASCII names', async () => {\n+    const filePath = path.join(workspacePath, '文档.md')\n+    fs.writeFileSync(filePath, 'hello\\n')\n+\n+    const state = await service.getGitStatus(workspacePath)\n+    expect(state?.changes).toEqual([\n+      expect.objectContaining({ relativePath: '文档.md', path: filePath })\n+    ])\n+\n+    const diff = await service.getGitDiff(workspacePath, filePath)\n+    expect(diff?.unstaged).toContain('+hello')\n+    expect(diff?.unstaged).toContain('b/文档.md')\n+  })\n+})\n+\n describe('WorkspaceService readFilePreview', () => {\n   let workspacePath: string\n "
+  }
+ ],
+ "test_files": [
+  "test/main/workspace/workspaceService.test.ts"
+ ]
+}

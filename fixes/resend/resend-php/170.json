@@ -1,0 +1,26 @@
+{
+ "repo": "resend/resend-php",
+ "number": 170,
+ "url": "https://github.com/resend/resend-php/pull/170",
+ "title": "fix(transporter): throw ErrorException for error bodies without a name",
+ "merged_at": "2026-12-22T06:53:06Z",
+ "files": [
+  {
+   "filename": "src/Transporters/HttpTransporter.php",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 8,
+   "patch": "@@ -95,7 +95,9 @@ private function sendRequest(Closure $callable): ResponseInterface\n      */\n     protected function throwIfJsonError(ResponseInterface $response, string $contents): void\n     {\n-        if ($response->getStatusCode() < 400) {\n+        $statusCode = $response->getStatusCode();\n+\n+        if ($statusCode < 400) {\n             return;\n         }\n \n@@ -107,15 +109,18 @@ protected function throwIfJsonError(ResponseInterface $response, string $content\n         try {\n             $response = json_decode($contents, true, 512, JSON_THROW_ON_ERROR);\n \n-            if (isset($response['error']) || isset($response['name'])) {\n-                $error = $response['error'] ?? $response;\n-\n-                if (! is_array($error)) {\n-                    $error = ['message' => is_string($error) ? $error : json_encode($error)];\n-                }\n+            $error = $response['error'] ?? $response;\n \n-                throw new ErrorException($error);\n+            if (! is_array($error)) {\n+                $error = ['message' => is_string($error) ? $error : json_encode($error)];\n             }\n+\n+            // Not every error body carries these, but ErrorException relies on them.\n+            $error['message'] ??= $contents;\n+            $error['name'] ??= 'application_error';\n+            $error['statusCode'] ??= $statusCode;\n+\n+            throw new ErrorException($error);\n         } catch (JsonException $jsonException) {\n             throw new UnserializableResponse($jsonException, $contents);\n         }"
+  },
+  {
+   "filename": "tests/Transporters/HttpTransporter.php",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -195,6 +195,39 @@\n     });\n });\n \n+test('request can throw resend errors without a name or error key', function () {\n+    $payload = Payload::create('email', ['to' => 'test@resend.com']);\n+    $response = new Response(500, ['content-type' => 'application/json'], json_encode([\n+        'message' => 'Something went wrong.',\n+    ]));\n+\n+    $this->client\n+        ->shouldReceive('sendRequest')\n+        ->once()\n+        ->andReturn($response);\n+\n+    expect(fn () => $this->http->request($payload))->toThrow(function (ErrorException $exception) {\n+        expect($exception->getMessage())->toBe('Something went wrong.')\n+            ->and($exception->getErrorCode())->toBe(500)\n+            ->and($exception->getErrorType())->toBe('application_error');\n+    });\n+});\n+\n+test('request can throw resend errors without a message', function () {\n+    $payload = Payload::create('email', ['to' => 'test@resend.com']);\n+    $response = new Response(502, ['content-type' => 'application/json'], '{}');\n+\n+    $this->client\n+        ->shouldReceive('sendRequest')\n+        ->once()\n+        ->andReturn($response);\n+\n+    expect(fn () => $this->http->request($payload))->toThrow(function (ErrorException $exception) {\n+        expect($exception->getMessage())->toBe('{}')\n+            ->and($exception->getErrorCode())->toBe(502);\n+    });\n+});\n+\n test('request can throw json error', function () {\n     $payload = Payload::create('email', ['to' => 'test@resend.com']);\n     $response = new Response(422, ['content-type' => 'application/json'], 'err');"
+  }
+ ],
+ "test_files": [
+  "tests/Transporters/HttpTransporter.php"
+ ]
+}

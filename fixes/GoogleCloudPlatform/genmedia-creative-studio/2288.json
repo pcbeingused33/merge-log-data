@@ -1,0 +1,26 @@
+{
+ "repo": "GoogleCloudPlatform/genmedia-creative-studio",
+ "number": 2288,
+ "url": "https://github.com/GoogleCloudPlatform/genmedia-creative-studio/pull/2288",
+ "title": "fix(mcp-avtool): honour the object prefix in gcs_bucket_uri for ffmpeg outputs",
+ "merged_at": "2026-12-20T15:08:28Z",
+ "files": [
+  {
+   "filename": "experiments/mcp-genmedia/mcp-genmedia-go/mcp-common/file_utils.go",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 4,
+   "patch": "@@ -194,7 +194,11 @@ func ProcessOutputAfterFFmpeg(ctx context.Context, ffmpegOutputActualPath, final\n \t\t\treturn finalLocalPath, \"\", fmt.Errorf(\"ffmpeg output file %s not found for GCS upload\", currentLocalPath)\n \t\t}\n \n-\t\tlog.Printf(\"Uploading %s to GCS bucket %s as object %s\", currentLocalPath, outputGCSBucket, finalOutputFilename)\n+\t\t// The destination may carry an object prefix (\"bucket/some/folder\").\n+\t\tbucketName, objectPrefix := ParseGCSBucketAndPrefix(outputGCSBucket)\n+\t\tobjectName := objectPrefix + finalOutputFilename\n+\n+\t\tlog.Printf(\"Uploading %s to GCS bucket %s as object %s\", currentLocalPath, bucketName, objectName)\n \n \t\tfileData, readErr := os.ReadFile(currentLocalPath)\n \t\tif readErr != nil {\n@@ -203,11 +207,11 @@ func ProcessOutputAfterFFmpeg(ctx context.Context, ffmpegOutputActualPath, final\n \n \t\tcontentType := \"\" // uploadToGCS will infer it\n \n-\t\terrUpload := UploadToGCS(ctx, outputGCSBucket, finalOutputFilename, contentType, fileData)\n+\t\terrUpload := UploadToGCS(ctx, bucketName, objectName, contentType, fileData)\n \t\tif errUpload != nil {\n-\t\t\treturn finalLocalPath, \"\", fmt.Errorf(\"failed to upload to GCS (gs://%s/%s): %w\", outputGCSBucket, finalOutputFilename, errUpload)\n+\t\t\treturn finalLocalPath, \"\", fmt.Errorf(\"failed to upload to GCS (gs://%s/%s): %w\", bucketName, objectName, errUpload)\n \t\t}\n-\t\tfinalGCSPath = fmt.Sprintf(\"gs://%s/%s\", outputGCSBucket, finalOutputFilename)\n+\t\tfinalGCSPath = fmt.Sprintf(\"gs://%s/%s\", bucketName, objectName)\n \t\tlog.Printf(\"Output uploaded to GCS: %s\", finalGCSPath)\n \t}\n \treturn finalLocalPath, finalGCSPath, nil"
+  },
+  {
+   "filename": "experiments/mcp-genmedia/mcp-genmedia-go/mcp-common/file_utils_gcs_prefix_test.go",
+   "status": "added",
+   "additions": 57,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,57 @@\n+package common\n+\n+import (\n+\t\"context\"\n+\t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"os\"\n+\t\"path/filepath\"\n+\t\"strings\"\n+\t\"testing\"\n+)\n+\n+// TestProcessOutputAfterFFmpegGCSPrefix checks that a \"bucket/prefix\" GCS\n+// destination uploads into the bucket with the prefix on the object name. A local\n+// server stands in for GCS through STORAGE_EMULATOR_HOST.\n+func TestProcessOutputAfterFFmpegGCSPrefix(t *testing.T) {\n+\tvar requests []string\n+\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\t_, _ = io.Copy(io.Discard, r.Body)\n+\t\trequests = append(requests, r.URL.EscapedPath()+\" name=\"+r.URL.Query().Get(\"name\"))\n+\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\t_, _ = w.Write([]byte(`{}`))\n+\t}))\n+\tdefer srv.Close()\n+\tt.Setenv(\"STORAGE_EMULATOR_HOST\", strings.TrimPrefix(srv.URL, \"http://\"))\n+\n+\tcases := []struct {\n+\t\tname, destination, wantObject string\n+\t}{\n+\t\t{\"bare bucket\", \"my-bucket\", \"out.mp3\"},\n+\t\t{\"bucket with prefix\", \"my-bucket/renders\", \"renders/out.mp3\"},\n+\t\t{\"gs URI with nested prefix\", \"gs://my-bucket/renders/audio/\", \"renders/audio/out.mp3\"},\n+\t}\n+\tfor _, tc := range cases {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\trequests = nil\n+\t\t\tsrc := filepath.Join(t.TempDir(), \"out.mp3\")\n+\t\t\tif err := os.WriteFile(src, []byte(\"data\"), 0o644); err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\n+\t\t\t_, gcsPath, err := ProcessOutputAfterFFmpeg(context.Background(), src, \"out.mp3\", \"\", tc.destination, \"my-project\")\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatalf(\"ProcessOutputAfterFFmpeg: %v\", err)\n+\t\t\t}\n+\n+\t\t\twant := []string{\"/upload/storage/v1/b/my-bucket/o name=\" + tc.wantObject}\n+\t\t\tif strings.Join(requests, \",\") != strings.Join(want, \",\") {\n+\t\t\t\tt.Errorf(\"upload requests = %q, want %q\", requests, want)\n+\t\t\t}\n+\t\t\tif wantPath := \"gs://my-bucket/\" + tc.wantObject; gcsPath != wantPath {\n+\t\t\t\tt.Errorf(\"GCS path = %q, want %q\", gcsPath, wantPath)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "experiments/mcp-genmedia/mcp-genmedia-go/mcp-common/file_utils_gcs_prefix_test.go"
+ ]
+}

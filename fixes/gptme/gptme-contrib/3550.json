@@ -1,0 +1,26 @@
+{
+ "repo": "gptme/gptme-contrib",
+ "number": 3550,
+ "url": "https://github.com/gptme/gptme-contrib/pull/3550",
+ "title": "fix(gptodo): guard against OverflowError in gate sweep throttling",
+ "merged_at": "2026-12-20T19:50:04Z",
+ "files": [
+  {
+   "filename": "packages/gptodo/src/gptodo/gate_sweep.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -382,7 +382,10 @@ def throttled(source: str, cap: timedelta | None = None) -> Receipt | None:\n                 (prior or {}).get(\"detail\", \"\")\n             ).endswith(_UNGATED_NOTE)\n         if cap is not None and prior_ungated and eligible is not None and last is not None:\n-            eligible = min(eligible, last + cap)\n+            try:\n+                eligible = min(eligible, last + cap)\n+            except OverflowError:\n+                pass\n         if not force and eligible is not None and now < eligible:\n             return receipt(\n                 \"skipped\", source, f\"probe not eligible until {_iso(eligible)}\", eligible"
+  },
+  {
+   "filename": "packages/gptodo/tests/test_gate_sweep.py",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -970,3 +970,36 @@ def test_force_ignores_the_ungated_interval_too(tmp_path: Path) -> None:\n     assert marker.read_text().count(\"x\") == 2\n     # The forced probe recomputed the throttle from the new ``now``.\n     assert r.next_eligible == (later + timedelta(hours=1)).isoformat()\n+\n+\n+def test_near_max_receipt_timestamp_does_not_abort_sweep(tmp_path: Path) -> None:\n+    \"\"\"A near-max ``last_checked`` in an ungated receipt must not overflow ``last + cap``.\"\"\"\n+    tasks = tmp_path / \"tasks\"\n+    _write(tasks, \"a-corrupt\", gate={\"kind\": \"event\", \"deadline\": FUTURE}, probe=\"exit 1\")\n+    _write(tasks, \"b-valid\", gate={\"kind\": \"event\", \"deadline\": FUTURE}, probe=\"exit 1\")\n+    store = receipts_path(tasks)\n+    store.parent.mkdir(parents=True, exist_ok=True)\n+    store.write_text(\n+        json.dumps(\n+            {\n+                \"a-corrupt\": {\n+                    \"last_checked\": \"9999-12-31T23:59:00+00:00\",\n+                    \"next_eligible\": \"9999-12-31T23:59:59+00:00\",\n+                    \"ungated\": True,\n+                    \"source\": \"probe\",\n+                    \"result\": \"waiting\",\n+                }\n+            }\n+        )\n+    )\n+\n+    results = sweep(tasks, now=NOW)\n+    by_task = {r.task: r for r in results}\n+    assert set(by_task) == {\"a-corrupt\", \"b-valid\"}\n+    assert by_task[\"a-corrupt\"].result == \"skipped\"\n+    assert by_task[\"b-valid\"].result == \"waiting\"\n+\n+    saved = load_receipts(store)\n+    assert set(saved) == {\"a-corrupt\", \"b-valid\"}\n+    assert saved[\"a-corrupt\"][\"result\"] == \"waiting\"\n+    assert saved[\"b-valid\"][\"result\"] == \"waiting\""
+  }
+ ],
+ "test_files": [
+  "packages/gptodo/tests/test_gate_sweep.py"
+ ]
+}

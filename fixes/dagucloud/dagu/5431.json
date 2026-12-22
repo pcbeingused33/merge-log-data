@@ -1,0 +1,41 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 5431,
+ "url": "https://github.com/dagucloud/dagu/pull/5431",
+ "title": "fix(data): ignore a byte order mark at the start of CSV and TSV input",
+ "merged_at": "2026-12-22T14:10:03Z",
+ "files": [
+  {
+   "filename": "internal/runtime/builtin/data/data.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -20,6 +20,7 @@ import (\n \t\"github.com/dagucloud/dagu/v2/internal/cmn/datapath\"\n \t\"github.com/dagucloud/dagu/v2/internal/cmn/fileutil\"\n \t\"github.com/dagucloud/dagu/v2/internal/cmn/jsonutil\"\n+\t\"github.com/dagucloud/dagu/v2/internal/cmn/textenc\"\n \t\"github.com/dagucloud/dagu/v2/internal/executor/registry\"\n \t\"github.com/dagucloud/dagu/v2/internal/ir\"\n \t\"github.com/dagucloud/dagu/v2/internal/runtime\"\n@@ -238,7 +239,7 @@ func parseYAML(value any) (any, error) {\n }\n \n func parseDelimited(raw string, cfg config) (any, error) {\n-\treader := csv.NewReader(strings.NewReader(raw))\n+\treader := csv.NewReader(strings.NewReader(strings.TrimPrefix(raw, textenc.UTF8BOM)))\n \treader.Comma = delimiterFor(cfg)\n \treader.LazyQuotes = true\n \treader.TrimLeadingSpace = true"
+  },
+  {
+   "filename": "internal/runtime/builtin/data/data_test.go",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 17,
+   "patch": "@@ -169,23 +169,32 @@ func TestDataOutputKeepsHTMLCharacters(t *testing.T) {\n func TestConvertInputFile(t *testing.T) {\n \tt.Parallel()\n \n-\tworkDir := t.TempDir()\n-\trequire.NoError(t, os.WriteFile(filepath.Join(workDir, \"users.csv\"), []byte(\"name\\nAlice\\n\"), 0o600))\n-\n-\tstep := dataStep(opConvert, map[string]any{\n-\t\t\"from\":  \"csv\",\n-\t\t\"to\":    \"json\",\n-\t\t\"input\": \"users.csv\",\n-\t})\n-\tctx := dataContext(workDir, step)\n-\n-\texec, err := newExecutor(ctx, step)\n-\trequire.NoError(t, err)\n-\n-\tout := &bytes.Buffer{}\n-\texec.SetStdout(out)\n-\trequire.NoError(t, exec.Run(ctx))\n-\tassert.JSONEq(t, `[{\"name\":\"Alice\"}]`, out.String())\n+\tfor name, content := range map[string]string{\n+\t\t\"Plain\":         \"name\\nAlice\\n\",\n+\t\t\"ByteOrderMark\": \"\\ufeff\\\"name\\\"\\nAlice\\n\",\n+\t} {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\n+\t\t\tworkDir := t.TempDir()\n+\t\t\trequire.NoError(t, os.WriteFile(filepath.Join(workDir, \"users.csv\"), []byte(content), 0o600))\n+\n+\t\t\tstep := dataStep(opConvert, map[string]any{\n+\t\t\t\t\"from\":  \"csv\",\n+\t\t\t\t\"to\":    \"json\",\n+\t\t\t\t\"input\": \"users.csv\",\n+\t\t\t})\n+\t\t\tctx := dataContext(workDir, step)\n+\n+\t\t\texec, err := newExecutor(ctx, step)\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tout := &bytes.Buffer{}\n+\t\t\texec.SetStdout(out)\n+\t\t\trequire.NoError(t, exec.Run(ctx))\n+\t\t\tassert.JSONEq(t, `[{\"name\":\"Alice\"}]`, out.String())\n+\t\t})\n+\t}\n }\n \n // The with object resolves before the executor runs, so the input path is used"
+  },
+  {
+   "filename": "internal/runtime/builtin/sql/input.go",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 3,
+   "patch": "@@ -7,11 +7,14 @@ import (\n \t\"bufio\"\n \t\"encoding/csv\"\n \t\"encoding/json\"\n+\t\"errors\"\n \t\"fmt\"\n \t\"io\"\n \t\"path/filepath\"\n \t\"sort\"\n \t\"strings\"\n+\n+\t\"github.com/dagucloud/dagu/v2/internal/cmn/textenc\"\n )\n \n // Scanner buffer sizes for JSONL reading\n@@ -88,16 +91,19 @@ func DetectFormat(path string) string {\n \n // CSVReader implements InputReader for CSV/TSV formatted input.\n type CSVReader struct {\n+\tsrc        *bufio.Reader\n \tr          *csv.Reader\n \tcolumns    []string\n \thasHeader  bool\n \tnullValues map[string]bool\n \theaderRead bool\n+\tstarted    bool\n }\n \n // NewCSVReader creates a new CSV/TSV reader.\n func NewCSVReader(r io.Reader, opts InputOptions) *CSVReader {\n-\tcsvReader := csv.NewReader(r)\n+\tsrc := bufio.NewReader(r)\n+\tcsvReader := csv.NewReader(src)\n \tcsvReader.Comma = opts.Delimiter\n \tcsvReader.LazyQuotes = true\n \tcsvReader.TrimLeadingSpace = true\n@@ -108,6 +114,7 @@ func NewCSVReader(r io.Reader, opts InputOptions) *CSVReader {\n \t}\n \n \treturn &CSVReader{\n+\t\tsrc:        src,\n \t\tr:          csvReader,\n \t\thasHeader:  opts.HasHeader,\n \t\tnullValues: nullValues,\n@@ -126,7 +133,7 @@ func (r *CSVReader) ReadHeader() ([]string, error) {\n \t\treturn r.columns, nil\n \t}\n \n-\trecord, err := r.r.Read()\n+\trecord, err := r.read()\n \tif err != nil {\n \t\treturn nil, fmt.Errorf(\"failed to read CSV header: %w\", err)\n \t}\n@@ -144,7 +151,7 @@ func (r *CSVReader) ReadRow() ([]any, error) {\n \t\t}\n \t}\n \n-\trecord, err := r.r.Read()\n+\trecord, err := r.read()\n \tif err != nil {\n \t\treturn nil, err // includes io.EOF\n \t}\n@@ -162,6 +169,22 @@ func (r *CSVReader) ReadRow() ([]any, error) {\n \treturn row, nil\n }\n \n+// read returns the next record. Before the first one it drops a byte\n+// order mark, which Excel and some Windows editors write at the start of\n+// a file and which would otherwise become part of the first field.\n+func (r *CSVReader) read() ([]string, error) {\n+\tif !r.started {\n+\t\tr.started = true\n+\t\tmark, err := r.src.Peek(len(textenc.UTF8BOM))\n+\t\tif string(mark) == textenc.UTF8BOM {\n+\t\t\t_, _ = r.src.Discard(len(mark))\n+\t\t} else if err != nil && !errors.Is(err, io.EOF) {\n+\t\t\treturn nil, err\n+\t\t}\n+\t}\n+\treturn r.r.Read()\n+}\n+\n // Close is a no-op for CSVReader (underlying reader should be closed by caller).\n func (r *CSVReader) Close() error {\n \treturn nil"
+  },
+  {
+   "filename": "internal/runtime/builtin/sql/input_test.go",
+   "status": "modified",
+   "additions": 41,
+   "deletions": 0,
+   "patch": "@@ -4,6 +4,7 @@\n package sql\n \n import (\n+\t\"errors\"\n \t\"io\"\n \t\"strings\"\n \t\"testing\"\n@@ -129,6 +130,46 @@ func TestCSVReader_BasicRead(t *testing.T) {\n \tassert.NoError(t, reader.Close())\n }\n \n+func TestCSVReader_ByteOrderMark(t *testing.T) {\n+\tt.Parallel()\n+\n+\treader := NewCSVReader(strings.NewReader(\"\\ufeff\\\"id\\\",name\\n1,Alice\\n\"), DefaultInputOptions(\"csv\"))\n+\n+\tcolumns, err := reader.ReadHeader()\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, []string{\"id\", \"name\"}, columns)\n+}\n+\n+// The byte order mark check reads ahead, so a read error that comes with\n+// the first bytes must still reach the caller when the reader reports the\n+// end of input on its next read.\n+func TestCSVReader_FirstReadError(t *testing.T) {\n+\tt.Parallel()\n+\n+\terrRead := errors.New(\"read failed\")\n+\topts := DefaultInputOptions(\"csv\")\n+\topts.HasHeader = false\n+\treader := NewCSVReader(&failOnceReader{data: \"1,\", err: errRead}, opts)\n+\n+\t_, err := reader.ReadRow()\n+\trequire.ErrorIs(t, err, errRead)\n+}\n+\n+// failOnceReader returns data with err on its first read and io.EOF after.\n+type failOnceReader struct {\n+\tdata string\n+\terr  error\n+\tdone bool\n+}\n+\n+func (r *failOnceReader) Read(p []byte) (int, error) {\n+\tif r.done {\n+\t\treturn 0, io.EOF\n+\t}\n+\tr.done = true\n+\treturn copy(p, r.data), r.err\n+}\n+\n func TestCSVReader_NoHeader(t *testing.T) {\n \tt.Parallel()\n \tinput := \"Alice,30,NYC\\nBob,25,LA\\n\""
+  }
+ ],
+ "test_files": [
+  "internal/runtime/builtin/data/data_test.go",
+  "internal/runtime/builtin/sql/input_test.go"
+ ]
+}

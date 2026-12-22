@@ -1,0 +1,33 @@
+{
+ "repo": "gptme/gptme-contrib",
+ "number": 3528,
+ "url": "https://github.com/gptme/gptme-contrib/pull/3528",
+ "title": "fix(coordination): reject non-positive work-claim TTLs",
+ "merged_at": "2026-12-22T01:41:29Z",
+ "files": [
+  {
+   "filename": "packages/gptme-coordination/src/gptme_coordination/cli.py",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 1,
+   "patch": "@@ -448,6 +448,18 @@ def cmd_remote_claim(args: argparse.Namespace) -> int:\n     return exit_code(response)\n \n \n+def _positive_minutes(value: str) -> int:\n+    try:\n+        minutes = int(value)\n+    except ValueError:\n+        minutes = 0\n+    if minutes <= 0:\n+        raise argparse.ArgumentTypeError(\n+            f\"must be a positive number of minutes, got {value!r}\"\n+        )\n+    return minutes\n+\n+\n def build_parser() -> argparse.ArgumentParser:\n     parser = argparse.ArgumentParser(\n         prog=\"gptme-coordination\",\n@@ -465,7 +477,12 @@ def build_parser() -> argparse.ArgumentParser:\n     p = sub.add_parser(\"work-claim\", help=\"Claim a task\")\n     p.add_argument(\"agent_id\")\n     p.add_argument(\"task_id\")\n-    p.add_argument(\"--ttl\", type=int, default=60, help=\"TTL in minutes (default: 60)\")\n+    p.add_argument(\n+        \"--ttl\",\n+        type=_positive_minutes,\n+        default=60,\n+        help=\"TTL in minutes (default: 60)\",\n+    )\n \n     # work-complete\n     p = sub.add_parser(\"work-complete\", help=\"Mark task complete\")"
+  },
+  {
+   "filename": "packages/gptme-coordination/src/gptme_coordination/work.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -261,14 +261,19 @@ def claim(\n \n         Returns the WorkClaim if successful, None if another agent holds it\n         or the task doesn't exist / is already completed without a reopen check.\n+        ``ttl_minutes`` defaults to ``default_ttl_minutes``; zero or negative\n+        values raise ``ValueError``.\n+\n         When ``dry_run`` is true, validates the claim path and returns the\n         predicted claim without persisting it.\n         Uses CAS to ensure exactly one winner under concurrent access.\n         Inside an existing transaction, a savepoint isolates this call; the\n         caller owns the final commit/rollback for the surrounding batch.\n         \"\"\"\n         self.last_denial = None\n-        ttl = ttl_minutes or self.default_ttl_minutes\n+        ttl = self.default_ttl_minutes if ttl_minutes is None else ttl_minutes\n+        if ttl <= 0:\n+            raise ValueError(f\"ttl_minutes must be positive, got {ttl}\")\n         conn = self.db.conn\n \n         nested = conn.in_transaction"
+  },
+  {
+   "filename": "packages/gptme-coordination/tests/test_work.py",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 0,
+   "patch": "@@ -530,6 +530,29 @@ def test_cli_work_list_agent_filter_with_available(tmp_path, capsys) -> None:\n     assert \"task-b\" not in out, out\n \n \n+@pytest.mark.parametrize(\"ttl\", [0, -5])\n+def test_claim_rejects_non_positive_ttl(work: WorkClaimManager, ttl: int) -> None:\n+    \"\"\"A non-positive TTL must not take over a claim or silently become the default.\"\"\"\n+    held = work.claim(\"agent-a\", \"task-ttl\")\n+    assert held is not None\n+    with pytest.raises(ValueError, match=\"ttl_minutes must be positive\"):\n+        work.claim(\"agent-a\", \"task-ttl\", ttl_minutes=ttl)\n+    assert work.get(\"task-ttl\") == held\n+\n+\n+@pytest.mark.parametrize(\"ttl\", [\"0\", \"-5\"])\n+def test_cli_work_claim_rejects_non_positive_ttl(tmp_path, capsys, ttl: str) -> None:\n+    from gptme_coordination.cli import main as cli_main\n+\n+    db = str(tmp_path / \"c.db\")\n+    with pytest.raises(SystemExit) as exc:\n+        cli_main([\"--db\", db, \"work-claim\", \"alice\", \"t1\", \"--ttl\", ttl])\n+    assert exc.value.code == 2\n+    captured = capsys.readouterr()\n+    assert \"claimed\" not in captured.out\n+    assert \"must be a positive number of minutes\" in captured.err\n+\n+\n @pytest.mark.parametrize(\"failure\", [\"corrupt-db\", \"huge-ttl\"])\n def test_cli_work_claim_error_is_not_denied(\n     tmp_path: Path, capsys: pytest.CaptureFixture[str], failure: str"
+  }
+ ],
+ "test_files": [
+  "packages/gptme-coordination/tests/test_work.py"
+ ]
+}

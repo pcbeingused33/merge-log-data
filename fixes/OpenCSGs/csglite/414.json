@@ -1,0 +1,26 @@
+{
+ "repo": "OpenCSGs/csglite",
+ "number": 414,
+ "url": "https://github.com/OpenCSGs/csglite/pull/414",
+ "title": "fix(server): preserve upstream prompt and completion tokens on /v1/responses",
+ "merged_at": "2026-12-22T02:29:25Z",
+ "files": [
+  {
+   "filename": "internal/server/handlers_responses.go",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 2,
+   "patch": "@@ -994,12 +994,29 @@ func buildResponsesFunctionCallItem(call api.ToolCall, index int, status string)\n }\n \n func responsesUsageFromOpenAI(resp api.OpenAIChatResponse, inputTokens int, outputText string) map[string]interface{} {\n-\tif resp.Usage.TotalTokens > 0 {\n+\tif resp.Usage.TotalTokens > 0 || resp.Usage.PromptTokens > 0 || resp.Usage.CompletionTokens > 0 {\n \t\tinput, output := openAIUsageTokens(resp)\n+\t\ttotal := resp.Usage.TotalTokens\n+\t\tif input == 0 && output > 0 && total > output {\n+\t\t\tinput = total - output\n+\t\t}\n+\t\testimated := false\n+\t\tif input == 0 {\n+\t\t\tinput = inputTokens\n+\t\t\testimated = true\n+\t\t}\n+\t\tif output == 0 && resp.Usage.CompletionTokens == 0 {\n+\t\t\toutput = estimateAnthropicTokens(outputText)\n+\t\t\testimated = true\n+\t\t}\n+\t\t// Keep total_tokens consistent with the sides we report.\n+\t\tif estimated || total < input+output {\n+\t\t\ttotal = input + output\n+\t\t}\n \t\treturn map[string]interface{}{\n \t\t\t\"input_tokens\":  input,\n \t\t\t\"output_tokens\": output,\n-\t\t\t\"total_tokens\":  resp.Usage.TotalTokens,\n+\t\t\t\"total_tokens\":  total,\n \t\t}\n \t}\n "
+  },
+  {
+   "filename": "internal/server/handlers_responses_test.go",
+   "status": "modified",
+   "additions": 78,
+   "deletions": 0,
+   "patch": "@@ -239,6 +239,84 @@ func TestResponsesUsageFromOpenAIDerivesOutputTokens(t *testing.T) {\n \t}\n }\n \n+func TestResponsesUsageFromOpenAIPartialCounts(t *testing.T) {\n+\ttests := []struct {\n+\t\tname       string\n+\t\tusage      api.OpenAIUsage\n+\t\twantInput  int\n+\t\twantOutput int\n+\t\twantTotal  int\n+\t}{\n+\t\t{\n+\t\t\tname:       \"prompt and completion without total\",\n+\t\t\tusage:      api.OpenAIUsage{PromptTokens: 20, CompletionTokens: 35},\n+\t\t\twantInput:  20,\n+\t\t\twantOutput: 35,\n+\t\t\twantTotal:  55,\n+\t\t},\n+\t\t{\n+\t\t\tname:       \"prompt only without total\",\n+\t\t\tusage:      api.OpenAIUsage{PromptTokens: 20},\n+\t\t\twantInput:  20,\n+\t\t\twantOutput: estimateAnthropicTokens(\"short reply\"),\n+\t\t\twantTotal:  20 + estimateAnthropicTokens(\"short reply\"),\n+\t\t},\n+\t\t{\n+\t\t\tname:       \"completion only without total\",\n+\t\t\tusage:      api.OpenAIUsage{CompletionTokens: 35},\n+\t\t\twantInput:  10,\n+\t\t\twantOutput: 35,\n+\t\t\twantTotal:  45,\n+\t\t},\n+\t\t{\n+\t\t\tname:       \"prompt equals total\",\n+\t\t\tusage:      api.OpenAIUsage{PromptTokens: 20, TotalTokens: 20},\n+\t\t\twantInput:  20,\n+\t\t\twantOutput: estimateAnthropicTokens(\"short reply\"),\n+\t\t\twantTotal:  20 + estimateAnthropicTokens(\"short reply\"),\n+\t\t},\n+\t\t{\n+\t\t\tname:       \"completion equals total\",\n+\t\t\tusage:      api.OpenAIUsage{CompletionTokens: 35, TotalTokens: 35},\n+\t\t\twantInput:  10,\n+\t\t\twantOutput: 35,\n+\t\t\twantTotal:  45,\n+\t\t},\n+\t\t{\n+\t\t\tname:       \"input derived from total and completion\",\n+\t\t\tusage:      api.OpenAIUsage{CompletionTokens: 35, TotalTokens: 50},\n+\t\t\twantInput:  15,\n+\t\t\twantOutput: 35,\n+\t\t\twantTotal:  50,\n+\t\t},\n+\t\t{\n+\t\t\tname:       \"total below the sum of both sides\",\n+\t\t\tusage:      api.OpenAIUsage{PromptTokens: 20, CompletionTokens: 35, TotalTokens: 40},\n+\t\t\twantInput:  20,\n+\t\t\twantOutput: 35,\n+\t\t\twantTotal:  55,\n+\t\t},\n+\t\t{\n+\t\t\tname:       \"all zero falls back to estimates\",\n+\t\t\tusage:      api.OpenAIUsage{},\n+\t\t\twantInput:  10,\n+\t\t\twantOutput: estimateAnthropicTokens(\"short reply\"),\n+\t\t\twantTotal:  10 + estimateAnthropicTokens(\"short reply\"),\n+\t\t},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tresp := api.OpenAIChatResponse{Usage: tt.usage}\n+\t\t\tusage := responsesUsageFromOpenAI(resp, 10, \"short reply\")\n+\t\t\tif usage[\"input_tokens\"] != tt.wantInput || usage[\"output_tokens\"] != tt.wantOutput || usage[\"total_tokens\"] != tt.wantTotal {\n+\t\t\t\tt.Fatalf(\"usage = %v, want input_tokens=%d, output_tokens=%d, total_tokens=%d\",\n+\t\t\t\t\tusage, tt.wantInput, tt.wantOutput, tt.wantTotal)\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n func TestResponsesInputPreservesInputImageParts(t *testing.T) {\n \tconst dataURL = \"data:image/png;base64,iVBORw0KGgo=\"\n \tinput := []interface{}{"
+  }
+ ],
+ "test_files": [
+  "internal/server/handlers_responses_test.go"
+ ]
+}

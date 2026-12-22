@@ -1,0 +1,33 @@
+{
+ "repo": "launchdarkly/ld-relay",
+ "number": 1041,
+ "url": "https://github.com/launchdarkly/ld-relay/pull/1041",
+ "title": "fix: Prevent a crash and silent misconfiguration from malformed Docker-style REDIS_PORT values",
+ "merged_at": "2026-12-22T12:32:12Z",
+ "files": [
+  {
+   "filename": "config/config_from_env.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 6,
+   "patch": "@@ -4,6 +4,7 @@ import (\n \t\"errors\"\n \t\"fmt\"\n \t\"log/slog\"\n+\t\"net\"\n \t\"os\"\n \t\"strings\"\n \n@@ -12,6 +13,7 @@ import (\n \n var (\n \terrObsoleteVariable = errors.New(\"this variable is no longer supported\")\n+\terrRedisDockerPort  = errors.New(`must have the form \"tcp://host:port\"`)\n )\n \n func errObsoleteVariableWithReplacement(preferredName string) error {\n@@ -91,12 +93,14 @@ func LoadConfigFromEnvironmentBase(c *Config) ct.ValidationResult {\n \n \t\tif portStr != \"\" {\n \t\t\tif strings.HasPrefix(portStr, \"tcp://\") {\n-\t\t\t\t// REDIS_PORT gets set to tcp://$docker_ip:6379 when linking to a Redis container\n-\t\t\t\thostAndPort := strings.TrimPrefix(portStr, \"tcp://\")\n-\t\t\t\tfields := strings.Split(hostAndPort, \":\")\n-\t\t\t\tc.Redis.Host = fields[0]\n-\t\t\t\tif len(fields) > 0 {\n-\t\t\t\t\tif err := c.Redis.Port.UnmarshalText([]byte(fields[1])); err != nil {\n+\t\t\t\t// REDIS_PORT gets set to tcp://$docker_ip:6379 when linking to a Redis container.\n+\t\t\t\t// Docker always sets both the host and the port, so other forms are an error.\n+\t\t\t\thost, port, err := net.SplitHostPort(strings.TrimPrefix(portStr, \"tcp://\"))\n+\t\t\t\tif err != nil || host == \"\" || port == \"\" {\n+\t\t\t\t\treader.AddError(ct.ValidationPath{\"REDIS_PORT\"}, errRedisDockerPort)\n+\t\t\t\t} else {\n+\t\t\t\t\tc.Redis.Host = host\n+\t\t\t\t\tif err := c.Redis.Port.UnmarshalText([]byte(port)); err != nil {\n \t\t\t\t\t\treader.AddError(ct.ValidationPath{\"REDIS_PORT\"}, err)\n \t\t\t\t\t}\n \t\t\t\t}"
+  },
+  {
+   "filename": "config/config_from_env_test.go",
+   "status": "modified",
+   "additions": 72,
+   "deletions": 0,
+   "patch": "@@ -268,6 +268,78 @@ func TestConfigFromEnvironmentFieldValidation(t *testing.T) {\n \t})\n }\n \n+func TestConfigFromEnvironmentRedisDockerPort(t *testing.T) {\n+\tt.Run(\"accepts IPv6 host\", func(t *testing.T) {\n+\t\ttestValidConfigVars(t, testDataValidConfig{\n+\t\t\tmakeConfig: func(c *Config) {\n+\t\t\t\tc.Redis = RedisConfig{\n+\t\t\t\t\tURL: newOptURLAbsoluteMustBeValid(\"redis://[::1]:6400\"),\n+\t\t\t\t}\n+\t\t\t},\n+\t\t\tenvVars: map[string]string{\n+\t\t\t\t\"USE_REDIS\":  \"1\",\n+\t\t\t\t\"REDIS_PORT\": \"tcp://[::1]:6400\",\n+\t\t\t},\n+\t\t})\n+\t})\n+\n+\tfor _, value := range []string{\n+\t\t\"tcp://\",\n+\t\t\"tcp://redishost\",\n+\t\t\"tcp://redishost:\",\n+\t\t\"tcp://:6400\",\n+\t\t\"tcp://redishost:6400:6401\",\n+\t\t\"tcp://::1\",\n+\t\t\"tcp://redishost/0\",\n+\t} {\n+\t\tt.Run(\"rejects \"+value, func(t *testing.T) {\n+\t\t\ttestInvalidConfigVars(t,\n+\t\t\t\tmap[string]string{\"USE_REDIS\": \"1\", \"REDIS_PORT\": value},\n+\t\t\t\t`REDIS_PORT: must have the form \"tcp://host:port\"`,\n+\t\t\t)\n+\t\t})\n+\t}\n+\n+\tfor _, value := range []string{\n+\t\t\"tcp://redishost/0:6400\",\n+\t\t\"tcp://user@redishost:6400\",\n+\t} {\n+\t\tt.Run(\"rejects \"+value, func(t *testing.T) {\n+\t\t\ttestInvalidConfigVars(t,\n+\t\t\t\tmap[string]string{\"USE_REDIS\": \"1\", \"REDIS_PORT\": value},\n+\t\t\t\t\"invalid Redis hostname\",\n+\t\t\t)\n+\t\t})\n+\t}\n+}\n+\n+func TestConfigFromEnvironmentRedisHost(t *testing.T) {\n+\tfor _, host := range []string{\"::1\", \"[::1]\"} {\n+\t\tt.Run(\"accepts IPv6 host \"+host, func(t *testing.T) {\n+\t\t\ttestValidConfigVars(t, testDataValidConfig{\n+\t\t\t\tmakeConfig: func(c *Config) {\n+\t\t\t\t\tc.Redis = RedisConfig{\n+\t\t\t\t\t\tURL: newOptURLAbsoluteMustBeValid(\"redis://[::1]:6379\"),\n+\t\t\t\t\t}\n+\t\t\t\t},\n+\t\t\t\tenvVars: map[string]string{\n+\t\t\t\t\t\"USE_REDIS\":  \"1\",\n+\t\t\t\t\t\"REDIS_HOST\": host,\n+\t\t\t\t},\n+\t\t\t})\n+\t\t})\n+\t}\n+\n+\tfor _, host := range []string{\"user@redishost\", \"redishost/0\", \"[]\"} {\n+\t\tt.Run(\"rejects host \"+host, func(t *testing.T) {\n+\t\t\ttestInvalidConfigVars(t,\n+\t\t\t\tmap[string]string{\"USE_REDIS\": \"1\", \"REDIS_HOST\": host},\n+\t\t\t\t\"invalid Redis hostname\",\n+\t\t\t)\n+\t\t})\n+\t}\n+}\n+\n func testValidConfigVars(t *testing.T, tdc testDataValidConfig) {\n \twithEnvironment(tdc.envVars, func() {\n \t\tvar c Config"
+  },
+  {
+   "filename": "config/config_validation.go",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 2,
+   "patch": "@@ -4,6 +4,8 @@ import (\n \t\"errors\"\n \t\"fmt\"\n \t\"log/slog\"\n+\t\"net\"\n+\t\"strconv\"\n \t\"strings\"\n \n \tct \"github.com/launchdarkly/go-configtypes\"\n@@ -358,9 +360,14 @@ func normalizeRedisConfig(result *ct.ValidationResult, c *Config) {\n \t\tif host == \"\" {\n \t\t\thost = defaultRedisHost\n \t\t}\n+\t\t// Accept an IPv6 host with or without brackets. JoinHostPort adds the brackets.\n+\t\tif strings.HasPrefix(host, \"[\") && strings.HasSuffix(host, \"]\") {\n+\t\t\thost = host[1 : len(host)-1]\n+\t\t}\n \t\tport := c.Redis.Port.GetOrElse(defaultRedisPort)\n-\t\turl, err := ct.NewOptURLAbsoluteFromString(fmt.Sprintf(\"redis://%s:%d\", host, port))\n-\t\tif err != nil {\n+\t\turl, err := ct.NewOptURLAbsoluteFromString(\"redis://\" + net.JoinHostPort(host, strconv.Itoa(port)))\n+\t\t// The host must be the whole URL host. Characters such as \"@\" or \"/\" change the URL structure.\n+\t\tif err != nil || host == \"\" || url.Get().Hostname() != host {\n \t\t\tresult.AddError(nil, errRedisBadHostname)\n \t\t}\n \t\tc.Redis.URL = url"
+  }
+ ],
+ "test_files": [
+  "config/config_from_env_test.go"
+ ]
+}

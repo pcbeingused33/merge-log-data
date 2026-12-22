@@ -1,0 +1,33 @@
+{
+ "repo": "gptme/gptme-contrib",
+ "number": 3525,
+ "url": "https://github.com/gptme/gptme-contrib/pull/3525",
+ "title": "fix(gptme-agent-events): don't cache a failed visibility lookup for 24h",
+ "merged_at": "2026-12-20T14:45:07Z",
+ "files": [
+  {
+   "filename": "packages/gptme-agent-events/README.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -186,7 +186,8 @@ host:\n   commands, paths or output;\n - the latest commit, push or PR **only if its repository is public on\n   GitHub** (checked via the GitHub API; unknown counts as private). Negative\n-  lookups are cached, but positive visibility is rechecked for new milestones\n+  lookups are cached (failed ones, such as a rate limit or a network error, for\n+  a minute only), but positive visibility is rechecked for new milestones\n   and before writing retained milestone details. A revoked or failed lookup\n   clears the retained details within one heartbeat interval, even when the\n   agent is idle and its row has stopped changing. The retained milestone is"
+  },
+  {
+   "filename": "packages/gptme-agent-events/src/gptme_agent_events/publish.py",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 7,
+   "patch": "@@ -20,6 +20,7 @@\n \n from __future__ import annotations\n \n+import http.client\n import json\n import os\n import shlex\n@@ -45,13 +46,16 @@ def _iso(epoch: float) -> str:\n class RepoVisibility:\n     \"\"\"Is ``owner/name`` a public GitHub repository? Cached; unknown counts as private.\"\"\"\n \n+    error_ttl = 60.0  # retry a failed (not definitive) lookup after this long\n+\n     def __init__(self, ttl: float = 24 * 3600, token: str | None = None, clock=time.time):\n         self.ttl = ttl\n         self.token = token if token is not None else os.environ.get(\"GITHUB_TOKEN\")\n         self.clock = clock\n-        self._cache: dict[str, tuple[bool, float]] = {}\n+        self._cache: dict[str, tuple[bool, float]] = {}  # slug -> (public, expiry)\n \n-    def lookup(self, slug: str) -> bool:\n+    def lookup(self, slug: str) -> bool | None:\n+        \"\"\"Ask GitHub; ``None`` means the request failed, so visibility is unknown.\"\"\"\n         req = urllib.request.Request(\n             f\"https://api.github.com/repos/{slug}\",\n             headers={\"Accept\": \"application/vnd.github+json\", \"User-Agent\": \"gptme-agent-events\"},\n@@ -62,18 +66,22 @@ def lookup(self, slug: str) -> bool:\n             with urllib.request.urlopen(req, timeout=10) as resp:\n                 data = json.load(resp)\n             return data.get(\"private\") is False and data.get(\"visibility\", \"public\") == \"public\"\n-        except (urllib.error.URLError, OSError, ValueError):\n-            return False  # 404 (private or missing), rate limit, network: fail closed\n+        except urllib.error.HTTPError as e:\n+            return False if e.code == 404 else None  # 404: private or missing\n+        except (OSError, ValueError, AttributeError, http.client.HTTPException):\n+            return None  # network error or unreadable response\n \n     def is_public(self, slug: str | None, *, recheck: bool = False) -> bool:\n         if not slug or \"/\" not in slug:\n             return False\n         hit = self._cache.get(slug)\n         now = self.clock()\n-        if hit and now - hit[1] < self.ttl and not (recheck and hit[0]):\n+        if hit and now < hit[1] and not (recheck and hit[0]):\n             return hit[0]\n-        public = self.lookup(slug)\n-        self._cache[slug] = (public, now)\n+        found = self.lookup(slug)\n+        public = found is True  # unknown fails closed\n+        ttl = self.ttl if found is not None else min(self.ttl, self.error_ttl)\n+        self._cache[slug] = (public, now + ttl)\n         return public\n \n "
+  },
+  {
+   "filename": "packages/gptme-agent-events/tests/test_publish.py",
+   "status": "modified",
+   "additions": 60,
+   "deletions": 0,
+   "patch": "@@ -2,9 +2,14 @@\n \n from __future__ import annotations\n \n+import http.client\n+import io\n import json\n+import urllib.error\n+import urllib.request\n from email.message import Message\n \n+import pytest\n from click.testing import CliRunner\n \n from gptme_agent_events import AgentEvent\n@@ -382,3 +387,58 @@ def test_new_milestone_is_rechecked_even_within_the_same_clock_tick():\n     pub.tick()  # same clock value: the periodic recheck already ran this tick\n     assert rows[-1][\"milestone_repo\"] is None\n     assert \"deadbeef\" not in json.dumps(rows)\n+\n+\n+def _lookup_error(code: int):\n+    def urlopen(req, timeout=None):\n+        raise urllib.error.HTTPError(req.full_url, code, \"error\", Message(), None)\n+\n+    return urlopen\n+\n+\n+def _public_repo(req, timeout=None):\n+    return io.BytesIO(json.dumps({\"private\": False, \"visibility\": \"public\"}).encode())\n+\n+\n+def _timeout(req, timeout=None):\n+    raise TimeoutError(\"timed out\")\n+\n+\n+def _truncated(req, timeout=None):\n+    class Truncated(io.BytesIO):\n+        def read(self, *args):\n+            raise http.client.IncompleteRead(b'{\"priv')\n+\n+    return Truncated()\n+\n+\n+def _non_object(req, timeout=None):\n+    return io.BytesIO(b\"[]\")\n+\n+\n+@pytest.mark.parametrize(\n+    \"failure\",\n+    [_lookup_error(403), _lookup_error(502), _timeout, _truncated, _non_object],\n+)\n+def test_transient_lookup_failure_is_not_cached_for_the_ttl(monkeypatch, failure):\n+    clock = Clock()\n+    vis = RepoVisibility(token=\"\", clock=clock)\n+    monkeypatch.setattr(urllib.request, \"urlopen\", failure)\n+    assert not vis.is_public(\"gptme/gptme\", recheck=True)  # fails closed\n+    monkeypatch.setattr(urllib.request, \"urlopen\", _public_repo)\n+    clock.t += 30\n+    assert not vis.is_public(\"gptme/gptme\", recheck=True)  # no immediate retry\n+    clock.t += 30\n+    assert vis.is_public(\"gptme/gptme\", recheck=True)\n+\n+\n+def test_missing_repo_lookup_is_cached_for_the_ttl(monkeypatch):\n+    clock = Clock()\n+    vis = RepoVisibility(token=\"\", clock=clock)\n+    monkeypatch.setattr(urllib.request, \"urlopen\", _lookup_error(404))\n+    assert not vis.is_public(\"ErikBjare/bob\", recheck=True)\n+    monkeypatch.setattr(urllib.request, \"urlopen\", _public_repo)\n+    clock.t += vis.ttl - 1\n+    assert not vis.is_public(\"ErikBjare/bob\", recheck=True)\n+    clock.t += 1\n+    assert vis.is_public(\"ErikBjare/bob\", recheck=True)"
+  }
+ ],
+ "test_files": [
+  "packages/gptme-agent-events/tests/test_publish.py"
+ ]
+}

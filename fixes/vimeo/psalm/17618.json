@@ -1,0 +1,34 @@
+{
+ "repo": "vimeo/psalm",
+ "number": 17618,
+ "url": "https://github.com/vimeo/psalm/pull/17618",
+ "title": "fix(type): seal properties-of of a final class that extends another class",
+ "merged_at": "2026-12-22T08:18:52Z",
+ "files": [
+  {
+   "filename": "src/Psalm/Internal/Type/TypeExpander.php",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 5,
+   "patch": "@@ -2272,28 +2272,34 @@ private static function expandPropertiesOf(\n \n         $expanding[strtolower($class_storage->name)] = true;\n \n-        $all_sealed = true;\n+        // only a subclass of this class could add properties\n+        $all_sealed = $class_storage->final;\n         $properties = [];\n         foreach ([$class_storage->name, ...array_values($class_storage->parent_classes)] as $class) {\n             if (!$codebase->classExists($class)) {\n+                // the properties of a missing parent are unknown\n+                $all_sealed = false;\n                 continue;\n             }\n             $storage = $codebase->classlike_storage_provider->get($class);\n-            if (!$storage->final) {\n-                $all_sealed = false;\n-            }\n \n             // the properties a class declares come before those of the traits it uses\n             $property_sources = [$storage];\n             $traits_to_visit = array_keys($storage->used_traits);\n             $visited_traits = [];\n             while ($traits_to_visit) {\n                 $used_trait = array_shift($traits_to_visit);\n-                if (isset($visited_traits[$used_trait]) || !$codebase->classlike_storage_provider->has($used_trait)) {\n+                if (isset($visited_traits[$used_trait])) {\n                     continue;\n                 }\n \n                 $visited_traits[$used_trait] = true;\n+                if (!$codebase->classlike_storage_provider->has($used_trait)) {\n+                    // the properties of a missing trait are unknown too\n+                    $all_sealed = false;\n+                    continue;\n+                }\n+\n                 $trait_storage = $codebase->classlike_storage_provider->get($used_trait);\n                 $property_sources[] = $trait_storage;\n                 $traits_to_visit = [...$traits_to_visit, ...array_keys($trait_storage->used_traits)];"
+  },
+  {
+   "filename": "tests/PropertiesOfTest.php",
+   "status": "modified",
+   "additions": 59,
+   "deletions": 0,
+   "patch": "@@ -261,6 +261,65 @@ function returnPropertyOfA() {\n                     }\n                 ',\n             ],\n+            'propertiesOfAFinalClassWithAParentIsSealed' => [\n+                'code' => '<?php\n+                    class A {\n+                        public string $foo = \"\";\n+                    }\n+\n+                    final class B extends A {\n+                        public int $bar = 0;\n+                    }\n+\n+                    /**\n+                     * @psalm-suppress InvalidReturnType\n+                     * @return properties-of<B>\n+                     */\n+                    function b() {}\n+\n+                    $b = b();',\n+                'assertions' => [\n+                    '$b===' => 'array{bar: int, foo: string}',\n+                ],\n+            ],\n+            'propertiesOfAFinalClassWithAMissingParentIsUnsealed' => [\n+                'code' => '<?php\n+                    final class B extends Missing {\n+                        public int $bar = 0;\n+                    }\n+\n+                    /**\n+                     * @psalm-suppress InvalidReturnType\n+                     * @return properties-of<B>\n+                     */\n+                    function b() {}\n+\n+                    $b = b();',\n+                'assertions' => [\n+                    '$b===' => 'array{bar: int, ...<string, mixed>}',\n+                ],\n+                'ignored_issues' => ['UndefinedClass', 'UnanalyzedCode'],\n+            ],\n+            'propertiesOfAFinalClassWithAMissingTraitIsUnsealed' => [\n+                'code' => '<?php\n+                    /** @psalm-suppress UndefinedTrait */\n+                    final class B {\n+                        use MissingTrait;\n+\n+                        public int $bar = 0;\n+                    }\n+\n+                    /**\n+                     * @psalm-suppress InvalidReturnType\n+                     * @return properties-of<B>\n+                     */\n+                    function b() {}\n+\n+                    $b = b();',\n+                'assertions' => [\n+                    '$b===' => 'array{bar: int, ...<string, mixed>}',\n+                ],\n+            ],\n             'allPropertiesOfContainsNoStatic' => [\n                 'code' => '<?php\n                     class A {"
+  },
+  {
+   "filename": "tests/ScanOrderTest.php",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -78,10 +78,10 @@ public static function providerReturnTypes(): iterable\n             'intersectionWithAliasOfUnion' => ['Either&array{z: int}', 'array', 'array{a?: int, b?: int, z: int}'],\n             'intersectionWithConstants' => ['Constants&array{z: int}', 'array', 'array{k: 0|1, z: int}'],\n             'intersectionWithKeyOfConstant' => ['Keys&array{z: int}', 'array', \"array{k: 'x'|'y', z: int}\"],\n-            'intersectionWithProperties' => ['Properties&array{z: int}', 'array', 'array{k: array{id: int, name: string, uid: int, ...<string, mixed>}, z: int}'],\n+            'intersectionWithProperties' => ['Properties&array{z: int}', 'array', 'array{k: array{id: int, name: string, uid: int}, z: int}'],\n             'intersectionWithObject' => ['Countables&array{z: int}', 'array', 'array{k: Lib\\Collection, z: int}'],\n             'intersectionWithAliasOfClass' => ['CollectionAlias&\\Countable', 'object', 'Lib\\Collection&Countable'],\n-            'intersectionWithAliasOfProperties' => ['Own&array{z: int}', 'array', 'array{id: int, name: string, uid: int, z: int, ...<array-key, mixed>}'],\n+            'intersectionWithAliasOfProperties' => ['Own&array{z: int}', 'array', 'array{id: int, name: string, uid: int, z: int}'],\n             'intersectionWithAliasOfGenericClass' => ['GenericAlias&\\Countable', 'object', 'Lib\\Generic&Countable'],\n             'intersectionWithAliasOfBuiltinClass' => ['Storage&\\JsonSerializable', 'object', 'SplObjectStorage&JsonSerializable'],\n             'classStrings' => ['class-string<Collection>&class-string<\\Countable>', 'string', 'class-string<Lib\\Collection&Countable>'],"
+  }
+ ],
+ "test_files": [
+  "tests/PropertiesOfTest.php",
+  "tests/ScanOrderTest.php"
+ ]
+}

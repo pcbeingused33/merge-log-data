@@ -1,0 +1,26 @@
+{
+ "repo": "OpenCSGs/csghub-sdk",
+ "number": 170,
+ "url": "https://github.com/OpenCSGs/csghub-sdk/pull/170",
+ "title": "fix(sandbox): read streaming HTTP error body before closing stream",
+ "merged_at": "2026-12-22T09:30:26Z",
+ "files": [
+  {
+   "filename": "pycsghub/sandbox_client/client.py",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 8,
+   "patch": "@@ -211,7 +211,16 @@ async def stream_execute_command(\n                 httpx.AsyncClient(trust_env=False, timeout=timeout) as client,\n                 client.stream(\"POST\", url, headers=self._headers(), json=payload) as response,\n             ):\n-                response.raise_for_status()\n+                if not response.is_success:\n+                    try:\n+                        await response.aread()\n+                    except Exception as read_err:\n+                        logger.warning(\n+                            \"Sandbox exec HTTP error body unreadable for %s: %s\",\n+                            sandbox_name,\n+                            read_err,\n+                        )\n+                    response.raise_for_status()\n \n                 full_output: list[str] = []\n                 async for line in response.aiter_lines():\n@@ -231,14 +240,8 @@ async def stream_execute_command(\n                     )\n         except httpx.HTTPStatusError as e:\n             try:\n-                await e.response.aread()\n                 err_body = e.response.text\n-            except Exception as read_err:\n-                logger.warning(\n-                    \"Sandbox exec HTTP error body unreadable for %s: %s\",\n-                    sandbox_name,\n-                    read_err,\n-                )\n+            except Exception:\n                 err_body = \"\"\n             logger.error(\n                 \"Sandbox exec failed: HTTP %s for %s: %s\","
+  },
+  {
+   "filename": "pycsghub/test/sandbox_client/test_client.py",
+   "status": "modified",
+   "additions": 39,
+   "deletions": 0,
+   "patch": "@@ -358,6 +358,45 @@ async def _collect() -> list[str]:\n         assert len(lines) == 1\n         assert lines[0].startswith(\"ERROR: HTTP 400:\")\n \n+    def test_when_streaming_http_error_then_yields_error_body(\n+        self,\n+        csghub_sandbox_cfg_minimal: CsgHubSandboxConfig,\n+        monkeypatch: pytest.MonkeyPatch,\n+    ) -> None:\n+        monkeypatch.setattr(\n+            \"pycsghub.sandbox_client.client.get_token_to_send\",\n+            lambda _token=None: \"t\",\n+        )\n+\n+        class _BodyStream(httpx.AsyncByteStream):\n+            def __init__(self, payload: bytes) -> None:\n+                self._payload = payload\n+                self._closed = False\n+\n+            async def __aiter__(self):\n+                if self._closed:\n+                    raise httpx.StreamClosed()\n+                yield self._payload\n+\n+            async def aclose(self) -> None:\n+                self._closed = True\n+\n+        def handler(request: httpx.Request) -> httpx.Response:\n+            return httpx.Response(\n+                502,\n+                stream=_BodyStream(b'{\"msg\": \"sandbox not ready\"}'),\n+                request=request,\n+            )\n+\n+        patch_async_client_with_transport(monkeypatch, make_mock_transport(handler))\n+        client = CsgHubSandbox(csghub_sandbox_cfg=csghub_sandbox_cfg_minimal, token=\"t\")\n+\n+        async def _collect() -> list[str]:\n+            return [line async for line in client.stream_execute_command(\"sb\", \"echo hi\")]\n+\n+        lines = run_async(_collect())\n+        assert lines == ['ERROR: HTTP 502: {\"msg\": \"sandbox not ready\"}']\n+\n     def test_when_request_error_then_yields_error_prefix(\n         self,\n         csghub_sandbox_cfg_minimal: CsgHubSandboxConfig,"
+  }
+ ],
+ "test_files": [
+  "pycsghub/test/sandbox_client/test_client.py"
+ ]
+}

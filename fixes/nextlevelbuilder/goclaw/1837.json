@@ -1,0 +1,26 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1837,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1837",
+ "title": "fix(providers): honor strip_thinking in the native Ollama provider",
+ "merged_at": "2026-12-22T07:13:54Z",
+ "files": [
+  {
+   "filename": "internal/providers/ollama.go",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 1,
+   "patch": "@@ -189,12 +189,17 @@ func (p *OllamaProvider) Capabilities() ProviderCapabilities {\n func (p *OllamaProvider) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, error) {\n \tvar result *ChatResponse\n \tvar chatErr error\n+\t// Some models emit reasoning even with think=false; see OptStripThinking.\n+\tstrip, _ := req.Options[OptStripThinking].(bool)\n \n \tfn := func() (*ChatResponse, error) {\n \t\tvar finalResp *ChatResponse\n \t\tstreamFn := func(resp ollamaapi.ChatResponse) error {\n \t\t\tif resp.Done {\n \t\t\t\tfinalResp = p.buildResponse(resp)\n+\t\t\t\tif strip {\n+\t\t\t\t\tfinalResp.Thinking = \"\"\n+\t\t\t\t}\n \t\t\t}\n \t\t\treturn nil\n \t\t}\n@@ -216,6 +221,8 @@ func (p *OllamaProvider) Chat(ctx context.Context, req ChatRequest) (*ChatRespon\n func (p *OllamaProvider) ChatStream(ctx context.Context, req ChatRequest, onChunk func(StreamChunk)) (*ChatResponse, error) {\n \t// Set when the stream fails after output already reached the caller.\n \tvar partialErr error\n+\t// Some models emit reasoning even with think=false; see OptStripThinking.\n+\tstrip, _ := req.Options[OptStripThinking].(bool)\n \n \tfn := func() (*ChatResponse, error) {\n \t\tacc := &ChatResponse{FinishReason: \"stop\"}\n@@ -231,7 +238,7 @@ func (p *OllamaProvider) ChatStream(ctx context.Context, req ChatRequest, onChun\n \t\t\t}\n \n \t\t\tthinking := resp.Message.Thinking\n-\t\t\tif thinking != \"\" {\n+\t\t\tif thinking != \"\" && !strip {\n \t\t\t\tacc.Thinking += thinking\n \t\t\t\temitted = true\n \t\t\t\tonChunk(StreamChunk{Thinking: thinking})"
+  },
+  {
+   "filename": "internal/providers/ollama_test.go",
+   "status": "modified",
+   "additions": 51,
+   "deletions": 0,
+   "patch": "@@ -3,6 +3,7 @@ package providers\n import (\n \t\"context\"\n \t\"encoding/base64\"\n+\t\"fmt\"\n \t\"io\"\n \t\"net/http\"\n \t\"net/http/httptest\"\n@@ -368,3 +369,53 @@ func TestOllamaChatStream_EOFBeforeDone(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestOllamaProvider_StripThinking(t *testing.T) {\n+\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tw.Header().Set(\"Content-Type\", \"application/x-ndjson\")\n+\t\tfmt.Fprintln(w, `{\"model\":\"gemma4\",\"message\":{\"role\":\"assistant\",\"thinking\":\"secret reasoning\"},\"done\":false}`)\n+\t\tfmt.Fprintln(w, `{\"model\":\"gemma4\",\"message\":{\"role\":\"assistant\",\"content\":\"hello\"},\"done\":false}`)\n+\t\tfmt.Fprintln(w, `{\"model\":\"gemma4\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\"}`)\n+\t}))\n+\tdefer srv.Close()\n+\n+\tnumCtx := 8192\n+\tp := NewOllamaProvider(\"ollama\", srv.URL, \"gemma4\", &numCtx, nil)\n+\treq := ChatRequest{\n+\t\tMessages: []Message{{Role: \"user\", Content: \"hi\"}},\n+\t\tOptions:  map[string]any{OptStripThinking: true},\n+\t}\n+\n+\tvar streamed string\n+\tresp, err := p.ChatStream(context.Background(), req, func(c StreamChunk) { streamed += c.Thinking })\n+\tif err != nil {\n+\t\tt.Fatalf(\"ChatStream: %v\", err)\n+\t}\n+\tif streamed != \"\" || resp.Thinking != \"\" {\n+\t\tt.Errorf(\"thinking leaked: chunks=%q resp=%q\", streamed, resp.Thinking)\n+\t}\n+\tif resp.Content != \"hello\" {\n+\t\tt.Errorf(\"content = %q, want %q\", resp.Content, \"hello\")\n+\t}\n+}\n+\n+func TestOllamaProvider_ChatStripThinking(t *testing.T) {\n+\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tw.Header().Set(\"Content-Type\", \"application/x-ndjson\")\n+\t\tfmt.Fprintln(w, `{\"model\":\"gemma4\",\"message\":{\"role\":\"assistant\",\"content\":\"hello\",\"thinking\":\"secret reasoning\"},\"done\":true,\"done_reason\":\"stop\"}`)\n+\t}))\n+\tdefer srv.Close()\n+\n+\tnumCtx := 8192\n+\tp := NewOllamaProvider(\"ollama\", srv.URL, \"gemma4\", &numCtx, nil)\n+\tresp, err := p.Chat(context.Background(), ChatRequest{\n+\t\tMessages: []Message{{Role: \"user\", Content: \"hi\"}},\n+\t\tOptions:  map[string]any{OptStripThinking: true},\n+\t})\n+\tif err != nil {\n+\t\tt.Fatalf(\"Chat: %v\", err)\n+\t}\n+\tif resp.Thinking != \"\" || resp.Content != \"hello\" {\n+\t\tt.Errorf(\"thinking = %q, content = %q; want empty thinking and %q\", resp.Thinking, resp.Content, \"hello\")\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/providers/ollama_test.go"
+ ]
+}

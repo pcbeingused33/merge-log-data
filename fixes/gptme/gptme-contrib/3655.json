@@ -1,0 +1,33 @@
+{
+ "repo": "gptme/gptme-contrib",
+ "number": 3655,
+ "url": "https://github.com/gptme/gptme-contrib/pull/3655",
+ "title": "fix(gptme-subscription): handle non-UTF-8 observation and rebalance state files",
+ "merged_at": "2026-12-22T08:38:33Z",
+ "files": [
+  {
+   "filename": "packages/gptme-subscription/src/gptme_subscription/observation.py",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 6,
+   "patch": "@@ -95,14 +95,16 @@ def record_sub_reset_time(\n         entry: dict[str, dict[str, str]] = {}\n         if obs_file.exists():\n             try:\n-                raw = obs_file.read_text()\n+                raw = obs_file.read_text(encoding=\"utf-8\")\n                 if raw.strip():\n                     parsed = json.loads(raw)\n                     if isinstance(parsed, dict):\n                         entry = parsed\n-            except (json.JSONDecodeError, OSError):\n+            except (json.JSONDecodeError, OSError, UnicodeDecodeError):\n                 pass  # corrupt file — start fresh\n-        entry.setdefault(\"track_resets\", {})[metric_key] = (\n+        if not isinstance(entry.get(\"track_resets\"), dict):\n+            entry[\"track_resets\"] = {}\n+        entry[\"track_resets\"][metric_key] = (\n             timestamp or datetime.now(timezone.utc).isoformat()\n         )\n         atomic_write_text(obs_file, json.dumps(entry, indent=2) + \"\\n\")\n@@ -126,18 +128,19 @@ def load_sub_observations(\n         if f.suffix != \".json\":\n             continue\n         try:\n-            raw = f.read_text()\n+            raw = f.read_text(encoding=\"utf-8\")\n             if not raw.strip():\n                 continue\n             data = json.loads(raw)\n             if not isinstance(data, dict):\n                 continue\n             sub = f.stem\n+            track_resets = data.get(\"track_resets\")\n             observations[sub] = SubscriptionObservation(\n-                track_resets=data.get(\"track_resets\", {}),\n+                track_resets=track_resets if isinstance(track_resets, dict) else {},\n                 metadata=data.get(\"metadata\", {}),\n             )\n-        except (json.JSONDecodeError, OSError):\n+        except (json.JSONDecodeError, OSError, UnicodeDecodeError):\n             continue\n     return observations\n "
+  },
+  {
+   "filename": "packages/gptme-subscription/src/gptme_subscription/routing.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -241,14 +241,14 @@ def load_rebalance_state(\n     if not state_path.exists():\n         return None\n     try:\n-        raw = state_path.read_text()\n+        raw = state_path.read_text(encoding=\"utf-8\")\n         if not raw.strip():\n             return None\n         data = json.loads(raw)\n         if not isinstance(data, dict):\n             return None\n         return {str(key): value for key, value in data.items()}\n-    except (json.JSONDecodeError, OSError):\n+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):\n         return None\n \n "
+  },
+  {
+   "filename": "packages/gptme-subscription/tests/test_non_utf8_state.py",
+   "status": "added",
+   "additions": 74,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,74 @@\n+\"\"\"Non-UTF-8 observation and rebalance state files should be treated as corrupt\n+rather than crashing with UnicodeDecodeError.\"\"\"\n+\n+from __future__ import annotations\n+\n+import json\n+from pathlib import Path\n+\n+import pytest\n+from gptme_subscription.observation import (\n+    load_sub_observations,\n+    record_sub_reset_time,\n+)\n+from gptme_subscription.routing import load_rebalance_state\n+\n+\n+def test_record_sub_reset_time_recovers_from_non_utf8_file(tmp_path: Path) -> None:\n+    obs_file = tmp_path / \"bob.json\"\n+    obs_file.write_bytes(b'{\"track_resets\": \"\\xff\\xfe')\n+\n+    ts = \"2026-12-22T00:00:00+00:00\"\n+    record_sub_reset_time(tmp_path, \"bob\", \"seven_day\", timestamp=ts)\n+\n+    data = json.loads(obs_file.read_text(encoding=\"utf-8\"))\n+    assert data[\"track_resets\"][\"seven_day\"] == ts\n+\n+\n+def test_load_sub_observations_skips_non_utf8_file(tmp_path: Path) -> None:\n+    (tmp_path / \"alice.json\").write_bytes(b'{\"track_resets\": \"\\xff\\xfe')\n+    (tmp_path / \"bob.json\").write_text(\n+        json.dumps({\"track_resets\": {\"seven_day\": \"2026-12-22T00:00:00+00:00\"}}),\n+        encoding=\"utf-8\",\n+    )\n+\n+    observations = load_sub_observations(tmp_path)\n+\n+    assert \"alice\" not in observations\n+    assert \"bob\" in observations\n+    assert observations[\"bob\"].track_resets[\"seven_day\"] == \"2026-12-22T00:00:00+00:00\"\n+\n+\n+def test_load_rebalance_state_returns_none_on_non_utf8_file(tmp_path: Path) -> None:\n+    state_path = tmp_path / \"rebalance.json\"\n+    state_path.write_bytes(b'{\"target\": \"\\xff\\xfe')\n+\n+    assert load_rebalance_state(state_path) is None\n+\n+\n+@pytest.mark.parametrize(\"track_resets\", [\"x\", [], None])\n+def test_record_sub_reset_time_recovers_from_wrong_shape_track_resets(\n+    tmp_path: Path, track_resets: object\n+) -> None:\n+    obs_file = tmp_path / \"bob.json\"\n+    obs_file.write_text(\n+        json.dumps({\"track_resets\": track_resets, \"metadata\": {\"k\": \"v\"}}),\n+        encoding=\"utf-8\",\n+    )\n+\n+    ts = \"2026-12-22T00:00:00+00:00\"\n+    record_sub_reset_time(tmp_path, \"bob\", \"seven_day\", timestamp=ts)\n+\n+    data = json.loads(obs_file.read_text(encoding=\"utf-8\"))\n+    assert data == {\"track_resets\": {\"seven_day\": ts}, \"metadata\": {\"k\": \"v\"}}\n+\n+\n+@pytest.mark.parametrize(\"track_resets\", [\"x\", [], None])\n+def test_load_sub_observations_ignores_wrong_shape_track_resets(\n+    tmp_path: Path, track_resets: object\n+) -> None:\n+    (tmp_path / \"bob.json\").write_text(\n+        json.dumps({\"track_resets\": track_resets}), encoding=\"utf-8\"\n+    )\n+\n+    assert load_sub_observations(tmp_path)[\"bob\"].track_resets == {}"
+  }
+ ],
+ "test_files": [
+  "packages/gptme-subscription/tests/test_non_utf8_state.py"
+ ]
+}

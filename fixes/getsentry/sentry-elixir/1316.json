@@ -1,0 +1,26 @@
+{
+ "repo": "getsentry/sentry-elixir",
+ "number": 1316,
+ "url": "https://github.com/getsentry/sentry-elixir/pull/1316",
+ "title": "fix(tracing): parse W3C baggage whitespace and properties in org_id and sampling values",
+ "merged_at": "2026-12-21T07:59:33Z",
+ "files": [
+  {
+   "filename": "lib/sentry/opentelemetry/baggage.ex",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 11,
+   "patch": "@@ -83,7 +83,7 @@ if Sentry.OpenTelemetry.VersionChecker.tracing_compatible?() do\n \n     def with_org_id(header, org_id) do\n       if org_id(header) == nil do\n-        case header |> entries() |> Enum.reject(&empty_org_id_entry?/1) |> Enum.join(\",\") do\n+        case header |> entries() |> Enum.reject(&org_id_entry?/1) |> Enum.join(\",\") do\n           \"\" -> \"sentry-org_id=\" <> org_id\n           stripped -> stripped <> \",sentry-org_id=\" <> org_id\n         end\n@@ -106,13 +106,12 @@ if Sentry.OpenTelemetry.VersionChecker.tracing_compatible?() do\n       header\n       |> entries()\n       |> Enum.find_value(fn entry ->\n-        case String.split(String.trim(entry), \"=\", parts: 2) do\n-          [^key, value] ->\n-            trimmed = String.trim(value)\n-            if trimmed == \"\", do: nil, else: trimmed\n-\n-          _ ->\n-            nil\n+        with [name, value] <- String.split(entry, \"=\", parts: 2),\n+             ^key <- String.trim(name),\n+             {:ok, decoded} when decoded != \"\" <- decode(value) do\n+          decoded\n+        else\n+          _ -> nil\n         end\n       end)\n     end\n@@ -128,9 +127,11 @@ if Sentry.OpenTelemetry.VersionChecker.tracing_compatible?() do\n       if String.valid?(decoded), do: {:ok, decoded}, else: :error\n     end\n \n-    defp empty_org_id_entry?(entry) do\n-      case String.split(String.trim(entry), \"=\", parts: 2) do\n-        [\"sentry-org_id\", value] -> String.trim(value) == \"\"\n+    # Only used when the header has no readable org ID, so any such entry is\n+    # an empty or undecodable one.\n+    defp org_id_entry?(entry) do\n+      case String.split(entry, \"=\", parts: 2) do\n+        [name, _value] -> String.trim(name) == \"sentry-org_id\"\n         _ -> false\n       end\n     end"
+  },
+  {
+   "filename": "test/sentry/opentelemetry/propagator_test.exs",
+   "status": "modified",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -122,6 +122,17 @@ defmodule Sentry.OpenTelemetry.PropagatorTest do\n         assert :otel_tracestate.get(\"sentry-sample_rand\", tracestate) == \"0.123456\"\n       end\n \n+      test \"reads sample rate and random value with whitespace and properties\" do\n+        tracestate =\n+          extracted_tracestate(\n+            \"1234567890abcdef1234567890abcdef-1234567890abcdef-1\",\n+            \"sentry-sample_rate = 0.25;p=1, sentry-sample_rand =0.123456 ;p\"\n+          )\n+\n+        assert :otel_tracestate.get(\"sentry-sample_rate\", tracestate) == \"0.25\"\n+        assert :otel_tracestate.get(\"sentry-sample_rand\", tracestate) == \"0.123456\"\n+      end\n+\n       for {flag, sampled?} <- [{\"1\", true}, {\"0\", false}] do\n         test \"generates a random value consistent with an incoming sampled flag of #{flag} when the baggage has none\" do\n           tracestate =\n@@ -353,6 +364,25 @@ defmodule Sentry.OpenTelemetry.PropagatorTest do\n         assert log =~ ~r/domain=(\\w+\\.)*sentry/\n       end\n \n+      test \"org ID mismatch is detected with whitespace and properties in baggage\" do\n+        put_test_config(\n+          dsn: \"https://key@o99.ingest.sentry.io/123\",\n+          strict_trace_continuation: false\n+        )\n+\n+        getter = fn\n+          \"sentry-trace\", _ -> \"1234567890abcdef1234567890abcdef-1234567890abcdef-1\"\n+          \"baggage\", _ -> \"sentry-public_key=key, sentry-org_id = 42;p=1\"\n+          _, _ -> :undefined\n+        end\n+\n+        {ctx, log} =\n+          with_log(fn -> Propagator.extract(:otel_ctx.new(), %{}, nil, getter, []) end)\n+\n+        assert Tracer.current_span_ctx(ctx) == :undefined\n+        assert log =~ \"org ID mismatch (sdk: \\\"99\\\", incoming: \\\"42\\\")\"\n+      end\n+\n       test \"org ID mismatch: drops only Sentry entries from OpenTelemetry baggage\" do\n         put_test_config(\n           dsn: \"https://key@o99.ingest.sentry.io/123\",\n@@ -465,6 +495,19 @@ defmodule Sentry.OpenTelemetry.PropagatorTest do\n         end\n       end\n \n+      test \"inject replaces an empty sentry-org_id entry written with whitespace\" do\n+        put_test_config(dsn: \"https://key@o99.ingest.sentry.io/123\")\n+\n+        Tracer.with_span \"test_span\" do\n+          ctx = Baggage.put(:otel_ctx.get_current(), \"sentry-trace_id=abc,sentry-org_id = ;p=1\")\n+\n+          setter = fn key, value, carrier -> Map.put(carrier, key, value) end\n+          carrier = Propagator.inject(ctx, %{}, setter, [])\n+\n+          assert carrier[\"baggage\"] == \"sentry-trace_id=abc,sentry-org_id=99\"\n+        end\n+      end\n+\n       test \"inject does not duplicate sentry-org_id when already present in baggage\" do\n         put_test_config(dsn: \"https://key@o99.ingest.sentry.io/123\")\n "
+  }
+ ],
+ "test_files": [
+  "test/sentry/opentelemetry/propagator_test.exs"
+ ]
+}

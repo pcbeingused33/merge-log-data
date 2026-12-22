@@ -1,0 +1,33 @@
+{
+ "repo": "pypa/pipenv",
+ "number": 6942,
+ "url": "https://github.com/pypa/pipenv/pull/6942",
+ "title": "fix: escape Rich markup in virtualenv paths and errors",
+ "merged_at": "2026-12-22T04:41:43Z",
+ "files": [
+  {
+   "filename": "news/virtualenv-rich-markup.bugfix.rst",
+   "status": "added",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,4 @@\n+Print virtualenv and Pipfile paths, and removal errors, literally so Rich\n+markup tokens in paths or ``OSError`` messages no longer raise\n+``MarkupError`` or corrupt ``cleanup_virtualenv`` and\n+``do_create_virtualenv`` output."
+  },
+  {
+   "filename": "pipenv/utils/virtualenv.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 3,
+   "patch": "@@ -52,7 +52,9 @@ def warn_in_virtualenv(project):\n def do_create_virtualenv(project, python=None, site_packages=None, pypi_mirror=None):\n     \"\"\"Creates a virtualenv.\"\"\"\n     err.print(\"[bold]Creating a virtualenv for this project[/bold]\")\n-    err.print(f\"Pipfile: [bold][yellow]{project.pipfile.location}[/yellow][/bold]\")\n+    err.print(\n+        f\"Pipfile: [bold][yellow]{rich_escape(str(project.pipfile.location))}[/yellow][/bold]\"\n+    )\n \n     # Default to using sys.executable, if Python wasn't provided.\n     using_string = \"Using\"\n@@ -287,9 +289,10 @@ def cleanup_virtualenv(project, bare=True):\n         shutil.rmtree(project.venv_locator.location)\n     except OSError as e:\n         err.print(\n-            f\"[bold][red]Error:[/red][/bold] An error occurred while removing [green]{project.venv_locator.location}[/green]!\"\n+            \"[bold][red]Error:[/red][/bold] An error occurred while removing \"\n+            f\"[green]{rich_escape(str(project.venv_locator.location))}[/green]!\"\n         )\n-        err.print(f\"[cyan]{e}[/cyan]\")\n+        err.print(f\"[cyan]{rich_escape(str(e))}[/cyan]\")\n \n \n def ensure_python(project, python=None):"
+  },
+  {
+   "filename": "tests/unit/test_utils.py",
+   "status": "modified",
+   "additions": 84,
+   "deletions": 0,
+   "patch": "@@ -2311,6 +2311,90 @@ def fake_subprocess_run(cmd, **kwargs):\n         assert call_count[\"n\"] == 1, \"Fallback must not be attempted when creator is explicit\"\n \n \n+class TestVirtualenvRichMarkupEscaping:\n+    \"\"\"Paths and errors printed by virtualenv helpers must render literally.\n+\n+    Square brackets in a venv/Pipfile path or an ``OSError`` message are\n+    otherwise parsed as Rich markup: style-like tokens are stripped and\n+    closing-tag sequences raise ``MarkupError``.\n+    \"\"\"\n+\n+    def _use_real_err_console(self, monkeypatch):\n+        from pipenv.patched.pip._vendor.rich.console import Console\n+        from pipenv.utils import virtualenv as venv_mod\n+\n+        monkeypatch.setattr(venv_mod, \"err\", Console(width=240, stderr=True))\n+        return venv_mod\n+\n+    @pytest.mark.parametrize(\n+        \"location, error\",\n+        [\n+            (\n+                \"/tmp/[dev]/.venv\",\n+                OSError(13, \"Permission denied\", \"/tmp/[dev]/.venv\"),\n+            ),\n+            (\n+                \"/tmp/proj[/green]/.venv\",\n+                OSError(13, \"Permission denied\", \"/tmp/proj[/green]/.venv\"),\n+            ),\n+            (\n+                \"/tmp/proj/.venv\",\n+                OSError(13, \"Permission denied\", \"/tmp/proj/.venv/foo[/cyan].py\"),\n+            ),\n+        ],\n+    )\n+    def test_cleanup_virtualenv_prints_bracketed_paths_literally(\n+        self, monkeypatch, capsys, location, error\n+    ):\n+        venv_mod = self._use_real_err_console(monkeypatch)\n+        project = mock.MagicMock()\n+        project.venv_locator.location = location\n+\n+        def _raise(*args, **kwargs):\n+            raise error\n+\n+        monkeypatch.setattr(venv_mod.shutil, \"rmtree\", _raise)\n+\n+        venv_mod.cleanup_virtualenv(project, bare=True)\n+\n+        stderr = capsys.readouterr().err\n+        assert location in stderr\n+        assert str(error) in stderr\n+\n+    @pytest.mark.parametrize(\n+        \"pipfile_location\",\n+        [\"/tmp/[dev]/Pipfile\", \"/tmp/proj[/yellow]/Pipfile\"],\n+    )\n+    def test_do_create_virtualenv_prints_bracketed_pipfile_path_literally(\n+        self, monkeypatch, capsys, tmp_path, pipfile_location\n+    ):\n+        venv_mod = self._use_real_err_console(monkeypatch)\n+\n+        project = mock.MagicMock()\n+        project.pipfile.location = pipfile_location\n+        project.pipfile.project_directory = str(tmp_path)\n+        project.pipfile.parsed = {}\n+        project.venv_locator.location = str(tmp_path / \"venv\")\n+        project.s.PIPENV_SPINNER = \"dots\"\n+        project.s.is_verbose.return_value = False\n+        (tmp_path / \"venv\").mkdir(parents=True, exist_ok=True)\n+\n+        success_result = mock.MagicMock()\n+        success_result.returncode = 0\n+        success_result.stdout = \"\"\n+        success_result.stderr = \"\"\n+\n+        monkeypatch.setattr(venv_mod, \"subprocess_run\", lambda cmd, **kw: success_result)\n+        monkeypatch.setattr(venv_mod, \"create_tracked_tempdir\", lambda: str(tmp_path))\n+        monkeypatch.setattr(venv_mod, \"python_version\", lambda p: \"3.10.0\")\n+        monkeypatch.setattr(venv_mod, \"do_where\", lambda *a, **kw: None)\n+        monkeypatch.setattr(\"pipenv.environment.Environment.__init__\", lambda *a, **kw: None)\n+\n+        venv_mod.do_create_virtualenv(project, python=\"/usr/bin/python3\")\n+\n+        assert pipfile_location in capsys.readouterr().err\n+\n+\n class TestResolverCreateCrossGroupIndexLookup:\n     \"\"\"Tests for issue #5782: When locking a non-default category (e.g.\n     dev-packages), transitive dependencies that are explicitly declared with a"
+  }
+ ],
+ "test_files": [
+  "tests/unit/test_utils.py"
+ ]
+}

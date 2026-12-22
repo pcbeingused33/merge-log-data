@@ -1,0 +1,39 @@
+{
+ "repo": "workos/workos-php",
+ "number": 490,
+ "url": "https://github.com/workos/workos-php/pull/490",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-20T11:49:11Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "bot",
+   "path": "lib/SessionManager.php",
+   "created_at": "2026-12-20T11:49:10Z",
+   "body": "<a href=\"\"><img alt=\"P1\" src=\"https://greptile-static-assets.s3.amazonaws.com/badges/p1.svg?v=9\" align=\"top\"></a> **Shared cooldown blocks valid sessions**\n\nIf one `SessionManager` uses two base URLs for the same `clientId`, each URL now has separate cached keys, but both still share the cooldown in `startKidMissRefetch()`. When both caches contain old keys, refreshing URL A blocks URL B from refreshing for 30 seconds. Valid sessions checked against URL B then return `invalid_jwt`, even though its server has the new key.\n\nKey the cooldown by base URL and client ID too, and add a test that rotates keys across both cached URLs.\n\n<details><summary>Prompt To Fix With AI</summary>\n\n`````markdown\nThis is a comment left during a code review.\nPath: lib/SessionManager.php\nLine: 551\n\nComment:\n**Shared cooldown blocks valid sessions**\n\nIf one `SessionManager` uses two base URLs for the same `clientId`, each URL now has separate cached keys, but both still share the cooldown in `startKidMissRefetch()`. When both caches contain old keys, refreshing URL A blocks URL B from refreshing for 30 seconds. Valid sessions checked against URL B then return `invalid_jwt`, even though its server has the new key.\n\nKey the cooldown by base URL and client ID too, and add a test that rotates keys across both cached URLs.\n\n---\n\nFor each issue above, determine whether it is valid and should be fixed. If so, fix it directly.\n`````\n</details>"
+  }
+ ],
+ "comments": [
+  {
+   "role": "bot",
+   "created_at": "2026-12-20T11:49:06Z",
+   "body": "<!-- greptile_summary -->\n\n<h2>Confidence Score: 5/5<a href=\"https://app.greptile.com/api/retrigger?id=150111682&amp;reviewId=54280186&amp;sig=58c48a62e30226f89677186b23dba02e4eaedd6a83477b6f3ea1d99cf7901c7c\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://greptile-static-assets.s3.amazonaws.com/badges/RetriggerDark.svg?v=2\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://greptile-static-assets.s3.amazonaws.com/badges/Retrigger.svg?v=2\"><img alt=\"Retrigger\" src=\"https://greptile-static-assets.s3.amazonaws.com/badges/Retrigger.svg?v=2\" align=\"right\"></picture></a><a href=\"https://app.greptile.com/-/switch-tenant?tenant=workos&amp;next=%2Fworkos%2Fworkos-php%2Fpull%2F490&amp;utm_source=greptile_review&amp;utm_medium=github&amp;utm_campaign=view_in_greptile\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://greptile-static-assets.s3.amazonaws.com/badges/ViewInGreptileDark.svg?v=2\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://greptile-static-assets.s3.amazonaws.com/badges/ViewInGreptile.svg?v=2\"><img alt=\"View in Greptile\" src=\"https://greptile-static-assets.s3.amazonaws.com/badges/ViewInGreptile.svg?v=2\" align=\"right\"></picture></a></h2>\n\n**[Low impact]** The documentation-only PR appears safe to merge.\n\n<h3>Summary</h3>\n\nThis PR now corrects parameter documentation without changing runtime behavior.\n- The session method comments now explain how each base URL is used.\n\nThe earlier URL override feature was withdrawn, which also removes the shared-cooldown issue.\n\n<!-- greptile_confidence_score:5 -->\n\n<sub>Reviews (2) · Last reviewed commit: [\"docs(session): correct the $baseUrl docb...\"](https://github.com/workos/workos-php/commit/c21a322f27817d82a7a873e5dacd9612256bb16f) · [Reviewed by Greptile v5](https://www.greptile.com/?utm_source=greptile_review&utm_medium=github&utm_campaign=review_public&utm_content=workos/workos-php)</sub>"
+  },
+  {
+   "role": "contributor",
+   "created_at": "2026-12-21T18:22:38Z",
+   "body": "Thanks for the PR. Your description of the code is accurate, but I'd rather not merge the behavior change: I think this is a wrong docblock rather than wrong behavior, and the fix carries more risk than the problem.\n\n**What's true**\n\n- `authenticate()` never reads `$baseUrl`, so the JWKS request always goes to the base URL the client was built with. Your three new tests fail on main (c7c4156) and pass on 6ff1387.\n- The full suite, phpstan and php-cs-fixer pass locally on 6ff1387.\n- It isn't a regression. The parameter has never selected the JWKS host since it was added in #349.\n\n**Why it rarely matters**\n\n- A client built with `new WorkOS(baseUrl: ...)` already fetches the JWKS from that host. That is the setup `docs/V5_MIGRATION_GUIDE.md` describes.\n- The outcome differs only when the host passed per call differs from the client's base URL and publishes different keys. Tokens signed by that host then get `invalid_jwt` on every call, so it fails closed.\n- `refresh()` takes no `$baseUrl`, so in that setup the refresh request still goes to the client's base URL.\n- No issue reports it, and the session helpers in workos-node, workos-python and workos-ruby take no per-call base URL at all.\n\n**What this change makes worse** (run on 6ff1387)\n\n- `getLogoutUrl(baseUrl: X)` today only puts X in the returned URL. With this change it also sends a JWKS request to X, with the API key in the `Authorization` header, and throws with reason `invalid_jwt` if X doesn't serve the same keys. A call that works today can start failing.\n- Greptile's P1 reproduces. With one long-lived `SessionManager` and two base URLs for one client ID, after a key rotation the first base URL authenticates and the second returns `invalid_jwt` until the 30-second cooldown ends. On main, the same sequence authenticates both times.\n- The parameter still isn't honored consistently. On a client with a custom base URL, an explicit `'https://api.workos.com/'` is ignored, while `'https://api.workos.com'` without the trailing slash is honored.\n\n**What I'd suggest**\n\nCorrect the docblocks instead: `authenticate()` ignores `$baseUrl`, and `getLogoutUrl()` uses it only for the returned URL. If we did want to honor the parameter, this would need the cooldown keyed the same way as the cache, a decision on the `getLogoutUrl()` side effect above, and a way to tell an explicit `'https://api.workos.com/'` from an omitted argument.\n\nSeparately, one related thing does affect a correctly configured client, and this PR doesn't change it: with a custom base URL on the client, `SessionManager::getLogoutUrl()` without `$baseUrl` returns an `api.workos.com` URL, while `UserManagement::getLogoutUrl()` follows the client."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-21T21:56:46Z",
+   "body": "Agreed, thanks for the detailed review. I dropped the behavior change and its tests, so the diff against main is now only the two docblocks: `authenticate()` says `$baseUrl` is ignored and the JWKS comes from the client's configured base URL, and `getLogoutUrl()` says it only sets the base of the returned URL. I updated the title and description to match.\n\nI left out the `getLogoutUrl()` default you mention at the end. If you want it to follow the client's base URL like `UserManagement::getLogoutUrl()` does, I can send that as a separate PR.\n\nThis comment was drafted with Claude.\n\n"
+  }
+ ]
+}

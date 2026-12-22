@@ -1,0 +1,26 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 5399,
+ "url": "https://github.com/dagucloud/dagu/pull/5399",
+ "title": "fix(llm): omit unsupported sampling parameters for Claude on OpenRouter",
+ "merged_at": "2026-12-22T01:21:01Z",
+ "files": [
+  {
+   "filename": "internal/llm/providers/openrouter/openrouter.go",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 3,
+   "patch": "@@ -174,10 +174,8 @@ func (p *Provider) buildRequestBody(req *llm.ChatRequest, stream bool) ([]byte,\n \t\tStream:   stream,\n \t}\n \n-\tif req.Temperature != nil {\n+\tif samplingSupported(req) {\n \t\tchatReq.Temperature = req.Temperature\n-\t}\n-\tif req.TopP != nil {\n \t\tchatReq.TopP = req.TopP\n \t}\n \tif len(req.Stop) > 0 {\n@@ -282,6 +280,16 @@ func reasoningEffort(effort llm.ThinkingEffort) llm.ThinkingEffort {\n \t}\n }\n \n+// samplingSupported reports whether a request may customize sampling.\n+// Claude models that reject custom sampling, and Claude models while\n+// reasoning, drop temperature and top_p; other models keep them.\n+func samplingSupported(req *llm.ChatRequest) bool {\n+\tif _, ok := claudemodel.Parse(req.Model); ok && req.Thinking != nil && req.Thinking.Enabled {\n+\t\treturn false\n+\t}\n+\treturn claudemodel.SamplingSupported(req.Model)\n+}\n+\n // claudeRejectsForcedChoice reports whether a request forces tool use on a\n // Claude model that refuses it: every Claude model while reasoning, and\n // models from Claude 5 on."
+  },
+  {
+   "filename": "internal/llm/providers/openrouter/openrouter_test.go",
+   "status": "modified",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -359,6 +359,58 @@ func TestBuildRequestBody_ToolChoice(t *testing.T) {\n \t}\n }\n \n+// Claude models that reject custom sampling, and Claude models while\n+// reasoning, drop temperature and top_p. Other requests keep them.\n+func TestBuildRequestBody_Sampling(t *testing.T) {\n+\tt.Parallel()\n+\n+\tprovider := &Provider{config: llm.Config{APIKey: \"test-key\"}}\n+\ttests := []struct {\n+\t\tname            string\n+\t\tmodel           string\n+\t\tthinking        bool\n+\t\tthinkingPresent bool\n+\t\texpectSaved     bool\n+\t}{\n+\t\t{name: \"UnsupportedOpus\", model: \"anthropic/claude-opus-4.7\", expectSaved: false},\n+\t\t{name: \"UnsupportedSonnet5\", model: \"anthropic/claude-sonnet-5\", expectSaved: false},\n+\t\t{name: \"MythosPreview\", model: \"anthropic/claude-mythos-preview\", expectSaved: false},\n+\t\t{name: \"ClaudeReasoning\", model: \"anthropic/claude-sonnet-4\", thinking: true, expectSaved: false},\n+\t\t{name: \"ClaudeThinkingDisabled\", model: \"anthropic/claude-sonnet-4\", thinkingPresent: true, expectSaved: true},\n+\t\t{name: \"ClaudeSupported\", model: \"anthropic/claude-sonnet-4.6\", expectSaved: true},\n+\t\t{name: \"OtherModel\", model: \"openai/gpt-5.4-mini\", expectSaved: true},\n+\t\t{name: \"OtherModelReasoning\", model: \"openai/gpt-5.4-mini\", thinking: true, expectSaved: true},\n+\t}\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\t\t\treq := &llm.ChatRequest{\n+\t\t\t\tModel:       tt.model,\n+\t\t\t\tMessages:    []llm.Message{{Role: llm.RoleUser, Content: \"Hello\"}},\n+\t\t\t\tTemperature: new(0.7),\n+\t\t\t\tTopP:        new(0.9),\n+\t\t\t}\n+\t\t\tif tt.thinking || tt.thinkingPresent {\n+\t\t\t\treq.Thinking = &llm.ThinkingRequest{Enabled: tt.thinking}\n+\t\t\t}\n+\t\t\tbody, err := provider.buildRequestBody(req, false)\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tvar parsed chatCompletionRequest\n+\t\t\trequire.NoError(t, json.Unmarshal(body, &parsed))\n+\t\t\tif tt.expectSaved {\n+\t\t\t\trequire.NotNil(t, parsed.Temperature)\n+\t\t\t\tassert.Equal(t, 0.7, *parsed.Temperature)\n+\t\t\t\trequire.NotNil(t, parsed.TopP)\n+\t\t\t\tassert.Equal(t, 0.9, *parsed.TopP)\n+\t\t\t} else {\n+\t\t\t\tassert.Nil(t, parsed.Temperature)\n+\t\t\t\tassert.Nil(t, parsed.TopP)\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n // Reasoning effort passes through, except that an unset effort is medium\n // and max becomes xhigh.\n func TestBuildRequestBody_ReasoningEffort(t *testing.T) {"
+  }
+ ],
+ "test_files": [
+  "internal/llm/providers/openrouter/openrouter_test.go"
+ ]
+}

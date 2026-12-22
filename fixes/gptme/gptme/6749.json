@@ -1,0 +1,54 @@
+{
+ "repo": "gptme/gptme",
+ "number": 6749,
+ "url": "https://github.com/gptme/gptme/pull/6749",
+ "title": "fix: keep frontmatter that has an impossible date",
+ "merged_at": "2026-12-22T10:46:05Z",
+ "files": [
+  {
+   "filename": "gptme/agent/doctor.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -418,7 +418,7 @@ def check_lessons(workspace: Path, report: DoctorReport) -> None:\n             if HAS_YAML:\n                 try:\n                     fm = yaml.safe_load(parts[1])\n-                except yaml.YAMLError:\n+                except (yaml.YAMLError, ValueError):\n                     parse_errors.append(md_file.name)\n                     continue\n "
+  },
+  {
+   "filename": "gptme/lessons/installer.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -20,6 +20,7 @@\n import yaml\n \n from ..dirs import get_config_dir\n+from ..util.frontmatter_yaml import load_frontmatter_yaml\n from ..util.git_cmd import GIT_CMD\n \n logger = logging.getLogger(__name__)\n@@ -113,9 +114,9 @@ def _parse_skill_frontmatter(skill_md: Path) -> dict:\n         return {}\n \n     try:\n-        data = yaml.safe_load(parts[1])\n+        data = load_frontmatter_yaml(parts[1])\n         return data if isinstance(data, dict) else {}\n-    except yaml.YAMLError:\n+    except (yaml.YAMLError, ValueError):\n         return {}\n \n "
+  },
+  {
+   "filename": "gptme/lessons/parser.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 6,
+   "patch": "@@ -7,12 +7,7 @@\n try:\n     import yaml\n \n-    try:\n-        # libyaml-backed loader is ~10x faster; matters when indexing hundreds\n-        # of lesson files at startup.\n-        from yaml import CSafeLoader as _YamlSafeLoader\n-    except ImportError:\n-        from yaml import SafeLoader as _YamlSafeLoader\n+    from ..util.frontmatter_yaml import FrontmatterLoader as _YamlSafeLoader\n \n     HAS_YAML = True\n except ImportError:"
+  },
+  {
+   "filename": "gptme/memory/schema.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 2,
+   "patch": "@@ -184,9 +184,12 @@ def _lenient_load(raw: str) -> dict[str, Any]:\n def parse_frontmatter(raw: str, *, strict: bool = False) -> dict[str, Any]:\n     import yaml  # fmt: skip\n \n+    from ..util.frontmatter_yaml import load_frontmatter_yaml  # fmt: skip\n+\n     try:\n-        loaded = yaml.safe_load(raw)\n-    except yaml.YAMLError as exc:\n+        # PyYAML raises ValueError for impossible dates such as 2026-02-30\n+        loaded = yaml.safe_load(raw) if strict else load_frontmatter_yaml(raw)\n+    except (yaml.YAMLError, ValueError) as exc:\n         if strict:\n             raise MemoryFrontmatterError(f\"invalid YAML: {exc}\") from exc\n         return _lenient_load(raw)"
+  },
+  {
+   "filename": "gptme/util/frontmatter_yaml.py",
+   "status": "added",
+   "additions": 32,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,32 @@\n+\"\"\"YAML loading for hand-written frontmatter.\"\"\"\n+\n+from typing import Any\n+\n+import yaml\n+\n+try:\n+    # libyaml-backed loader is ~10x faster; matters when indexing hundreds\n+    # of lesson files at startup.\n+    from yaml import CSafeLoader as _BaseLoader\n+except ImportError:\n+    from yaml import SafeLoader as _BaseLoader\n+\n+\n+class FrontmatterLoader(_BaseLoader):\n+    \"\"\"Safe loader that keeps an impossible date as the text that was written.\"\"\"\n+\n+\n+def _construct_timestamp(loader: FrontmatterLoader, node: yaml.ScalarNode) -> Any:\n+    try:\n+        return loader.construct_yaml_timestamp(node)\n+    except ValueError:\n+        # An impossible date such as 2026-02-30: keep the text as written\n+        return loader.construct_scalar(node)\n+\n+\n+FrontmatterLoader.add_constructor(\"tag:yaml.org,2002:timestamp\", _construct_timestamp)\n+\n+\n+def load_frontmatter_yaml(text: str) -> Any:\n+    \"\"\"``yaml.safe_load``, except that impossible dates load as strings.\"\"\"\n+    return yaml.load(text, Loader=FrontmatterLoader)"
+  },
+  {
+   "filename": "tests/test_frontmatter_impossible_date.py",
+   "status": "added",
+   "additions": 42,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,42 @@\n+\"\"\"An impossible date in frontmatter makes PyYAML raise ``ValueError``.\"\"\"\n+\n+import pytest\n+\n+from gptme.agent.doctor import DoctorReport, check_lessons\n+from gptme.lessons.index import LessonIndex\n+from gptme.lessons.installer import _parse_skill_frontmatter, validate_skill\n+from gptme.memory.schema import MemoryFrontmatterError, entry_from_text\n+\n+RAW = \"name: demo\\ndescription: A demo\\ndate: 2026-02-30\\n\"\n+\n+\n+def test_memory_frontmatter_impossible_date():\n+    text = f\"---\\n{RAW}keywords:\\n  - a\\n  - b\\n---\\nbody\\n\"\n+    assert entry_from_text(text).keywords == [\"a\", \"b\"]\n+    with pytest.raises(MemoryFrontmatterError):\n+        entry_from_text(text, strict=True)\n+\n+\n+def test_skill_frontmatter_impossible_date(tmp_path):\n+    skill = tmp_path / \"SKILL.md\"\n+    skill.write_text(\n+        f\"---\\n{RAW}metadata:\\n  version: '1.0'\\n---\\nbody\\n\", encoding=\"utf-8\"\n+    )\n+    fm = _parse_skill_frontmatter(skill)\n+    assert (fm[\"name\"], fm[\"description\"]) == (\"demo\", \"A demo\")\n+    assert fm[\"date\"] == \"2026-02-30\"\n+    assert not any(\"frontmatter\" in e for e in validate_skill(tmp_path))\n+\n+\n+def test_lesson_index_loads_skill_with_impossible_date(tmp_path):\n+    (tmp_path / \"SKILL.md\").write_text(f\"---\\n{RAW}---\\nbody\\n\", encoding=\"utf-8\")\n+    assert [s.metadata.name for s in LessonIndex([tmp_path]).lessons] == [\"demo\"]\n+\n+\n+def test_doctor_reports_impossible_date(tmp_path):\n+    lessons = tmp_path / \"lessons\"\n+    lessons.mkdir()\n+    (lessons / \"demo.md\").write_text(f\"---\\n{RAW}---\\nbody\\n\", encoding=\"utf-8\")\n+    report = DoctorReport()\n+    check_lessons(tmp_path, report)\n+    assert any(\"demo.md\" in r.message for r in report.results)"
+  }
+ ],
+ "test_files": [
+  "tests/test_frontmatter_impossible_date.py"
+ ]
+}

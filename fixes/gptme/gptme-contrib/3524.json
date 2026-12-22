@@ -1,0 +1,33 @@
+{
+ "repo": "gptme/gptme-contrib",
+ "number": 3524,
+ "url": "https://github.com/gptme/gptme-contrib/pull/3524",
+ "title": "fix(gptme-dashboard): don't cap the sessions API at 50 on the fallback scan",
+ "merged_at": "2026-12-20T20:42:12Z",
+ "files": [
+  {
+   "filename": "packages/gptme-dashboard/src/gptme_dashboard/generate.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -523,11 +523,12 @@ def _cc_transcript_cwd(jsonl: Path) -> str | None:\n     return None\n \n \n-def scan_recent_sessions(workspace: Path, days: int = 30) -> list[dict]:\n+def scan_recent_sessions(workspace: Path, days: int = 30, limit: int | None = 50) -> list[dict]:\n     \"\"\"Scan recent agent sessions using gptme-sessions discovery.\n \n     Returns sessions run in *workspace* over the past *days* days, sorted by\n-    date descending (most recent first).  Returns an empty list if\n+    date descending (most recent first).  At most *limit* sessions are returned\n+    (the newest ones); pass ``None`` for all of them.  Returns an empty list if\n     gptme-sessions is not installed or no matching sessions are found.\n \n     Each session dict contains:\n@@ -661,7 +662,7 @@ def scan_recent_sessions(workspace: Path, days: int = 30) -> list[dict]:\n \n     total_found = len(sessions)\n     sessions.sort(key=lambda s: s[\"date\"], reverse=True)\n-    sessions = sessions[:50]\n+    sessions = sessions[:limit]\n     cap_msg = f\", showing {len(sessions)}\" if total_found > len(sessions) else \"\"\n     print(\n         f\" done ({gptme_count} gptme + {cc_count} claude-code = {total_found} matching{cap_msg})\","
+  },
+  {
+   "filename": "packages/gptme-dashboard/src/gptme_dashboard/server.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 3,
+   "patch": "@@ -249,8 +249,6 @@ def _scan_gptme_logs_basic(ws: Path, days: int = 30) -> list[dict[str, Any]]:\n                 \"duration_seconds\": 0,\n             }\n         )\n-        if len(sessions) >= 100:\n-            break\n \n     return sessions\n \n@@ -469,7 +467,7 @@ def _get_scanned_sessions(ws: Path, days: int = 30) -> list[dict[str, Any]]:\n             or _scan_cache[\"days\"] != days\n             or now >= _scan_cache[\"expires\"]\n         ):\n-            result = list(_gen_mod.scan_recent_sessions(ws, days=days))\n+            result = list(_gen_mod.scan_recent_sessions(ws, days=days, limit=None))\n             if not result and not _store_importable:\n                 # gptme-sessions not installed; fall back to lightweight log\n                 # scan so the sessions panel isn't always empty for users"
+  },
+  {
+   "filename": "packages/gptme-dashboard/tests/test_sessions_api.py",
+   "status": "added",
+   "additions": 81,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,81 @@\n+\"\"\"Tests for /api/sessions pagination and fallback scan behavior.\"\"\"\n+\n+from __future__ import annotations\n+\n+import json\n+from datetime import date\n+from pathlib import Path\n+\n+import pytest\n+\n+from gptme_dashboard.server import create_app\n+\n+\n+def test_api_sessions_fallback_scan_is_not_capped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):\n+    \"\"\"The fallback scan reports all sessions, not only the static page's newest 50.\"\"\"\n+    pytest.importorskip(\"gptme_sessions\")\n+    ws = tmp_path / \"workspace\"\n+    ws.mkdir()\n+    (ws / \"gptme.toml\").write_text('[agent]\\nname = \"Busy\"\\n')\n+    logs = tmp_path / \"logs\"\n+    today = date.today().isoformat()\n+    for i in range(60):\n+        session_dir = logs / f\"{today}-session-{i:02d}\"\n+        session_dir.mkdir(parents=True)\n+        (session_dir / \"conversation.jsonl\").write_text(\n+            json.dumps({\"role\": \"user\", \"content\": \"hi\"}) + \"\\n\"\n+        )\n+        (session_dir / \"config.toml\").write_text(f'[chat]\\nworkspace = \"{ws.as_posix()}\"\\n')\n+    monkeypatch.setenv(\"GPTME_LOGS_DIR\", str(logs))\n+    monkeypatch.setenv(\"HOME\", str(tmp_path))\n+\n+    app = create_app(ws, site_dir=tmp_path / \"site\")\n+    app.config[\"TESTING\"] = True\n+\n+    with app.test_client() as c:\n+        assert c.get(\"/api/sessions/stats\").get_json()[\"total\"] == 60\n+\n+        data = c.get(\"/api/sessions?limit=50\").get_json()\n+        assert data[\"total\"] == 60\n+        assert data[\"has_more\"] is True\n+\n+        data = c.get(\"/api/sessions?limit=50&offset=50\").get_json()\n+        assert len(data[\"sessions\"]) == 10\n+        assert data[\"has_more\"] is False\n+\n+\n+def test_api_sessions_basic_fallback_scan_is_not_capped(\n+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch\n+):\n+    \"\"\"The lightweight _scan_gptme_logs_basic fallback is not capped at 100 sessions.\"\"\"\n+    ws = tmp_path / \"workspace\"\n+    ws.mkdir()\n+    (ws / \"gptme.toml\").write_text('[agent]\\nname = \"Busy\"\\n')\n+    logs = tmp_path / \"xdg\" / \"gptme\" / \"logs\"\n+    today = date.today().isoformat()\n+    for i in range(120):\n+        session_dir = logs / f\"{today}-session-{i:03d}\"\n+        session_dir.mkdir(parents=True)\n+        (session_dir / \"conversation.jsonl\").write_text(\n+            json.dumps({\"role\": \"user\", \"content\": \"hi\"}) + \"\\n\"\n+        )\n+        (session_dir / \"config.toml\").write_text(f'workspace = \"{ws.as_posix()}\"\\n')\n+    monkeypatch.setenv(\"XDG_DATA_HOME\", str(tmp_path / \"xdg\"))\n+    monkeypatch.setenv(\"HOME\", str(tmp_path))\n+    monkeypatch.setattr(\"gptme_dashboard.server._store_importable\", False)\n+    monkeypatch.setattr(\"gptme_dashboard.generate.scan_recent_sessions\", lambda *a, **kw: [])\n+\n+    app = create_app(ws, site_dir=tmp_path / \"site\")\n+    app.config[\"TESTING\"] = True\n+\n+    with app.test_client() as c:\n+        assert c.get(\"/api/sessions/stats\").get_json()[\"total\"] == 120\n+\n+        data = c.get(\"/api/sessions?limit=50&offset=50\").get_json()\n+        assert data[\"total\"] == 120\n+        assert len(data[\"sessions\"]) == 50\n+        assert data[\"has_more\"] is True\n+\n+        data = c.get(\"/api/sessions?limit=50&offset=100\").get_json()\n+        assert len(data[\"sessions\"]) == 20\n+        assert data[\"has_more\"] is False"
+  }
+ ],
+ "test_files": [
+  "packages/gptme-dashboard/tests/test_sessions_api.py"
+ ]
+}

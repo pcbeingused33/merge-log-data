@@ -1,0 +1,26 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1824,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1824",
+ "title": "fix(otelexport): truncate span previews on UTF-8 rune boundaries",
+ "merged_at": "2026-12-20T19:13:44Z",
+ "files": [
+  {
+   "filename": "internal/tracing/otelexport/exporter.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 10,
+   "patch": "@@ -5,6 +5,7 @@ import (\n \t\"fmt\"\n \t\"log/slog\"\n \t\"time\"\n+\t\"unicode/utf8\"\n \n \t\"go.opentelemetry.io/otel/attribute\"\n \t\"go.opentelemetry.io/otel/codes\"\n@@ -155,18 +156,10 @@ func (e *Exporter) exportSpan(ctx context.Context, s store.SpanData) {\n \t\tattrs = append(attrs, attribute.String(\"goclaw.agent_id\", s.AgentID.String()))\n \t}\n \tif s.InputPreview != \"\" {\n-\t\tpreview := s.InputPreview\n-\t\tif len(preview) > 500 {\n-\t\t\tpreview = preview[:500] + \"...\"\n-\t\t}\n-\t\tattrs = append(attrs, attribute.String(\"goclaw.input_preview\", preview))\n+\t\tattrs = append(attrs, attribute.String(\"goclaw.input_preview\", truncatePreview(s.InputPreview, 500)))\n \t}\n \tif s.OutputPreview != \"\" {\n-\t\tpreview := s.OutputPreview\n-\t\tif len(preview) > 500 {\n-\t\t\tpreview = preview[:500] + \"...\"\n-\t\t}\n-\t\tattrs = append(attrs, attribute.String(\"goclaw.output_preview\", preview))\n+\t\tattrs = append(attrs, attribute.String(\"goclaw.output_preview\", truncatePreview(s.OutputPreview, 500)))\n \t}\n \n \t// Create parent context if parent span exists\n@@ -243,3 +236,15 @@ func uuidToSpanID(id [16]byte) trace.SpanID {\n \tcopy(sid[:], id[8:16])\n \treturn sid\n }\n+\n+// truncatePreview truncates s to at most maxBytes without splitting a multi-byte UTF-8 rune.\n+func truncatePreview(s string, maxBytes int) string {\n+\tif len(s) <= maxBytes {\n+\t\treturn s\n+\t}\n+\tcut := maxBytes\n+\tfor cut > 0 && !utf8.RuneStart(s[cut]) {\n+\t\tcut--\n+\t}\n+\treturn s[:cut] + \"...\"\n+}"
+  },
+  {
+   "filename": "internal/tracing/otelexport/exporter_test.go",
+   "status": "modified",
+   "additions": 66,
+   "deletions": 0,
+   "patch": "@@ -1,10 +1,15 @@\n package otelexport\n \n import (\n+\t\"context\"\n+\t\"strings\"\n \t\"testing\"\n \t\"time\"\n+\t\"unicode/utf8\"\n \n \t\"github.com/google/uuid\"\n+\tsdktrace \"go.opentelemetry.io/otel/sdk/trace\"\n+\t\"go.opentelemetry.io/otel/sdk/trace/tracetest\"\n \t\"go.opentelemetry.io/otel/trace\"\n \n \t\"github.com/nextlevelbuilder/goclaw/internal/store\"\n@@ -107,3 +112,64 @@ func TestConfig_Protocols(t *testing.T) {\n \t\t}\n \t}\n }\n+\n+func TestExporter_ExportSpans_PreviewUTF8Truncation(t *testing.T) {\n+\tsr := tracetest.NewSpanRecorder()\n+\ttp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))\n+\tdefer func() { _ = tp.Shutdown(context.Background()) }()\n+\n+\texp := &Exporter{\n+\t\tprovider: tp,\n+\t\ttracer:   tp.Tracer(\"goclaw\"),\n+\t}\n+\n+\t// 499 ASCII bytes + 3-byte UTF-8 rune (\"世\") spans byte offset 500.\n+\tinputPreview := strings.Repeat(\"a\", 499) + \"世界\"\n+\t// 200 3-byte UTF-8 runes = 600 bytes; byte offset 500 falls inside a rune.\n+\toutputPreview := strings.Repeat(\"你\", 200)\n+\n+\texp.ExportSpans(context.Background(), []store.SpanData{{\n+\t\tID:            uuid.New(),\n+\t\tTraceID:       uuid.New(),\n+\t\tSpanType:      \"llm_call\",\n+\t\tName:          \"utf8-preview-test\",\n+\t\tStartTime:     time.Now(),\n+\t\tInputPreview:  inputPreview,\n+\t\tOutputPreview: outputPreview,\n+\t}})\n+\n+\tspans := sr.Ended()\n+\tif len(spans) != 1 {\n+\t\tt.Fatalf(\"expected 1 ended span, got %d\", len(spans))\n+\t}\n+\n+\tattrs := make(map[string]string)\n+\tfor _, attr := range spans[0].Attributes() {\n+\t\tattrs[string(attr.Key)] = attr.Value.AsString()\n+\t}\n+\n+\tgotIn, ok := attrs[\"goclaw.input_preview\"]\n+\tif !ok {\n+\t\tt.Fatal(\"missing goclaw.input_preview attribute\")\n+\t}\n+\tif !utf8.ValidString(gotIn) {\n+\t\tt.Errorf(\"goclaw.input_preview is invalid UTF-8: %q\", gotIn)\n+\t}\n+\twantIn := strings.Repeat(\"a\", 499) + \"...\"\n+\tif gotIn != wantIn {\n+\t\tt.Errorf(\"goclaw.input_preview = %q (len %d), want %q (len %d)\", gotIn, len(gotIn), wantIn, len(wantIn))\n+\t}\n+\n+\tgotOut, ok := attrs[\"goclaw.output_preview\"]\n+\tif !ok {\n+\t\tt.Fatal(\"missing goclaw.output_preview attribute\")\n+\t}\n+\tif !utf8.ValidString(gotOut) {\n+\t\tt.Errorf(\"goclaw.output_preview is invalid UTF-8: %q\", gotOut)\n+\t}\n+\t// 500 / 3 = 166 runes (498 bytes) + \"...\"\n+\twantOut := strings.Repeat(\"你\", 166) + \"...\"\n+\tif gotOut != wantOut {\n+\t\tt.Errorf(\"goclaw.output_preview = %q (len %d), want %q (len %d)\", gotOut, len(gotOut), wantOut, len(wantOut))\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/tracing/otelexport/exporter_test.go"
+ ]
+}

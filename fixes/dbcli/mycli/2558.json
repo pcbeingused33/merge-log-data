@@ -1,0 +1,48 @@
+{
+ "repo": "dbcli/mycli",
+ "number": 2558,
+ "url": "https://github.com/dbcli/mycli/pull/2558",
+ "title": "Use MySQL tokenization for shell redirects and Polars completion",
+ "merged_at": "2026-12-21T18:04:38Z",
+ "files": [
+  {
+   "filename": "changelog.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -6,6 +6,7 @@ Bug Fixes\n * Keep completing quoted enum values after a space in WHERE and HAVING clauses.\n * Expand `~` in legacy `default_ssl_ca_path` from `~/.myclirc`.\n * Exit non-zero when `/source` cannot open or read its file under `--execute`.\n+* Find shell redirects and offer Polars completions after MySQL escapes, backticks and `#` comments.\n \n \n v2.33.3 (2026/12/19)"
+  },
+  {
+   "filename": "mycli/packages/dataframes/completion.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -35,7 +35,7 @@ class PolarsCompletion:\n def complete_polars_transform(command: str) -> list[PolarsCompletion] | None:\n     \"\"\"Return safe attribute completions for a Polars transform expression.\"\"\"\n     try:\n-        tokens = sqlglot.tokenize(command)\n+        tokens = sqlglot.tokenize(command, read='mysql')\n         pipe_index, output_index = _pipeline_operator_indexes(command, tokens, require_operands=False)\n     except sqlglot.errors.TokenError:\n         return None"
+  },
+  {
+   "filename": "mycli/packages/redirection/hybrid_redirection.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 3,
+   "patch": "@@ -91,16 +91,25 @@ def parse_shell_redirect(suffix: str) -> ShellRedirect:\n \n \n def tokenize_command(command: str) -> list[sqlglot.Token]:\n-    \"\"\"Tokenize a command without treating source options as SQL comments.\"\"\"\n+    \"\"\"Tokenize a command, up to its first shell operator, without treating source options as SQL comments.\"\"\"\n     if SOURCE_COMMAND_PATTERN.match(command):\n         operator_match = HYBRID_OPERATOR_PATTERN.search(command)\n         source_end = operator_match.start() if operator_match is not None else len(command)\n         source_part = command[:source_end]\n         terminator_match = SOURCE_OPTION_TERMINATOR_PATTERN.search(source_part)\n         options_end = terminator_match.start() if terminator_match is not None else len(source_part)\n         masked_options = SOURCE_OPTION_PATTERN.sub(lambda match: match.group().replace('-', '_'), source_part[:options_end])\n-        command = masked_options + source_part[options_end:] + command[source_end:]\n-    return sqlglot.tokenize(command)\n+        # The argument is a path, not SQL: `#` or a backslash have no special meaning in it.\n+        return sqlglot.tokenize(masked_options + source_part[options_end:] + command[source_end:])\n+    # Only the text before the operator is MySQL. A shell operand such as '\\' has other quoting rules.\n+    for match in re.finditer(r'\\$\\s*(?:>>?(?!=)|\\|(?!\\|))', command):\n+        try:\n+            tokens = sqlglot.tokenize(command[: match.end()], read='mysql')\n+        except sqlglot.errors.TokenError:\n+            continue\n+        if find_token_indices(tokens)['true_dollar']:\n+            return tokens\n+    return sqlglot.tokenize(command, read='mysql')\n \n \n def find_token_indices(tokens: list[sqlglot.Token]) -> dict[str, list[int]]:"
+  },
+  {
+   "filename": "mycli_test/pytests/test_hybrid_redirection.py",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 1,
+   "patch": "@@ -228,6 +228,34 @@ def test_get_redirect_components_valid_paths_and_logging() -> None:\n     )\n \n \n+@pytest.mark.parametrize('sql', [r\"SELECT 'it\\'s'\", \"SELECT `it's`\", 'SELECT 1 # $> no\\n+ 1'])\n+def test_get_redirect_components_reads_sql_as_mysql(sql: str) -> None:\n+    assert hybrid_redirection.get_redirect_components(f'{sql} $> out.txt') == (sql, None, '>', 'out.txt')\n+\n+\n+@pytest.mark.parametrize('sql', ['SELECT $>=1 FROM t', 'SELECT $||1 FROM t'])\n+def test_get_redirect_components_keeps_comparisons_with_a_dollar_column(sql: str) -> None:\n+    assert hybrid_redirection.get_redirect_components(f'{sql} $>> out.txt') == (sql, None, '>>', 'out.txt')\n+\n+\n+def test_get_redirect_components_ignores_operator_in_mysql_comment() -> None:\n+    assert hybrid_redirection.get_redirect_components('SELECT 1 # $> out.txt') == (None, None, None, None)\n+\n+\n+def test_get_redirect_components_keeps_shell_quoting_after_operator() -> None:\n+    assert hybrid_redirection.get_redirect_components(r\"SELECT 'it\\'s' $| tr '\\' '/' $> out.txt\") == (\n+        r\"SELECT 'it\\'s'\",\n+        r\"tr '\\' '/'\",\n+        '>',\n+        'out.txt',\n+    )\n+\n+\n+@pytest.mark.parametrize('path', ['query#1.sql', r\"'C:\\sql\\'\"])\n+def test_get_redirect_components_does_not_read_source_path_as_mysql(path: str) -> None:\n+    assert hybrid_redirection.get_redirect_components(f'/source {path} $> out.txt') == (f'/source {path}', None, '>', 'out.txt')\n+\n+\n @pytest.mark.parametrize('option', ['--special', '--show', '--page', '--throttle 0.25', '--throttle=0.25'])\n def test_get_redirect_components_preserves_source_options(option: str) -> None:\n     command = f'/source {option} query.sql $> out.txt'\n@@ -265,7 +293,7 @@ def test_get_redirect_components_handles_combined_source_options_and_redirects()\n \n def test_get_redirect_components_returns_none_on_token_error(monkeypatch) -> None:\n     monkeypatch.setattr(\n-        hybrid_redirection.sqlglot, 'tokenize', lambda command: (_ for _ in ()).throw(sqlglot.errors.TokenError('bad token'))\n+        hybrid_redirection.sqlglot, 'tokenize', lambda command, **kwargs: (_ for _ in ()).throw(sqlglot.errors.TokenError('bad token'))\n     )\n \n     assert hybrid_redirection.get_redirect_components('select 1 $> out.txt') == (None, None, None, None)"
+  },
+  {
+   "filename": "mycli_test/pytests/test_polars_completion.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -37,6 +37,11 @@ def test_completion_offers_dataframe_methods() -> None:\n     assert candidate.start_position == -2\n \n \n+def test_completion_reads_command_as_mysql() -> None:\n+    assert completion(r\"SELECT 'it\\'s' .| df.fi\", 'filter(').display == 'filter'\n+    assert complete_polars_transform('SELECT 1 # .| df.fi') is None\n+\n+\n def test_completion_offers_polars_functions_in_unclosed_call() -> None:\n     candidate = completion('SELECT * FROM orders .| df.filter(pl.c', 'col(')\n \n@@ -127,7 +132,7 @@ def test_completion_handles_missing_optional_dependency(monkeypatch: pytest.Monk\n \n \n def test_completion_handles_sqlglot_token_error(monkeypatch: pytest.MonkeyPatch) -> None:\n-    def raise_token_error(command: str) -> list[sqlglot.Token]:\n+    def raise_token_error(command: str, **kwargs: Any) -> list[sqlglot.Token]:\n         raise sqlglot.errors.TokenError(command)\n \n     monkeypatch.setattr(polars_completion.sqlglot, 'tokenize', raise_token_error)"
+  }
+ ],
+ "test_files": [
+  "mycli_test/pytests/test_hybrid_redirection.py",
+  "mycli_test/pytests/test_polars_completion.py"
+ ]
+}

@@ -1,0 +1,48 @@
+{
+ "repo": "pypa/pipenv",
+ "number": 6941,
+ "url": "https://github.com/pypa/pipenv/pull/6941",
+ "title": "fix: print pylock paths and errors without Rich markup parsing",
+ "merged_at": "2026-12-22T04:41:13Z",
+ "files": [
+  {
+   "filename": "news/pylock-write-rich-markup.bugfix.rst",
+   "status": "added",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,3 @@\n+Print pylock.toml paths and generation errors literally when locking or\n+loading a pylock.toml, so bracketed directory names no longer corrupt\n+output or crash with a Rich markup error."
+  },
+  {
+   "filename": "pipenv/utils/lockfile.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 3,
+   "patch": "@@ -230,7 +230,12 @@ def content(self):\n                 if self.pylock_exists:\n                     return self.load_pylock()\n             except Exception as e:\n-                err.print(f\"[bold yellow]Error loading pylock.toml: {e}[/bold yellow]\")\n+                err.print(\n+                    f\"Error loading pylock.toml: {e}\",\n+                    style=\"bold yellow\",\n+                    markup=False,\n+                    emoji=False,\n+                )\n         return self.load()\n \n     def as_dict(self, categories=None):\n@@ -404,10 +409,18 @@ def write(self, content) -> None:\n             )\n             pylock.write()\n             err.print(\n-                f\"[bold green]Generated pylock.toml at {self.pylock_output_path}[/bold green]\"\n+                f\"Generated pylock.toml at {self.pylock_output_path}\",\n+                style=\"bold green\",\n+                markup=False,\n+                emoji=False,\n             )\n         except Exception as e:\n-            err.print(f\"[bold red]Error generating pylock.toml: {e}[/bold red]\")\n+            err.print(\n+                f\"Error generating pylock.toml: {e}\",\n+                style=\"bold red\",\n+                markup=False,\n+                emoji=False,\n+            )\n             if isinstance(e, PylockError):\n                 raise\n             raise PylockGenerationError(str(e)) from e"
+  },
+  {
+   "filename": "pipenv/utils/pylock.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 5,
+   "patch": "@@ -197,9 +197,12 @@ def from_lockfile(\n                 if not source and (not version or version == \"*\"):\n                     markers = package_data.get(\"markers\") or \"none\"\n                     err.print(\n-                        f\"[yellow]Warning: Omitting {name!r} from pylock.toml \"\n+                        f\"Warning: Omitting {name!r} from pylock.toml \"\n                         \"because it has no pinned version or artifact \"\n-                        f\"(markers: {markers}).[/yellow]\"\n+                        f\"(markers: {markers}).\",\n+                        style=\"yellow\",\n+                        markup=False,\n+                        emoji=False,\n                     )\n                     continue\n                 shared_entry = next(\n@@ -362,9 +365,12 @@ def from_path(cls, path: Union[str, Path]) -> \"PylockFile\":\n         if int(minor) > 0 and path.resolve() not in _warned_newer_lock_versions:\n             _warned_newer_lock_versions.add(path.resolve())\n             err.print(\n-                f\"[bold yellow]Warning: {path} has lock-version {lock_version}, \"\n+                f\"Warning: {path} has lock-version {lock_version}, \"\n                 \"newer than the 1.0 pipenv supports; keys added after 1.0 are \"\n-                \"ignored.[/bold yellow]\"\n+                \"ignored.\",\n+                style=\"bold yellow\",\n+                markup=False,\n+                emoji=False,\n             )\n \n         return cls(path=path, data=data_dict)\n@@ -822,7 +828,12 @@ def write(self) -> None:\n                 f.write(content)\n \n         except Exception as e:\n-            err.print(f\"[bold red]Error writing pylock.toml: {e}[/bold red]\")\n+            err.print(\n+                f\"Error writing pylock.toml: {e}\",\n+                style=\"bold red\",\n+                markup=False,\n+                emoji=False,\n+            )\n             raise OSError(f\"Error writing pylock.toml: {e}\")\n \n     @property"
+  },
+  {
+   "filename": "tests/unit/test_lock_format.py",
+   "status": "modified",
+   "additions": 46,
+   "deletions": 0,
+   "patch": "@@ -3,12 +3,15 @@\n from __future__ import annotations\n \n import json\n+import sys\n from pathlib import Path\n \n import pytest\n \n from pipenv.exceptions import PipenvUsageError\n+from pipenv.patched.pip._vendor.rich.console import Console\n from pipenv.project import Project\n+from pipenv.utils import lockfile as lockfile_module\n from pipenv.utils.pylock import PylockFile, PylockGenerationError\n \n PIPFILE = \"\"\"\\\n@@ -83,6 +86,49 @@ def test_pylock_only_writes_no_pipfile_lock(tmp_path, monkeypatch):\n     assert project.lockfile.as_dict()[\"default\"][\"six\"][\"version\"] == \"==1.17.0\"\n \n \n+@pytest.mark.parametrize(\n+    \"dirname\",\n+    [\n+        \"proj[dev]\",\n+        \"proj[/]\",\n+        pytest.param(\n+            \":smile:\",\n+            marks=pytest.mark.skipif(\n+                sys.platform == \"win32\",\n+                reason=\"colons are not valid in Windows paths\",\n+            ),\n+        ),\n+    ],\n+)\n+def test_pylock_write_prints_bracketed_output_path_literally(\n+    tmp_path, monkeypatch, capsys, dirname\n+):\n+    monkeypatch.setattr(lockfile_module, \"err\", Console(width=240, stderr=True))\n+    directory = tmp_path.joinpath(*dirname.split(\"/\"))\n+    directory.mkdir(parents=True)\n+    project = _project(directory, monkeypatch, '[pipenv]\\nlock_format = \"pylock\"\\n')\n+\n+    project.lockfile.write(_lock_data(project))\n+\n+    assert Path(project.lockfile.pylock_output_path).exists()\n+    assert str(project.lockfile.pylock_output_path) in capsys.readouterr().err\n+\n+\n+def test_pylock_write_error_prints_bracketed_message_and_reraises(\n+    tmp_path, monkeypatch, capsys\n+):\n+    monkeypatch.setattr(lockfile_module, \"err\", Console(width=240, stderr=True))\n+    project = _project(tmp_path, monkeypatch, '[pipenv]\\nlock_format = \"pylock\"\\n')\n+\n+    def broken(*args, **kwargs):\n+        raise ValueError(\"cannot convert [/] [red]bad[/red] :smile:\")\n+\n+    monkeypatch.setattr(PylockFile, \"from_lockfile\", broken)\n+    with pytest.raises(PylockGenerationError, match=\"cannot convert\"):\n+        project.lockfile.write(_lock_data(project))\n+    assert \"cannot convert [/] [red]bad[/red] :smile:\" in capsys.readouterr().err\n+\n+\n def test_pylock_only_ignores_a_stale_pipfile_lock(tmp_path, monkeypatch):\n     project = _project(tmp_path, monkeypatch, '[pipenv]\\nlock_format = \"pylock\"\\n')\n     stale = _lock_data(project)"
+  },
+  {
+   "filename": "tests/unit/test_pylock_lock_version.py",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -1,5 +1,8 @@\n+import sys\n+\n import pytest\n \n+from pipenv.patched.pip._vendor.rich.console import Console\n from pipenv.utils import pylock as pylock_module\n from pipenv.utils.pylock import PylockFile, PylockVersionError\n \n@@ -30,6 +33,32 @@ def test_newer_minor_lock_version_loads_with_a_warning(tmp_path, monkeypatch):\n     assert \"lock-version 1.1\" in warnings[0]\n \n \n+@pytest.mark.parametrize(\n+    \"dirname\",\n+    [\n+        \"proj[dev]\",\n+        \"proj[/]\",\n+        pytest.param(\n+            \":smile:\",\n+            marks=pytest.mark.skipif(\n+                sys.platform == \"win32\",\n+                reason=\"colons are not valid in Windows paths\",\n+            ),\n+        ),\n+    ],\n+)\n+def test_newer_minor_warning_prints_bracketed_path_literally(tmp_path, monkeypatch, capsys, dirname):\n+    monkeypatch.setattr(pylock_module, \"err\", Console(width=240, stderr=True))\n+\n+    directory = tmp_path.joinpath(*dirname.split(\"/\"))\n+    directory.mkdir(parents=True)\n+    path = _write(directory, \"1.1\")\n+    pylock = PylockFile.from_path(path)\n+\n+    assert pylock.lock_version == \"1.1\"\n+    assert str(path) in capsys.readouterr().err\n+\n+\n def test_supported_lock_version_loads_without_a_warning(tmp_path, monkeypatch):\n     warnings = []\n     monkeypatch.setattr(pylock_module.err, \"print\", lambda message, **kwargs: warnings.append(message))"
+  }
+ ],
+ "test_files": [
+  "tests/unit/test_lock_format.py",
+  "tests/unit/test_pylock_lock_version.py"
+ ]
+}

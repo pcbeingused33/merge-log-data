@@ -1,0 +1,26 @@
+{
+ "repo": "gptme/gptme-contrib",
+ "number": 3657,
+ "url": "https://github.com/gptme/gptme-contrib/pull/3657",
+ "title": "fix(gptmail): tolerate impossible YAML dates in message frontmatter",
+ "merged_at": "2026-12-22T09:39:51Z",
+ "files": [
+  {
+   "filename": "packages/gptmail/src/gptmail/transport/agent.py",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 4,
+   "patch": "@@ -89,6 +89,20 @@ def current_session_id() -> str | None:\n     return None\n \n \n+class _FrontmatterLoader(yaml.SafeLoader):\n+    \"\"\"SafeLoader that keeps an impossible date (``2026-02-30``) as a string.\"\"\"\n+\n+\n+def _construct_timestamp(loader: _FrontmatterLoader, node: yaml.ScalarNode) -> object:\n+    try:\n+        return loader.construct_yaml_timestamp(node)\n+    except ValueError:\n+        return str(node.value)\n+\n+\n+_FrontmatterLoader.add_constructor(\"tag:yaml.org,2002:timestamp\", _construct_timestamp)\n+\n+\n def split_frontmatter(content: str) -> tuple[dict | None, str]:\n     \"\"\"Split a message's leading YAML frontmatter from its markdown body.\n \n@@ -109,8 +123,8 @@ def split_frontmatter(content: str) -> tuple[dict | None, str]:\n     if len(parts) < 3:\n         return None, content\n     try:\n-        meta = yaml.safe_load(parts[1])\n-    except yaml.YAMLError:\n+        meta = yaml.load(parts[1], Loader=_FrontmatterLoader)\n+    except (yaml.YAMLError, ValueError):\n         return None, content\n     if not isinstance(meta, dict):\n         return None, content\n@@ -160,8 +174,8 @@ def stamp_frontmatter_flags(content: str, flags: dict[str, bool]) -> str | None:\n     fm = parts[1]\n     try:\n         node = yaml.compose(fm, Loader=yaml.SafeLoader)\n-        meta = yaml.safe_load(fm)\n-    except yaml.YAMLError:\n+        meta = yaml.load(fm, Loader=_FrontmatterLoader)\n+    except (yaml.YAMLError, ValueError):\n         return None\n     if not isinstance(node, yaml.MappingNode) or node.flow_style or not isinstance(meta, dict):\n         return None"
+  },
+  {
+   "filename": "packages/gptmail/tests/test_impossible_yaml_date.py",
+   "status": "added",
+   "additions": 57,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,57 @@\n+\"\"\"An impossible YAML date in one message must not abort a mailbox scan.\"\"\"\n+\n+from pathlib import Path\n+\n+import pytest\n+\n+from gptmail.transport.agent import (\n+    AgentTransport,\n+    meta_of,\n+    split_frontmatter,\n+    stamp_frontmatter_flags,\n+)\n+\n+pytestmark = pytest.mark.usefixtures(\"clean_agent_scanner\")\n+\n+MESSAGE = \"\"\"---\n+from: bob\n+to: alice\n+subject: hello\n+timestamp: 2026-02-30T10:00:00Z\n+---\n+\n+body\n+\"\"\"\n+\n+\n+def test_split_frontmatter_keeps_impossible_date_as_written() -> None:\n+    meta, body = split_frontmatter(MESSAGE)\n+    assert meta is not None\n+    assert meta[\"subject\"] == \"hello\"\n+    assert meta[\"timestamp\"] == \"2026-02-30T10:00:00Z\"\n+    assert body == \"body\"\n+\n+\n+def test_inbox_scan_lists_message_with_impossible_date(tmp_path: Path) -> None:\n+    transport = AgentTransport(tmp_path / \"messages\", \"alice\")\n+    transport.inbox.mkdir(parents=True, exist_ok=True)\n+    path = transport.inbox / \"bad-date.md\"\n+    path.write_text(MESSAGE)\n+\n+    assert [(name, subject) for name, subject, _ in transport.list_inbox()] == [\n+        (\"bad-date.md\", \"hello\")\n+    ]\n+    meta = meta_of(path)\n+    assert meta is not None and meta[\"from\"] == \"bob\"\n+\n+\n+def test_stamp_flags_on_message_with_impossible_date() -> None:\n+    stamped = stamp_frontmatter_flags(MESSAGE, {\"read\": True})\n+    assert stamped is not None\n+    assert \"timestamp: 2026-02-30T10:00:00Z\\nread: true\\n\" in stamped\n+\n+\n+def test_unconstructible_tagged_value_is_invalid_frontmatter() -> None:\n+    content = \"---\\nsubject: !!int abc\\n---\\n\\nbody\\n\"\n+    assert split_frontmatter(content) == (None, content)\n+    assert stamp_frontmatter_flags(content, {\"read\": True}) is None"
+  }
+ ],
+ "test_files": [
+  "packages/gptmail/tests/test_impossible_yaml_date.py"
+ ]
+}

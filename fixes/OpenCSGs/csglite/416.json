@@ -1,0 +1,47 @@
+{
+ "repo": "OpenCSGs/csglite",
+ "number": 416,
+ "url": "https://github.com/OpenCSGs/csglite/pull/416",
+ "title": "fix(server): preserve refusal on tool-enabled chat completions",
+ "merged_at": "2026-12-22T02:37:07Z",
+ "files": [
+  {
+   "filename": "internal/server/handlers_chat_tools.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 1,
+   "patch": "@@ -176,7 +176,7 @@ func shouldEmitToolChunk(msg *api.Message) bool {\n \tif len(msg.ToolCalls) > 0 {\n \t\treturn true\n \t}\n-\tif msg.Thinking != \"\" || msg.ReasoningContent != \"\" || msg.Reasoning != \"\" {\n+\tif msg.Refusal != \"\" || msg.Thinking != \"\" || msg.ReasoningContent != \"\" || msg.Reasoning != \"\" {\n \t\treturn true\n \t}\n \tif s, ok := msg.Content.(string); ok {\n@@ -277,6 +277,9 @@ func ollamaMessagesToOpenAI(messages []api.Message, tools []api.Tool) ([]map[str\n \t\t\tif msg.Reasoning != \"\" {\n \t\t\t\tm[\"reasoning\"] = msg.Reasoning\n \t\t\t}\n+\t\t\tif msg.Refusal != \"\" {\n+\t\t\t\tm[\"refusal\"] = msg.Refusal\n+\t\t\t}\n \t\t\tout = append(out, m)\n \t\tcase \"tool\", \"function\":\n \t\t\ttoolName := msg.ToolName\n@@ -443,6 +446,9 @@ func openAIChatResponseToOllama(model string, resp api.OpenAIChatResponse) (api.\n \t\tRole:    \"assistant\",\n \t\tContent: contentOrEmpty(msg.Content),\n \t}\n+\tif msg.Refusal != \"\" {\n+\t\tout.Refusal = msg.Refusal\n+\t}\n \tif msg.Thinking != \"\" {\n \t\tout.Thinking = msg.Thinking\n \t}"
+  },
+  {
+   "filename": "internal/server/handlers_openai_compat_test.go",
+   "status": "modified",
+   "additions": 115,
+   "deletions": 0,
+   "patch": "@@ -543,3 +543,118 @@ func TestEdgeInferenceHandlerStructuredPlanConcurrentRequests(t *testing.T) {\n \t\tt.Fatalf(\"handled %d requests, want 4\", seen)\n \t}\n }\n+\n+func TestHandleOpenAIChatCompletionsToolModePreservesRefusal(t *testing.T) {\n+\tconst refusalText = \"I cannot help with that.\"\n+\tupstreamBody := `{\"id\":\"chatcmpl-refusal\",\"object\":\"chat.completion\",\"created\":123,\"model\":\"test/model\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"refusal\":\"I cannot help with that.\"},\"finish_reason\":\"stop\"}]}`\n+\n+\tnewServer := func() *Server {\n+\t\tengine := &rawResponseChatEngine{\n+\t\t\tdo: func(map[string]interface{}) (*http.Response, error) {\n+\t\t\t\treturn &http.Response{\n+\t\t\t\t\tStatusCode: http.StatusOK,\n+\t\t\t\t\tHeader:     http.Header{\"Content-Type\": []string{\"application/json\"}},\n+\t\t\t\t\tBody:       io.NopCloser(strings.NewReader(upstreamBody)),\n+\t\t\t\t}, nil\n+\t\t\t},\n+\t\t}\n+\t\ts := newTestServerWithConfig(t, &config.Config{ModelDir: t.TempDir()})\n+\t\ts.engines[\"test/model\"] = &managedEngine{engine: engine, numCtx: 8192, numParallel: 1}\n+\t\treturn s\n+\t}\n+\n+\tt.Run(\"non-streaming\", func(t *testing.T) {\n+\t\ts := newServer()\n+\t\treqBody := `{\"model\":\"test/model\",\"source\":\"local\",\"messages\":[{\"role\":\"user\",\"content\":\"do something unsafe\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"parameters\":{\"type\":\"object\"}}}],\"stream\":false}`\n+\t\treq := httptest.NewRequest(http.MethodPost, \"/v1/chat/completions\", strings.NewReader(reqBody))\n+\t\tw := httptest.NewRecorder()\n+\t\ts.handleOpenAIChatCompletions(w, req)\n+\n+\t\tif w.Code != http.StatusOK {\n+\t\t\tt.Fatalf(\"status = %d, want 200; body=%s\", w.Code, w.Body.String())\n+\t\t}\n+\t\tvar resp struct {\n+\t\t\tChoices []struct {\n+\t\t\t\tMessage map[string]interface{} `json:\"message\"`\n+\t\t\t} `json:\"choices\"`\n+\t\t}\n+\t\tif err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {\n+\t\t\tt.Fatalf(\"unmarshal response: %v\", err)\n+\t\t}\n+\t\tif len(resp.Choices) != 1 {\n+\t\t\tt.Fatalf(\"choices len = %d, want 1\", len(resp.Choices))\n+\t\t}\n+\t\tif got := resp.Choices[0].Message[\"refusal\"]; got != refusalText {\n+\t\t\tt.Fatalf(\"choices[0].message.refusal = %#v, want %q\", got, refusalText)\n+\t\t}\n+\t})\n+\n+\tt.Run(\"streaming\", func(t *testing.T) {\n+\t\ts := newServer()\n+\t\treqBody := `{\"model\":\"test/model\",\"source\":\"local\",\"messages\":[{\"role\":\"user\",\"content\":\"do something unsafe\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"parameters\":{\"type\":\"object\"}}}],\"stream\":true}`\n+\t\treq := httptest.NewRequest(http.MethodPost, \"/v1/chat/completions\", strings.NewReader(reqBody))\n+\t\tw := httptest.NewRecorder()\n+\t\ts.handleOpenAIChatCompletions(w, req)\n+\n+\t\tif w.Code != http.StatusOK {\n+\t\t\tt.Fatalf(\"status = %d, want 200; body=%s\", w.Code, w.Body.String())\n+\t\t}\n+\t\tvar sawRefusal bool\n+\t\tfor _, line := range strings.Split(w.Body.String(), \"\\n\") {\n+\t\t\tline = strings.TrimSpace(line)\n+\t\t\tif !strings.HasPrefix(line, \"data: \") {\n+\t\t\t\tcontinue\n+\t\t\t}\n+\t\t\tpayload := strings.TrimPrefix(line, \"data: \")\n+\t\t\tif payload == \"[DONE]\" {\n+\t\t\t\tcontinue\n+\t\t\t}\n+\t\t\tvar chunk struct {\n+\t\t\t\tChoices []struct {\n+\t\t\t\t\tDelta map[string]interface{} `json:\"delta\"`\n+\t\t\t\t} `json:\"choices\"`\n+\t\t\t}\n+\t\t\tif err := json.Unmarshal([]byte(payload), &chunk); err != nil {\n+\t\t\t\tt.Fatalf(\"unmarshal SSE chunk %q: %v\", payload, err)\n+\t\t\t}\n+\t\t\tif len(chunk.Choices) > 0 && chunk.Choices[0].Delta[\"refusal\"] == refusalText {\n+\t\t\t\tsawRefusal = true\n+\t\t\t}\n+\t\t}\n+\t\tif !sawRefusal {\n+\t\t\tt.Fatalf(\"expected SSE stream to emit refusal delta %q; body=%s\", refusalText, w.Body.String())\n+\t\t}\n+\t})\n+\n+\tt.Run(\"multi-turn request forwarding\", func(t *testing.T) {\n+\t\tvar capturedBody map[string]interface{}\n+\t\tengine := &rawResponseChatEngine{\n+\t\t\tdo: func(body map[string]interface{}) (*http.Response, error) {\n+\t\t\t\tcapturedBody = body\n+\t\t\t\treturn &http.Response{\n+\t\t\t\t\tStatusCode: http.StatusOK,\n+\t\t\t\t\tHeader:     http.Header{\"Content-Type\": []string{\"application/json\"}},\n+\t\t\t\t\tBody:       io.NopCloser(strings.NewReader(upstreamBody)),\n+\t\t\t\t}, nil\n+\t\t\t},\n+\t\t}\n+\t\ts := newTestServerWithConfig(t, &config.Config{ModelDir: t.TempDir()})\n+\t\ts.engines[\"test/model\"] = &managedEngine{engine: engine, numCtx: 8192, numParallel: 1}\n+\n+\t\treqBody := `{\"model\":\"test/model\",\"source\":\"local\",\"messages\":[{\"role\":\"user\",\"content\":\"do something unsafe\"},{\"role\":\"assistant\",\"content\":null,\"refusal\":\"I cannot help with that.\"},{\"role\":\"user\",\"content\":\"okay, something safe\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"parameters\":{\"type\":\"object\"}}}],\"stream\":false}`\n+\t\treq := httptest.NewRequest(http.MethodPost, \"/v1/chat/completions\", strings.NewReader(reqBody))\n+\t\tw := httptest.NewRecorder()\n+\t\ts.handleOpenAIChatCompletions(w, req)\n+\n+\t\tif w.Code != http.StatusOK {\n+\t\t\tt.Fatalf(\"status = %d, want 200; body=%s\", w.Code, w.Body.String())\n+\t\t}\n+\t\tmsgs, ok := capturedBody[\"messages\"].([]map[string]interface{})\n+\t\tif !ok || len(msgs) != 3 {\n+\t\t\tt.Fatalf(\"proxied messages = %#v, want 3 messages\", capturedBody[\"messages\"])\n+\t\t}\n+\t\tif msgs[1][\"role\"] != \"assistant\" || msgs[1][\"content\"] != nil || msgs[1][\"refusal\"] != refusalText {\n+\t\t\tt.Fatalf(\"proxied assistant history message = %#v, want role=assistant, content=nil, refusal=%q\", msgs[1], refusalText)\n+\t\t}\n+\t})\n+}"
+  },
+  {
+   "filename": "internal/server/static/openapi/local-api.json",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -15343,6 +15343,9 @@\n           \"reasoning\": {\n             \"type\": \"string\"\n           },\n+          \"refusal\": {\n+            \"type\": \"string\"\n+          },\n           \"tool_calls\": {\n             \"type\": \"array\",\n             \"items\": {"
+  },
+  {
+   "filename": "openapi/local-api.json",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -15343,6 +15343,9 @@\n           \"reasoning\": {\n             \"type\": \"string\"\n           },\n+          \"refusal\": {\n+            \"type\": \"string\"\n+          },\n           \"tool_calls\": {\n             \"type\": \"array\",\n             \"items\": {"
+  },
+  {
+   "filename": "pkg/api/types.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -436,6 +436,7 @@ type RunningModel struct {\n type Message struct {\n \tRole             string      `json:\"role\"`\n \tContent          interface{} `json:\"content\"`\n+\tRefusal          string      `json:\"refusal,omitempty\"`\n \tThinking         string      `json:\"thinking,omitempty\"`\n \tReasoningContent string      `json:\"reasoning_content,omitempty\"`\n \tReasoning        string      `json:\"reasoning,omitempty\"`"
+  }
+ ],
+ "test_files": [
+  "internal/server/handlers_openai_compat_test.go"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "OpenCSGs/csghub-sdk",
+ "number": 168,
+ "url": "https://github.com/OpenCSGs/csghub-sdk/pull/168",
+ "title": "fix(lfs): sort multipart presigned URL keys numerically",
+ "merged_at": "2026-12-22T09:29:05Z",
+ "files": [
+  {
+   "filename": "pycsghub/lfs.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -85,7 +85,8 @@ def run(self) -> None:\n             completion_url = msg[\"action\"][\"href\"]\n             header = msg[\"action\"][\"header\"]\n             chunk_size = int(header.pop(\"chunk_size\"))\n-            presigned_urls: List[str] = list(header.values())\n+            sorted_keys = sorted(header.keys(), key=int)\n+            presigned_urls: List[str] = [header[k] for k in sorted_keys]\n \n             # Send a \"started\" progress event to allow other workers to start.\n             # Otherwise they're delayed until first \"progress\" event is reported,"
+  },
+  {
+   "filename": "tests/test_lfs.py",
+   "status": "added",
+   "additions": 80,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,80 @@\n+import io\n+import json\n+from unittest.mock import MagicMock, patch\n+\n+import pytest\n+\n+from pycsghub.lfs import LfsUploadCommand\n+\n+\n+def test_lfs_multipart_upload_sorts_part_keys_numerically(tmp_path):\n+    num_parts = 12\n+    chunk_size = 8\n+    chunks = [f\"part-{n:02d}!\".encode(\"ascii\") for n in range(1, num_parts + 1)]\n+    assert all(len(c) == chunk_size for c in chunks)\n+\n+    upload_file = tmp_path / \"large.bin\"\n+    upload_file.write_bytes(b\"\".join(chunks))\n+\n+    # Simulate Go's json.Marshal on map[string]string: keys sorted lexicographically\n+    # (\"1\", \"10\", \"11\", \"12\", \"2\", \"3\", ..., \"9\", \"chunk_size\").\n+    header = {str(n): f\"https://upload.example.com/part/{n}\" for n in sorted(str(i) for i in range(1, num_parts + 1))}\n+    header[\"chunk_size\"] = str(chunk_size)\n+\n+    oid = \"a\" * 64\n+    completion_url = \"https://upload.example.com/complete\"\n+    stdin_lines = [\n+        json.dumps({\"event\": \"init\", \"operation\": \"upload\"}),\n+        json.dumps(\n+            {\n+                \"event\": \"upload\",\n+                \"oid\": oid,\n+                \"path\": str(upload_file),\n+                \"action\": {\"href\": completion_url, \"header\": header},\n+            }\n+        ),\n+        json.dumps({\"event\": \"terminate\"}),\n+    ]\n+    fake_stdin = io.StringIO(\"\\n\".join(stdin_lines) + \"\\n\")\n+    fake_stdout = io.StringIO()\n+\n+    uploaded = []\n+\n+    def fake_put(url, data):\n+        payload = data.read()\n+        part_num = int(url.rsplit(\"/\", 1)[-1])\n+        uploaded.append((url, payload))\n+        resp = MagicMock()\n+        resp.status_code = 200\n+        resp.headers = {\"etag\": f'\"etag-{part_num}\"'}\n+        resp.raise_for_status.return_value = None\n+        return resp\n+\n+    complete_calls = []\n+\n+    def fake_post(url, json):\n+        complete_calls.append((url, json))\n+        resp = MagicMock()\n+        resp.status_code = 200\n+        resp.raise_for_status.return_value = None\n+        return resp\n+\n+    with (\n+        patch(\"sys.stdin\", fake_stdin),\n+        patch(\"sys.stdout\", fake_stdout),\n+        patch(\"pycsghub.lfs.requests.put\", side_effect=fake_put),\n+        patch(\"pycsghub.lfs.requests.post\", side_effect=fake_post),\n+        pytest.raises(SystemExit) as exc_info,\n+    ):\n+        LfsUploadCommand().run()\n+\n+    assert exc_info.value.code == 0\n+    assert uploaded == [(f\"https://upload.example.com/part/{n}\", chunks[n - 1]) for n in range(1, num_parts + 1)]\n+    assert len(complete_calls) == 1\n+    assert complete_calls[0][0] == completion_url\n+    assert complete_calls[0][1] == {\n+        \"oid\": oid,\n+        \"parts\": [{\"etag\": f'\"etag-{n}\"', \"partNumber\": n} for n in range(1, num_parts + 1)],\n+    }\n+    stdout_msgs = [json.loads(line) for line in fake_stdout.getvalue().splitlines() if line.strip()]\n+    assert stdout_msgs[-1] == {\"event\": \"complete\", \"oid\": oid}"
+  }
+ ],
+ "test_files": [
+  "tests/test_lfs.py"
+ ]
+}

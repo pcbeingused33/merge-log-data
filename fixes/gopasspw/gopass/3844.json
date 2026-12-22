@@ -1,0 +1,26 @@
+{
+ "repo": "gopasspw/gopass",
+ "number": 3844,
+ "url": "https://github.com/gopasspw/gopass/pull/3844",
+ "title": "fix(otp): fall back to otpauth URL counter for HOTP",
+ "merged_at": "2026-12-20T18:08:40Z",
+ "files": [
+  {
+   "filename": "internal/action/otp.go",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 7,
+   "patch": "@@ -4,6 +4,7 @@ import (\n \t\"context\"\n \t\"errors\"\n \t\"fmt\"\n+\t\"net/url\"\n \t\"strconv\"\n \t\"time\"\n \n@@ -14,9 +15,11 @@ import (\n \t\"github.com/gopasspw/gopass/pkg/clipboard\"\n \t\"github.com/gopasspw/gopass/pkg/ctxutil\"\n \t\"github.com/gopasspw/gopass/pkg/debug\"\n+\t\"github.com/gopasspw/gopass/pkg/gopass\"\n \t\"github.com/gopasspw/gopass/pkg/otp\"\n \t\"github.com/gopasspw/gopass/pkg/termio\"\n \t\"github.com/mattn/go-tty\"\n+\tpquernaotp \"github.com/pquerna/otp\"\n \t\"github.com/pquerna/otp/hotp\"\n \t\"github.com/pquerna/otp/totp\"\n \t\"github.com/urfave/cli/v3\"\n@@ -131,6 +134,24 @@ func (s *otpHandler) saveCounter(ctx context.Context, name string, counter uint6\n \treturn s.Store.Set(ctx, name, sec) //nolint:wrapcheck\n }\n \n+func parseHOTPCounter(sec gopass.Secret, key *pquernaotp.Key) uint64 {\n+\tif sv, found := sec.Get(\"counter\"); found && sv != \"\" {\n+\t\tif iv, err := strconv.ParseUint(sv, 10, 64); err == nil && iv > 0 {\n+\t\t\treturn iv\n+\t\t}\n+\t}\n+\n+\tif u, err := url.Parse(key.URL()); err == nil {\n+\t\tif raw := u.Query().Get(\"counter\"); raw != \"\" {\n+\t\t\tif iv, err := strconv.ParseUint(raw, 10, 64); err == nil && iv > 0 {\n+\t\t\t\treturn iv\n+\t\t\t}\n+\t\t}\n+\t}\n+\n+\treturn 1\n+}\n+\n // nolint: cyclop\n func (s *otpHandler) otp(ctx context.Context, name, qrf string, clip, pw, recurse, chained, alsoClip bool) error {\n \tsec, err := s.Store.Get(ctx, name)\n@@ -156,13 +177,6 @@ func (s *otpHandler) otp(ctx context.Context, name, qrf string, clip, pw, recurs\n \t\tdefer cleanupFn()\n \t}\n \n-\t// only used for the HOTP case as a fallback\n-\tvar counter uint64 = 1\n-\tif sv, found := sec.Get(\"counter\"); found && sv != \"\" {\n-\t\tif iv, err := strconv.ParseUint(sv, 10, 64); iv != 0 && err == nil {\n-\t\t\tcounter = iv\n-\t\t}\n-\t}\n \tfor {\n \t\tselect {\n \t\tcase <-ctx.Done():\n@@ -195,6 +209,7 @@ func (s *otpHandler) otp(ctx context.Context, name, qrf string, clip, pw, recurs\n \t\t\t\treturn exit.Error(exit.Unknown, err, \"Failed to compute OTP token for %s: %s\", out.Untrusted(name), err)\n \t\t\t}\n \t\tcase \"hotp\":\n+\t\t\tcounter := parseHOTPCounter(sec, two)\n \t\t\ttoken, err = hotp.GenerateCodeCustom(two.Secret(), counter, hotp.ValidateOpts{\n \t\t\t\tDigits:    two.Digits(),\n \t\t\t\tAlgorithm: two.Algorithm(),"
+  },
+  {
+   "filename": "internal/action/otp_test.go",
+   "status": "modified",
+   "additions": 47,
+   "deletions": 0,
+   "patch": "@@ -13,6 +13,7 @@ import (\n \t\"github.com/gopasspw/gopass/pkg/ctxutil\"\n \t\"github.com/gopasspw/gopass/pkg/gopass/secrets\"\n \t\"github.com/gopasspw/gopass/tests/gptest\"\n+\t\"github.com/pquerna/otp/hotp\"\n \t\"github.com/pquerna/otp/totp\"\n \t\"github.com/stretchr/testify/assert\"\n \t\"github.com/stretchr/testify/require\"\n@@ -118,3 +119,49 @@ func TestOTPHOTPInteractiveGeneratesSingleCode(t *testing.T) {\n \trequire.True(t, found)\n \tassert.Equal(t, \"2\", counter)\n }\n+\n+func TestOTPHOTPUsesURLCounterFallback(t *testing.T) {\n+\tu := gptest.NewUnitTester(t)\n+\n+\tctx := config.NewContextInMemory()\n+\tctx = ctxutil.WithAlwaysYes(ctx, true)\n+\tctx = ctxutil.WithInteractive(ctx, false)\n+\n+\tact, err := newMock(ctx, u.StoreDir(\"\"))\n+\trequire.NoError(t, err)\n+\tctx = act.cfg.WithConfig(ctx)\n+\n+\tbuf := &bytes.Buffer{}\n+\tctx = out.WithWriter(ctx, buf, buf)\n+\n+\tconst secret = \"JBSWY3DPEHPK3PXP\"\n+\tsec := secrets.NewAKV()\n+\trequire.NoError(t, sec.Set(\"otpauth\", \"otpauth://hotp/foo?secret=\"+secret+\"&counter=42\"))\n+\trequire.NoError(t, act.Store.Set(ctx, \"hotp-url\", sec))\n+\n+\trequire.NoError(t, act.otp(ctx, \"hotp-url\", \"\", false, false, false, false, false))\n+\n+\twantCode, err := hotp.GenerateCode(secret, 42)\n+\trequire.NoError(t, err)\n+\tassert.Contains(t, buf.String(), wantCode)\n+\n+\tgot, err := act.Store.Get(ctx, \"hotp-url\")\n+\trequire.NoError(t, err)\n+\tcounter, found := got.Get(\"counter\")\n+\trequire.True(t, found)\n+\tassert.Equal(t, \"43\", counter)\n+\n+\t// Subsequent call must use the persisted counter (43) over the URL counter (42).\n+\tbuf.Reset()\n+\trequire.NoError(t, act.otp(ctx, \"hotp-url\", \"\", false, false, false, false, false))\n+\n+\twantNextCode, err := hotp.GenerateCode(secret, 43)\n+\trequire.NoError(t, err)\n+\tassert.Contains(t, buf.String(), wantNextCode)\n+\n+\tgot, err = act.Store.Get(ctx, \"hotp-url\")\n+\trequire.NoError(t, err)\n+\tcounter, found = got.Get(\"counter\")\n+\trequire.True(t, found)\n+\tassert.Equal(t, \"44\", counter)\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/action/otp_test.go"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "dynamiq-ai/dynamiq",
+ "number": 1259,
+ "url": "https://github.com/dynamiq-ai/dynamiq/pull/1259",
+ "title": "fix(tools): preserve contents.extras links and image links in ExaTool output",
+ "merged_at": "2026-12-22T12:28:14Z",
+ "files": [
+  {
+   "filename": "dynamiq/nodes/tools/exa_search.py",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 4,
+   "patch": "@@ -474,6 +474,22 @@ def _format_search_results(self, results: list[dict[str, Any]]) -> str:\n                 if snippet:\n                     formatted_results.append(f\"- Snippet: {snippet}\")\n \n+            extras = result.get(\"extras\")\n+            if isinstance(extras, dict):\n+                links = [link.strip() for link in (extras.get(\"links\") or []) if isinstance(link, str) and link.strip()]\n+                if links:\n+                    formatted_results.append(\"- Links:\")\n+                    formatted_results.extend([f\"  * {link}\" for link in links])\n+\n+                image_links = [\n+                    link.strip()\n+                    for link in (extras.get(\"imageLinks\") or extras.get(\"image_links\") or [])\n+                    if isinstance(link, str) and link.strip()\n+                ]\n+                if image_links:\n+                    formatted_results.append(\"- Image Links:\")\n+                    formatted_results.extend([f\"  * {link}\" for link in image_links])\n+\n             formatted_results.append(\"\")\n \n         return \"\\n\".join(formatted_results).strip()\n@@ -607,16 +623,18 @@ def _format_search_response(self, search_result: dict) -> dict[str, Any]:\n                 result_parts.extend([\"## Context\", formatted_context])\n             result = \"\\n\\n\".join(result_parts)\n \n-            sources = [\n-                {\n+            sources = []\n+            for r in results:\n+                source = {\n                     \"url\": r.get(\"url\") or \"\",\n                     \"title\": r.get(\"title\") or \"\",\n                     \"summary\": r.get(\"summary\") or \"\",\n                     \"highlights\": r.get(\"highlights\") or [],\n                     \"text\": r.get(\"text\") or \"\",\n                 }\n-                for r in results\n-            ]\n+                if isinstance(r.get(\"extras\"), dict) and r[\"extras\"]:\n+                    source[\"extras\"] = r[\"extras\"]\n+                sources.append(source)\n \n             output = {\"content\": result, \"urls\": urls, \"sources\": sources}\n         else:"
+  },
+  {
+   "filename": "tests/integration/nodes/tools/test_exa.py",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 1,
+   "patch": "@@ -8,7 +8,7 @@\n from dynamiq.callbacks.tracing import RunStatus\n from dynamiq.connections import Exa\n from dynamiq.flows import Flow\n-from dynamiq.nodes.tools.exa_search import ExaTool, QueryType\n+from dynamiq.nodes.tools.exa_search import ContentsExtrasOptions, ContentsRequest, ExaTool, QueryType\n from dynamiq.runnables import RunnableConfig, RunnableResult, RunnableStatus\n from dynamiq.utils import JsonWorkflowEncoder\n \n@@ -237,3 +237,31 @@ def test_exa_agent_output_includes_notices(mock_requests, mock_exa_response):\n \n     assert result.status == RunnableStatus.SUCCESS\n     assert notice in result.output[\"content\"]\n+\n+\n+def test_exa_contents_extras_included_in_agent_and_standard_output(mock_requests, mock_exa_response):\n+    extras = {\n+        \"links\": [\"https://example.com/related-1\", \"https://example.com/related-2\"],\n+        \"imageLinks\": [\"https://example.com/diagram.png\"],\n+    }\n+    mock_exa_response[\"results\"][0][\"extras\"] = extras\n+    contents = ContentsRequest(extras=ContentsExtrasOptions(links=2, image_links=1))\n+\n+    agent_tool = ExaTool(connection=Exa(api_key=\"test_key\"), is_optimized_for_agents=True)\n+    agent_result = agent_tool.run({\"query\": \"transformer architectures\", \"contents\": contents})\n+\n+    assert agent_result.status == RunnableStatus.SUCCESS\n+    assert mock_requests.call_args.kwargs[\"json\"][\"contents\"][\"extras\"] == {\"links\": 2, \"imageLinks\": 1}\n+    assert \"https://example.com/related-1\" in agent_result.output[\"content\"]\n+    assert \"https://example.com/related-2\" in agent_result.output[\"content\"]\n+    assert \"https://example.com/diagram.png\" in agent_result.output[\"content\"]\n+    assert agent_result.output[\"sources\"][0][\"extras\"] == extras\n+    assert \"extras\" not in agent_result.output[\"sources\"][1]\n+\n+    standard_tool = ExaTool(connection=Exa(api_key=\"test_key\"), is_optimized_for_agents=False)\n+    standard_result = standard_tool.run({\"query\": \"transformer architectures\", \"contents\": contents})\n+\n+    assert standard_result.status == RunnableStatus.SUCCESS\n+    formatted = standard_result.output[\"content\"][\"result\"]\n+    assert \"https://example.com/related-1\" in formatted\n+    assert \"https://example.com/diagram.png\" in formatted"
+  }
+ ],
+ "test_files": [
+  "tests/integration/nodes/tools/test_exa.py"
+ ]
+}

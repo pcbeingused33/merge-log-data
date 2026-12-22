@@ -1,0 +1,39 @@
+{
+ "repo": "FlowFuse/node-red-dashboard",
+ "number": 2461,
+ "url": "https://github.com/FlowFuse/node-red-dashboard/pull/2461",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-15T13:08:24Z",
+   "body": "hey, thanks for the PR. \nPlease fix merge conflicts before I review this."
+  },
+  {
+   "role": "contributor",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-16T18:51:26Z",
+   "body": "Hi @pcbeingused33 , thanks for raising this PR. Unfortunately I am pretty sure there are some gaps and unfortunately the approach is not ideal because the `<base>` tag changes far more than the asset URLs, and it doesn't fix the whole problem.\n\n`<base>` applies to every relative URL in the document, not just ours. On a nested page, a ui-template link like `<a href=\"#section2\">` now goes to the dashboard root (and the router then lands on the first page) instead of jumping within the page. Relative `src`/`href` in templates also resolve differently, and only when the first page loaded happened to be nested. That is subtle thing and hard to track down.\n\nAlso, I think this misses the reconnect path. `main.mjs` fetches `_setup` again when the socket drops and uses a URL relative to the current page. In app navigation changes that URL and no `<base>` is added when the first page loaded isn't nested. In other words, if a user opens `/dashboard/home`, navigates to `/dashboard/network/lan` and the connection drops, the check fetches `/dashboard/network/_setup`, gets `index.html` back, the socket is refused with `invalid connection token`, and the page reloads to the dashboard root. FWIW, I think that happens already as is (not introduced or fix in this pr!)\n\nI suspect it needs a router workaround i.e. `createWebHistory('/')` is only there so vue-router ignores a `<base>` that exists for a different reason. The two now depend on each other.\n\nI propose the best way to handle this is to fix it at the root - the client chould resolve server endpoints against the dashboard root, not against the page URL. The client already knows where that is cos the entry bundle is always served from `<dashboard root>/assets/`:\n\n```js\n// main.mjs\n// This bundle is served from <dashboard root>/assets/, so resolve server endpoints against it rather than\n// the page URL, which can be nested (e.g. /dashboard/network/lan) and changes as the user navigates.\n// It stays relative to the page's origin and path prefix, so httpNodeRoot and proxy prefixes keep working.\nconst setupUrl = new URL('../_setup', import.meta.url)\n\nfetch(setupUrl)                                              // initial setup\nfetch(setupUrl, { redirect: 'manual', cache: 'no-cache' })   // reconnect check\n```\n\nThe existing `basePath` derivation from `response.url` works unchanged, and the built bundle already uses `import.meta.url` for its own asset URLs.\n\nWith that in place, your original idea of rewriting the `./` URLs in `index.html` is enough on the server side. The only reason it didn't work was the `_setup` fetch. The rewrite only touches the HTML's own `src`/`href` attributes, so no `<base>` is needed and `router.mjs` can stay as it is:\n\n```js\nuiShared.app.get(config.path + '/*', uiShared.httpMiddleware, (req, res, next) => {\n    const indexFile = path.join(__dirname, '../../dist/index.html')\n    // index.html refers to its assets relative to the dashboard root (./assets/...). For a page\n    // nested more than one level deep (e.g. /dashboard/network/lan), point them back up to the root.\n    // Kept relative so that httpNodeRoot and proxy prefixes keep working.\n    const levels = req.path.slice(config.path.length).split('/').length - 2\n    if (levels < 1) {\n        return res.sendFile(indexFile)\n    }\n    fs.readFile(indexFile, 'utf8', (err, html) => {\n        if (err) {\n            return next(err)\n        }\n        res.type('html').send(html.replace(/(\\s(?:src|href)=[\"'])\\.\\//g, '$1' + '../'.repeat(levels)))\n    })\n})\n```\n\nTrailing slashes are already redirected away by the middleware above it, so `levels` only counts real page segments. \n\n<br>\n\nWhy I prefer this:\n\n- Nested reloads work at any depth, with or without a query string, and behind a proxy that adds a path prefix.\n- The reconnect check always hits the real `_setup`, wherever the user has navigated to.\n- User templates behave exactly as they do today, anchors included.\n- If the rewrite ever stopped matching, the result is today's behaviour, not a new one.\n\nYour three new tests in `ui_base.spec.js` should pass as they are with this change, so they can stay. \n\nWould you be happy to rework the PR along these lines?"
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-22T11:08:28Z",
+   "body": "I checked your PR (merged with current main), with and without `httpNodeRoot`, direct and behind a path-prefix proxy\n\n- Nested pages load and reload at each depth I tried, with and without a query string\n- The client reconnects after a Node-RED restart and stays on the nested page\n- Anchors and relative URLs in a ui-template still resolve against the page\n\nApproving."
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-16T19:17:54Z",
+   "body": "Thanks @Steve-Mcl, that's a much better fix. I missed both the effect of `<base>` on template links and the reconnect path. Reworked along the lines you suggested:\n\n- `main.mjs` resolves `_setup` with `new URL('../_setup', import.meta.url)`, for both the initial fetch and the reconnect check\n- `ui_base.js` rewrites the `./` in the `src`/`href` of `index.html` for nested pages, no `<base>`\n- `router.mjs` is back to how it is on main\n\nYour three tests stay (the helper no longer looks for a `<base>`), plus one asserting that no `<base>` is added. I also checked that the production build leaves `new URL(\"../_setup\", import.meta.url)` as is, to be resolved at runtime.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-16T19:18:12Z",
+   "body": "Thanks @Steve-Mcl, that's a much better fix. I missed both the effect of `<base>` on template links and the reconnect path. Reworked along the lines you suggested:\n\n- `main.mjs` resolves `_setup` with `new URL('../_setup', import.meta.url)`, for both the initial fetch and the reconnect check\n- `ui_base.js` rewrites the `./` in the `src`/`href` of `index.html` for nested pages, no `<base>`\n- `router.mjs` is back to how it is on main\n\nYour three tests stay (the helper no longer looks for a `<base>`), plus one asserting that no `<base>` is added. I also checked that the production build leaves `new URL(\"../_setup\", import.meta.url)` as is, to be resolved at runtime.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

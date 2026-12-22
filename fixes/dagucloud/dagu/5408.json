@@ -1,0 +1,26 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 5408,
+ "url": "https://github.com/dagucloud/dagu/pull/5408",
+ "title": "fix(llm): keep large integers in Gemini tool results",
+ "merged_at": "2026-12-22T05:48:34Z",
+ "files": [
+  {
+   "filename": "internal/llm/providers/gemini/gemini.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 3,
+   "patch": "@@ -296,9 +296,11 @@ func (p *Provider) processMessages(reqMessages []llm.Message) (*systemInstructio\n \t\t\t// Gemini uses functionResponse part for tool results\n \t\t\t// The response should be a map or the raw content\n \t\t\tvar response any = map[string]string{\"result\": m.Content}\n-\t\t\t// Try to parse as JSON\n-\t\t\tvar jsonResponse map[string]any\n-\t\t\tif err := json.Unmarshal([]byte(m.Content), &jsonResponse); err == nil && jsonResponse != nil {\n+\t\t\t// Try to parse as JSON. Raw values go out as written, so invalid\n+\t\t\t// UTF-8 is replaced first to keep the request valid.\n+\t\t\tvar jsonResponse map[string]json.RawMessage\n+\t\t\ttext := strings.ToValidUTF8(m.Content, \"\\uFFFD\")\n+\t\t\tif err := json.Unmarshal([]byte(text), &jsonResponse); err == nil && jsonResponse != nil {\n \t\t\t\tresponse = jsonResponse\n \t\t\t}\n \t\t\tname := m.Name"
+  },
+  {
+   "filename": "internal/llm/providers/gemini/gemini_test.go",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 3,
+   "patch": "@@ -11,6 +11,7 @@ import (\n \t\"net/http/httptest\"\n \t\"strings\"\n \t\"testing\"\n+\t\"unicode/utf8\"\n \n \t\"github.com/dagucloud/dagu/v2/internal/llm\"\n \t\"github.com/stretchr/testify/assert\"\n@@ -819,8 +820,8 @@ func TestStreamResponse_PromptBlocked(t *testing.T) {\n \tassert.Equal(t, 12, got[0].Usage.PromptTokens)\n }\n \n-// Integers beyond float64 precision, such as record IDs, must survive both\n-// reading a tool call and sending it back in the history.\n+// Integers beyond float64 precision, such as record IDs, must survive reading\n+// a tool call and sending it and its result back in the history.\n func TestToolCallArguments_PreserveLargeIntegers(t *testing.T) {\n \tt.Parallel()\n \n@@ -847,13 +848,35 @@ func TestToolCallArguments_PreserveLargeIntegers(t *testing.T) {\n \t\t\tID: \"call_0\", Type: \"function\",\n \t\t\tFunction: llm.ToolCallFunction{Name: \"get_order\", Arguments: `{\"order_id\":9007199254740993}`},\n \t\t}}},\n-\t\tllm.Message{Role: llm.RoleTool, ToolCallID: \"call_0\", Content: \"shipped\"},\n+\t\tllm.Message{Role: llm.RoleTool, ToolCallID: \"call_0\", Content: `{\"parent_id\":9007199254740995}`},\n \t)\n \tconcrete, ok := provider.(*Provider)\n \trequire.True(t, ok)\n \tbody, err := concrete.buildRequestBody(req)\n \trequire.NoError(t, err)\n \tassert.Contains(t, string(body), `\"order_id\":9007199254740993`)\n+\tassert.Contains(t, string(body), `\"parent_id\":9007199254740995`)\n+}\n+\n+// A tool result object keeps its values as written, so its invalid UTF-8\n+// must still be replaced for the request to stay valid JSON text.\n+func TestBuildRequestBody_ToolResultInvalidUTF8(t *testing.T) {\n+\tt.Parallel()\n+\n+\tprovider := &Provider{config: llm.Config{APIKey: \"test-key\"}}\n+\tbody, err := provider.buildRequestBody(&llm.ChatRequest{\n+\t\tModel: \"gemini-2.5-flash\",\n+\t\tMessages: []llm.Message{\n+\t\t\t{Role: llm.RoleUser, Content: \"read the file\"},\n+\t\t\t{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{\n+\t\t\t\t{ID: \"call_0\", Type: \"function\", Function: llm.ToolCallFunction{Name: \"read_file\", Arguments: `{}`}},\n+\t\t\t}},\n+\t\t\t{Role: llm.RoleTool, ToolCallID: \"call_0\", Content: \"{\\\"name\\\":\\\"caf\\xe9\\\"}\"},\n+\t\t},\n+\t})\n+\trequire.NoError(t, err)\n+\tassert.True(t, utf8.Valid(body))\n+\tassert.Contains(t, string(body), \"\\\"name\\\":\\\"caf\\uFFFD\\\"\")\n }\n \n func TestToolCallsAndResponses_AvoidNullJSONObjects(t *testing.T) {"
+  }
+ ],
+ "test_files": [
+  "internal/llm/providers/gemini/gemini_test.go"
+ ]
+}

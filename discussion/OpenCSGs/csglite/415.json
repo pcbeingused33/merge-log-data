@@ -1,0 +1,77 @@
+{
+ "repo": "OpenCSGs/csglite",
+ "number": 415,
+ "url": "https://github.com/OpenCSGs/csglite/pull/415",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-20T04:11:52Z",
+   "body": ""
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-20T05:08:49Z",
+   "body": ""
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-20T05:08:58Z",
+   "body": ""
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-20T05:09:07Z",
+   "body": ""
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-22T02:36:14Z",
+   "body": "LGTM, thanks for the contribution"
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "collaborator",
+   "path": "internal/server/usage.go",
+   "created_at": "2026-12-20T04:11:52Z",
+   "body": "[P0] `streamUsageCapture` only retains the last 64 KB (`c.tail`), dropping `message_start` cache tokens on longer Anthropic SSE streams\n\nIn the Anthropic Messages SSE protocol, `input_tokens`, `cache_creation_input_tokens`, and `cache_read_input_tokens` are sent in the initial `message_start` event at the beginning of the stream, while `message_delta` at the end typically contains only `output_tokens`. Because `streamUsageCapture.Write` keeps only the trailing `observabilityUsageTailLimit` (64 KB) in `c.tail`, any streamed response larger than 64 KB (common for code generation or extended thinking) evicts `message_start` before `capture.anthropicUsage()` runs. `capturedInput` then becomes `0`, silently falling back to the local character estimate and dropping all cache input tokens.\n\nThis directly breaks the PR's core promise of recording Anthropic cache input tokens on native `/v1/messages` streams for real-world responses, and the added streaming tests only send tiny payloads well under 64 KB.\n\nSuggested fix: Retain the head of the stream as well as the tail (like `observationResponseWriter` keeps `body` + `usageTail`), or incrementally parse and merge SSE usage events as chunks arrive in `streamUsageCapture.Write`. Add a streaming test with >64 KB of `content_block_delta` events between `message_start` and `message_delta` verifying that `cache_creation_input_tokens` and `cache_read_input_tokens` are preserved."
+  },
+  {
+   "role": "collaborator",
+   "path": "internal/server/handlers_anthropic.go",
+   "created_at": "2026-12-20T04:11:52Z",
+   "body": "[P1] `observabilityMiddleware` still omits `cache_creation_input_tokens` when `cache_read_input_tokens` is absent, overwriting `snapshot.inputTokens` and diverging from `s.apiUsage`\n\nIn the `\"creation cache tokens only\"` scenario (`input_tokens: 10, cache_creation_input_tokens: 200`, no `cache_read_input_tokens`), `tryNativeAnthropicMessages` records `210` in `s.apiUsage` and `observationFromContext.setUsage(...)`. However, when `observabilityMiddleware` finalizes the request (`internal/server/observability.go`), `updateObservationResponseUsage` only sums `inputTokens + readTokens + creationTokens` into `eligibleTokens` under `case hasAnthropicRead:`. When `cache_read_input_tokens` is absent, it falls into `case hasNestedRead || hasCreation:` which sets `eligibleTokens = inputTokens` (`10`), and `observabilityMiddleware` then overwrites `snapshot.inputTokens` with `responseUsage.inputTokens` (`10`) and takes `max(10, 10) = 10` (or `0` if `input_tokens: 0, cache_creation_input_tokens: 200`).\n\nAs a result, observability request logs and cost calculations disagree with `s.apiUsage` for the exact cache-creation-only case tested in this PR. The unit tests invoke `tryNativeAnthropicMessages` directly without `observabilityMiddleware`, so this divergence is not caught.\n\nSuggested fix: Track Anthropic `cache_creation_input_tokens` separately (`hasAnthropicCreation`) in `updateObservationResponseUsage` (`internal/server/observability.go`) so `eligibleTokens` includes `inputTokens + readTokens + creationTokens` whenever either `hasAnthropicRead` or `hasAnthropicCreation` is true, and add a test covering `observabilityMiddleware` with `cache_creation_input_tokens` only."
+  },
+  {
+   "role": "collaborator",
+   "path": "pkg/api/anthropic.go",
+   "created_at": "2026-12-20T04:11:52Z",
+   "body": "[P1] `openapi/local-api.json` and embedded `internal/server/static/openapi/local-api.json` were not updated for the new `AnthropicUsage` fields\n\n`components.schemas.AnthropicUsage` in `openapi/local-api.json` sets `\"additionalProperties\": false` and only declares `input_tokens` and `output_tokens`. Adding `cache_creation_input_tokens` and `cache_read_input_tokens` to `api.AnthropicUsage` without updating the OpenAPI spec causes schema drift and causes strict OpenAPI validators to reject responses containing these fields.\n\nThis violates `docs/agent-guidelines/api-swagger-sync.md` (*\"Any change to local HTTP APIs must update Swagger/OpenAPI in the same task... request/response shape changes on existing endpoints\"*). Existing `openapi_sync_test.go` checks routes and source-vs-static parity rather than Go struct fields against JSON schemas.\n\nSuggested fix: Add optional integer properties `cache_creation_input_tokens` and `cache_read_input_tokens` under `components.schemas.AnthropicUsage.properties` in both `openapi/local-api.json` and `internal/server/static/openapi/local-api.json`, and run `go test ./internal/server`."
+  },
+  {
+   "role": "author",
+   "path": "internal/server/usage.go",
+   "created_at": "2026-12-20T05:08:49Z",
+   "body": "Fixed. `streamUsageCapture` now keeps the first 64 KB of the stream as well as the tail, so `message_start` survives long responses. Added a streaming case with well over 64 KB of deltas. Also reverted the earlier change to the OpenAI-path `usage()` to keep the diff scoped to native Anthropic streams.\n\nThis comment was drafted with AI assistance.\n"
+  },
+  {
+   "role": "author",
+   "path": "internal/server/handlers_anthropic.go",
+   "created_at": "2026-12-20T05:08:58Z",
+   "body": "Fixed. `updateObservationResponseUsage` now includes cache tokens in the eligible input when `cache_creation_input_tokens` is present without `cache_read_input_tokens`. Added a test that goes through `observabilityMiddleware`.\n\nThis comment was drafted with AI assistance.\n"
+  },
+  {
+   "role": "author",
+   "path": "pkg/api/anthropic.go",
+   "created_at": "2026-12-20T05:09:07Z",
+   "body": "Added both optional properties to `AnthropicUsage` in `openapi/local-api.json` and the embedded copy.\n\nThis comment was drafted with AI assistance.\n"
+  }
+ ],
+ "comments": []
+}

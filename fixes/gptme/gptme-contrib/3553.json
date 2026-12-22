@@ -1,0 +1,26 @@
+{
+ "repo": "gptme/gptme-contrib",
+ "number": 3553,
+ "url": "https://github.com/gptme/gptme-contrib/pull/3553",
+ "title": "fix(pr-watch): parse HTTP-date and malformed Retry-After headers",
+ "merged_at": "2026-12-20T21:41:40Z",
+ "files": [
+  {
+   "filename": "scripts/github/pr-watch.py",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 2,
+   "patch": "@@ -75,6 +75,8 @@\n \"\"\"\n \n import argparse\n+import datetime\n+import email.utils\n import html\n import http.client\n import json\n@@ -204,15 +206,35 @@ def get_all(self, path: str, key: str | None = None) -> list[Any]:\n             page += 1\n \n \n+def _parse_retry_after(value: str) -> float | None:\n+    \"\"\"Parse a Retry-After header (delay-seconds or HTTP-date per RFC 9110).\"\"\"\n+    try:\n+        return max(0.0, float(value))\n+    except ValueError:\n+        pass\n+    try:\n+        dt = email.utils.parsedate_to_datetime(value)\n+    except (TypeError, ValueError):\n+        return None\n+    if dt.tzinfo is None:\n+        dt = dt.replace(tzinfo=datetime.timezone.utc)\n+    return max(0.0, dt.timestamp() - time.time())\n+\n+\n def rate_limit_wait(e: Exception) -> float | None:\n     \"\"\"Seconds to wait if e is a primary/secondary rate-limit response, else None.\"\"\"\n     if not isinstance(e, urllib.error.HTTPError) or e.code not in (403, 429):\n         return None\n     h = e.headers\n     if h.get(\"Retry-After\"):\n-        return float(h[\"Retry-After\"])\n+        wait = _parse_retry_after(h[\"Retry-After\"])\n+        if wait is not None:\n+            return wait\n     if h.get(\"X-RateLimit-Remaining\") == \"0\" and h.get(\"X-RateLimit-Reset\"):\n-        return max(0.0, float(h[\"X-RateLimit-Reset\"]) - time.time()) + 1\n+        try:\n+            return max(0.0, float(h[\"X-RateLimit-Reset\"]) - time.time()) + 1\n+        except ValueError:\n+            pass\n     if e.code == 429:\n         return 60.0\n     # Secondary (abuse) limits can be a bare 403 with quota left; GitHub says wait >= 60 s."
+  },
+  {
+   "filename": "tests/test_pr_watch.py",
+   "status": "modified",
+   "additions": 41,
+   "deletions": 0,
+   "patch": "@@ -1007,3 +1007,44 @@ def test_startup_rate_limit_with_zero_retry_after_does_not_spin(\n     assert cap.err.count(\"rate limited; waiting 1s\") == 3\n     assert clock.now == 1003.0\n     assert cap.out.startswith(\"WATCH o/r#1 open\")\n+\n+\n+def test_rate_limit_wait_retry_after_http_date(\n+    monkeypatch: pytest.MonkeyPatch,\n+) -> None:\n+    # FakeClock starts at 1000.0 (1970-01-01 00:16:40 GMT); 00:17:20 GMT is 40s later.\n+    monkeypatch.setattr(pr_watch, \"time\", FakeClock())\n+    err = http_error(429, {\"Retry-After\": \"Thu, 01 Jan 1970 00:17:20 GMT\"})\n+    assert pr_watch.rate_limit_wait(err) == 40.0\n+\n+\n+def test_rate_limit_wait_retry_after_past_http_date(\n+    monkeypatch: pytest.MonkeyPatch,\n+) -> None:\n+    monkeypatch.setattr(pr_watch, \"time\", FakeClock())\n+    err = http_error(429, {\"Retry-After\": \"Thu, 01 Jan 1970 00:16:00 GMT\"})\n+    assert pr_watch.rate_limit_wait(err) == 0.0\n+\n+\n+def test_rate_limit_wait_retry_after_invalid_falls_back(\n+    monkeypatch: pytest.MonkeyPatch,\n+) -> None:\n+    monkeypatch.setattr(pr_watch, \"time\", FakeClock())\n+    err_with_reset = http_error(\n+        403,\n+        {\n+            \"Retry-After\": \"not-a-date\",\n+            \"X-RateLimit-Remaining\": \"0\",\n+            \"X-RateLimit-Reset\": \"1030\",\n+        },\n+    )\n+    assert pr_watch.rate_limit_wait(err_with_reset) == 31.0\n+\n+    err_429 = http_error(429, {\"Retry-After\": \"not-a-date\"})\n+    assert pr_watch.rate_limit_wait(err_429) == 60.0\n+\n+    err_bad_reset = http_error(\n+        429,\n+        {\"X-RateLimit-Remaining\": \"0\", \"X-RateLimit-Reset\": \"not-a-timestamp\"},\n+    )\n+    assert pr_watch.rate_limit_wait(err_bad_reset) == 60.0"
+  }
+ ],
+ "test_files": [
+  "tests/test_pr_watch.py"
+ ]
+}

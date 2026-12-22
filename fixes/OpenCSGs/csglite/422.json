@@ -1,0 +1,40 @@
+{
+ "repo": "OpenCSGs/csglite",
+ "number": 422,
+ "url": "https://github.com/OpenCSGs/csglite/pull/422",
+ "title": "fix(inference): accept SSE lines longer than 64 KiB in chat streams",
+ "merged_at": "2026-12-22T02:37:47Z",
+ "files": [
+  {
+   "filename": "internal/inference/llama.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -1208,6 +1208,7 @@ func (e *llamaEngine) handleStream(body io.Reader, onToken TokenCallback, opts O\n \n func (e *llamaEngine) handleStreamWithCacheUsage(body io.Reader, onToken TokenCallback, opts Options, collector *CacheUsageCollector) (string, error) {\n \tscanner := bufio.NewScanner(body)\n+\tscanner.Buffer(make([]byte, 0, 64*1024), maxSSELineBytes)\n \tvar full strings.Builder\n \tdebugCount := 0\n \tsawDone := false"
+  },
+  {
+   "filename": "internal/inference/openai.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -335,12 +335,17 @@ func (e *openAIEngine) Chat(ctx context.Context, messages []Message, opts Option\n \treturn e.handleJSONResponseWithCacheUsage(resp.Body, collector, opts.OnUsage)\n }\n \n+// maxSSELineBytes caps one SSE line from a backend. A single data: event can\n+// exceed bufio.Scanner's 64 KiB default.\n+const maxSSELineBytes = 8 * 1024 * 1024\n+\n func (e *openAIEngine) handleStream(body io.Reader, onToken TokenCallback) (string, error) {\n \treturn e.handleStreamWithCacheUsage(body, onToken, nil, nil)\n }\n \n func (e *openAIEngine) handleStreamWithCacheUsage(body io.Reader, onToken TokenCallback, collector *CacheUsageCollector, onUsage func(int64, int64)) (string, error) {\n \tscanner := bufio.NewScanner(body)\n+\tscanner.Buffer(make([]byte, 0, 64*1024), maxSSELineBytes)\n \tvar full strings.Builder\n \treasoningOpen := false\n \tsawData, finished := false, false"
+  },
+  {
+   "filename": "internal/inference/remote.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -181,6 +181,7 @@ func (e *remoteEngine) Chat(ctx context.Context, messages []Message, opts Option\n \n func (e *remoteEngine) handleSSEStream(body io.Reader, onToken TokenCallback) (string, error) {\n \tscanner := bufio.NewScanner(body)\n+\tscanner.Buffer(make([]byte, 0, 64*1024), maxSSELineBytes)\n \tvar full strings.Builder\n \n \tfor scanner.Scan() {"
+  },
+  {
+   "filename": "internal/inference/sse_long_line_test.go",
+   "status": "added",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,40 @@\n+package inference\n+\n+import (\n+\t\"strings\"\n+\t\"testing\"\n+)\n+\n+func TestStreamHandlersAcceptLongSSELines(t *testing.T) {\n+\t// Larger than bufio.MaxScanTokenSize (64 KiB).\n+\tlong := strings.Repeat(\"a\", 128*1024)\n+\topenAIStream := `data: {\"choices\":[{\"delta\":{\"content\":\"` + long + `\"}}]}` + \"\\n\\ndata: [DONE]\\n\\n\"\n+\tremoteStream := `data: {\"message\":{\"role\":\"assistant\",\"content\":\"` + long + `\"}}` + \"\\n\\ndata: [DONE]\\n\\n\"\n+\tdiscard := func(string) {}\n+\n+\ttests := []struct {\n+\t\tname   string\n+\t\thandle func() (string, error)\n+\t}{\n+\t\t{\"openai\", func() (string, error) {\n+\t\t\treturn (&openAIEngine{}).handleStream(strings.NewReader(openAIStream), discard)\n+\t\t}},\n+\t\t{\"llama\", func() (string, error) {\n+\t\t\treturn (&llamaEngine{}).handleStream(strings.NewReader(openAIStream), discard, Options{})\n+\t\t}},\n+\t\t{\"remote\", func() (string, error) {\n+\t\t\treturn (&remoteEngine{}).handleSSEStream(strings.NewReader(remoteStream), discard)\n+\t\t}},\n+\t}\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tgot, err := tt.handle()\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatalf(\"stream error: %v\", err)\n+\t\t\t}\n+\t\t\tif got != long {\n+\t\t\t\tt.Fatalf(\"got %d bytes, want %d\", len(got), len(long))\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/inference/sse_long_line_test.go"
+ ]
+}

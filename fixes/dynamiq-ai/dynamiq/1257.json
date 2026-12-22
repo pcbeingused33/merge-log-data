@@ -1,0 +1,26 @@
+{
+ "repo": "dynamiq-ai/dynamiq",
+ "number": 1257,
+ "url": "https://github.com/dynamiq-ai/dynamiq/pull/1257",
+ "title": "fix(storages): negate a multi-condition NOT filter as a whole in Qdrant",
+ "merged_at": "2026-12-22T12:38:22Z",
+ "files": [
+  {
+   "filename": "dynamiq/storages/vector/qdrant/filters.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -57,6 +57,9 @@ def convert_filters_to_qdrant(\n \n         if operator in LOGICAL_OPERATORS:\n             current_filter = convert_filters_to_qdrant(item.get(\"conditions\", []), is_parent_call=False) or []\n+            # Qdrant excludes a point that matches any \"must_not\" entry, so NOT of several conditions is one entry.\n+            if operator == \"NOT\" and len(current_filter) > 1:\n+                current_filter = [models.Filter(must=current_filter)]\n             clause_groups[operator].append(current_filter)\n \n         elif operator in COMPARISON_OPERATORS:"
+  },
+  {
+   "filename": "tests/unit/storages/vector/qdrant/test_filters.py",
+   "status": "modified",
+   "additions": 38,
+   "deletions": 0,
+   "patch": "@@ -211,6 +211,10 @@ def _not(field):\n     return {\"operator\": \"NOT\", \"conditions\": [{\"field\": field, \"operator\": \"==\", \"value\": 1}]}\n \n \n+def _eq(field, value):\n+    return {\"field\": field, \"operator\": \"==\", \"value\": value}\n+\n+\n def _cond(field):\n     return models.FieldCondition(key=f\"metadata.{field}\", match=models.MatchValue(value=1))\n \n@@ -271,3 +275,37 @@ def test_empty_value_list_matches_no_point_for_in_and_every_point_for_not_in(fil\n     )\n \n     assert client.count(\"docs\", count_filter=convert_filters_to_qdrant(filters), exact=True).count == expected\n+\n+\n+@pytest.mark.parametrize(\n+    (\"filters\", \"expected\"),\n+    [\n+        ({\"operator\": \"NOT\", \"conditions\": [_eq(\"team\", \"eng\"), _eq(\"year\", 2024)]}, [1, 2, 3]),\n+        (\n+            {\n+                \"operator\": \"AND\",\n+                \"conditions\": [\n+                    {\"operator\": \"NOT\", \"conditions\": [_eq(\"team\", \"eng\"), _eq(\"year\", 2024)]},\n+                    {\"operator\": \"NOT\", \"conditions\": [_eq(\"team\", \"ops\"), _eq(\"year\", 2023)]},\n+                ],\n+            },\n+            [1, 2],\n+        ),\n+    ],\n+    ids=[\"single-not\", \"repeated-not\"],\n+)\n+def test_not_with_several_conditions_excludes_only_points_matching_all_of_them(filters, expected):\n+    client = QdrantClient(\":memory:\")\n+    client.create_collection(\"docs\", vectors_config=models.VectorParams(size=2, distance=models.Distance.COSINE))\n+    rows = [(\"eng\", 2024), (\"eng\", 2023), (\"ops\", 2024), (\"ops\", 2023)]\n+    client.upsert(\n+        \"docs\",\n+        [\n+            models.PointStruct(id=i, vector=[0.1, 0.2], payload={\"metadata\": {\"team\": team, \"year\": year}})\n+            for i, (team, year) in enumerate(rows)\n+        ],\n+    )\n+\n+    points, _ = client.scroll(\"docs\", scroll_filter=convert_filters_to_qdrant(filters))\n+\n+    assert sorted(point.id for point in points) == expected"
+  }
+ ],
+ "test_files": [
+  "tests/unit/storages/vector/qdrant/test_filters.py"
+ ]
+}

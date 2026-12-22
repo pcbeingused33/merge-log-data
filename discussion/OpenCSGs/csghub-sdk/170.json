@@ -1,0 +1,22 @@
+{
+ "repo": "OpenCSGs/csghub-sdk",
+ "number": 170,
+ "url": "https://github.com/OpenCSGs/csghub-sdk/pull/170",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-22T09:30:18Z",
+   "body": "lgtm"
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-22T09:14:55Z",
+   "body": "[Automated Review]\n\n**结论**：修复正确，可以合并。\n\n## 根因确认\n\n`raise_for_status()` 在 `async with client.stream(...)` 内抛出，退出上下文时 httpx 会关闭响应流；随后 `except httpx.HTTPStatusError` 里再 `await e.response.aread()` 会抛 `httpx.StreamClosed`，被 `except Exception` 吞掉，`err_body` 变成空串，最终只 yield `ERROR: HTTP <code>: `，服务端错误信息丢失。修复把 `aread()` 移到上下文内、`raise_for_status()` 之前，异常处理器直接读已缓存的 `e.response.text`，逻辑正确。\n\n同时确认 `not response.is_success` 与 `raise_for_status()` 的触发条件一致：httpx 0.28.1 的 `raise_for_status()` 对所有非 2xx（含 3xx）都会抛异常，因此不会出现“预读了 body 但没抛异常、后续流被消耗”的情况。\n\n## 验证\n\n- 本地应用本 PR diff 后跑 `pycsghub/test/sandbox_client/test_client.py`：**19 passed**。\n- 把 `pycsghub/sandbox_client/client.py` 还原为 main 后跑同一测试：新增用例 `test_when_streaming_http_error_then_yields_error_body` **失败**（1 failed / 18 passed），确认测试有效。\n- 测试用自定义 `httpx.AsyncByteStream`（close 后抛 `StreamClosed`）+ `MockTransport` 精确复现了原缺陷，并断言输出完整错误 body，覆盖到位。\n\n## 可选建议\n\n1. except 分支里的 `except Exception: err_body = \"\"` 目前静默吞掉异常，原代码这里有一条 warning 日志。建议保留一条 debug/warning（例如“Sandbox exec HTTP error body unreadable …”），便于排查 body 不可读的情况。\n2. 读取错误 body 没有大小上限，极端情况下服务端返回超大错误页会占用内存；一般错误响应很小，可视需要加个上限，非必需。\n3. 上下文内 `aread()` 失败后仍继续 `raise_for_status()`，此时 body 不可读但状态码和请求异常的链路完整，行为合理，无需改动。\n\n## 安全\n\n未发现新增安全风险；错误 body 仍只在本地日志和 CLI 输出中展示。\n"
+  }
+ ]
+}

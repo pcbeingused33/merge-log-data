@@ -1,0 +1,33 @@
+{
+ "repo": "open-multi-agent/open-multi-agent",
+ "number": 815,
+ "url": "https://github.com/open-multi-agent/open-multi-agent/pull/815",
+ "title": "fix(llm): forward options.extraBody in GeminiAdapter.buildConfig",
+ "merged_at": "2026-12-22T04:19:40Z",
+ "files": [
+  {
+   "filename": "docs/providers.md",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 4,
+   "patch": "@@ -176,7 +176,7 @@ targets and are forwarded only where the wire format accepts them.\n | `frequencyPenalty` | `frequency_penalty` | no | yes | yes | no | no | no |\n | `presencePenalty` | `presence_penalty` | no | yes | yes | no | no | no |\n | `parallelToolCalls` | `parallel_tool_calls` | no | yes | yes | no | no | no |\n-| `extraBody` | merged into the request | yes | yes | yes | no | no | yes, into `additionalModelRequestFields` |\n+| `extraBody` | merged into the request | yes | yes | yes | no | yes, into `config` | yes, into `additionalModelRequestFields` |\n \n \"OpenAI and OpenAI-compatible built-ins\" is the `openai` adapter and every\n provider that extends it: `deepseek`, `doubao`, `grok`, `nvidia`, `venice`,\n@@ -246,9 +246,10 @@ ignore a custom value; earlier models accept it. The adapter does not send\n \n `extraBody` is spread between the sampling parameters and the structural fields.\n It can therefore override `temperature`, `topP`, and the rest, but not\n-transport-level fields (`model`, `messages`, `tools`, `stream`, and Anthropic's\n-`system`). Use it for server-specific knobs with no framework field, such as\n-vLLM's `repetition_penalty`.\n+transport-level fields (`model`, `messages`, `tools`, `stream`, Anthropic's\n+`system`, and Gemini's `systemInstruction`, `toolConfig`, `abortSignal`). Use it\n+for server-specific knobs with no framework field, such as vLLM's\n+`repetition_penalty`.\n \n ## Budget ceilings and governed runs\n "
+  },
+  {
+   "filename": "packages/core/src/llm/gemini.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -296,16 +296,21 @@ function buildConfig(\n   options: LLMChatOptions | LLMStreamOptions,\n ): GenerateContentConfig {\n   return {\n+    // Sampling params and thinkingConfig first so extraBody can override them\n+    // (e.g. provider-native thinkingLevel). Structural fields\n+    // (systemInstruction/tools/toolConfig/abortSignal) come after extraBody so\n+    // users cannot accidentally clobber them via extraBody.\n     maxOutputTokens: options.maxTokens ?? 4096,\n     temperature: options.temperature,\n     topP: options.topP,\n     topK: options.topK,\n+    thinkingConfig: toGeminiThinkingConfig(options.thinking),\n+    ...options.extraBody,\n     systemInstruction: options.systemPrompt,\n     tools: options.tools ? toGeminiTools(options.tools) : undefined,\n     toolConfig: options.tools\n       ? { functionCallingConfig: { mode: FunctionCallingConfigMode.AUTO } }\n       : undefined,\n-    thinkingConfig: toGeminiThinkingConfig(options.thinking),\n     abortSignal: options.abortSignal,\n   }\n }"
+  },
+  {
+   "filename": "packages/core/tests/gemini-adapter-contract.test.ts",
+   "status": "modified",
+   "additions": 92,
+   "deletions": 0,
+   "patch": "@@ -963,4 +963,96 @@ describe('GeminiAdapter (contract)', () => {\n       ])\n     })\n   })\n+\n+  // =========================================================================\n+  // extraBody forwarding\n+  // =========================================================================\n+\n+  describe('extraBody forwarding', () => {\n+    it('forwards options.extraBody fields in chat() config', async () => {\n+      mockGenerateContent.mockResolvedValue(makeGeminiResponse([{ text: 'ok' }]))\n+\n+      await adapter.chat(\n+        [textMsg('user', 'hi')],\n+        chatOpts({\n+          extraBody: {\n+            responseMimeType: 'application/json',\n+            seed: 42,\n+          },\n+        }),\n+      )\n+\n+      const config = mockGenerateContent.mock.calls[0][0].config\n+      expect(config.responseMimeType).toBe('application/json')\n+      expect(config.seed).toBe(42)\n+    })\n+\n+    it('forwards options.extraBody fields in stream() config', async () => {\n+      mockGenerateContentStream.mockResolvedValue(\n+        asyncGen([makeGeminiResponse([{ text: 'hi' }])]),\n+      )\n+\n+      await collectEvents(\n+        adapter.stream(\n+          [textMsg('user', 'hi')],\n+          chatOpts({\n+            extraBody: {\n+              responseMimeType: 'application/json',\n+              seed: 7,\n+            },\n+          }),\n+        ),\n+      )\n+\n+      const config = mockGenerateContentStream.mock.calls[0][0].config\n+      expect(config.responseMimeType).toBe('application/json')\n+      expect(config.seed).toBe(7)\n+    })\n+\n+    it('lets extraBody override sampling params while protecting structural fields', async () => {\n+      mockGenerateContent.mockResolvedValue(makeGeminiResponse([{ text: 'ok' }]))\n+      const controller = new AbortController()\n+\n+      await adapter.chat(\n+        [textMsg('user', 'hi')],\n+        chatOpts({\n+          temperature: 0.2,\n+          maxTokens: 512,\n+          systemPrompt: 'real system prompt',\n+          tools: [toolDef('search', 'search docs')],\n+          abortSignal: controller.signal,\n+          extraBody: {\n+            temperature: 0.9,\n+            maxOutputTokens: 2048,\n+            systemInstruction: 'hijacked',\n+            tools: [],\n+            abortSignal: undefined,\n+          },\n+        }),\n+      )\n+\n+      const config = mockGenerateContent.mock.calls[0][0].config\n+      expect(config.temperature).toBe(0.9)\n+      expect(config.maxOutputTokens).toBe(2048)\n+      expect(config.systemInstruction).toBe('real system prompt')\n+      expect(config.tools).toHaveLength(1)\n+      expect(config.abortSignal).toBe(controller.signal)\n+    })\n+\n+    it('preserves extraBody.thinkingConfig when options.thinking is not set', async () => {\n+      mockGenerateContent.mockResolvedValue(makeGeminiResponse([{ text: 'ok' }]))\n+\n+      await adapter.chat(\n+        [textMsg('user', 'hi')],\n+        chatOpts({\n+          extraBody: {\n+            thinkingConfig: { thinkingLevel: 'HIGH' },\n+          },\n+        }),\n+      )\n+\n+      const config = mockGenerateContent.mock.calls[0][0].config\n+      expect(config.thinkingConfig).toEqual({ thinkingLevel: 'HIGH' })\n+    })\n+  })\n })"
+  }
+ ],
+ "test_files": [
+  "packages/core/tests/gemini-adapter-contract.test.ts"
+ ]
+}
