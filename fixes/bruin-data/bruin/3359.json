@@ -1,0 +1,41 @@
+{
+ "repo": "bruin-data/bruin",
+ "number": 3359,
+ "url": "https://github.com/bruin-data/bruin/pull/3359",
+ "title": "fix(jinja): keep literal text in date_format",
+ "merged_at": "2026-12-23T15:07:47Z",
+ "files": [
+  {
+   "filename": "pkg/date/helper.go",
+   "status": "modified",
+   "additions": 53,
+   "deletions": 28,
+   "patch": "@@ -2,6 +2,7 @@ package date\n \n import (\n \t\"errors\"\n+\t\"fmt\"\n \t\"strings\"\n \t\"time\"\n )\n@@ -52,35 +53,59 @@ func ParseTimeWithFormat(input string) (time.Time, string, error) {\n \treturn time.Time{}, \"\", errors.New(\"invalid datetime format\")\n }\n \n-func ConvertPythonDateFormatToGolang(pythonFormat string) string {\n-\treplacements := map[string]string{\n-\t\t\"%Y\": \"2006\",\n-\t\t\"%y\": \"06\",\n-\t\t\"%m\": \"01\",\n-\t\t\"%d\": \"02\",\n-\t\t\"%H\": \"15\",\n-\t\t\"%M\": \"04\",\n-\t\t\"%S\": \"05\",\n-\t\t\"%f\": \"000000\",\n-\t\t\"%z\": \"MST\",\n-\t\t\"%Z\": \"MST\",\n-\t\t\"%a\": \"Mon\",\n-\t\t\"%A\": \"Monday\",\n-\t\t\"%b\": \"Jan\",\n-\t\t\"%B\": \"January\",\n-\t}\n-\tgoFormat := pythonFormat\n-\tfor python, goStr := range replacements {\n-\t\tgoFormat = strings.ReplaceAll(goFormat, python, goStr)\n-\t}\n+// pythonDateFormatToGoLayout maps the directive following a '%' in a\n+// Python strftime format to the equivalent Go reference-time layout.\n+var pythonDateFormatToGoLayout = map[byte]string{\n+\t'Y': \"2006\",\n+\t'y': \"06\",\n+\t'm': \"01\",\n+\t'd': \"02\",\n+\t'H': \"15\",\n+\t'I': \"03\",\n+\t'M': \"04\",\n+\t'S': \"05\",\n+\t'p': \"PM\",\n+\t'f': \"000000\",\n+\t'z': \"Z\",\n+\t'Z': \"Z\",\n+\t'a': \"Mon\",\n+\t'A': \"Monday\",\n+\t'b': \"Jan\",\n+\t'B': \"January\",\n+\t'%': \"%\",\n+}\n \n-\tif strings.Contains(goFormat, \"MST\") {\n-\t\tloc, err := time.LoadLocation(\"\")\n-\t\tif err == nil {\n-\t\t\tz := time.Now().In(loc).Format(\"Z\")\n-\t\t\tgoFormat = strings.ReplaceAll(goFormat, \"MST\", z)\n+// FormatTimeWithPythonFormat formats t according to a Python strftime\n+// format string. Each directive is formatted on its own and every other\n+// character is copied verbatim, so literal text that happens to look like\n+// a Go reference-time element (for example the \"01\" in \"%Y-%m-01\") is\n+// never reinterpreted as a date field. Directives without a Go layout\n+// equivalent are computed directly.\n+func FormatTimeWithPythonFormat(t time.Time, pythonFormat string) string {\n+\tvar sb strings.Builder\n+\tfor i := 0; i < len(pythonFormat); i++ {\n+\t\tif pythonFormat[i] != '%' || i+1 >= len(pythonFormat) {\n+\t\t\tsb.WriteByte(pythonFormat[i])\n+\t\t\tcontinue\n+\t\t}\n+\t\tdirective := pythonFormat[i+1]\n+\t\ti++\n+\t\tswitch directive {\n+\t\tcase 'f':\n+\t\t\t// \"000000\" only means microseconds when it follows a decimal\n+\t\t\t// point in a Go layout, so format it directly instead.\n+\t\t\tfmt.Fprintf(&sb, \"%06d\", t.Nanosecond()/1000)\n+\t\tcase 'j':\n+\t\t\tfmt.Fprintf(&sb, \"%03d\", t.YearDay())\n+\t\tdefault:\n+\t\t\tif layout, ok := pythonDateFormatToGoLayout[directive]; ok {\n+\t\t\t\tsb.WriteString(t.Format(layout))\n+\t\t\t} else {\n+\t\t\t\t// Unknown directive: keep it as written.\n+\t\t\t\tsb.WriteByte('%')\n+\t\t\t\tsb.WriteByte(directive)\n+\t\t\t}\n \t\t}\n \t}\n-\n-\treturn goFormat\n+\treturn sb.String()\n }"
+  },
+  {
+   "filename": "pkg/date/helper_test.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 2,
+   "patch": "@@ -78,8 +78,9 @@ func Test_parseTime(t *testing.T) {\n \t}\n }\n \n-func TestConvertPythonDateFormat(t *testing.T) {\n+func TestFormatTimeWithPythonFormat(t *testing.T) {\n \tt.Parallel()\n+\treference := time.Date(2006, 1, 2, 15, 4, 5, 0, time.UTC)\n \ttests := []struct {\n \t\tinput    string\n \t\texpected string\n@@ -96,12 +97,16 @@ func TestConvertPythonDateFormat(t *testing.T) {\n \t\t\tinput:    \"%a, %d %b %Y %H:%M:%S %z\",\n \t\t\texpected: \"Mon, 02 Jan 2006 15:04:05 Z\",\n \t\t},\n+\t\t{\n+\t\t\tinput:    \"%I:%M %p\",\n+\t\t\texpected: \"03:04 PM\",\n+\t\t},\n \t}\n \n \tfor _, tt := range tests {\n \t\tt.Run(tt.input, func(t *testing.T) {\n \t\t\tt.Parallel()\n-\t\t\tactual := ConvertPythonDateFormatToGolang(tt.input)\n+\t\t\tactual := FormatTimeWithPythonFormat(reference, tt.input)\n \t\t\tassert.Equal(t, tt.expected, actual)\n \t\t})\n \t}"
+  },
+  {
+   "filename": "pkg/jinja/filters.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -160,7 +160,7 @@ func formatDate(e *exec.Evaluator, in *exec.Value, params *exec.VarArgs) *exec.V\n \t// add the days\n \tformat := params.Args[0].String()\n \n-\treturn exec.AsValue(parsed.Format(date.ConvertPythonDateFormatToGolang(format)))\n+\treturn exec.AsValue(date.FormatTimeWithPythonFormat(parsed, format))\n }\n \n func truncateYear(e *exec.Evaluator, in *exec.Value, params *exec.VarArgs) *exec.Value {"
+  },
+  {
+   "filename": "pkg/jinja/jinja_test.go",
+   "status": "modified",
+   "additions": 66,
+   "deletions": 0,
+   "patch": "@@ -12,6 +12,8 @@ import (\n \t\"github.com/stretchr/testify/require\"\n )\n \n+const literalFormatDate = \"2026-12-21\"\n+\n func TestJinjaRenderer_RenderQuery(t *testing.T) {\n \tt.Parallel()\n \n@@ -49,6 +51,70 @@ func TestJinjaRenderer_RenderQuery(t *testing.T) {\n \t\t\t},\n \t\t\twant: \"2022/02/03 05:12:05\",\n \t\t},\n+\t\t{\n+\t\t\tname:  \"date_format with literal day in format\",\n+\t\t\tquery: \"{{ date | date_format('%Y-%m-01') }}\",\n+\t\t\targs: Context{\n+\t\t\t\t\"date\": literalFormatDate,\n+\t\t\t},\n+\t\t\twant: \"2026-12-01\",\n+\t\t},\n+\t\t{\n+\t\t\tname:  \"date_format with literal year and month in format\",\n+\t\t\tquery: \"{{ date | date_format('%Y-01-01') }}\",\n+\t\t\targs: Context{\n+\t\t\t\t\"date\": literalFormatDate,\n+\t\t\t},\n+\t\t\twant: \"2026-01-01\",\n+\t\t},\n+\t\t{\n+\t\t\tname:  \"date_format with literal time in format\",\n+\t\t\tquery: \"{{ date | date_format('%Y-%m-%d 23:59:59') }}\",\n+\t\t\targs: Context{\n+\t\t\t\t\"date\": \"2026-12-21 21:10:09\",\n+\t\t\t},\n+\t\t\twant: \"2026-12-21 23:59:59\",\n+\t\t},\n+\t\t{\n+\t\t\tname:  \"date_format with literal digits in format\",\n+\t\t\tquery: \"{{ date | date_format('v2/%Y/%m') }}\",\n+\t\t\targs: Context{\n+\t\t\t\t\"date\": literalFormatDate,\n+\t\t\t},\n+\t\t\twant: \"v2/2026/12\",\n+\t\t},\n+\t\t{\n+\t\t\tname:  \"date_format with literal layout-like text in format\",\n+\t\t\tquery: \"{{ date | date_format('%Y 2006 Jan') }}\",\n+\t\t\targs: Context{\n+\t\t\t\t\"date\": literalFormatDate,\n+\t\t\t},\n+\t\t\twant: \"2026 2006 Jan\",\n+\t\t},\n+\t\t{\n+\t\t\tname:  \"date_format day of year\",\n+\t\t\tquery: \"{{ date | date_format('%Y-%j') }}\",\n+\t\t\targs: Context{\n+\t\t\t\t\"date\": literalFormatDate,\n+\t\t\t},\n+\t\t\twant: \"2026-355\",\n+\t\t},\n+\t\t{\n+\t\t\tname:  \"date_format 12-hour clock\",\n+\t\t\tquery: \"{{ date | date_format('%I:%M %p') }}\",\n+\t\t\targs: Context{\n+\t\t\t\t\"date\": \"2026-12-21 21:10:09\",\n+\t\t\t},\n+\t\t\twant: \"09:10 PM\",\n+\t\t},\n+\t\t{\n+\t\t\tname:  \"date_format literal percent\",\n+\t\t\tquery: \"{{ date | date_format('%Y%%') }}\",\n+\t\t\targs: Context{\n+\t\t\t\t\"date\": literalFormatDate,\n+\t\t\t},\n+\t\t\twant: \"2026%\",\n+\t\t},\n \t\t{\n \t\t\tname:  \"multiple variables\",\n \t\t\tquery: \"set analysis_end_date = '{{ ds }}'::date and '{{testVar}}' == 'testvar' and another date {{    ds }}\","
+  }
+ ],
+ "test_files": [
+  "pkg/date/helper_test.go",
+  "pkg/jinja/jinja_test.go"
+ ]
+}

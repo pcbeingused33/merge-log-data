@@ -1,0 +1,33 @@
+{
+ "repo": "gopasspw/gopass",
+ "number": 3855,
+ "url": "https://github.com/gopasspw/gopass/pull/3855",
+ "title": "fix(insert): keep key=value arguments when reading from stdin",
+ "merged_at": "2026-12-23T18:46:21Z",
+ "files": [
+  {
+   "filename": "internal/action/handler_shims.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -62,7 +62,7 @@ func (s *Action) insert(ctx context.Context, cmd *cli.Command, name, key string,\n }\n \n func (s *Action) insertStdin(ctx context.Context, name string, content []byte, appendTo bool) error {\n-\treturn s.secrets.insertStdin(ctx, name, content, appendTo)\n+\treturn s.secrets.insertStdin(ctx, name, content, appendTo, nil)\n }\n \n func (s *Action) insertYAML(ctx context.Context, name, key string, content []byte, kvps map[string]string) error {"
+  },
+  {
+   "filename": "internal/action/insert.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 2,
+   "patch": "@@ -16,6 +16,7 @@ import (\n \t\"github.com/gopasspw/gopass/pkg/debug\"\n \t\"github.com/gopasspw/gopass/pkg/gopass\"\n \t\"github.com/gopasspw/gopass/pkg/gopass/secrets\"\n+\t\"github.com/gopasspw/gopass/pkg/gopass/secrets/secparse\"\n \t\"github.com/gopasspw/gopass/pkg/termio\"\n \t\"github.com/urfave/cli/v3\"\n )\n@@ -91,7 +92,7 @@ func (s *secretHandler) insert(ctx context.Context, cmd *cli.Command, name, key\n \t\t\treturn exit.Error(exit.Aborted, nil, \"not overwriting your current secret\")\n \t\t}\n \n-\t\treturn s.insertStdin(ctx, name, content, appending)\n+\t\treturn s.insertStdin(ctx, name, content, appending, kvps)\n \t}\n \n \t// don't check if it's force anyway.\n@@ -112,7 +113,7 @@ func (s *secretHandler) insert(ctx context.Context, cmd *cli.Command, name, key\n \treturn s.insertSingle(ctx, name, pw, kvps)\n }\n \n-func (s *secretHandler) insertStdin(ctx context.Context, name string, content []byte, appendTo bool) error {\n+func (s *secretHandler) insertStdin(ctx context.Context, name string, content []byte, appendTo bool, kvps map[string]string) error {\n \tvar sec gopass.Secret = secrets.ParseAKV(content)\n \n \tif appendTo && s.Store.Exists(ctx, name) {\n@@ -123,6 +124,18 @@ func (s *secretHandler) insertStdin(ctx context.Context, name string, content []\n \t\t}\n \t}\n \n+\tif len(kvps) > 0 {\n+\t\t// parse the complete content, so that YAML is updated as YAML and\n+\t\t// keys that were just appended are found.\n+\t\tvar err error\n+\t\tsec, err = secparse.Parse(sec.Bytes())\n+\t\tif err != nil {\n+\t\t\treturn exit.Error(exit.Unknown, err, \"failed to parse secret %q: %s\", name, err)\n+\t\t}\n+\n+\t\tsetMetadata(sec, kvps)\n+\t}\n+\n \tif err := s.Store.Set(ctx, name, sec); err != nil {\n \t\tif !errors.Is(err, store.ErrMeaninglessWrite) {\n \t\t\treturn exit.Error(exit.Encrypt, err, \"failed to set %q: %s\", name, err)"
+  },
+  {
+   "filename": "internal/action/insert_test.go",
+   "status": "modified",
+   "additions": 49,
+   "deletions": 0,
+   "patch": "@@ -177,6 +177,55 @@ func TestInsertStdin(t *testing.T) {\n \tibuf.Reset()\n \tbuf.Reset()\n \n+\t// key-value pairs from the command line\n+\tfor _, tc := range []struct {\n+\t\tname  string\n+\t\tflags map[string]string\n+\t\told   string\n+\t\tin    string\n+\t\twant  string\n+\t}{\n+\t\t{\n+\t\t\tname: \"new\",\n+\t\t\tin:   \"foobar\\n\",\n+\t\t\twant: \"foobar\\nuser: bob\\n\",\n+\t\t},\n+\t\t{\n+\t\t\tname: \"existing-key\",\n+\t\t\tin:   \"foobar\\nuser: alice\\nother: meh\\n\",\n+\t\t\twant: \"foobar\\nuser: bob\\nother: meh\\n\",\n+\t\t},\n+\t\t{\n+\t\t\tname: \"yaml-nested-key\",\n+\t\t\tin:   \"foobar\\n---\\nnested:\\n  user: alice\\n\",\n+\t\t\twant: \"foobar\\n---\\nnested:\\n  user: alice\\nuser: bob\\n\",\n+\t\t},\n+\t\t{\n+\t\t\tname:  \"append\",\n+\t\t\tflags: map[string]string{\"append\": \"true\"},\n+\t\t\told:   \"foobar\\nother: meh\\n\",\n+\t\t\tin:    \"user: alice\\n\",\n+\t\t\twant:  \"foobar\\nother: meh\\nuser: bob\\n\",\n+\t\t},\n+\t} {\n+\t\tt.Run(\"key=value \"+tc.name, func(t *testing.T) {\n+\t\t\tdefer ibuf.Reset()\n+\n+\t\t\tif tc.old != \"\" {\n+\t\t\t\tibuf.WriteString(tc.old)\n+\t\t\t\trequire.NoError(t, act.Insert(ctx, gptest.CliCtx(ctx, t, tc.name)))\n+\t\t\t\tibuf.Reset()\n+\t\t\t}\n+\n+\t\t\tibuf.WriteString(tc.in)\n+\t\t\trequire.NoError(t, act.Insert(ctx, gptest.CliCtxWithFlags(ctx, t, tc.flags, tc.name, \"user=bob\")))\n+\n+\t\t\tsec, err := act.Store.Get(ctx, tc.name)\n+\t\t\trequire.NoError(t, err)\n+\t\t\tassert.Equal(t, tc.want, string(sec.Bytes()))\n+\t\t})\n+\t}\n+\n \t// key\n \tctx = ctxutil.WithInteractive(ctx, false)\n \tfor _, in := range []string{\"foobar\", \"foobar\\n\", \"foobar\\r\\n\"} {"
+  }
+ ],
+ "test_files": [
+  "internal/action/insert_test.go"
+ ]
+}

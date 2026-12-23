@@ -1,0 +1,33 @@
+{
+ "repo": "CodeGraphContext/CodeGraphContext",
+ "number": 1992,
+ "url": "https://github.com/CodeGraphContext/CodeGraphContext/pull/1992",
+ "title": "fix(indexing): honor MAX_DEPTH when discovering files",
+ "merged_at": "2026-12-23T21:09:38Z",
+ "files": [
+  {
+   "filename": "docs/docs/reference/config.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -122,6 +122,7 @@ cgc config set ALLOW_DB_DELETION false\n | Config Key | Default | Description |\n | :--- | :--- | :--- |\n | **`MAX_FILE_SIZE_MB`** | `10` | Skips source files exceeding this size limit (in Megabytes). |\n+| **`MAX_DEPTH`** | `unlimited` | Maximum directory depth while indexing. `1` keeps only files in the indexed directory; `2` also includes files in its immediate subdirectories. `unlimited` walks the whole tree. A blank, non-numeric, or non-positive value is treated as `unlimited`. |\n | **`IGNORE_TEST_FILES`** | `false` | When `true`, indexing and watch skip files under `test/`, `tests/`, or `__tests__/` within the index root, and filenames such as `test_app.py`, `app_test.go`, `app.test.ts`, and `app.spec.ts`. Matching is case-insensitive. |\n | **`IGNORE_HIDDEN_FILES`** | `true` | When `true`, skips dotfiles and hidden folders (e.g., `.github/`). |\n | **`INDEX_VARIABLES`** | `true` | Extracts variable assignments into the graph. Set to `false` for smaller graph database sizes. |"
+  },
+  {
+   "filename": "src/codegraphcontext/tools/indexing/discovery.py",
+   "status": "modified",
+   "additions": 48,
+   "deletions": 2,
+   "patch": "@@ -24,15 +24,39 @@\n })\n \n \n+def _index_depth_limit(raw: Optional[str]) -> Optional[int]:\n+    \"\"\"Positive ``MAX_DEPTH``, or None when the walk stays unbounded.\n+\n+    Depth is the number of directories from the indexed path down to the\n+    file: 1 keeps files in that directory only, 2 also keeps files in its\n+    immediate subdirectories. ``unlimited``, blank, and non-positive or\n+    non-numeric values do not cap the walk (the historical default).\n+    \"\"\"\n+    if raw is None:\n+        return None\n+    text = str(raw).strip().lower()\n+    if text in (\"\", \"unlimited\"):\n+        return None\n+    try:\n+        depth = int(text)\n+    except ValueError:\n+        return None\n+    if depth <= 0:\n+        return None\n+    return depth\n+\n+\n def safe_walk(\n     path: Path,\n     spec: Optional[Any] = None,\n     ignore_dirs: Optional[Set[str]] = None,\n     ignore_root: Optional[Path] = None,\n+    max_depth: Optional[int] = None,\n ) -> List[Path]:\n     \"\"\"Recursively find files under path while:\n     1. Pruning directories early if they match ignore_dirs or spec (avoiding walking into ignored directories).\n-    2. Logging and recovering from PermissionError / OSError.\n+    2. Stopping at ``max_depth`` directory levels (None = no limit).\n+    3. Logging and recovering from PermissionError / OSError.\n     \"\"\"\n     if not path.exists():\n         return []\n@@ -53,6 +77,20 @@ def onerror(err: OSError):\n     for root_str, dirs, files in os.walk(str(path), topdown=True, onerror=onerror):\n         root_path = Path(root_str)\n \n+        if max_depth is not None:\n+            try:\n+                rel = root_path.relative_to(path)\n+            except ValueError:\n+                rel = None\n+            if rel is not None:\n+                levels_below = 0 if rel == Path(\".\") else len(rel.parts)\n+                # A file in this directory is one level deeper than the directory.\n+                if levels_below + 1 > max_depth:\n+                    dirs.clear()\n+                    continue\n+                if levels_below + 1 == max_depth:\n+                    dirs.clear()\n+\n         # Prune ignored directories in-place so os.walk does not descend into them\n         i = len(dirs) - 1\n         while i >= 0:\n@@ -121,7 +159,15 @@ def discover_files_to_index(\n     if ignore_dirs_str and path.is_dir():\n         ignore_dirs = {d.strip().lower() for d in ignore_dirs_str.split(\",\") if d.strip()}\n \n-    all_files = safe_walk(path, spec=spec, ignore_dirs=ignore_dirs, ignore_root=ignore_root)\n+    max_depth = _index_depth_limit(get_config_value(\"MAX_DEPTH\"))\n+\n+    all_files = safe_walk(\n+        path,\n+        spec=spec,\n+        ignore_dirs=ignore_dirs,\n+        ignore_root=ignore_root,\n+        max_depth=max_depth,\n+    )\n \n     if supported_extensions is not None:\n         allowed_exts = supported_extensions | _GENERIC_EXTENSIONS"
+  },
+  {
+   "filename": "tests/unit/tools/test_max_depth_discovery.py",
+   "status": "added",
+   "additions": 46,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,46 @@\n+\"\"\"MAX_DEPTH is accepted by config but must limit which files indexing discovers.\"\"\"\n+\n+from pathlib import Path\n+\n+from codegraphcontext.tools.indexing.discovery import discover_files_to_index\n+\n+\n+def _tree(tmp_path: Path) -> Path:\n+    repo = tmp_path / \"repo\"\n+    repo.mkdir()\n+    (repo / \"root.py\").write_text(\"def root():\\n    pass\\n\", encoding=\"utf-8\")\n+    (repo / \"a\").mkdir()\n+    (repo / \"a\" / \"one.py\").write_text(\"def one():\\n    pass\\n\", encoding=\"utf-8\")\n+    (repo / \"a\" / \"b\").mkdir()\n+    (repo / \"a\" / \"b\" / \"two.py\").write_text(\"def two():\\n    pass\\n\", encoding=\"utf-8\")\n+    return repo\n+\n+\n+def _indexed(repo: Path, max_depth, monkeypatch) -> list[str]:\n+    values = {\"MAX_DEPTH\": max_depth, \"IGNORE_DIRS\": \"\"}\n+\n+    def get_config_value(key):\n+        return values.get(key)\n+\n+    monkeypatch.setattr(\n+        \"codegraphcontext.cli.config_manager.get_config_value\",\n+        get_config_value,\n+    )\n+    files, _ = discover_files_to_index(repo, supported_extensions={\".py\"})\n+    return [path.relative_to(repo).as_posix() for path in files]\n+\n+\n+def test_max_depth_skips_files_below_the_limit(tmp_path, monkeypatch):\n+    repo = _tree(tmp_path)\n+    # 1 = files in the indexed directory only; 2 also includes immediate children.\n+    assert _indexed(repo, \"1\", monkeypatch) == [\"root.py\"]\n+    assert _indexed(repo, \"2\", monkeypatch) == [\"a/one.py\", \"root.py\"]\n+\n+\n+def test_unlimited_and_invalid_depth_keep_the_whole_tree(tmp_path, monkeypatch):\n+    repo = _tree(tmp_path)\n+    everything = [\"a/b/two.py\", \"a/one.py\", \"root.py\"]\n+    assert _indexed(repo, \"unlimited\", monkeypatch) == everything\n+    assert _indexed(repo, None, monkeypatch) == everything\n+    assert _indexed(repo, \"0\", monkeypatch) == everything\n+    assert _indexed(repo, \"nope\", monkeypatch) == everything"
+  }
+ ],
+ "test_files": [
+  "tests/unit/tools/test_max_depth_discovery.py"
+ ]
+}

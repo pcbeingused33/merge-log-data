@@ -1,0 +1,33 @@
+{
+ "repo": "lancedb/lancedb",
+ "number": 7040,
+ "url": "https://github.com/lancedb/lancedb/pull/7040",
+ "title": "fix(nodejs): skip empty strings in OpenAI source embeddings",
+ "merged_at": "2026-12-23T20:24:23Z",
+ "files": [
+  {
+   "filename": "docs/web/embedding/index.mdx",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -139,8 +139,9 @@ arrays of records and to Arrow tables. A struct column that is left out is store\n are null, not as a null struct.\n \n In TypeScript, the built-in `openai` and `huggingface` functions skip rows whose source text is null and store\n-a null vector for them, so the vector column must be nullable if the source column can contain nulls. Custom\n-embedding functions receive the null values and must handle them, for example by returning null for that row.\n+a null vector for them, so the vector column must be nullable if the source column can contain nulls. The\n+`openai` function does the same for empty strings, which the OpenAI API rejects. Custom embedding functions\n+receive the null values and must handle them, for example by returning null for that row.\n \n In TypeScript, `add` and `mergeInsert` reject columns that are not in the table's schema, with or without an\n embedding definition. Remove extra columns such as `_distance` before you write search results back."
+  },
+  {
+   "filename": "nodejs/__test__/embedding_openai.test.ts",
+   "status": "modified",
+   "additions": 70,
+   "deletions": 0,
+   "patch": "@@ -89,6 +89,31 @@ describe(\"OpenAIEmbeddingFunction\", () => {\n     expect(create).not.toHaveBeenCalled();\n   });\n \n+  it(\"returns null for empty texts without sending them\", async () => {\n+    getRegistry().setVar(\"openai_api_key\", \"sk-test\");\n+    const func = new OpenAIEmbeddingFunction({\n+      apiKey: \"$var:openai_api_key\",\n+      model: \"text-embedding-3-small\",\n+    });\n+\n+    const texts = [\"\", \"a\", null, \" \", \"\", \"b\"] as string[];\n+    expect(await func.computeSourceEmbeddings(texts)).toEqual([\n+      null,\n+      [0],\n+      null,\n+      [1],\n+      null,\n+      [2],\n+    ]);\n+    expect(create.mock.calls.map(([args]) => args.input)).toEqual([\n+      [\"a\", \" \", \"b\"],\n+    ]);\n+\n+    create.mockClear();\n+    expect(await func.computeSourceEmbeddings([\"\", \"\"])).toEqual([null, null]);\n+    expect(create).not.toHaveBeenCalled();\n+  });\n+\n   it(\"restores reversed and shuffled response order using item.index\", async () => {\n     getRegistry().setVar(\"openai_api_key\", \"sk-test\");\n     const func = new OpenAIEmbeddingFunction({\n@@ -506,6 +531,51 @@ describe(\"OpenAIEmbeddingFunction\", () => {\n     expect(await func.computeQueryEmbeddings(\"boundary\")).toEqual(boundaries);\n   });\n \n+  it(\"stores a null vector for empty texts during table writes\", async () => {\n+    create.mockImplementation(async ({ input }: { input: string[] }) => {\n+      if (input.includes(\"\")) {\n+        throw new Error(\"400 input cannot be an empty string\");\n+      }\n+      return {\n+        data: input.map((_, index) => ({\n+          index,\n+          embedding: new Array<number>(1536).fill(0.5),\n+        })),\n+      };\n+    });\n+    const tmpDir = tmp.dirSync({ unsafeCleanup: true });\n+    try {\n+      const registry = embedding.getRegistry();\n+      registry.setVar(\"openai_api_key\", \"sk-test\");\n+      const func = registry.get<OpenAIEmbeddingFunction>(\"openai\")!.create({\n+        apiKey: \"$var:openai_api_key\",\n+        model: \"text-embedding-3-small\",\n+      });\n+      const schema = embedding.LanceSchema({\n+        text: func.sourceField(new Utf8()),\n+        vector: func.vectorField(),\n+      });\n+\n+      const db = await connect(tmpDir.name);\n+      try {\n+        const table = await db.createTable(\n+          \"docs\",\n+          [{ text: \"\" }, { text: \"created\" }],\n+          { schema },\n+        );\n+        await table.add([{ text: \"added\" }, { text: \"\" }]);\n+\n+        expect(await table.countRows()).toBe(4);\n+        expect(await table.countRows(\"text = '' AND vector IS NULL\")).toBe(2);\n+        expect(await table.countRows(\"vector IS NULL\")).toBe(2);\n+      } finally {\n+        db.close();\n+      }\n+    } finally {\n+      tmpDir.removeCallback();\n+    }\n+  });\n+\n   it(\"rejects invalid OpenAI embeddings during table writes without mutating the table\", async () => {\n     const tmpDir = tmp.dirSync({ unsafeCleanup: true });\n     try {"
+  },
+  {
+   "filename": "nodejs/lancedb/embedding/openai.ts",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -85,7 +85,9 @@ export class OpenAIEmbeddingFunction extends EmbeddingFunction<\n   }\n \n   async computeSourceEmbeddings(data: string[]): Promise<number[][]> {\n-    return embedNonNullTexts(data, (texts) => this.#embed(texts));\n+    // OpenAI rejects the whole request if any input is an empty string.\n+    const texts = data.map((text) => (text === \"\" ? null : text)) as string[];\n+    return embedNonNullTexts(texts, (present) => this.#embed(present));\n   }\n \n   async #embed(data: string[]): Promise<number[][]> {"
+  }
+ ],
+ "test_files": [
+  "nodejs/__test__/embedding_openai.test.ts"
+ ]
+}

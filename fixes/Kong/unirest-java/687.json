@@ -1,0 +1,34 @@
+{
+ "repo": "Kong/unirest-java",
+ "number": 687,
+ "url": "https://github.com/Kong/unirest-java/pull/687",
+ "title": "fix(core): close response InputStream when GZIP wrapping fails in JavaResponse.getContent()",
+ "merged_at": "2026-12-23T19:13:13Z",
+ "files": [
+  {
+   "filename": "unirest-bdd-tests/src/test/java/BehaviorTests/GZipTest.java",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 0,
+   "patch": "@@ -26,8 +26,12 @@\n \n import kong.unirest.core.HeaderNames;\n import kong.unirest.core.Unirest;\n+import kong.unirest.core.UnirestException;\n import org.junit.jupiter.api.Test;\n \n+import java.util.zip.ZipException;\n+\n+import static org.assertj.core.api.Assertions.assertThat;\n import static org.junit.jupiter.api.Assertions.assertEquals;\n import static org.junit.jupiter.api.Assertions.assertFalse;\n \n@@ -41,6 +45,19 @@ void emptyGzip() {\n         assertEquals(\"\", result.getBody());\n     }\n \n+    @Test\n+    void invalidGzipRecordsParsingError() {\n+        MockServer.addResponseHeader(\"Content-Encoding\", \"gzip\");\n+        var result = Unirest.get(MockServer.GET).asString();\n+\n+        assertThat(result.getParsingError())\n+                .hasValueSatisfying(error -> assertThat(error)\n+                        .hasCauseInstanceOf(UnirestException.class)\n+                        .hasRootCauseInstanceOf(ZipException.class)\n+                        .hasRootCauseMessage(\"Not in GZIP format\")\n+                        .hasMessageContaining(\"Not in GZIP format\"));\n+    }\n+\n     @Test\n     void testGzip() {\n         Unirest.get(MockServer.GZIP)"
+  },
+  {
+   "filename": "unirest/src/main/java/kong/unirest/core/java/JavaResponse.java",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 3,
+   "patch": "@@ -65,19 +65,34 @@ public Headers getHeaders() {\n \n     @Override\n     public InputStream getContent() {\n+        InputStream body = null;\n         try {\n-            InputStream body = response.body();\n+            body = response.body();\n             if (isGzipped(getEncoding()) && !(body instanceof GZIPInputStream)) {\n                 body = new GZIPInputStream(body);\n             }\n             return body;\n-        } catch (EOFException e){\n+        } catch (EOFException e) {\n+            closeQuietly(body, null);\n             return new ByteArrayInputStream(new byte[]{});\n-        } catch (Exception e){\n+        } catch (Exception e) {\n+            closeQuietly(body, e);\n             throw new UnirestException(e);\n         }\n     }\n \n+    private static void closeQuietly(InputStream body, Exception primary) {\n+        if (body != null) {\n+            try {\n+                body.close();\n+            } catch (IOException closeException) {\n+                if (primary != null) {\n+                    primary.addSuppressed(closeException);\n+                }\n+            }\n+        }\n+    }\n+\n     @Override\n     public byte[] getContentAsBytes() {\n         if (!hasContent()) {"
+  },
+  {
+   "filename": "unirest/src/test/java/kong/unirest/core/java/JavaResponseTest.java",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -42,6 +42,8 @@\n import static org.assertj.core.api.Assertions.assertThat;\n import static org.assertj.core.api.Assertions.assertThatThrownBy;\n import static org.mockito.Mockito.mock;\n+import static org.mockito.Mockito.spy;\n+import static org.mockito.Mockito.verify;\n import static org.mockito.Mockito.when;\n \n class JavaResponseTest {\n@@ -118,4 +120,35 @@ void explicitUnsupportedCharsetStillThrows() {\n         assertThatThrownBy(() -> response.getContentAsString(\"utf8mb4\"))\n                 .isInstanceOf(UnirestException.class);\n     }\n+\n+    @Test\n+    void getContentClosesUnderlyingStreamOnEmptyGzipBody() throws Exception {\n+        HttpResponse<InputStream> http = mock(HttpResponse.class);\n+        InputStream body = spy(new ByteArrayInputStream(new byte[0]));\n+        when(http.headers()).thenReturn(HttpHeaders.of(\n+                Map.of(\"Content-Encoding\", List.of(\"gzip\")), (a, b) -> true));\n+        when(http.body()).thenReturn(body);\n+\n+        var response = new JavaResponse(http, new Config(), mock(HttpRequestSummary.class));\n+\n+        try (InputStream content = response.getContent()) {\n+            assertThat(content.readAllBytes()).isEmpty();\n+        }\n+        verify(body).close();\n+    }\n+\n+    @Test\n+    void getContentClosesUnderlyingStreamOnInvalidGzipBody() throws Exception {\n+        HttpResponse<InputStream> http = mock(HttpResponse.class);\n+        InputStream body = spy(new ByteArrayInputStream(\"Call me Ishmael\".getBytes(StandardCharsets.UTF_8)));\n+        when(http.headers()).thenReturn(HttpHeaders.of(\n+                Map.of(\"Content-Encoding\", List.of(\"gzip\")), (a, b) -> true));\n+        when(http.body()).thenReturn(body);\n+\n+        var response = new JavaResponse(http, new Config(), mock(HttpRequestSummary.class));\n+\n+        assertThatThrownBy(response::getContent)\n+                .isInstanceOf(UnirestException.class);\n+        verify(body).close();\n+    }\n }"
+  }
+ ],
+ "test_files": [
+  "unirest-bdd-tests/src/test/java/BehaviorTests/GZipTest.java",
+  "unirest/src/test/java/kong/unirest/core/java/JavaResponseTest.java"
+ ]
+}

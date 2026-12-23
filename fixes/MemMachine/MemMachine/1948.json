@@ -1,0 +1,54 @@
+{
+ "repo": "MemMachine/MemMachine",
+ "number": 1948,
+ "url": "https://github.com/MemMachine/MemMachine/pull/1948",
+ "title": "fix(server): expire pooled Qdrant connections before the server closes them",
+ "merged_at": "2026-12-23T19:16:28Z",
+ "files": [
+  {
+   "filename": "docs/open_source/configuration.mdx",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -432,7 +432,7 @@ To see a complete example of a potential `cfg.yml` file, check out [GPU-based Sa\n       | `config.token` | Milvus auth token for Zilliz Cloud or auth-enabled Milvus server.   | `\"\"` |\n       | `config.metrics_factory_id` | ID of the metrics exporter factory the database reports to: operation latencies for Qdrant, Milvus, and Neo4j, and connection pool usage for Postgres and SQLite. | `prometheus` |\n       | `config.request_timeout_seconds` | Qdrant and Milvus: whole seconds a request to the vector store may take before the client gives up; must be positive. | `30` |\n-      | `config.pool_size` | Qdrant: most connections each client opens to a remote Qdrant (requests beyond it wait for a free one); also the gRPC channel count with `prefer_grpc`, on localhost too. Over HTTP, no effect on localhost; must be positive. Unset keeps the client's defaults. | unset |\n+      | `config.pool_size` | Qdrant: most connections each client opens to a remote Qdrant (requests beyond it wait for a free one); idle connections are kept up to this number instead of 20. Over HTTP, no effect on localhost; must be positive. Unset keeps the client's defaults. | unset |\n       | `config.max_varchar_length` | Milvus: bytes a declared string property can hold, at most the server's `proxy.maxVarCharLength`. A native collection keeps the length it was created with. | `65535` |\n       | `config.purge_batch_size` | Milvus: the most entities one purge round lists and deletes, at most the server's `quotaAndLimits.limits.maxQueryResultWindow`. | `10000` |\n       | `config.path`  | The database file's path. A relative `config.path` or `config.index_directory` is relative to the configuration file's directory. | Depends on provider |"
+  },
+  {
+   "filename": "packages/server/pyproject.toml",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -66,6 +66,7 @@ nebula = [\n qdrant = [\n     \"qdrant-client>=1.17.0\",\n     \"grpcio>=1.59.0\",\n+    \"httpx>=0.25.1\",\n ]\n milvus = [\n     \"pymilvus>=3.0.0\","
+  },
+  {
+   "filename": "packages/server/server_tests/memmachine_server/common/resource_manager/test_database_manager.py",
+   "status": "modified",
+   "additions": 55,
+   "deletions": 0,
+   "patch": "@@ -1396,3 +1396,58 @@ async def test_close_disposes_vector_store_engines_and_shuts_down_stores():\n     assert builder.vector_store_sql_engines == {}\n     mock_store_cls.return_value.shutdown.assert_awaited_once()\n     mock_engine.dispose.assert_awaited()\n+\n+\n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\n+    (\"host\", \"expect_limits\"),\n+    [(\"qdrant.example.com\", True), (\"localhost\", False)],\n+)\n+async def test_qdrant_client_keepalive_expiry_below_server_timeout(host, expect_limits):\n+    \"\"\"Remote hosts get a keep-alive expiry under Qdrant's ~5 s idle close.\"\"\"\n+    conf = _qdrant_only_conf()\n+    conf.qdrant_confs[\"qdrant1\"] = QdrantConf(host=host, port=6333)\n+\n+    mock_client = AsyncMock()\n+    mock_client.get_collections = AsyncMock(return_value=[])\n+    mock_client.close = AsyncMock()\n+\n+    with (\n+        patch(\n+            \"memmachine_server.common.vector_store.qdrant_vector_store.QdrantVectorStoreParams\",\n+        ),\n+        patch(\n+            \"memmachine_server.common.vector_store.qdrant_vector_store.QdrantVectorStore\",\n+        ) as mock_store_cls,\n+        patch(\n+            \"qdrant_client.AsyncQdrantClient\",\n+            return_value=mock_client,\n+        ) as mock_cls,\n+    ):\n+        mock_store_cls.return_value.startup = AsyncMock()\n+        builder = DatabaseManager(conf)\n+        await builder.async_get_qdrant_client(\"qdrant1\")\n+\n+    call_kwargs = mock_cls.call_args.kwargs\n+    if expect_limits:\n+        limits = call_kwargs[\"limits\"]\n+        assert limits.keepalive_expiry < 5\n+        assert limits.max_connections == 100\n+        assert limits.max_keepalive_connections == 20\n+    else:\n+        assert \"limits\" not in call_kwargs\n+\n+\n+@pytest.mark.asyncio\n+async def test_qdrant_remote_host_with_pool_size_uses_limits(tmp_path):\n+    \"\"\"Remote host with pool_size sets both caps in limits without passing pool_size.\"\"\"\n+    call_kwargs = await _build_qdrant_client_kwargs(\n+        QdrantConf(host=\"qdrant.example.com\", pool_size=64),\n+        tmp_path,\n+    )\n+\n+    assert \"pool_size\" not in call_kwargs\n+    limits = call_kwargs[\"limits\"]\n+    assert limits.max_connections == 64\n+    assert limits.max_keepalive_connections == 64\n+    assert limits.keepalive_expiry == 4.0"
+  },
+  {
+   "filename": "packages/server/src/memmachine_server/common/configuration/database_conf.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 3,
+   "patch": "@@ -260,9 +260,8 @@ class QdrantConf(MetricsFactoryIdMixin, YamlSerializableMixin, ApiKeyMixin):\n             \"Most connections each client opens to a remote Qdrant; requests \"\n             \"beyond it wait for a free one. Idle connections are kept up to this \"\n             \"number instead of 20, so fewer are closed and reopened under load. \"\n-            \"With prefer_grpc, also the number of gRPC channels, on localhost \"\n-            \"too. Over HTTP, no effect on localhost. Unset keeps the client's \"\n-            \"defaults: 100 connections, 20 kept idle, 3 gRPC channels.\"\n+            \"Over HTTP, no effect on localhost. Unset keeps the client's \"\n+            \"defaults: 100 connections, 20 kept idle.\"\n         ),\n     )\n     request_timeout_seconds: int = Field("
+  },
+  {
+   "filename": "packages/server/src/memmachine_server/common/resource_manager/database_manager.py",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 2,
+   "patch": "@@ -689,6 +689,7 @@ async def async_get_qdrant_client(\n             # Import at use site (not at module level) to make qdrant-client\n             # an optional dependency — only required if Qdrant is actually used.\n             with requires_extra(\"qdrant\", f\"Qdrant database '{name}'\"):\n+                import httpx\n                 from qdrant_client import AsyncQdrantClient\n \n             client_kwargs: dict[str, Any] = {\n@@ -699,10 +700,28 @@ async def async_get_qdrant_client(\n                 \"https\": conf.https,\n                 \"timeout\": conf.request_timeout_seconds,\n             }\n+            if conf.host not in (\"localhost\", \"127.0.0.1\"):\n+                # Qdrant closes idle keep-alive connections about 4.5-5 s\n+                # after a response by default (its 5 s timer starts from a\n+                # clock it refreshes every 0.5 s), while httpx keeps them for\n+                # 5 s, so a pooled connection can already be dead when reused\n+                # (httpx.ReadError -> HTTP 500). Expire pooled connections\n+                # earlier, keeping qdrant-client's default pool caps (a bare\n+                # Limits(keepalive_expiry=...) would make them unlimited) or\n+                # applying pool_size directly since qdrant-client rejects\n+                # limits and pool_size together. qdrant-client already\n+                # disables keep-alive for localhost.\n+                max_connections = conf.pool_size if conf.pool_size is not None else 100\n+                max_keepalive = conf.pool_size if conf.pool_size is not None else 20\n+                client_kwargs[\"limits\"] = httpx.Limits(\n+                    max_connections=max_connections,\n+                    max_keepalive_connections=max_keepalive,\n+                    keepalive_expiry=4.0,\n+                )\n+            elif conf.pool_size is not None:\n+                client_kwargs[\"pool_size\"] = conf.pool_size\n             if conf.api_key.get_secret_value():\n                 client_kwargs[\"api_key\"] = conf.api_key.get_secret_value()\n-            if conf.pool_size is not None:\n-                client_kwargs[\"pool_size\"] = conf.pool_size\n \n             client = AsyncQdrantClient(**client_kwargs)\n "
+  },
+  {
+   "filename": "uv.lock",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -2380,6 +2380,7 @@ postgres = [\n ]\n qdrant = [\n     { name = \"grpcio\" },\n+    { name = \"httpx\" },\n     { name = \"qdrant-client\" },\n ]\n sqlite-vec = [\n@@ -2401,6 +2402,7 @@ requires-dist = [\n     { name = \"grpcio\", marker = \"extra == 'qdrant'\", specifier = \">=1.59.0\" },\n     { name = \"hnswlib\", marker = \"extra == 'hnswlib'\", specifier = \">=0.8.0\" },\n     { name = \"httpx\", marker = \"extra == 'cohere'\", specifier = \">=0.25.1\" },\n+    { name = \"httpx\", marker = \"extra == 'qdrant'\", specifier = \">=0.25.1\" },\n     { name = \"instructor\", extras = [\"bedrock\"], marker = \"extra == 'bedrock'\", specifier = \">=1.12.0\" },\n     { name = \"json-repair\", specifier = \">=0.54\" },\n     { name = \"langchain-aws\", marker = \"extra == 'bedrock'\", specifier = \">=0.2.33\" },"
+  }
+ ],
+ "test_files": [
+  "packages/server/server_tests/memmachine_server/common/resource_manager/test_database_manager.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "schollz/croc",
+ "number": 1548,
+ "url": "https://github.com/schollz/croc/pull/1548",
+ "title": "fix(utils): fail --zip sends when a file cannot be read",
+ "merged_at": "2026-12-23T18:00:54Z",
+ "files": [
+  {
+   "filename": "src/utils/utils.go",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 13,
+   "patch": "@@ -792,18 +792,19 @@ func ZipDirectoryWithExactExclusionsContext(ctx context.Context, destination str\n \t}\n \n \t// Second pass: add all other directories and files\n-\terr = filepath.Walk(source, func(path string, info os.FileInfo, err error) error {\n+\terr = filepath.Walk(source, func(path string, info os.FileInfo, walkErr error) error {\n \t\tif ctxErr := ctx.Err(); ctxErr != nil {\n \t\t\treturn ctxErr\n \t\t}\n-\t\tif err != nil {\n-\t\t\tlog.Error(err)\n-\t\t\treturn nil\n+\t\t// Walk reports an unreadable directory with its info. That error is\n+\t\t// returned further down, so ignored and excluded directories still pass.\n+\t\tif info == nil {\n+\t\t\treturn walkErr\n \t\t}\n \n \t\t// Skip root directory (we already added it)\n \t\tif path == source {\n-\t\t\treturn nil\n+\t\t\treturn walkErr\n \t\t}\n \n \t\tif skipDestination {\n@@ -867,6 +868,10 @@ func ZipDirectoryWithExactExclusionsContext(ctx context.Context, destination str\n \t\t\t}\n \t\t}\n \n+\t\tif walkErr != nil {\n+\t\t\treturn walkErr\n+\t\t}\n+\n \t\tif info.IsDir() {\n \t\t\t// Add directory entry to zip with original modification time\n \t\t\theader, err := zip.FileInfoHeader(info)\n@@ -921,32 +926,28 @@ func ZipDirectoryWithExactExclusionsContext(ctx context.Context, destination str\n \t\tif info.Mode().IsRegular() {\n \t\t\tf1, err := os.Open(path)\n \t\t\tif err != nil {\n-\t\t\t\tlog.Error(err)\n-\t\t\t\treturn nil\n+\t\t\t\treturn err\n \t\t\t}\n \t\t\tdefer f1.Close()\n \n \t\t\t// Create file header with modified time\n \t\t\theader, err := zip.FileInfoHeader(info)\n \t\t\tif err != nil {\n-\t\t\t\tlog.Error(err)\n-\t\t\t\treturn nil\n+\t\t\t\treturn err\n \t\t\t}\n \t\t\theader.Name = zipPath\n \t\t\theader.Method = zip.Deflate\n \n \t\t\tw1, err := writer.CreateHeader(header)\n \t\t\tif err != nil {\n-\t\t\t\tlog.Error(err)\n-\t\t\t\treturn nil\n+\t\t\t\treturn fmt.Errorf(\"write file header %q: %w\", zipPath, err)\n \t\t\t}\n \n \t\t\tif _, copyErr := io.Copy(w1, &contextReader{ctx: ctx, reader: f1}); copyErr != nil {\n \t\t\t\tif ctxErr := ctx.Err(); ctxErr != nil {\n \t\t\t\t\treturn ctxErr\n \t\t\t\t}\n-\t\t\t\tlog.Error(copyErr)\n-\t\t\t\treturn nil\n+\t\t\t\treturn fmt.Errorf(\"add file %q: %w\", zipPath, copyErr)\n \t\t\t}\n \n \t\t\tfmt.Fprintf(os.Stderr, \"\\r\\033[2K\")"
+  },
+  {
+   "filename": "src/utils/utils_test.go",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 0,
+   "patch": "@@ -80,6 +80,29 @@ func TestZipDirectoryContextRemovesCanceledArchive(t *testing.T) {\n \tassert.True(t, os.IsNotExist(statErr), \"canceled zip left %s behind\", destination)\n }\n \n+func TestZipDirectoryFailsOnUnreadableEntry(t *testing.T) {\n+\tif runtime.GOOS == \"windows\" || os.Geteuid() == 0 {\n+\t\tt.Skip(\"requires enforced file permissions\")\n+\t}\n+\tfor _, unreadable := range []string{\"secret.txt\", \"private\"} {\n+\t\tt.Run(unreadable, func(t *testing.T) {\n+\t\t\tsource := t.TempDir()\n+\t\t\tassert.NoError(t, os.WriteFile(filepath.Join(source, \"secret.txt\"), []byte(\"data\"), 0o600))\n+\t\t\tassert.NoError(t, os.Mkdir(filepath.Join(source, \"private\"), 0o700))\n+\t\t\tblocked := filepath.Join(source, unreadable)\n+\t\t\tassert.NoError(t, os.Chmod(blocked, 0))\n+\t\t\tt.Cleanup(func() { os.Chmod(blocked, 0o700) })\n+\n+\t\t\tdestination := filepath.Join(t.TempDir(), \"archive.zip\")\n+\t\t\tassert.ErrorIs(t, ZipDirectory(destination, source, nil, nil), os.ErrPermission)\n+\t\t\tassert.NoFileExists(t, destination)\n+\n+\t\t\t// An excluded entry is never read, so it does not fail the archive.\n+\t\t\tassert.NoError(t, ZipDirectory(destination, source, nil, []string{unreadable}))\n+\t\t})\n+\t}\n+}\n+\n func bigFile() {\n \tos.WriteFile(\"bigfile.test\", bytes.Repeat([]byte(\"z\"), bigFileSize), 0o666)\n }"
+  }
+ ],
+ "test_files": [
+  "src/utils/utils_test.go"
+ ]
+}

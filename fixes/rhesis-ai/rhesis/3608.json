@@ -1,0 +1,40 @@
+{
+ "repo": "rhesis-ai/rhesis",
+ "number": 3608,
+ "url": "https://github.com/rhesis-ai/rhesis/pull/3608",
+ "title": "fix(sdk): surface refusals from the LiteLLM proxy provider",
+ "merged_at": "2026-12-23T15:16:53Z",
+ "files": [
+  {
+   "filename": "sdk/CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n \n ### Fixed\n \n+- The LiteLLM proxy provider returns the model's `refusal` text when `content` is empty, and raises a `ValueError` naming the refusal when a schema was requested. Before, it returned nothing or raised a `TypeError`.\n - `RhesisEmbedder` now honors a `timeout` passed at construction (including via `get_model(..., model_type=\"embedding\", timeout=...)`), on a single call, or through `scoped_request_timeout`, instead of always using the default request timeout.\n - `get_model` for `polyphemus` and `litellm_proxy`, and the `PolyphemusLLM` and `LiteLLMProxy` constructors, apply `timeout=` to requests instead of raising `TypeError`, so a metric with a judge model from either provider no longer falls back to the default judge.\n - Cached prompt tokens in OpenAI Responses API usage (`input_tokens_details.cached_tokens`), as traced for Haystack's `OpenAIResponsesChatGenerator`, are recorded as cache reads instead of full-price input."
+  },
+  {
+   "filename": "sdk/src/rhesis/sdk/models/providers/litellm.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 3,
+   "patch": "@@ -36,11 +36,15 @@ def _unique_ordered_model_ids(models: List[str]) -> List[str]:\n \n \n def _extract_message_content(message: object, *, has_schema: bool = False) -> Optional[str]:\n-    \"\"\"Return message text, falling back to ``refusal`` when content is empty.\"\"\"\n-    content = getattr(message, \"content\", None)\n+    \"\"\"Return message text, falling back to ``refusal`` when content is empty.\n+\n+    ``message`` is a LiteLLM message object, or the plain dict of a raw HTTP response.\n+    \"\"\"\n+    fields = message if isinstance(message, dict) else None\n+    content = fields.get(\"content\") if fields is not None else getattr(message, \"content\", None)\n     if content:\n         return content\n-    refusal = getattr(message, \"refusal\", None)\n+    refusal = fields.get(\"refusal\") if fields is not None else getattr(message, \"refusal\", None)\n     if isinstance(refusal, str) and refusal:\n         if has_schema:\n             raise ValueError(f\"Model refused structured output request: {refusal}\")"
+  },
+  {
+   "filename": "sdk/src/rhesis/sdk/models/providers/litellm_proxy.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -15,6 +15,7 @@\n from rhesis.sdk.config import DEFAULT_LLM_TIMEOUT\n from rhesis.sdk.errors import NO_MODEL_NAME_PROVIDED\n from rhesis.sdk.models.base import BaseLLM\n+from rhesis.sdk.models.providers.litellm import _extract_message_content\n from rhesis.sdk.models.request_timeout import resolve_request_timeout\n from rhesis.sdk.models.utils import validate_llm_response\n \n@@ -126,7 +127,7 @@ def _content(\n         # alongside the content. `generate_batch` loops over `generate`, so\n         # emitting here covers the batch path too.\n         self._emit_usage(data.get(\"usage\"))\n-        content = data[\"choices\"][0][\"message\"][\"content\"]\n+        content = _extract_message_content(data[\"choices\"][0][\"message\"], has_schema=bool(schema))\n \n         if schema:\n             content = json.loads(content)"
+  },
+  {
+   "filename": "tests/sdk/models/providers/test_litellm_proxy.py",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -639,3 +639,30 @@ async def handler(request):\n \n         assert results == [\"ok\"] * calls\n         assert in_flight[\"peak\"] == calls\n+\n+\n+class TestLiteLLMProxyRefusal:\n+    @pytest.mark.parametrize(\"content\", [None, \"\"])\n+    @patch(\"rhesis.sdk.models.providers.litellm_proxy.requests.post\")\n+    def test_refusal_returned_without_schema(self, mock_post, content):\n+        response = _mock_openai_response(content)\n+        response.json.return_value[\"choices\"][0][\"message\"][\"refusal\"] = \"I can't help with that.\"\n+        mock_post.return_value = response\n+\n+        llm = LiteLLMProxy(model_name=\"gpt\")\n+\n+        assert llm.generate(\"hi\") == \"I can't help with that.\"\n+\n+    @patch(\"rhesis.sdk.models.providers.litellm_proxy.requests.post\")\n+    def test_refusal_raises_with_schema(self, mock_post):\n+        class Answer(BaseModel):\n+            answer: str\n+\n+        response = _mock_openai_response(None)\n+        response.json.return_value[\"choices\"][0][\"message\"][\"refusal\"] = \"I can't help with that.\"\n+        mock_post.return_value = response\n+\n+        llm = LiteLLMProxy(model_name=\"gpt\")\n+\n+        with pytest.raises(ValueError, match=\"Model refused structured output request\"):\n+            llm.generate(\"hi\", schema=Answer)"
+  }
+ ],
+ "test_files": [
+  "tests/sdk/models/providers/test_litellm_proxy.py"
+ ]
+}

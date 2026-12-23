@@ -1,0 +1,34 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 949,
+ "url": "https://github.com/labring/aiproxy/pull/949",
+ "title": "fix(relay): preserve integer precision in Claude tool_use input",
+ "merged_at": "2026-12-23T14:33:11Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/openai/claude_test.go",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -1579,3 +1579,19 @@ func TestConvertResponsesToClaudeStreamResponsePreservesRefusal(t *testing.T) {\n \tassert.Contains(t, body, `\"delta\":{\"type\":\"text_delta\",\"text\":\"I can't \"}`)\n \tassert.Contains(t, body, `\"delta\":{\"type\":\"text_delta\",\"text\":\"help with that.\"}`)\n }\n+\n+func TestConvertClaudeRequestModelPreservesLargeToolIntegers(t *testing.T) {\n+\treq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, \"/v1/messages\",\n+\t\tstrings.NewReader(`{\"model\":\"claude\",\"messages\":[{\"role\":\"assistant\",\"content\":[`+\n+\t\t\t`{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"get\",\"input\":{\"id\":1234567890123456789}}]}]}`))\n+\n+\tconverted, err := openai.ConvertClaudeRequestModel(&meta.Meta{ActualModel: \"gpt\"}, req)\n+\trequire.NoError(t, err)\n+\trequire.Len(t, converted.Messages, 1)\n+\trequire.Len(t, converted.Messages[0].ToolCalls, 1)\n+\tassert.Equal(\n+\t\tt,\n+\t\t`{\"id\":1234567890123456789}`,\n+\t\tconverted.Messages[0].ToolCalls[0].Function.Arguments,\n+\t)\n+}"
+  },
+  {
+   "filename": "core/relay/model/claude.go",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -87,6 +87,15 @@ type ClaudeContent struct {\n \tSignature    string              `json:\"signature,omitempty\"`\n }\n \n+var claudeContentJSON = sonic.Config{UseNumber: true}.Froze()\n+\n+// UnmarshalJSON preserves large integer precision in tool_use input payloads.\n+func (c *ClaudeContent) UnmarshalJSON(data []byte) error {\n+\ttype content ClaudeContent\n+\n+\treturn claudeContentJSON.Unmarshal(data, (*content)(c))\n+}\n+\n // MarshalJSON retains required empty text/thinking fields in stream block starts.\n func (c ClaudeContent) MarshalJSON() ([]byte, error) {\n \ttype content ClaudeContent\n@@ -136,6 +145,13 @@ type ClaudeAnyContentMessage struct {\n \tContent any    `json:\"content\"`\n }\n \n+// UnmarshalJSON preserves large integer precision in untyped content blocks.\n+func (m *ClaudeAnyContentMessage) UnmarshalJSON(data []byte) error {\n+\ttype message ClaudeAnyContentMessage\n+\n+\treturn claudeContentJSON.Unmarshal(data, (*message)(m))\n+}\n+\n type ClaudeMessage struct {\n \tRole    string          `json:\"role\"`\n \tContent []ClaudeContent `json:\"content\"`"
+  },
+  {
+   "filename": "core/relay/model/claude_test.go",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 0,
+   "patch": "@@ -243,3 +243,29 @@ func TestClaudeCacheControl(t *testing.T) {\n \t\t})\n \t})\n }\n+\n+func TestClaudeContentUnmarshalJSONPreservesLargeIntegers(t *testing.T) {\n+\tt.Parallel()\n+\n+\tpayload := `{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"lookup\",\"input\":{\"id\":1234567890123456789,\"nested\":{\"ids\":[9007199254740993]}}}`\n+\n+\tdecoders := map[string]func([]byte, any) error{\n+\t\t\"encoding/json\": json.Unmarshal,\n+\t\t\"sonic\":         sonic.Unmarshal,\n+\t}\n+\n+\tfor name, decode := range decoders {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\n+\t\t\tvar content model.ClaudeContent\n+\n+\t\t\trequire.NoError(t, decode([]byte(payload), &content))\n+\n+\t\t\targs, err := sonic.MarshalString(content.Input)\n+\t\t\trequire.NoError(t, err)\n+\t\t\tassert.Contains(t, args, `\"id\":1234567890123456789`)\n+\t\t\tassert.Contains(t, args, `9007199254740993`)\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/openai/claude_test.go",
+  "core/relay/model/claude_test.go"
+ ]
+}

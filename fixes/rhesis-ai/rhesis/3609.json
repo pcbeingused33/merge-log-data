@@ -1,0 +1,48 @@
+{
+ "repo": "rhesis-ai/rhesis",
+ "number": 3609,
+ "url": "https://github.com/rhesis-ai/rhesis/pull/3609",
+ "title": "fix(sdk): split event streams only at CR and LF",
+ "merged_at": "2026-12-23T16:10:16Z",
+ "files": [
+  {
+   "filename": "sdk/CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n - OpenAI SDK traces (`chat.completions.create` and `.parse`, sync and async, streamed or not) record `message.refusal` and `delta.refusal` as the completion when `content` is empty, instead of `[No content]`.\n - Gemini's tool-use prompt tokens (`tool_use_prompt_token_count`) count as input. They sit outside `prompt_token_count` and inside `total_token_count`, so input counts and computed totals match what Google bills.\n - `PolyphemusLLM` strips trailing slashes from `base_url` (including `DEFAULT_POLYPHEMUS_URL`), so requests no longer go to `//generate` and `//generate_batch`.\n+- `rhesis tool` and `rhesis mcp` no longer fail with a JSON error when an event-stream reply contains U+2028, U+2029 or U+0085.\n - `RhesisEmbedder` now honors a `timeout` passed at construction (including via `get_model(..., model_type=\"embedding\", timeout=...)`), on a single call, or through `scoped_request_timeout`, instead of always using the default request timeout.\n - `get_model` for `polyphemus` and `litellm_proxy`, and the `PolyphemusLLM` and `LiteLLMProxy` constructors, apply `timeout=` to requests instead of raising `TypeError`, so a metric with a judge model from either provider no longer falls back to the default judge.\n - In contract scoring, `GoalAchievementJudge` no longer counts a criterion as met when the judge skipped it and repeated another criterion's verdict in its place."
+  },
+  {
+   "filename": "sdk/src/rhesis/sdk/cli/mcp_proxy.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 4,
+   "patch": "@@ -222,10 +222,10 @@ def _relay(self, message: Any, response: requests.Response, is_request: bool) ->\n             if response.status_code == 202:\n                 return\n             if content_type.startswith(\"text/event-stream\"):\n-                # Event streams are UTF-8; with no charset, requests would read them as Latin-1.\n-                response.encoding = \"utf-8\"\n-                lines = response.iter_lines(decode_unicode=True)\n-                for payload in iter_sse_messages(line or \"\" for line in lines):\n+                # Split the bytes: str.splitlines() also breaks at U+2028, which JSON leaves\n+                # unescaped. Event streams are UTF-8, whatever the charset.\n+                lines = (line.decode(\"utf-8\", \"replace\") for line in response.iter_lines())\n+                for payload in iter_sse_messages(lines):\n                     self._emit(message, payload)\n                 return\n             body = response.content"
+  },
+  {
+   "filename": "sdk/src/rhesis/sdk/cli/tool_command.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -36,9 +36,10 @@ def _call(api: Api, method: str, params: dict[str, Any]) -> dict[str, Any]:\n     if response.status_code >= 400:\n         raise error_from_response(response)\n     if response.headers.get(\"Content-Type\", \"\").startswith(\"text/event-stream\"):\n-        # Event streams are UTF-8; with no charset, requests would read them as Latin-1.\n-        response.encoding = \"utf-8\"\n-        payloads = list(iter_sse_messages(response.text.splitlines()))\n+        # Split the bytes: str.splitlines() also breaks at U+2028, which JSON leaves unescaped.\n+        # Event streams are UTF-8, whatever the charset.\n+        lines = (line.decode(\"utf-8\", \"replace\") for line in response.content.splitlines())\n+        payloads = list(iter_sse_messages(lines))\n     else:\n         payloads = [response.json()]\n     answer = next((p for p in payloads if isinstance(p, dict) and p.get(\"id\") == 1), None)"
+  },
+  {
+   "filename": "tests/sdk/cli/test_mcp_proxy.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -98,6 +98,14 @@ def test_sse_is_read_as_utf8(api, api_key):\n     assert run_proxy(LIST)[0][\"result\"][\"text\"] == text\n \n \n+def test_sse_splits_lines_only_at_cr_and_lf(api, api_key):\n+    # The server writes U+2028 and U+0085 unescaped inside JSON strings.\n+    answer = {\"jsonrpc\": \"2.0\", \"id\": 1, \"result\": {\"text\": \"a\\u2028b\\u2029c\\x85d\"}}\n+    raw = f\"data: {json.dumps(answer, ensure_ascii=False)}\\r\\n\\r\\n\".encode()\n+    api.route(\"POST\", \"/mcp/\", Reply(raw=raw, headers={\"Content-Type\": \"text/event-stream\"}))\n+    assert run_proxy(LIST) == [answer]\n+\n+\n def test_sse_parser_joins_multiline_data():\n     lines = ['data: {\"a\":', \"data: 1}\", \"\", \": comment\", 'data:{\"b\":2}']\n     assert list(iter_sse_messages(lines)) == [{\"a\": 1}, {\"b\": 2}]"
+  },
+  {
+   "filename": "tests/sdk/cli/test_tool_command.py",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -121,3 +121,14 @@ def test_lists_tools_stops_on_repeated_cursor(api, api_key, repo, capsys):\n     assert main([\"tool\"]) == 0\n     assert capsys.readouterr().out.split() == [\"only_tool\"]\n     assert len(api.calls(\"POST\", \"/mcp/\")) == 2\n+\n+\n+def test_an_event_stream_splits_lines_only_at_cr_and_lf(api, api_key, repo, capsys):\n+    # The server writes U+2028 and U+0085 unescaped inside JSON strings.\n+    text = \"a\\u2028b\\u2029c\\x85d\"\n+    payload = {\"jsonrpc\": \"2.0\", \"id\": 1, \"result\": {\"content\": [{\"type\": \"text\", \"text\": text}]}}\n+    stream = f\"data: {json.dumps(payload, ensure_ascii=False)}\\r\\n\\r\\n\".encode()\n+    api.route(\"POST\", \"/mcp/\", Reply(raw=stream, headers={\"Content-Type\": \"text/event-stream\"}))\n+\n+    assert main([\"tool\", \"get_metric\"]) == 0\n+    assert capsys.readouterr().out == text + \"\\n\""
+  }
+ ],
+ "test_files": [
+  "tests/sdk/cli/test_mcp_proxy.py",
+  "tests/sdk/cli/test_tool_command.py"
+ ]
+}

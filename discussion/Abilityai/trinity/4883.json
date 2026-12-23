@@ -1,0 +1,22 @@
+{
+ "repo": "Abilityai/trinity",
+ "number": 4883,
+ "url": "https://github.com/Abilityai/trinity/pull/4883",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-07T16:08:27Z",
+   "body": "## Review + validation: #4883\n\n**Verdict: request changes.** The fix is correct where it is applied and is well tested. It misses one of the four places that set `metadata.input_tokens` from a per-call usage block.\n\n### Blocking\n\n**The empty-result recovery path still records the uncached tail only.**\n`docker/base-image/agent_server/services/error_classifier.py:392`, in `_recover_metadata_from_raw_messages`:\n\n```python\nmetadata.input_tokens = usage.get(\"input_tokens\", 0) or 0\n```\n\nThis is the same per-call usage block the PR fixes in `stream_parser.py` (both parsers) and `jsonl_recovery.py`. It runs from `_classify_empty_result` when the result line is in `raw_messages` but the stream parser never filled in cost and duration. A chat turn that goes through it still reports about 1 token of context. Feeding the PR's own fixture line (`issue_1870_captured_tail.jsonl` line 7) plus a result line through it:\n\n```\nerror_classifier recovery input_tokens = 1\nstream parser input_tokens = 139062\n```\n\nFix: use the same sum there. `stream_parser` imports from `error_classifier`, so importing `prompt_tokens_from_usage` back at module level would be circular. Either move the helper into `error_classifier.py` (or a small leaf module) and import it from `stream_parser`/`jsonl_recovery`, or import it inside the function. Add one assertion for this path, for example in `tests/unit/test_claude_code_result_recovery.py`, using the same fixture line.\n\n### Checked and clean\n\n- **Mutation:** with the `stream_parser.py` and `jsonl_recovery.py` changes reverted, 8 tests go red: 2 in the new `test_claude_context_includes_cache.py`, 2 in `test_claude_code_session_id_parser.py`, and 4 in `test_jsonl_metadata_recovery.py`. With the fix in place, the 8 files listed in the PR body pass: 165 tests.\n- **No double counting downstream.** `execution_classification._compute_context_used` and `pull_coordination_service._context_used` prefer `cache_read + cache_creation` and fall back to `input_tokens` only when both are zero, so their values are unchanged. `agent_client/client.py:458` and `:524` and `routers/chat.py:165` read `input_tokens` as the context size. They now get the full prompt size, which is what they assume.\n- **Cumulative leak guard kept.** The two \"result.usage must not leak\" tests still fail if the 2M+ cumulative figures reach `metadata`.\n- Security greps (keys, emails, IPs, host paths, file modes) are clean. There are no schema, env or Dockerfile changes.\n\n### Non-blocking\n\n- No CI has run on this PR. It is a fork PR, and every workflow sits at `action_required` until a maintainer approves the run.\n- The PR links no issue. If one exists, add a `Fixes #N` line.\n- The comment at `routers/chat.py:160-161` still says `input_tokens` comes \"from modelUsage.inputTokens which includes all turns\". That predates this PR but now describes the wrong source. A one-line correction would fit here.\n"
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-07T16:33:18Z",
+   "body": "\nThanks, you're right. `_recover_metadata_from_raw_messages` now uses the same sum. I moved `prompt_tokens_from_usage()` into `error_classifier.py`, which `stream_parser.py` and `jsonl_recovery.py` now import from, so there is no cycle.\n\nI added a test in `test_claude_code_result_recovery.py` using fixture line 7 (expects 139062), and updated the per-call-vs-cumulative expectation there to 230000. Both fail without the change; the 9 files listed in the description give 183 passed. I also corrected the `chat.py` comment.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

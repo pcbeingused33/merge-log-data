@@ -2,7 +2,7 @@
  "repo": "MemMachine/MemMachine",
  "number": 1948,
  "url": "https://github.com/MemMachine/MemMachine/pull/1948",
- "state": "open",
+ "state": "merged",
  "reviews": [
   {
    "role": "collaborator",
@@ -27,6 +27,12 @@
    "state": "APPROVED",
    "submitted_at": "2026-12-22T19:33:22Z",
    "body": "Approving at `a15c551`. I reproduced #1929 against a real Qdrant v1.19.1, then ran the same procedure with this PR applied to today's `main` (`793e49d`). The server-side `ReadError`s stopped completely.\n\n**Important Suggestion:** the code comment says Qdrant closes idle connections \"after ~5 s\". This is wrong. Qdrant's configured 5 s (`http_keep_alive_timeout_sec`) becomes 4.5–5.0 s in practice. I timed it with raw sockets: v1.19.1 closed them 4.50–4.96 s after the response, never at 5 s. The cause is in actix-http 3.13.3, which Qdrant v1.19.1 pins through actix-web 4.15.0:\n- When a keep-alive response finishes, the h1 dispatcher arms the timer with `config.keep_alive_deadline()` (`h1/dispatcher.rs:1367`).\n- That deadline is `self.now() + dur` (`config.rs:264-266`).\n- `now()` is not the current time. It is the `DateService`'s cached `Instant` (`config.rs:323`, `date.rs:72-74`), which a `500 ms` interval refreshes (`date.rs:61-65`).\n\nSo the deadline starts from an instant up to 0.5 s old. \n\nThat leaves the 4.0 s expiry about 0.5 s of margin, not 1 s. That margin also absorbs event-loop lag, because httpcore starts its idle clock only when the response is closed (`http11.py` `_response_closed`), after the body has been read. That was enough at the issue's load, as the table below shows. Saying \"about 4.5–5 s\" in the comment would keep the next reader from assuming there is 1 s of margin.\n\n**End to end, following the issue's procedure.** Two identical rigs ran side by side on one host. Each had a 4-worker server, its own Postgres and its own `qdrant/qdrant:v1.19.1`, with the Qdrant host reached by container name, so this PR's remote-host path applies. Each project held 20 episodes. Each cycle sent 48 concurrent searches, then paused for an idle gap of 4.0, 4.25, 4.5, 4.75, 5.0, 5.25, 5.5 or 6.0 s, in rotation. There were 400 cycles per rig.\n\n| Build | Searches | Answered 500 | After which idle gap |\n|---|---|---|---|\n| `main` `793e49d` | 19,200 | **38** | 4.0 s (21), 4.25 s (16), 4.5 s (1); none at 4.75–6.0 s |\n| `main` + this PR | 19,200 | **0** | none |\n\nAll 38 have the issue's traceback: `search_memories` → `event_memory._query` → `qdrant_vector_store.query` → `query_batch_points` → `httpx.ReadError`. The server logged no `ReadError` or `RemoteProtocolError` with this PR.\n\n**At the client.** I also built clients through `DatabaseManager`, 25 at a time. Each sent 8 concurrent queries, slept for the idle gap, then sent 8 more, with gaps from 3.0 to 5.5 s. Out of 6,000 second-round queries per build, `main` failed 2 (`ReadError`, at a 4.8 s gap) and this PR failed none.\n\n**Tests.** At this head, `test_database_manager.py` passes (51). With `main`'s `database_manager.py` restored, both new remote-host tests fail, so they test the change. `uv lock --check`, ruff and ty are clean."
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-23T18:04:03Z",
+   "body": ""
   }
  ],
  "review_comments": [],

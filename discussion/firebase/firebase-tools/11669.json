@@ -1,0 +1,35 @@
+{
+ "repo": "firebase/firebase-tools",
+ "number": 11669,
+ "url": "https://github.com/firebase/firebase-tools/pull/11669",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-06T06:53:10Z",
+   "body": "## Code Review\n\nThis pull request updates the SQL Connect emulator startup logic to retry connecting for up to 60 seconds to support slow machines, while limiting retries once the emulator responds. The review feedback correctly points out that non-500 response errors (such as 400 or 403) or 500 errors with empty bodies will not set the `emulatorResponded` flag, leading to unnecessary 60-second retries. To fix this, the reviewer suggests checking for the presence of the `context` object to determine if the emulator responded, and adding corresponding test cases to verify this behavior."
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "bot",
+   "path": "src/emulator/dataconnectEmulator.ts",
+   "created_at": "2026-12-06T06:53:10Z",
+   "body": "![high](https://www.gstatic.com/codereviewagent/high-priority.svg)\n\nTo support both wrapped 500 errors (which have `emulatorResponded` set) and other response errors (like 400/403, which are thrown as-is and have `context` defined but no `emulatorResponded` property), we should check both `emulatorResponded` and the presence of `context`.\n\n```typescript\n        const hasResponded = (err as any)?.context?.emulatorResponded ?? ((err as any)?.context !== undefined);\n        if (hasResponded) {\n          responded++;\n        }\n```"
+  },
+  {
+   "role": "bot",
+   "path": "src/emulator/dataconnectEmulator.ts",
+   "created_at": "2026-12-06T06:53:10Z",
+   "body": "![high](https://www.gstatic.com/codereviewagent/high-priority.svg)\n\nIf the emulator is listening but returns a non-500 response (e.g., `400 Bad Request` or `403 Forbidden`), `configureEmulator` skips the `status === 500` block and throws the error as-is. Since this error won't have `context.emulatorResponded` set, `connectToPostgres` will fail to recognize that the emulator responded and will retry for the full 60 seconds (120 attempts).\n\nAdditionally, if the emulator returns a 500 response with an empty body, `!!(err as any)?.context?.body` will be `false`, causing it to retry 120 times as well.\n\nWe can determine if the emulator responded by checking if `context` is defined on the error (since connection errors thrown by `apiv2` do not have a `context` object, whereas response errors do).\n\n```typescript\n        throw new FirebaseError(`SQL Connect emulator: ${message || String(err)}`, {\n          // Marks that the emulator is listening and replied (as opposed to a connection failure).\n          context: {\n            ...((err as any)?.context || {}),\n            emulatorResponded: (err as any)?.context !== undefined,\n          },\n        });\n```"
+  },
+  {
+   "role": "bot",
+   "path": "src/emulator/dataconnectEmulator.spec.ts",
+   "created_at": "2026-12-06T06:53:10Z",
+   "body": "![medium](https://www.gstatic.com/codereviewagent/medium-priority.svg)\n\nThe test currently mocks `emulatorResponded: true` directly in the context. However, in the actual implementation, non-500 response errors (like 400 Bad Request) thrown by `apiv2` do not have `emulatorResponded` set on their context. This mock hides the bug where non-500 errors would still trigger 120 retries.\n\nOnce the main implementation is updated to handle any response error, we should also add a test case verifying that a non-500 response error (without `emulatorResponded` explicitly set, but with a `context` object) is not retried excessively."
+  }
+ ],
+ "comments": []
+}

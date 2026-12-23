@@ -1,0 +1,26 @@
+{
+ "repo": "docker/docker-agent",
+ "number": 5273,
+ "url": "https://github.com/docker/docker-agent/pull/5273",
+ "title": "fix(openapi): preserve large integers in tool call arguments",
+ "merged_at": "2026-12-23T23:00:43Z",
+ "files": [
+  {
+   "filename": "pkg/tools/builtin/openapi/openapi.go",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -383,6 +383,14 @@ type openAPIHandler struct {\n \n type openAPICallArgs map[string]any\n \n+// UnmarshalJSON keeps numbers as written: float64 rounds integers above 2^53\n+// and prints large ones in scientific notation in URLs.\n+func (a *openAPICallArgs) UnmarshalJSON(data []byte) error {\n+\tdec := json.NewDecoder(bytes.NewReader(data))\n+\tdec.UseNumber()\n+\treturn dec.Decode((*map[string]any)(a))\n+}\n+\n func (h *openAPIHandler) callTool(ctx context.Context, params openAPICallArgs) (*tools.ToolCallResult, error) {\n \tresolvedPath, queryParams, bodyParams := h.classifyParams(params)\n "
+  },
+  {
+   "filename": "pkg/tools/builtin/openapi/openapi_test.go",
+   "status": "modified",
+   "additions": 68,
+   "deletions": 0,
+   "patch": "@@ -1902,6 +1902,74 @@ func (p *testEnvProvider) Get(_ context.Context, name string) (string, bool) {\n \treturn val, found\n }\n \n+func TestOpenAPITool_PreservesLargeIntegers(t *testing.T) {\n+\tt.Parallel()\n+\n+\tvar receivedPath, receivedQuery, receivedBody string\n+\tapiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tbody, _ := io.ReadAll(r.Body)\n+\t\treceivedPath, receivedQuery, receivedBody = r.URL.Path, r.URL.RawQuery, string(body)\n+\t\t_, _ = w.Write([]byte(`{}`))\n+\t}))\n+\tt.Cleanup(apiServer.Close)\n+\n+\tspec := `{\n+\t\t\"openapi\": \"3.0.0\",\n+\t\t\"info\": { \"title\": \"Test\", \"version\": \"1.0.0\" },\n+\t\t\"servers\": [{\"url\": \"` + apiServer.URL + `\"}],\n+\t\t\"paths\": {\n+\t\t\t\"/users/{userId}\": {\n+\t\t\t\t\"post\": {\n+\t\t\t\t\t\"operationId\": \"updateUser\",\n+\t\t\t\t\t\"parameters\": [\n+\t\t\t\t\t\t{\"name\": \"userId\", \"in\": \"path\", \"required\": true, \"schema\": {\"type\": \"integer\"}},\n+\t\t\t\t\t\t{\"name\": \"since\", \"in\": \"query\", \"schema\": {\"type\": \"integer\"}}\n+\t\t\t\t\t],\n+\t\t\t\t\t\"responses\": { \"200\": {\"description\": \"ok\"} }\n+\t\t\t\t}\n+\t\t\t}\n+\t\t}\n+\t}`\n+\n+\tspecServer := serveSpec(t, spec)\n+\ttoolsList, err := newOpenAPIToolForTest(specServer.URL+\"/openapi.json\", nil).Tools(t.Context())\n+\trequire.NoError(t, err)\n+\trequire.Len(t, toolsList, 1)\n+\n+\tresult := callTool(t, toolsList[0], `{\"userId\": 1000000, \"since\": 1766000000, \"body_id\": 9007199254740993}`)\n+\n+\tassert.False(t, result.IsError)\n+\tassert.Equal(t, \"/users/1000000\", receivedPath)\n+\tassert.Equal(t, \"since=1766000000\", receivedQuery)\n+\tassert.Equal(t, `{\"id\":9007199254740993}`, receivedBody)\n+}\n+\n+func TestOpenAPIHandler_ForwardsArgumentsAsWritten(t *testing.T) {\n+\tt.Parallel()\n+\n+\ttests := []struct {\n+\t\tname, value, want string\n+\t}{\n+\t\t{name: \"integer\", value: `9007199254740993`, want: \"9007199254740993\"},\n+\t\t{name: \"decimal\", value: `1766000000.25`, want: \"1766000000.25\"},\n+\t\t{name: \"exponent\", value: `1e6`, want: \"1e6\"},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\n+\t\t\tvar args openAPICallArgs\n+\t\t\trequire.NoError(t, json.Unmarshal([]byte(`{\"id\": `+tt.value+`, \"since\": `+tt.value+`}`), &args))\n+\n+\t\t\tpath, query, _ := (&openAPIHandler{path: \"/items/{id}\"}).classifyParams(args)\n+\n+\t\t\tassert.Equal(t, \"/items/\"+url.PathEscape(tt.want), path)\n+\t\t\tassert.Equal(t, tt.want, query.Get(\"since\"))\n+\t\t})\n+\t}\n+}\n+\n // The fetched spec picks the API server: a header read from the caller's\n // request reaches another origin than the spec's only when the operator lists\n // it, and never the origin a redirect leads to."
+  }
+ ],
+ "test_files": [
+  "pkg/tools/builtin/openapi/openapi_test.go"
+ ]
+}

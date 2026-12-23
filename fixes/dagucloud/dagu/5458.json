@@ -1,0 +1,117 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 5458,
+ "url": "https://github.com/dagucloud/dagu/pull/5458",
+ "title": "fix: take directory paths literally when globbing",
+ "merged_at": "2026-12-23T15:29:29Z",
+ "files": [
+  {
+   "filename": "internal/cmn/fileutil/glob.go",
+   "status": "added",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,29 @@\n+// Copyright The Dagu Authors\n+// SPDX-License-Identifier: GPL-3.0-or-later\n+\n+package fileutil\n+\n+import (\n+\t\"io/fs\"\n+\t\"os\"\n+\t\"path/filepath\"\n+)\n+\n+// GlobIn returns the paths under dir that match pattern, a slash-separated\n+// pattern of path.Match. Unlike filepath.Glob on a joined path, it takes dir\n+// literally, even when dir holds characters that are special in a pattern.\n+// A pattern that fs.ValidPath rejects, such as one with a \"..\" element, is\n+// an error.\n+func GlobIn(dir, pattern string) ([]string, error) {\n+\tif !fs.ValidPath(pattern) {\n+\t\treturn nil, &fs.PathError{Op: \"glob\", Path: pattern, Err: fs.ErrInvalid}\n+\t}\n+\tmatches, err := fs.Glob(os.DirFS(dir), pattern)\n+\tif err != nil {\n+\t\treturn nil, err\n+\t}\n+\tfor i, match := range matches {\n+\t\tmatches[i] = filepath.Join(dir, filepath.FromSlash(match))\n+\t}\n+\treturn matches, nil\n+}"
+  },
+  {
+   "filename": "internal/cmn/fileutil/glob_test.go",
+   "status": "added",
+   "additions": 32,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,32 @@\n+// Copyright The Dagu Authors\n+// SPDX-License-Identifier: GPL-3.0-or-later\n+\n+package fileutil\n+\n+import (\n+\t\"io/fs\"\n+\t\"os\"\n+\t\"path/filepath\"\n+\t\"testing\"\n+\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestGlobIn(t *testing.T) {\n+\tt.Parallel()\n+\n+\t// Glob characters in dir are part of its name.\n+\tdir := filepath.Join(t.TempDir(), \"data[1]\")\n+\trequire.NoError(t, os.MkdirAll(filepath.Join(dir, \"2026\"), 0o750))\n+\tfor _, name := range []string{\"b.log\", \"a.log\", \"c.txt\"} {\n+\t\trequire.NoError(t, os.WriteFile(filepath.Join(dir, \"2026\", name), nil, 0o600))\n+\t}\n+\n+\tmatches, err := GlobIn(dir, \"*/*.log\")\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, []string{filepath.Join(dir, \"2026\", \"a.log\"), filepath.Join(dir, \"2026\", \"b.log\")}, matches)\n+\n+\t_, err = GlobIn(filepath.Join(dir, \"2026\"), \"../*/*.log\")\n+\trequire.ErrorIs(t, err, fs.ErrInvalid)\n+}"
+  },
+  {
+   "filename": "internal/persis/file/backfill/store.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -153,7 +153,7 @@ func (s *Store) List(_ context.Context, dagName string) ([]*backfill.Record, err\n \n // Open reads the records that have an open marker and have not ended.\n func (s *Store) Open(_ context.Context) ([]*backfill.Record, error) {\n-\tmatches, err := filepath.Glob(filepath.Join(s.dir, \"*\"+openSuffix))\n+\tmatches, err := fileutil.GlobIn(s.dir, \"*\"+openSuffix)\n \tif err != nil {\n \t\treturn nil, fmt.Errorf(\"backfill store: list open backfills: %w\", err)\n \t}"
+  },
+  {
+   "filename": "internal/persis/file/backfill/store_test.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -114,7 +114,7 @@ func TestStoreLocksSerialize(t *testing.T) {\n func TestStoreProgressAndEnd(t *testing.T) {\n \tt.Parallel()\n \tctx := context.Background()\n-\tstore := filebackfill.New(t.TempDir())\n+\tstore := filebackfill.New(filepath.Join(t.TempDir(), \"data[1]\"))\n \tnow := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)\n \trequire.NoError(t, store.Create(ctx, record(\"aaaaaaaa\", \"etl\", now)))\n \trequire.ErrorIs(t, store.Append(ctx, \"missing1\", backfill.Progress{}), backfill.ErrNotFound)"
+  },
+  {
+   "filename": "internal/persis/file/dag_state_paths.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -165,7 +165,7 @@ func DAGRunPaths(\n \tdest func(labels []string) (config.NamespacePaths, bool),\n ) ([]DAGStatePath, error) {\n \trunsRoot := filepath.Join(from.DAGRunsDir, filedagrun.DAGDirName(from.DAGRunsDir, name))\n-\trunDirs, err := filepath.Glob(filepath.Join(runsRoot, \"dag-runs\", \"*\", \"*\", \"*\", filedagrun.DAGRunDirPrefix+\"*\"))\n+\trunDirs, err := fileutil.GlobIn(runsRoot, \"dag-runs/*/*/*/\"+filedagrun.DAGRunDirPrefix+\"*\")\n \tif err != nil {\n \t\treturn nil, err\n \t}\n@@ -411,7 +411,7 @@ func webhookIDOf(ctx context.Context, dir, name string) (string, error) {\n // sidecar moves.\n func datedArtifactPaths(fromDir, toDir, name string) ([]DAGStatePath, error) {\n \tsegment := artifactpath.DAGNameSegment(name)\n-\tdays, err := filepath.Glob(filepath.Join(fromDir, \"[0-9][0-9][0-9][0-9]\", \"[0-9][0-9]\", \"[0-9][0-9]\"))\n+\tdays, err := fileutil.GlobIn(fromDir, \"[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]\")\n \tif err != nil {\n \t\treturn nil, err\n \t}"
+  },
+  {
+   "filename": "internal/persis/file/dagrun/dataroot.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 4,
+   "patch": "@@ -43,6 +43,10 @@ const lockRetryInterval = 50 * time.Millisecond\n // lockTimeout is how long a waiter tries to take that lock before it fails.\n const lockTimeout = 10 * time.Second\n \n+// dagRunDirsPattern matches the run directories in a dag-runs directory,\n+// kept by year, month, and day.\n+const dagRunDirsPattern = \"*/*/*/\" + DAGRunDirPrefix + \"*\"\n+\n // DataRoot manages the directory structure for run history data.\n // It handles the organization of run data in a hierarchical structure\n // based on year, month, and day.\n@@ -54,7 +58,6 @@ type DataRoot struct {\n \tpaths       runpath.Mapper // How run records store their paths\n \tprefix      string         // Sanitized prefix for directory names\n \tdagRunsDir  string         // Path to the dag-runs directory\n-\tglobPattern string         // Pattern for finding run directories\n }\n \n // NewDataRoot creates a new DataRoot instance for managing a DAG's run history.\n@@ -79,7 +82,6 @@ func NewDataRootWithArtifactDir(baseDir, dagName, artifactDir string) DataRoot {\n func newDataRoot(baseDir, dirName, artifactDir string) DataRoot {\n \troot := DataRoot{baseDir: baseDir, artifactDir: artifactDir, prefix: dirName}\n \troot.dagRunsDir = filepath.Join(baseDir, root.prefix, \"dag-runs\")\n-\troot.globPattern = filepath.Join(root.dagRunsDir, \"*\", \"*\", \"*\", DAGRunDirPrefix+\"*\")\n \troot.DirLock = dirlock.New(root.dagRunsDir, &dirlock.LockOptions{\n \t\tStaleThreshold: LockStaleThreshold,\n \t\tRetryInterval:  lockRetryInterval,\n@@ -313,7 +315,7 @@ func (dr DataRoot) IsEmpty() bool {\n \tif err != nil && os.IsNotExist(err) {\n \t\treturn true\n \t}\n-\tmatches, err := filepath.Glob(dr.globPattern)\n+\tmatches, err := fileutil.GlobIn(dr.dagRunsDir, dagRunDirsPattern)\n \tif err != nil {\n \t\treturn false\n \t}\n@@ -593,7 +595,7 @@ SCAN:\n \t\t\t\t\t}\n \t\t\t\t} else {\n \t\t\t\t\t// Fallback: direct filesystem scan.\n-\t\t\t\t\tfiles, err := filepath.Glob(filepath.Join(dayPath, DAGRunDirPrefix+\"*\"))\n+\t\t\t\t\tfiles, err := fileutil.GlobIn(dayPath, DAGRunDirPrefix+\"*\")\n \t\t\t\t\tif err != nil {\n \t\t\t\t\t\tcontinue\n \t\t\t\t\t}"
+  },
+  {
+   "filename": "internal/persis/file/dagrun/dataroot_test.go",
+   "status": "modified",
+   "additions": 0,
+   "deletions": 1,
+   "patch": "@@ -36,7 +36,6 @@ func TestDataRoot(t *testing.T) {\n \n \t\t\tassert.Equal(t, \"test-dag\", dr.prefix, \"prefix should be set correctly\")\n \t\t\tassert.Equal(t, filepath.Join(baseDir, \"test-dag\", \"dag-runs\"), dr.dagRunsDir, \"path should be set correctly\")\n-\t\t\tassert.Equal(t, filepath.Join(baseDir, \"test-dag\", \"dag-runs\", \"*\", \"*\", \"*\", DAGRunDirPrefix+\"*\"), dr.globPattern, \"globPattern should be set correctly\")\n \t\t})\n \n \t\tt.Run(\"WithYAMLExtension\", func(t *testing.T) {"
+  },
+  {
+   "filename": "internal/persis/file/dagrun/pagination_test.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -517,4 +517,11 @@ func TestQueryStatusesUnderGlobCharacters(t *testing.T) {\n \tpage, err := store.QueryStatuses(ctx, persis.DAGRunStatusQuery{Statuses: []ir.Status{ir.Waiting}, Limit: 1})\n \trequire.NoError(t, err)\n \trequire.Len(t, page.Items, 1)\n+\n+\troot := store.dataRoot(dag.Name)\n+\trequire.False(t, root.IsEmpty())\n+\tnow := time.Now()\n+\truns := root.listDAGRunsInRange(ctx,\n+\t\tpersis.NewUTC(now.Add(-24*time.Hour)), persis.NewUTC(now.Add(24*time.Hour)), nil)\n+\trequire.Len(t, runs, 1)\n }"
+  },
+  {
+   "filename": "internal/persis/file/dagrun/retention_test.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -12,6 +12,7 @@ import (\n \t\"testing\"\n \t\"time\"\n \n+\t\"github.com/dagucloud/dagu/v2/internal/cmn/fileutil\"\n \t\"github.com/dagucloud/dagu/v2/internal/ir\"\n \t\"github.com/dagucloud/dagu/v2/internal/persis\"\n \t\"github.com/stretchr/testify/require\"\n@@ -70,7 +71,7 @@ func (f *retentionFixture) write(attempt *Attempt, dag *ir.DAG, runID string, st\n // runIDs returns the IDs of the runs that the DAG still holds, oldest first.\n func (f *retentionFixture) runIDs(dagName string) []string {\n \tf.t.Helper()\n-\tpaths, err := filepath.Glob(f.store.dataRoot(dagName).globPattern)\n+\tpaths, err := fileutil.GlobIn(f.store.dataRoot(dagName).dagRunsDir, dagRunDirsPattern)\n \trequire.NoError(f.t, err)\n \tids := make([]string, 0, len(paths))\n \tfor _, path := range paths {"
+  },
+  {
+   "filename": "internal/persis/file/migration/workspace_test.go",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 1,
+   "patch": "@@ -62,7 +62,12 @@ type workspaceInstall struct {\n \n func newWorkspaceInstall(t *testing.T) *workspaceInstall {\n \tt.Helper()\n-\tin := &workspaceInstall{root: t.TempDir()}\n+\treturn newWorkspaceInstallAt(t, t.TempDir())\n+}\n+\n+func newWorkspaceInstallAt(t *testing.T, root string) *workspaceInstall {\n+\tt.Helper()\n+\tin := &workspaceInstall{root: root}\n \tin.cfg = v2Install(in.root)\n \tctx := context.Background()\n \n@@ -184,6 +189,16 @@ func TestRunMakesWorkspacesNamespaces(t *testing.T) {\n \tassert.FileExists(t, filepath.Join(in.cfg.Paths.DAGsDir, \"invoices.yaml\"), \"migration moves no DAG file\")\n }\n \n+// An install under a path with glob metacharacters moves all its state.\n+func TestRunMakesWorkspacesNamespacesUnderGlobCharacters(t *testing.T) {\n+\tt.Parallel()\n+\tin := newWorkspaceInstallAt(t, filepath.Join(t.TempDir(), \"data[1]\"))\n+\n+\trequire.NoError(t, newStateMigrator(t, in.cfg).Run(context.Background()))\n+\n+\tin.requireMigrated(t)\n+}\n+\n // A data directory that an earlier release migrated, moving every DAG's\n // state into the default namespace, migrates again: the state of workspace\n // DAGs moves on, and a migration killed partway resumes with the namespaces it"
+  },
+  {
+   "filename": "internal/runtime/builtin/browser/upload_test.go",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 2,
+   "patch": "@@ -7,6 +7,7 @@ import (\n \t\"encoding/json\"\n \t\"os\"\n \t\"path/filepath\"\n+\t\"runtime\"\n \t\"strings\"\n \t\"testing\"\n \n@@ -192,7 +193,10 @@ func TestUploadIntoHoldingSecretIsRejected(t *testing.T) {\n func TestResolveUploadFiles(t *testing.T) {\n \tt.Parallel()\n \n-\tdir := t.TempDir()\n+\troot := t.TempDir()\n+\t// Glob characters in the working directory are part of its name.\n+\tdir := filepath.Join(root, \"data[1]\")\n+\tshared := writeFiles(t, root, \"shared/c.pdf\")[0]\n \tpaths := writeFiles(t, dir, \"invoices/b.pdf\", \"invoices/a.pdf\", \"invoices/notes.txt\", \"receipt.png\")\n \tb, a, notes, receipt := paths[0], paths[1], paths[2], paths[3]\n \tattachments, err := json.Marshal([]map[string]any{\n@@ -217,6 +221,8 @@ func TestResolveUploadFiles(t *testing.T) {\n \t\t{name: \"relative to the working directory\", entries: []string{\"receipt.png\"}, want: []string{receipt}},\n \t\t{name: \"absolute\", entries: []string{receipt}, want: []string{receipt}},\n \t\t{name: \"glob, sorted\", entries: []string{\"invoices/*.pdf\"}, want: []string{a, b}},\n+\t\t{name: \"glob above the working directory\", entries: []string{\"../shared/*.pdf\"}, want: []string{shared}},\n+\t\t{name: \"glob with parent elements after a wildcard\", entries: []string{\"invoices/*/../../*.png\"}, want: []string{receipt}},\n \t\t{name: \"one per line\", entries: []string{receipt + \"\\n\\n\" + notes + \"\\n\"}, want: []string{receipt, notes}},\n \t\t{name: \"JSON list of paths\", entries: []string{`[\"receipt.png\",\"invoices/b.pdf\"]`}, want: []string{receipt, b}},\n \t\t{name: \"JSON list of attachments\", entries: []string{string(attachments)}, want: []string{a, receipt}},\n@@ -272,7 +278,8 @@ func TestResolveUploadFilesRefuses(t *testing.T) {\n }\n \n func TestResolveUploadFilesFromHome(t *testing.T) {\n-\thome := t.TempDir()\n+\troot := t.TempDir()\n+\thome := filepath.Join(root, \"home\")\n \tt.Setenv(\"HOME\", home)\n \tt.Setenv(\"USERPROFILE\", home)\n \tpaths := writeFiles(t, home, \"Downloads/invoice.pdf\")\n@@ -282,6 +289,30 @@ func TestResolveUploadFilesFromHome(t *testing.T) {\n \trequire.Len(t, files, 1)\n \tassert.Equal(t, paths[0], files[0].Path)\n \tassert.Equal(t, int64(len(\"Downloads/invoice.pdf\")), files[0].Size)\n+\n+\t// Parent elements after a wildcard climb from the home directory.\n+\tshared := writeFiles(t, root, \"shared/report.pdf\")\n+\tfiles, err = resolveUploadFiles([]string{\"~/*/../../shared/*.pdf\"}, t.TempDir())\n+\trequire.NoError(t, err)\n+\trequire.Len(t, files, 1)\n+\tassert.Equal(t, shared[0], files[0].Path)\n+}\n+\n+// A backslash in a pattern escapes the character after it, as filepath.Match\n+// reads it, in the elements before the first wildcard too.\n+func TestResolveUploadFilesBackslashEscapes(t *testing.T) {\n+\tif runtime.GOOS == \"windows\" {\n+\t\tt.Skip(\"a backslash separates path elements on Windows\")\n+\t}\n+\tt.Parallel()\n+\n+\tdir := t.TempDir()\n+\tpaths := writeFiles(t, dir, `back\\slash/a.pdf`)\n+\n+\tfiles, err := resolveUploadFiles([]string{`back\\\\slash/*.pdf`}, dir)\n+\trequire.NoError(t, err)\n+\trequire.Len(t, files, 1)\n+\tassert.Equal(t, paths[0], files[0].Path)\n }\n \n func TestUploadMIMEType(t *testing.T) {"
+  },
+  {
+   "filename": "internal/runtime/builtin/internal/filerefs/filerefs.go",
+   "status": "modified",
+   "additions": 38,
+   "deletions": 2,
+   "patch": "@@ -8,9 +8,12 @@ import (\n \t\"encoding/json\"\n \t\"fmt\"\n \t\"os\"\n+\t\"path\"\n \t\"path/filepath\"\n \t\"slices\"\n \t\"strings\"\n+\n+\t\"github.com/dagucloud/dagu/v2/internal/cmn/fileutil\"\n )\n \n // Paths returns the files the entries name, in order and each once. An\n@@ -119,10 +122,15 @@ func expand(path, workDir string) ([]string, error) {\n \tif err != nil {\n \t\treturn nil, err\n \t}\n-\tif _, err := os.Lstat(resolved); err == nil || !strings.ContainsAny(path, \"*?[\") {\n+\tdir, pattern, isPattern := splitPattern(path)\n+\tif _, err := os.Lstat(resolved); err == nil || !isPattern {\n \t\treturn []string{resolved}, nil\n \t}\n-\tmatches, err := filepath.Glob(resolved)\n+\tbase, err := abs(dir, workDir)\n+\tif err != nil {\n+\t\treturn nil, err\n+\t}\n+\tmatches, err := fileutil.GlobIn(base, pattern)\n \tif err != nil {\n \t\treturn nil, fmt.Errorf(\"files pattern %s: %w\", path, err)\n \t}\n@@ -133,6 +141,34 @@ func expand(path, workDir string) ([]string, error) {\n \treturn matches, nil\n }\n \n+// splitPattern splits a glob pattern into the directory to match in, taken\n+// literally, and the slash-separated pattern to match there. The directory\n+// is everything before the element with the first glob character, plus the\n+// parent elements the rest climbs once cleaned. It reports false if pattern\n+// holds no glob character after its volume name.\n+func splitPattern(pattern string) (dir, rest string, ok bool) {\n+\tvol := filepath.VolumeName(pattern)\n+\trest = filepath.ToSlash(pattern[len(vol):])\n+\tif !strings.ContainsAny(rest, \"*?[\") {\n+\t\treturn \"\", \"\", false\n+\t}\n+\t// The pattern starts at the element with the first special character. A\n+\t// backslash escapes the character after it, so it counts as one too.\n+\tspecial := strings.IndexAny(rest, `*?[\\`)\n+\tstart := strings.LastIndexByte(rest[:special], '/') + 1\n+\tdir, rest = rest[:start], path.Clean(rest[start:])\n+\t// Parent elements stay only at the start of a clean pattern. They move to\n+\t// dir, as a pattern of fileutil.GlobIn cannot climb out of its directory.\n+\tfor {\n+\t\telem, tail, _ := strings.Cut(rest, \"/\")\n+\t\tif elem != \"..\" {\n+\t\t\tbreak\n+\t\t}\n+\t\tdir, rest = dir+\"../\", tail\n+\t}\n+\treturn vol + filepath.FromSlash(dir), rest, true\n+}\n+\n // abs makes path absolute: a leading ~ is the home directory, and a\n // relative path is under workDir.\n func abs(path, workDir string) (string, error) {"
+  },
+  {
+   "filename": "internal/tools/aqua/installer.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -14,6 +14,7 @@ import (\n \t\"log/slog\"\n \t\"net/http\"\n \t\"os\"\n+\t\"path\"\n \t\"path/filepath\"\n \t\"slices\"\n \t\"sort\"\n@@ -848,8 +849,7 @@ func aquaProxyReady(rootDir string, rt *aquaruntime.Runtime) bool {\n \tif !rt.IsWindows() {\n \t\treturn fileExists(filepath.Join(rootDir, \"aqua-proxy\"))\n \t}\n-\tmatches, err := filepath.Glob(filepath.Join(\n-\t\trootDir,\n+\tmatches, err := fileutil.GlobIn(rootDir, path.Join(\n \t\t\"internal\",\n \t\t\"pkgs\",\n \t\t\"github_release\","
+  },
+  {
+   "filename": "internal/tools/aqua/installer_test.go",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -13,6 +13,7 @@ import (\n \n \taquaconfig \"github.com/aquaproj/aqua/v2/pkg/config/aqua\"\n \taquaregistryconfig \"github.com/aquaproj/aqua/v2/pkg/config/registry\"\n+\taquainstallpackage \"github.com/aquaproj/aqua/v2/pkg/installpackage\"\n \taquaruntime \"github.com/aquaproj/aqua/v2/pkg/runtime\"\n \t\"github.com/dagucloud/dagu/v2/internal/ir\"\n \t\"github.com/dagucloud/dagu/v2/internal/tools\"\n@@ -307,3 +308,15 @@ func TestReadyManifestRequiresOriginalNpxEntrypoint(t *testing.T) {\n \trequire.NotNil(t, got)\n \trequire.Equal(t, target, got.Commands[\"npx\"].TargetPath)\n }\n+\n+func TestAquaProxyReadyWithGlobCharactersInRootDir(t *testing.T) {\n+\tt.Parallel()\n+\n+\trootDir := filepath.Join(t.TempDir(), \"data[1]\")\n+\tproxyDir := filepath.Join(rootDir, \"internal\", \"pkgs\", \"github_release\", \"github.com\",\n+\t\t\"aquaproj\", \"aqua-proxy\", aquainstallpackage.ProxyVersion, \"asset\")\n+\trequire.NoError(t, os.MkdirAll(proxyDir, 0o750))\n+\trequire.NoError(t, os.WriteFile(filepath.Join(proxyDir, \"aqua-proxy.exe\"), nil, 0o600))\n+\n+\tassert.True(t, aquaProxyReady(rootDir, &aquaruntime.Runtime{GOOS: \"windows\", GOARCH: \"amd64\"}))\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/cmn/fileutil/glob_test.go",
+  "internal/persis/file/backfill/store_test.go",
+  "internal/persis/file/dagrun/dataroot_test.go",
+  "internal/persis/file/dagrun/pagination_test.go",
+  "internal/persis/file/dagrun/retention_test.go",
+  "internal/persis/file/migration/workspace_test.go",
+  "internal/runtime/builtin/browser/upload_test.go",
+  "internal/tools/aqua/installer_test.go"
+ ]
+}

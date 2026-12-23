@@ -1,0 +1,41 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 5519,
+ "url": "https://github.com/dagucloud/dagu/pull/5519",
+ "title": "fix: ignore a UTF-8 BOM when the API reads a submitted DAG spec",
+ "merged_at": "2026-12-23T15:39:59Z",
+ "files": [
+  {
+   "filename": "internal/service/frontend/api/v1/dagruns.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -523,7 +523,7 @@ func applyInlineEnqueueLabels(data []byte, labels string) ([]byte, error) {\n \t}\n \n \t// Normalize once so every reader below sees the same documents.\n-\tdata = yamlutil.ClearEmptyDocumentSeparators(data)\n+\tdata = yamlutil.ClearEmptyDocumentSeparators(yamlutil.TrimByteOrderMark(data))\n \n \texistingLabels, err := extractInlineEnqueueLabelStrings(data)\n \tif err != nil {\n@@ -590,7 +590,8 @@ func workspaceNameFromSubmittedSpec(specContent string) string {\n \t\tLabels         spectypes.LabelsValue `yaml:\"labels\"`\n \t\tDeprecatedTags spectypes.LabelsValue `yaml:\"tags\"`\n \t}\n-\tif err := yaml.NewDecoder(strings.NewReader(specContent)).Decode(&parsed); err != nil {\n+\tdata := yamlutil.TrimByteOrderMark([]byte(specContent))\n+\tif err := yaml.NewDecoder(bytes.NewReader(data)).Decode(&parsed); err != nil {\n \t\treturn \"\"\n \t}\n \tif workspaceName := workspaceNameFromLabelsValue(parsed.Labels); workspaceName != \"\" {"
+  },
+  {
+   "filename": "internal/service/frontend/api/v1/dagruns_internal_test.go",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -33,6 +33,7 @@ import (\n \t\"github.com/dagucloud/dagu/v2/internal/proc\"\n \t\"github.com/dagucloud/dagu/v2/internal/queue\"\n \truntimepkg \"github.com/dagucloud/dagu/v2/internal/runtime\"\n+\t\"github.com/dagucloud/dagu/v2/internal/spec\"\n \t\"github.com/dagucloud/dagu/v2/internal/test/nettest\"\n \t\"github.com/dagucloud/dagu/v2/internal/testutil\"\n \t\"github.com/goccy/go-yaml\"\n@@ -1614,6 +1615,26 @@ steps:\n \trequireNoDeprecatedTagsKey(t, patched)\n }\n \n+func TestApplyInlineEnqueueLabels_ByteOrderMark(t *testing.T) {\n+\tt.Parallel()\n+\n+\tdata := []byte(\"\\ufefflabels:\\n  - env=prod\\nsteps:\\n  - name: s1\\n    run: echo hi\\n\")\n+\n+\tpatched, err := applyInlineEnqueueLabels(data, \"team=backend\")\n+\trequire.NoError(t, err)\n+\n+\t// The queued run loads the patched spec again.\n+\tdag, err := spec.LoadYAML(context.Background(), patched)\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, []string{\"env=prod\", \"team=backend\"}, dag.Labels.Strings())\n+}\n+\n+func TestWorkspaceNameFromSubmittedSpec_ByteOrderMark(t *testing.T) {\n+\tt.Parallel()\n+\n+\tassert.Equal(t, \"ops\", workspaceNameFromSubmittedSpec(\"\\ufefflabels:\\n  - workspace=ops\\nsteps:\\n  - run: echo hi\\n\"))\n+}\n+\n func TestApplyInlineEnqueueLabels_InvalidYAML(t *testing.T) {\n \tt.Parallel()\n "
+  },
+  {
+   "filename": "internal/service/frontend/api/v1/editor_issues.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -616,7 +616,8 @@ func firstDocument(data []byte) map[string]any {\n \tif len(data) == 0 {\n \t\treturn nil\n \t}\n-\tdecoder := yaml.NewDecoder(bytes.NewReader(yamlutil.ClearEmptyDocumentSeparators(data)))\n+\tdata = yamlutil.ClearEmptyDocumentSeparators(yamlutil.TrimByteOrderMark(data))\n+\tdecoder := yaml.NewDecoder(bytes.NewReader(data))\n \tvar doc map[string]any\n \tfor len(doc) == 0 {\n \t\tif err := decoder.Decode(&doc); err != nil {"
+  },
+  {
+   "filename": "internal/service/frontend/api/v1/editor_issues_test.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -477,6 +477,12 @@ func TestRawDoc(t *testing.T) {\n \t\trequire.Len(t, raw.steps, 1)\n \t\tassert.Equal(t, \"a\", raw.steps[0].name)\n \t})\n+\tt.Run(\"leading byte order mark\", func(t *testing.T) {\n+\t\traw := parseRawDoc([]byte(\"\\ufeffsteps:\\n  - name: a\\n    command: x\\n\"))\n+\t\trequire.NotNil(t, raw)\n+\t\trequire.Len(t, raw.steps, 1)\n+\t\tassert.Equal(t, \"a\", raw.steps[0].name)\n+\t})\n \tt.Run(\"no usable document\", func(t *testing.T) {\n \t\tassert.Nil(t, parseRawDoc(nil))\n \t\tassert.Nil(t, parseRawDoc([]byte(\"steps: [\\n\")))"
+  }
+ ],
+ "test_files": [
+  "internal/service/frontend/api/v1/dagruns_internal_test.go",
+  "internal/service/frontend/api/v1/editor_issues_test.go"
+ ]
+}

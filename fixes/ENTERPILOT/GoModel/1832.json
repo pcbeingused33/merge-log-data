@@ -1,0 +1,26 @@
+{
+ "repo": "ENTERPILOT/GoModel",
+ "number": 1832,
+ "url": "https://github.com/ENTERPILOT/GoModel/pull/1832",
+ "title": "fix(gemini): keep images in tool results in native mode",
+ "merged_at": "2026-12-23T17:55:00Z",
+ "files": [
+  {
+   "filename": "internal/providers/gemini/native.go",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 11,
+   "patch": "@@ -10,6 +10,7 @@ import (\n \t\"mime\"\n \t\"net/http\"\n \t\"net/url\"\n+\t\"slices\"\n \t\"strconv\"\n \t\"strings\"\n \t\"time\"\n@@ -457,16 +458,12 @@ func suppliedToolCallIDs(parts []geminiPart) map[string]struct{} {\n \treturn supplied\n }\n \n+// isFunctionResponseContent reports whether content holds tool results, which\n+// may sit next to the images those tools returned.\n func isFunctionResponseContent(content geminiContent) bool {\n-\tif content.Role != \"user\" || len(content.Parts) == 0 {\n-\t\treturn false\n-\t}\n-\tfor _, part := range content.Parts {\n-\t\tif part.FunctionResponse == nil {\n-\t\t\treturn false\n-\t\t}\n-\t}\n-\treturn true\n+\treturn content.Role == \"user\" && slices.ContainsFunc(content.Parts, func(part geminiPart) bool {\n+\t\treturn part.FunctionResponse != nil\n+\t})\n }\n \n func geminiPartsFromToolMessage(msg core.Message, functionName string) ([]geminiPart, error) {\n@@ -477,13 +474,25 @@ func geminiPartsFromToolMessage(msg core.Message, functionName string) ([]gemini\n \tif err != nil {\n \t\treturn nil, err\n \t}\n-\treturn []geminiPart{{\n+\tout := []geminiPart{{\n \t\tFunctionResponse: &geminiFunctionResponse{\n \t\t\tID:       msg.ToolCallID,\n \t\t\tName:     functionName,\n \t\t\tResponse: response,\n \t\t},\n-\t}}, nil\n+\t}}\n+\n+\t// A function response carries only JSON, so images follow it as parts of\n+\t// the same turn.\n+\tparts, _ := core.NormalizeContentParts(msg.Content)\n+\timages := slices.DeleteFunc(slices.Clone(parts), func(part core.ContentPart) bool {\n+\t\treturn part.Type != \"image_url\" && part.Type != \"input_image\"\n+\t})\n+\timageParts, err := geminiPartsFromContentParts(images)\n+\tif err != nil {\n+\t\treturn nil, err\n+\t}\n+\treturn append(out, imageParts...), nil\n }\n \n func geminiToolResponsePayload(content string) (json.RawMessage, error) {"
+  },
+  {
+   "filename": "internal/providers/gemini/native_tool_result_image_test.go",
+   "status": "added",
+   "additions": 42,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,42 @@\n+package gemini\n+\n+import (\n+\t\"testing\"\n+\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+\n+\t\"github.com/enterpilot/gomodel/internal/core\"\n+)\n+\n+func TestConvertChatRequestToGemini_ToolResultImages(t *testing.T) {\n+\timage := func(data string) core.ContentPart {\n+\t\treturn core.ContentPart{Type: \"image_url\", ImageURL: &core.ImageURLContent{URL: \"data:image/png;base64,\" + data}}\n+\t}\n+\tcall := func(id string) core.ToolCall {\n+\t\treturn core.ToolCall{ID: id, Type: \"function\", Function: core.FunctionCall{Name: \"screenshot\", Arguments: \"{}\"}}\n+\t}\n+\n+\tout, err := convertChatRequestToGemini(&core.ChatRequest{\n+\t\tModel: \"gemini-2.5-flash\",\n+\t\tMessages: []core.Message{\n+\t\t\t{Role: \"user\", Content: \"take two screenshots\"},\n+\t\t\t{Role: \"assistant\", ToolCalls: []core.ToolCall{call(\"call_1\"), call(\"call_2\")}},\n+\t\t\t{Role: \"tool\", ToolCallID: \"call_1\", Content: []core.ContentPart{{Type: \"text\", Text: \"first\"}, image(\"AAAA\")}},\n+\t\t\t{Role: \"tool\", ToolCallID: \"call_2\", Content: []core.ContentPart{image(\"BBBB\")}},\n+\t\t},\n+\t})\n+\trequire.NoError(t, err)\n+\trequire.Len(t, out.Contents, 3, \"parallel tool results share one turn\")\n+\n+\tparts := out.Contents[2].Parts\n+\trequire.Len(t, parts, 4)\n+\tfor i, want := range []struct{ id, data string }{{\"call_1\", \"AAAA\"}, {\"call_2\", \"BBBB\"}} {\n+\t\tresponse, blob := parts[2*i].FunctionResponse, parts[2*i+1].inlineData()\n+\t\trequire.NotNil(t, response, \"part %d\", 2*i)\n+\t\tassert.Equal(t, want.id, response.ID)\n+\t\trequire.NotNil(t, blob, \"part %d\", 2*i+1)\n+\t\tassert.Equal(t, \"image/png\", blob.MimeType)\n+\t\tassert.Equal(t, want.data, blob.Data)\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/providers/gemini/native_tool_result_image_test.go"
+ ]
+}

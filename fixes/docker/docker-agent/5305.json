@@ -1,0 +1,33 @@
+{
+ "repo": "docker/docker-agent",
+ "number": 5305,
+ "url": "https://github.com/docker/docker-agent/pull/5305",
+ "title": "fix(fetch): allow pages when robots.txt returns a 4xx status",
+ "merged_at": "2026-12-23T23:03:49Z",
+ "files": [
+  {
+   "filename": "docs/tools/fetch/index.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -177,7 +177,7 @@ The toolset exposes a single tool, `fetch`, with the following parameters:\n | `format`  | string         | ✓        | Output format: `text`, `markdown`, or `html`. HTML responses are converted to text/markdown when requested. |\n | `timeout` | integer        | ✗        | Per-call request timeout in seconds. Overrides the toolset default. Valid range: `1`–`300`.                 |\n \n-Responses are capped at **1 MB** per URL. Hosts that disallow the agent's user-agent via `robots.txt` are skipped with a clear error.\n+Responses are capped at **1 MB** per URL. Hosts that disallow the agent's user-agent via `robots.txt` are skipped with a clear error. If `robots.txt` itself returns a `4xx` status other than `429`, the host is treated as having no `robots.txt` rules.\n \n > [!TIP]\n > **Fetch vs. API Tool**"
+  },
+  {
+   "filename": "pkg/tools/builtin/fetch/fetch.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 4,
+   "patch": "@@ -273,8 +273,8 @@ func (h *fetchHandler) fetchURL(ctx context.Context, client *http.Client, urlStr\n }\n \n // fetchRobots fetches and parses robots.txt for the given URL's host.\n-// Returns nil (allow all) if robots.txt is missing or unreachable.\n-// Returns an error if the server returns a non-OK status or the content cannot be read/parsed.\n+// Returns nil (allow all) if robots.txt is unreachable or unavailable (any 4xx status but 429).\n+// Returns an error for any other non-OK status or if the content cannot be read/parsed.\n //\n // We deliberately reuse the caller-supplied client (rather than building a\n // separate one) so that robots.txt requests inherit the same CheckRedirect\n@@ -318,8 +318,10 @@ func (h *fetchHandler) fetchRobots(ctx context.Context, client *http.Client, tar\n \t}\n \tdefer resp.Body.Close()\n \n-\t// If robots.txt doesn't exist (404), allow the fetch\n-\tif resp.StatusCode == http.StatusNotFound {\n+\t// A 4xx status means robots.txt is unavailable, so there are no rules to\n+\t// apply and the fetch is allowed (RFC 9309, section 2.3.1.3). 429 is the\n+\t// exception: it asks the client to slow down and says nothing about the file.\n+\tif resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {\n \t\treturn nil, nil\n \t}\n "
+  },
+  {
+   "filename": "pkg/tools/builtin/fetch/fetch_test.go",
+   "status": "modified",
+   "additions": 49,
+   "deletions": 0,
+   "patch": "@@ -8,6 +8,8 @@ import (\n \t\"net/http\"\n \t\"net/http/httptest\"\n \tneturl \"net/url\"\n+\t\"strconv\"\n+\t\"sync/atomic\"\n \t\"testing\"\n \t\"time\"\n \n@@ -465,6 +467,53 @@ func TestFetch_RobotsMissing(t *testing.T) {\n \tassert.Contains(t, result.Output, \"Content without robots.txt\")\n }\n \n+func TestFetch_RobotsClientErrorStatus(t *testing.T) {\n+\tt.Parallel()\n+\n+\ttests := []struct {\n+\t\tstatus  int\n+\t\tallowed bool\n+\t}{\n+\t\t{http.StatusUnauthorized, true},\n+\t\t{http.StatusForbidden, true},\n+\t\t{http.StatusGone, true},\n+\t\t{http.StatusTooManyRequests, false},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(strconv.Itoa(tt.status), func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\n+\t\t\tvar pageRequests atomic.Int32\n+\t\t\turl := runHTTPServer(t, func(w http.ResponseWriter, r *http.Request) {\n+\t\t\t\tif r.URL.Path == \"/robots.txt\" {\n+\t\t\t\t\tw.WriteHeader(tt.status)\n+\t\t\t\t\treturn\n+\t\t\t\t}\n+\t\t\t\tpageRequests.Add(1)\n+\t\t\t\tw.Header().Set(\"Content-Type\", \"text/plain\")\n+\t\t\t\tfmt.Fprint(w, \"Public page\")\n+\t\t\t})\n+\n+\t\t\ttool := newFetchToolForTest()\n+\t\t\tresult, err := tool.handler.CallTool(t.Context(), ToolArgs{\n+\t\t\t\tURLs:   []string{url + \"/page\"},\n+\t\t\t\tFormat: \"text\",\n+\t\t\t})\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tif tt.allowed {\n+\t\t\t\tassert.Contains(t, result.Output, \"Successfully fetched\")\n+\t\t\t\tassert.Contains(t, result.Output, \"Public page\")\n+\t\t\t\tassert.Equal(t, int32(1), pageRequests.Load())\n+\t\t\t\treturn\n+\t\t\t}\n+\t\t\tassert.Contains(t, result.Output, fmt.Sprintf(\"robots.txt check failed: unexpected status %d\", tt.status))\n+\t\t\tassert.Zero(t, pageRequests.Load())\n+\t\t})\n+\t}\n+}\n+\n func TestFetch_RobotsCachePerHost_MultipleURLs(t *testing.T) {\n \tt.Parallel()\n \t// Regression test: robots.txt should be fetched once per host,"
+  }
+ ],
+ "test_files": [
+  "pkg/tools/builtin/fetch/fetch_test.go"
+ ]
+}

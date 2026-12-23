@@ -1,0 +1,26 @@
+{
+ "repo": "labring/aiproxy",
+ "number": 950,
+ "url": "https://github.com/labring/aiproxy/pull/950",
+ "title": "fix(openai): preserve all multipart files in ConvertImagesEditsRequest",
+ "merged_at": "2026-12-23T14:31:57Z",
+ "files": [
+  {
+   "filename": "core/relay/adaptor/openai/image.go",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 18,
+   "patch": "@@ -112,28 +112,24 @@ func ConvertImagesEditsRequest(\n \t}\n \n \tfor _, files := range request.MultipartForm.File {\n-\t\tif len(files) == 0 {\n-\t\t\tcontinue\n-\t\t}\n-\n-\t\tfileHeader := files[0]\n+\t\tfor _, fileHeader := range files {\n+\t\t\tfile, err := fileHeader.Open()\n+\t\t\tif err != nil {\n+\t\t\t\treturn adaptor.ConvertResult{}, err\n+\t\t\t}\n \n-\t\tfile, err := fileHeader.Open()\n-\t\tif err != nil {\n-\t\t\treturn adaptor.ConvertResult{}, err\n-\t\t}\n+\t\t\tw, err := multipartWriter.CreatePart(fileHeader.Header)\n+\t\t\tif err != nil {\n+\t\t\t\tfile.Close()\n+\t\t\t\treturn adaptor.ConvertResult{}, err\n+\t\t\t}\n \n-\t\tw, err := multipartWriter.CreatePart(fileHeader.Header)\n-\t\tif err != nil {\n+\t\t\t_, err = io.Copy(w, file)\n \t\t\tfile.Close()\n-\t\t\treturn adaptor.ConvertResult{}, err\n-\t\t}\n-\n-\t\t_, err = io.Copy(w, file)\n-\t\tfile.Close()\n \n-\t\tif err != nil {\n-\t\t\treturn adaptor.ConvertResult{}, err\n+\t\t\tif err != nil {\n+\t\t\t\treturn adaptor.ConvertResult{}, err\n+\t\t\t}\n \t\t}\n \t}\n "
+  },
+  {
+   "filename": "core/relay/adaptor/openai/image_test.go",
+   "status": "modified",
+   "additions": 83,
+   "deletions": 0,
+   "patch": "@@ -502,3 +502,86 @@ func TestConvertVideosRequestMultipartRewritesModel(t *testing.T) {\n \tassert.Equal(t, \"Animate the reference\", convertedReq.MultipartForm.Value[\"prompt\"][0])\n \trequire.Len(t, convertedReq.MultipartForm.File[\"input_reference\"], 1)\n }\n+\n+func TestConvertImagesEditsRequestPreservesMultipleFiles(t *testing.T) {\n+\tm := meta.NewMeta(nil, mode.ImagesEdits, \"gpt-image-1\", model.ModelConfig{})\n+\n+\tvar body bytes.Buffer\n+\n+\twriter := multipart.NewWriter(&body)\n+\trequire.NoError(t, writer.WriteField(\"model\", \"ignored\"))\n+\trequire.NoError(t, writer.WriteField(\"prompt\", \"Combine both reference images\"))\n+\n+\tfirstPart, err := writer.CreateFormFile(\"image[]\", \"first.png\")\n+\trequire.NoError(t, err)\n+\n+\t_, err = firstPart.Write([]byte(\"first-png-bytes\"))\n+\trequire.NoError(t, err)\n+\n+\tsecondPart, err := writer.CreateFormFile(\"image[]\", \"second.png\")\n+\trequire.NoError(t, err)\n+\n+\t_, err = secondPart.Write([]byte(\"second-png-bytes\"))\n+\trequire.NoError(t, err)\n+\n+\trequire.NoError(t, writer.Close())\n+\n+\treq, err := http.NewRequestWithContext(\n+\t\tcontext.Background(),\n+\t\thttp.MethodPost,\n+\t\t\"http://example.com/v1/images/edits\",\n+\t\tbytes.NewReader(body.Bytes()),\n+\t)\n+\trequire.NoError(t, err)\n+\treq.Header.Set(\"Content-Type\", writer.FormDataContentType())\n+\treq.ContentLength = int64(body.Len())\n+\n+\tresult, err := ConvertImagesEditsRequest(m, req, true)\n+\trequire.NoError(t, err)\n+\n+\tconvertedBody, err := io.ReadAll(result.Body)\n+\trequire.NoError(t, err)\n+\n+\tconvertedReq, err := http.NewRequestWithContext(\n+\t\tcontext.Background(),\n+\t\thttp.MethodPost,\n+\t\t\"http://example.com/v1/images/edits\",\n+\t\tbytes.NewReader(convertedBody),\n+\t)\n+\trequire.NoError(t, err)\n+\tconvertedReq.Header.Set(\"Content-Type\", result.Header.Get(\"Content-Type\"))\n+\tconvertedReq.ContentLength = int64(len(convertedBody))\n+\n+\terr = convertedReq.ParseMultipartForm(1024 * 1024 * 4)\n+\trequire.NoError(t, err)\n+\n+\tassert.Equal(t, []string{\"gpt-image-1\"}, convertedReq.MultipartForm.Value[\"model\"])\n+\tassert.Equal(\n+\t\tt,\n+\t\t[]string{\"Combine both reference images\"},\n+\t\tconvertedReq.MultipartForm.Value[\"prompt\"],\n+\t)\n+\n+\tfiles := convertedReq.MultipartForm.File[\"image[]\"]\n+\trequire.Len(t, files, 2)\n+\tassert.Equal(t, \"first.png\", files[0].Filename)\n+\tassert.Equal(t, \"second.png\", files[1].Filename)\n+\n+\tf0, err := files[0].Open()\n+\trequire.NoError(t, err)\n+\n+\tdefer f0.Close()\n+\n+\tb0, err := io.ReadAll(f0)\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, []byte(\"first-png-bytes\"), b0)\n+\n+\tf1, err := files[1].Open()\n+\trequire.NoError(t, err)\n+\n+\tdefer f1.Close()\n+\n+\tb1, err := io.ReadAll(f1)\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, []byte(\"second-png-bytes\"), b1)\n+}"
+  }
+ ],
+ "test_files": [
+  "core/relay/adaptor/openai/image_test.go"
+ ]
+}
