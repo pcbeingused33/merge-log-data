@@ -1,0 +1,26 @@
+{
+ "repo": "StarTrail-org/LEANN",
+ "number": 592,
+ "url": "https://github.com/StarTrail-org/LEANN/pull/592",
+ "title": "fix(chat): keep the question when HFChat truncates a long prompt",
+ "merged_at": "2026-12-23T01:52:06Z",
+ "files": [
+  {
+   "filename": "packages/leann-core/src/leann/chat.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -727,7 +727,9 @@ def ask(self, prompt: str, **kwargs) -> str:\n             # Fallback for models without chat template\n             formatted_prompt = prompt\n \n-        # Tokenize input\n+        # Tokenize input. The question and the reply marker are at the end of the\n+        # prompt, so an over-long prompt has to lose its start instead.\n+        self.tokenizer.truncation_side = \"left\"\n         inputs = self.tokenizer(\n             formatted_prompt,\n             return_tensors=\"pt\","
+  },
+  {
+   "filename": "tests/test_hf_chat_truncation.py",
+   "status": "added",
+   "additions": 37,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,37 @@\n+\"\"\"HFChat must keep the end of an over-long prompt: the question and the reply marker.\"\"\"\n+\n+from unittest.mock import MagicMock\n+\n+import pytest\n+from leann import chat\n+\n+\n+def test_long_prompt_keeps_question_and_generation_marker():\n+    pytest.importorskip(\"torch\")\n+    tokenizers = pytest.importorskip(\"tokenizers\")\n+    transformers = pytest.importorskip(\"transformers\")\n+\n+    words = [\"[UNK]\", \"[PAD]\", \"<user>\", \"<assistant>\", \"context\", \"question\"]\n+    backend = tokenizers.Tokenizer(\n+        tokenizers.models.WordLevel({w: i for i, w in enumerate(words)}, unk_token=\"[UNK]\")\n+    )\n+    backend.pre_tokenizer = tokenizers.pre_tokenizers.WhitespaceSplit()\n+    tokenizer = transformers.PreTrainedTokenizerFast(\n+        tokenizer_object=backend, unk_token=\"[UNK]\", pad_token=\"[PAD]\"\n+    )\n+    tokenizer.chat_template = (\n+        \"{% for m in messages %}<user> {{ m['content'] }}{% endfor %}\"\n+        \"{% if add_generation_prompt %} <assistant>{% endif %}\"\n+    )\n+\n+    # Skip __init__ so no model is downloaded.\n+    llm = chat.HFChat.__new__(chat.HFChat)\n+    llm.tokenizer = tokenizer\n+    llm.model = MagicMock()\n+    llm.model.config._name_or_path = \"fake/model\"\n+    llm.device = \"cpu\"\n+\n+    llm.ask(\"context \" * 3000 + \"question\")\n+\n+    input_ids = llm.model.generate.call_args.kwargs[\"input_ids\"][0].tolist()\n+    assert input_ids[-2:] == tokenizer.convert_tokens_to_ids([\"question\", \"<assistant>\"])"
+  }
+ ],
+ "test_files": [
+  "tests/test_hf_chat_truncation.py"
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "StarTrail-org/LEANN",
+ "number": 590,
+ "url": "https://github.com/StarTrail-org/LEANN/pull/590",
+ "title": "fix(apps): use a UTC Cocoa epoch and keep NULL-date messages in the iMessage reader",
+ "merged_at": "2026-12-23T01:50:48Z",
+ "files": [
+  {
+   "filename": "apps/imessage_data/imessage_reader.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 6,
+   "patch": "@@ -5,7 +5,7 @@\n \"\"\"\n \n import sqlite3\n-from datetime import datetime\n+from datetime import datetime, timezone\n from pathlib import Path\n from typing import Any\n \n@@ -40,27 +40,27 @@ def _get_default_chat_db_path(self) -> Path:\n         home = Path.home()\n         return home / \"Library\" / \"Messages\" / \"chat.db\"\n \n-    def _convert_cocoa_timestamp(self, cocoa_timestamp: int) -> str:\n+    def _convert_cocoa_timestamp(self, cocoa_timestamp: int | None) -> str:\n         \"\"\"\n         Convert Cocoa timestamp to readable format.\n \n         Args:\n-            cocoa_timestamp: Timestamp in Cocoa format (nanoseconds since 2001-01-01)\n+            cocoa_timestamp: Timestamp in Cocoa format (nanoseconds since 2001-01-01 UTC)\n \n         Returns:\n             Formatted timestamp string\n         \"\"\"\n-        if cocoa_timestamp == 0:\n+        if not cocoa_timestamp:\n             return \"Unknown\"\n \n         try:\n             # Cocoa timestamp is nanoseconds since 2001-01-01 00:00:00 UTC\n             # Convert to seconds and add to Unix epoch\n-            cocoa_epoch = datetime(2001, 1, 1)\n+            cocoa_epoch = datetime(2001, 1, 1, tzinfo=timezone.utc)\n             unix_timestamp = cocoa_timestamp / 1_000_000_000  # Convert nanoseconds to seconds\n             message_time = cocoa_epoch.timestamp() + unix_timestamp\n             return datetime.fromtimestamp(message_time).strftime(\"%Y-%m-%d %H:%M:%S\")\n-        except (ValueError, OSError):\n+        except (TypeError, ValueError, OSError):\n             return \"Unknown\"\n \n     def _get_contact_name(self, handle_id: str) -> str:"
+  },
+  {
+   "filename": "docs/changelog.d/2026-12-22-imessage-cocoa-timestamp.md",
+   "status": "added",
+   "additions": 14,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,14 @@\n+## 2026-12-22: Fix iMessage timestamp shift and NULL-date index loss\n+\n+- `apps/imessage_data/imessage_reader.py` (used by `leann index-imessage` and\n+  `python -m apps.imessage_rag`) converted Cocoa timestamps, which are nanoseconds\n+  since 2001-01-01 00:00:00 UTC, from a naive `datetime(2001, 1, 1)`. The naive\n+  epoch's `.timestamp()` baked in the local UTC offset in January, so converting\n+  back to local time shifted messages by the offset difference between January\n+  and the message date: in America/New_York a message sent at 20:00 on 1 July\n+  (EDT, UTC-4) was stored as 01:00 on 2 July. It also raised `TypeError` on a\n+  `NULL` message date, which aborted `_read_messages_from_db()` and returned no\n+  messages at all.\n+- The epoch is now timezone-aware UTC and a missing (`None`) or zero timestamp\n+  returns `\"Unknown\"`, matching the `leann.readers.IMessageReader` copy; other\n+  messages in the database are kept."
+  },
+  {
+   "filename": "tests/test_apple_readers.py",
+   "status": "modified",
+   "additions": 60,
+   "deletions": 0,
+   "patch": "@@ -63,6 +63,66 @@ def test_imessage_reader_handles_null_date_without_dropping_messages(tmp_path):\n     assert messages[1][\"timestamp\"] != \"Unknown\"\n \n \n+def test_apps_imessage_cocoa_timestamp_uses_utc_epoch(monkeypatch):\n+    from apps.imessage_data.imessage_reader import IMessageReader as AppsIMessageReader\n+\n+    reader = AppsIMessageReader()\n+    # 2020-07-01 20:00:00 in America/New_York (EDT, UTC-4) is 2020-07-02\n+    # 00:00:00 UTC; a naive 2001-01-01 epoch would shift it by the offset\n+    # difference between January (EST) and July (EDT).\n+    cocoa_ns = int(\n+        (\n+            datetime(2020, 7, 2, tzinfo=timezone.utc) - datetime(2001, 1, 1, tzinfo=timezone.utc)\n+        ).total_seconds()\n+        * 1_000_000_000\n+    )\n+\n+    if hasattr(time, \"tzset\"):\n+        monkeypatch.setenv(\"TZ\", \"America/New_York\")\n+        time.tzset()\n+    try:\n+        assert reader._convert_cocoa_timestamp(cocoa_ns) == \"2020-07-01 20:00:00\"\n+    finally:\n+        if hasattr(time, \"tzset\"):\n+            monkeypatch.undo()\n+            time.tzset()\n+\n+\n+def test_apps_imessage_reader_handles_null_date_without_dropping_messages(tmp_path):\n+    from apps.imessage_data.imessage_reader import IMessageReader as AppsIMessageReader\n+\n+    db_path = tmp_path / \"chat.db\"\n+    conn = sqlite3.connect(db_path)\n+    conn.executescript(\n+        \"\"\"\n+        CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);\n+        CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, chat_identifier TEXT, display_name TEXT);\n+        CREATE TABLE message (\n+            ROWID INTEGER PRIMARY KEY,\n+            text TEXT,\n+            date INTEGER,\n+            is_from_me INTEGER,\n+            service TEXT,\n+            handle_id INTEGER\n+        );\n+        CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);\n+        INSERT INTO handle VALUES (1, '+15551234567');\n+        INSERT INTO chat VALUES (1, '+15551234567', 'Alice');\n+        INSERT INTO message VALUES (1, 'Missing date', NULL, 0, 'iMessage', 1);\n+        INSERT INTO message VALUES (2, 'Valid date', 1000000000, 1, 'iMessage', 1);\n+        INSERT INTO chat_message_join VALUES (1, 1), (1, 2);\n+        \"\"\"\n+    )\n+    conn.commit()\n+    conn.close()\n+\n+    reader = AppsIMessageReader()\n+    messages = reader._read_messages_from_db(db_path)\n+    assert [m[\"text\"] for m in messages] == [\"Missing date\", \"Valid date\"]\n+    assert messages[0][\"timestamp\"] == \"Unknown\"\n+    assert messages[1][\"timestamp\"] != \"Unknown\"\n+\n+\n def test_apple_mail_reader_includes_wal_rows_without_tmp_copy(tmp_path, monkeypatch):\n     mail_dir = tmp_path / \"Library\" / \"Mail\" / \"V10\" / \"MailData\"\n     mail_dir.mkdir(parents=True)"
+  }
+ ],
+ "test_files": [
+  "tests/test_apple_readers.py"
+ ]
+}

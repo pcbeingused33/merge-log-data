@@ -1,0 +1,41 @@
+{
+ "repo": "Twigpine/openclaude",
+ "number": 2684,
+ "url": "https://github.com/Twigpine/openclaude/pull/2684",
+ "title": "fix(api): fall back past blank provider env vars",
+ "merged_at": "2026-12-23T00:32:13Z",
+ "files": [
+  {
+   "filename": "src/services/api/client.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -778,10 +778,10 @@ export async function getAnthropicClient({\n   // messages API — set OPENCLAUDE_GITHUB_ANTHROPIC_API=1 to opt in.\n   if (isGithubNativeAnthropicMode(model)) {\n     const githubBaseUrl =\n-      process.env.OPENAI_BASE_URL?.replace(/\\/$/, '') ??\n+      process.env.OPENAI_BASE_URL?.trim().replace(/\\/$/, '') ||\n       'https://api.githubcopilot.com'\n     const githubToken =\n-      process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN ?? ''\n+      process.env.GITHUB_TOKEN?.trim() || process.env.GH_TOKEN?.trim() || ''\n     const nativeArgs: ConstructorParameters<typeof Anthropic>[0] = {\n       ...ARGS,\n       baseURL: githubBaseUrl,"
+  },
+  {
+   "filename": "src/services/api/openaiShim/requestPlanner.ts",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 17,
+   "patch": "@@ -11,33 +11,42 @@ export function hydrateOpenAIShimCompatibilityEnv(\n   },\n ): void {\n   if (dependencies.isEnvTruthy(processEnv.OPENCLAUDE_USE_GEMINI)) {\n-    const key = processEnv.GEMINI_API_KEY ?? processEnv.GOOGLE_API_KEY\n-    if (key && !processEnv.OPENAI_API_KEY) processEnv.OPENAI_API_KEY = key\n+    const key =\n+      processEnv.GEMINI_API_KEY?.trim() || processEnv.GOOGLE_API_KEY?.trim()\n+    if (key && !processEnv.OPENAI_API_KEY?.trim())\n+      processEnv.OPENAI_API_KEY = key\n     return\n   }\n   if (dependencies.isEnvTruthy(processEnv.OPENCLAUDE_USE_MISTRAL)) {\n-    if (processEnv.MISTRAL_API_KEY && !processEnv.OPENAI_API_KEY)\n-      processEnv.OPENAI_API_KEY = processEnv.MISTRAL_API_KEY\n+    const key = processEnv.MISTRAL_API_KEY?.trim()\n+    if (key && !processEnv.OPENAI_API_KEY?.trim())\n+      processEnv.OPENAI_API_KEY = key\n     return\n   }\n   if (dependencies.isEnvTruthy(processEnv.OPENCLAUDE_USE_GITHUB)) {\n     processEnv.OPENAI_API_KEY =\n-      processEnv.GITHUB_COPILOT_KEY ??\n-      processEnv.OPENAI_API_KEY ??\n-      processEnv.GITHUB_TOKEN ??\n-      processEnv.GH_TOKEN ??\n+      processEnv.GITHUB_COPILOT_KEY?.trim() ||\n+      processEnv.OPENAI_API_KEY?.trim() ||\n+      processEnv.GITHUB_TOKEN?.trim() ||\n+      processEnv.GH_TOKEN?.trim() ||\n       ''\n     return\n   }\n-  if (processEnv.BANKR_BASE_URL && !processEnv.OPENAI_BASE_URL)\n-    processEnv.OPENAI_BASE_URL = processEnv.BANKR_BASE_URL\n-  if (processEnv.BANKR_MODEL && !processEnv.OPENAI_MODEL)\n-    processEnv.OPENAI_MODEL = processEnv.BANKR_MODEL\n-  const credential = dependencies.resolveRouteCredentialValue({\n-    processEnv,\n-    baseUrl: processEnv.OPENAI_BASE_URL ?? processEnv.OPENAI_API_BASE,\n-  })\n-  if (credential && !processEnv.OPENAI_API_KEY)\n+  const bankrBaseUrl = processEnv.BANKR_BASE_URL?.trim()\n+  if (bankrBaseUrl && !processEnv.OPENAI_BASE_URL?.trim())\n+    processEnv.OPENAI_BASE_URL = bankrBaseUrl\n+  const bankrModel = processEnv.BANKR_MODEL?.trim()\n+  if (bankrModel && !processEnv.OPENAI_MODEL?.trim())\n+    processEnv.OPENAI_MODEL = bankrModel\n+  const credential = dependencies\n+    .resolveRouteCredentialValue({\n+      processEnv,\n+      baseUrl:\n+        processEnv.OPENAI_BASE_URL?.trim() ||\n+        processEnv.OPENAI_API_BASE?.trim(),\n+    })\n+    ?.trim()\n+  if (credential && !processEnv.OPENAI_API_KEY?.trim())\n     processEnv.OPENAI_API_KEY = credential\n }\n "
+  },
+  {
+   "filename": "src/services/api/openaiShim/test/requestPlanner.test.ts",
+   "status": "modified",
+   "additions": 45,
+   "deletions": 0,
+   "patch": "@@ -91,6 +91,51 @@ describe('compatibility environment hydration', () => {\n     })\n     expect(resolvedBaseUrl).toBe('https://bankr.test/v1')\n   })\n+\n+  test('falls back past blank/empty provider env vars instead of shadowing fallbacks', () => {\n+    const gemini: NodeJS.ProcessEnv = {\n+      OPENCLAUDE_USE_GEMINI: '1',\n+      GEMINI_API_KEY: '',\n+      GOOGLE_API_KEY: 'google-key',\n+      OPENAI_API_KEY: '   ',\n+    }\n+    hydrateOpenAIShimCompatibilityEnv(gemini, envDependencies())\n+    expect(gemini.OPENAI_API_KEY).toBe('google-key')\n+\n+    const mistral: NodeJS.ProcessEnv = {\n+      OPENCLAUDE_USE_MISTRAL: '1',\n+      MISTRAL_API_KEY: '  mistral-key  ',\n+      OPENAI_API_KEY: '   ',\n+    }\n+    hydrateOpenAIShimCompatibilityEnv(mistral, envDependencies())\n+    expect(mistral.OPENAI_API_KEY).toBe('mistral-key')\n+\n+    const github: NodeJS.ProcessEnv = {\n+      OPENCLAUDE_USE_GITHUB: '1',\n+      GITHUB_COPILOT_KEY: '',\n+      OPENAI_API_KEY: '   ',\n+      GITHUB_TOKEN: '',\n+      GH_TOKEN: 'gh-fallback-token',\n+    }\n+    hydrateOpenAIShimCompatibilityEnv(github, envDependencies())\n+    expect(github.OPENAI_API_KEY).toBe('gh-fallback-token')\n+\n+    const routeFallback: NodeJS.ProcessEnv = {\n+      OPENAI_BASE_URL: '',\n+      OPENAI_API_BASE: 'https://fallback.test/v1',\n+      OPENAI_API_KEY: '   ',\n+    }\n+    let resolvedBaseUrl: string | undefined\n+    hydrateOpenAIShimCompatibilityEnv(routeFallback, {\n+      isEnvTruthy: (value) => value === '1',\n+      resolveRouteCredentialValue: ({ baseUrl }) => {\n+        resolvedBaseUrl = baseUrl\n+        return 'route-key'\n+      },\n+    })\n+    expect(resolvedBaseUrl).toBe('https://fallback.test/v1')\n+    expect(routeFallback.OPENAI_API_KEY).toBe('route-key')\n+  })\n })\n \n describe('Responses API body planning', () => {"
+  },
+  {
+   "filename": "src/services/api/test/client.githubNativeAnthropic.test.ts",
+   "status": "added",
+   "additions": 67,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,67 @@\n+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'\n+import { snapshotEnv } from '../../../test/envSnapshot.js'\n+import { getAnthropicClient } from '../client.js'\n+\n+const originalMacro = (globalThis as Record<string, unknown>).MACRO\n+\n+describe('GitHub native Anthropic mode env fallback', () => {\n+  let restoreEnv: (() => void) | undefined\n+\n+  beforeEach(() => {\n+    restoreEnv = snapshotEnv(\n+      [\n+        'OPENCLAUDE_USE_GITHUB',\n+        'OPENCLAUDE_USE_OPENAI',\n+        'OPENAI_BASE_URL',\n+        'OPENAI_API_BASE',\n+        'OPENAI_API_FORMAT',\n+        'OPENAI_AZURE_STYLE',\n+        'OPENAI_AUTH_HEADER',\n+        'OPENAI_AUTH_HEADER_VALUE',\n+        'OPENAI_AUTH_SCHEME',\n+        'OPENAI_MODEL',\n+        'ANTHROPIC_BASE_URL',\n+        'ANTHROPIC_API_KEY',\n+        'ANTHROPIC_MODEL',\n+        'MINIMAX_API_KEY',\n+        'GITHUB_TOKEN',\n+        'GH_TOKEN',\n+      ],\n+      { clear: true },\n+    )\n+    ;(globalThis as Record<string, unknown>).MACRO = { VERSION: '0.0.0-test' }\n+  })\n+\n+  afterEach(() => {\n+    ;(globalThis as Record<string, unknown>).MACRO = originalMacro\n+    restoreEnv?.()\n+  })\n+\n+  test('falls back to default baseURL and GH_TOKEN when OPENAI_BASE_URL and GITHUB_TOKEN are empty', async () => {\n+    process.env.OPENCLAUDE_USE_GITHUB = '1'\n+    process.env.OPENAI_BASE_URL = ''\n+    process.env.GITHUB_TOKEN = ''\n+    process.env.GH_TOKEN = 'gh-fallback-token'\n+\n+    const client = await getAnthropicClient({\n+      model: 'claude-sonnet-4-5',\n+      maxRetries: 0,\n+    })\n+    expect(client.baseURL).toBe('https://api.githubcopilot.com')\n+    expect(client.authToken).toBe('gh-fallback-token')\n+  })\n+\n+  test('ignores whitespace-only OPENAI_BASE_URL and GITHUB_TOKEN', async () => {\n+    process.env.OPENCLAUDE_USE_GITHUB = '1'\n+    process.env.OPENAI_BASE_URL = '   '\n+    process.env.GITHUB_TOKEN = '   '\n+    process.env.GH_TOKEN = '  gh-trimmed-token  '\n+\n+    const client = await getAnthropicClient({\n+      model: 'claude-sonnet-4-5',\n+      maxRetries: 0,\n+    })\n+    expect(client.baseURL).toBe('https://api.githubcopilot.com')\n+    expect(client.authToken).toBe('gh-trimmed-token')\n+  })\n+})"
+  }
+ ],
+ "test_files": [
+  "src/services/api/openaiShim/test/requestPlanner.test.ts",
+  "src/services/api/test/client.githubNativeAnthropic.test.ts"
+ ]
+}

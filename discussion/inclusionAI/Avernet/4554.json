@@ -6,11 +6,28 @@
  "reviews": [
   {
    "role": "collaborator",
-   "state": "APPROVED",
+   "state": "DISMISSED",
    "submitted_at": "2026-11-28T03:05:23Z",
    "body": "Codex 自动评审（04bd1ccb3069）\n\n通过；默认模型迁移符合需求，显式模型配置保持原行为，未发现阻塞项；建议隔离测试环境变量并在发布前验证部署环境。"
+  },
+  {
+   "role": "collaborator",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-01T07:08:55Z",
+   "body": "## 检查范围\n\n`inclusionAI/Avernet` PR #4554；base `fdc544ae6aa5efc86c178a3b37df2d3c1f770ea6`，head `04bd1ccb30693add053bd58acede5495eac205d0`。已核对完整 78 行 diff 的 SHA-256：`85bc7e5d8d2184cd7ce1b433fbfd0d256feadad747fbacfbdeab84c6d5fa0d63`。范围为 TaskGuard 的默认模型、配置读取、CLI 版本和选择顺序，以及新增回归测试。\n\n## 发现\n\n1. **阻塞：当前锁定的 CLI 不支持新的默认模型。** `apps/evolverun/taskguard/src/platform/agent-sdk-runner.ts:57` 将默认值改为 `claude-sonnet-5-5`；未显式传入 `model` 时，该值由第 195 行选中并在第 262 行交给 SDK。`apps/evolverun/taskguard/package-lock.json:39` 仍锁定 SDK `0.3.235`，其内置 CLI 为 `2.1.235`；Anthropic 要求 Sonnet 5.5 至少使用 Claude Code `2.1.284`。按锁文件安装、走内置 CLI 且使用默认模型时，Anthropic API 会因客户端版本过低拒绝请求（HTTP 400），Runner 返回错误，旧默认模型失效的问题没有解决。请同时升级 SDK 和锁文件到内置 CLI 至少为 `2.1.284` 的版本（例如 SDK `0.3.284` 的发行清单对应 `2.1.284`），或选择经确认仍可用、且支持当前锁定 CLI 的默认模型。外部 CLI override 路径也应明确注明最低版本。\n2. **测试隔离问题。** `apps/evolverun/taskguard/tests/agent-sdk-runner-default-model.test.ts:20` 传入替身路径，但 `apps/evolverun/taskguard/src/platform/agent-sdk-runner.ts:93` 优先采用存在的 `CLAUDE_CODE_EXECUTABLE`。这类环境下测试不会运行替身，可能启动真实 CLI 并使用继承的凭据发起请求，且第 22 行读不到本应由替身写入的记录。请在隔离环境中启动测试，显式移除该覆盖变量，或注入不会启动真实进程的替身。\n3. **非阻塞：YAML 字段不参与已检查的加载路径。** `apps/evolverun/taskguard/configs/application.yaml:58` 改了 `llm.defaultModel`，但 `apps/evolverun/taskguard/src/config/loader.ts:609` 的 `parseLlm` 只读取并返回 `maxConcurrentCalls`。依赖该加载器的调用方不会从这里取得新模型。若希望 YAML 控制模型，请接入类型、解析和调用点；否则不要把该字段当作可生效的覆盖项。\n\n## 证据\n\n- 固定 head 上下文：三个变更文件、`apps/evolverun/taskguard/package.json`、`apps/evolverun/taskguard/package-lock.json` 和 `apps/evolverun/taskguard/src/config/loader.ts`；另对入口及 MCP 适配器上下文检索了模型和配置调用点。比对了配置解析、Runner 默认与显式覆盖、二进制选择、SDK 调用参数及错误返回路径。\n- 静态核对 Anthropic 官方 Claude Code [模型配置](https://code.claude.com/docs/en/model-config#model-aliases) 和[版本过低错误说明](https://code.claude.com/docs/en/errors#claude-code-does-not-support-this-model)。官方 npm 发行包 `@anthropic-ai/claude-agent-sdk` 的 `manifest.json` 分别给出 SDK `0.3.235` 对应 CLI `2.1.235`、SDK `0.3.284` 对应 CLI `2.1.284`；`0.3.235` 的 `sdk.mjs` 将模型作为 `--model` 传递，并通过 JS 解释器启动 `.mjs` 替身。只读取发行文件，未安装或执行。\n\n## 测试情况\n\n- 实际运行：仅进行 diff 哈希校验、固定提交上下文抓取和官方发行资料的只读静态核对，未运行测试。\n- 仅查阅：新增两例分别断言默认模型和显式传入模型的启动参数。替身在记录参数后主动退出，不能验证真实 CLI、服务端接受该模型，或 YAML 的配置行为。\n- 未运行：未执行 PR 代码、构建或真实 Claude 请求；本轮为只读静态评审，且测试存在启动真实 CLI 的条件。\n\n## 局限\n\n没有实测部署使用的外部 CLI、供应商模型权限或网关行为。阻塞结论针对锁文件指定的内置 CLI 与 Anthropic API 路径，依据版本下限和实际参数传递，不是一次线上请求的结果。\n\n<!-- poolab-review:inclusionAI/Avernet:4554:04bd1ccb30693add053bd58acede5495eac205d0 -->\n"
   }
  ],
  "review_comments": [],
- "comments": []
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-02T04:57:53Z",
+   "body": "Thanks for the careful review. Pushed 4d6d2c1b on top:\n\n1. Default model: kept the lock at SDK 0.3.235 (bundled CLI 2.1.235), so the default is now `claude-sonnet-4-6` instead of `claude-sonnet-5-5`. It is listed as Active on the model deprecations page (retirement not sooner than 2027-02-17) and does not need the newer CLI. Moving to Sonnet 5.5 would need an SDK/lockfile bump to a build bundling CLI >= 2.1.284; happy to do that as a separate change if you prefer.\n2. Test isolation: the default-model test now removes `CLAUDE_CODE_EXECUTABLE` for the duration of each run (restored afterwards), so the stand-in CLI is always the one spawned and no real CLI starts with inherited credentials.\n3. `llm.defaultModel` in YAML: agreed it is not read by `parseLlm`. Left as is here (only kept off a retired id); wiring it into the loader could be a separate PR.\n\nTests: `node --import tsx --test tests/agent-sdk-runner-default-model.test.ts` 2/2, also with `CLAUDE_CODE_EXECUTABLE` set to an existing file; `tsc --noEmit` clean.\n\nThis reply was prepared with AI assistance."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-11T03:16:17Z",
+   "body": "Hi, just checking in — I believe the feedback here is addressed. Happy to change anything else if needed. Thanks!"
+  }
+ ]
 }

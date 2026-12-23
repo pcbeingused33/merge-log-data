@@ -1,0 +1,26 @@
+{
+ "repo": "zhayujie/CowAgent",
+ "number": 4528,
+ "url": "https://github.com/zhayujie/CowAgent/pull/4528",
+ "title": "fix: keep tool calls that repeat an index apart",
+ "merged_at": "2026-12-23T02:43:59Z",
+ "files": [
+  {
+   "filename": "agent/protocol/agent_stream.py",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 2,
+   "patch": "@@ -529,10 +529,22 @@ def _tool_call_slot(buffer: dict, tc_delta: dict) -> int:\n     Some providers send complete calls without `index`. Defaulting every one\n     to slot 0 would glue parallel calls into a single unparseable argument\n     string, so an unindexed delta that names a new call gets a new slot.\n+    Others repeat one `index` for parallel calls, so a named delta with a new\n+    id gets a new slot too.\n     \"\"\"\n     index = tc_delta.get(\"index\")\n     if index is not None:\n-        return index\n+        slots = [slot for slot, call in buffer.items() if call.get(\"index\") == index]\n+        if not slots:\n+            return max(buffer) + 1 if index in buffer else index\n+        call_id = tc_delta.get(\"id\")\n+        if call_id:\n+            for slot in slots:\n+                if buffer[slot][\"id\"] == call_id:\n+                    return slot\n+            if buffer[slots[-1]][\"id\"] and (tc_delta.get(\"function\") or {}).get(\"name\"):\n+                return max(buffer) + 1\n+        return slots[-1]\n     if not buffer:\n         return 0\n     last = max(buffer)\n@@ -2254,7 +2266,7 @@ def _call_llm_stream(self, retry_on_empty=True, retry_count=0, max_retries=3,\n         full_content = \"\"\n         self._reset_think_stream()\n         full_reasoning = \"\"\n-        tool_calls_buffer = {}  # {index: {id, name, arguments}}\n+        tool_calls_buffer = {}  # {slot: {index, id, name, arguments}}\n         gemini_raw_parts = None  # Preserve Gemini thoughtSignature for round-trip\n         claude_blocks = None  # Claude's block layout with signed thinking, for round-trip\n         stop_reason = None  # Track why the stream stopped\n@@ -2408,6 +2420,7 @@ def _call_llm_stream(self, retry_on_empty=True, retry_count=0, max_retries=3,\n \n                             if index not in tool_calls_buffer:\n                                 tool_calls_buffer[index] = {\n+                                    \"index\": tc_delta.get(\"index\"),\n                                     \"id\": \"\",\n                                     \"name\": \"\",\n                                     \"arguments\": \"\""
+  },
+  {
+   "filename": "tests/test_tool_call_slots.py",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 1,
+   "patch": "@@ -9,7 +9,7 @@ def _collect(deltas):\n     buffer = {}\n     for tc_delta in deltas:\n         slot = _tool_call_slot(buffer, tc_delta)\n-        call = buffer.setdefault(slot, {\"id\": \"\", \"name\": \"\", \"arguments\": \"\"})\n+        call = buffer.setdefault(slot, {\"index\": tc_delta.get(\"index\"), \"id\": \"\", \"name\": \"\", \"arguments\": \"\"})\n         if tc_delta.get(\"id\"):\n             call[\"id\"] = tc_delta[\"id\"]\n         func = tc_delta.get(\"function\") or {}\n@@ -51,6 +51,28 @@ def test_indexed_streams_follow_the_index():\n     assert [c[\"arguments\"] for c in calls] == ['{\"path\": \"a\"}', '{\"path\": \"b\"}']\n \n \n+def test_calls_repeating_an_index_stay_apart():\n+    calls = _collect([\n+        {\"index\": 0, \"id\": \"call_a\", \"function\": {\"name\": \"ls\", \"arguments\": '{\"path\": '}},\n+        {\"index\": 0, \"function\": {\"arguments\": '\"x\"}'}},\n+        {\"index\": 0, \"id\": \"call_b\", \"function\": {\"name\": \"ls\", \"arguments\": '{\"path\": '}},\n+        {\"index\": 0, \"function\": {\"arguments\": '\".\"}'}},\n+    ])\n+    assert [c[\"id\"] for c in calls] == [\"call_a\", \"call_b\"]\n+    assert [c[\"arguments\"] for c in calls] == ['{\"path\": \"x\"}', '{\"path\": \".\"}']\n+\n+\n+def test_a_split_call_does_not_take_the_slot_of_a_later_index():\n+    calls = _collect([\n+        {\"index\": 0, \"id\": \"call_a\", \"function\": {\"name\": \"read\", \"arguments\": '{\"path\": \"a\"}'}},\n+        {\"index\": 0, \"id\": \"call_b\", \"function\": {\"name\": \"read\", \"arguments\": '{\"path\": \"b\"}'}},\n+        {\"index\": 1, \"id\": \"call_c\", \"function\": {\"name\": \"read\", \"arguments\": '{\"path\": '}},\n+        {\"index\": 1, \"function\": {\"arguments\": '\"c\"}'}},\n+    ])\n+    assert [c[\"id\"] for c in calls] == [\"call_a\", \"call_b\", \"call_c\"]\n+    assert [c[\"arguments\"] for c in calls] == ['{\"path\": \"a\"}', '{\"path\": \"b\"}', '{\"path\": \"c\"}']\n+\n+\n def test_unparseable_args_tell_the_model_nothing_ran():\n     _, error = _parse_tool_args('{\"a\": 1}{\"b\": 2}', \"tool_calls\", \"write\")\n     assert \"did not run\" in error"
+  }
+ ],
+ "test_files": [
+  "tests/test_tool_call_slots.py"
+ ]
+}

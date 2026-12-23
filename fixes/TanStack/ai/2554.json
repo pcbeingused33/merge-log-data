@@ -1,0 +1,72 @@
+{
+ "repo": "TanStack/ai",
+ "number": 2554,
+ "url": "https://github.com/TanStack/ai/pull/2554",
+ "title": "fix(ai-gemini): count tool-use prompt tokens in promptTokens",
+ "merged_at": "2026-12-23T05:46:07Z",
+ "files": [
+  {
+   "filename": ".changeset/gemini-tool-use-prompt-tokens.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+'@tanstack/ai-gemini': patch\n+---\n+\n+Fix Gemini `generateContent` usage so `promptTokens` includes `toolUsePromptTokenCount`. With built-in tools such as URL context or Google Search, the tool results are billed as input and counted in `totalTokenCount`, but `promptTokens` left them out, so it no longer added up with `completionTokens` to `totalTokens`. The same applies to the Gemini Live (realtime) usage. Usage from the Interactions API is not changed."
+  },
+  {
+   "filename": "packages/ai-gemini/src/realtime/adapter.ts",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -23,7 +23,9 @@ export function toRealtimeUsage(usage: UsageMetadata) {\n   return {\n     completionTokens:\n       (usage.responseTokenCount ?? 0) + (usage.thoughtsTokenCount ?? 0),\n-    promptTokens: usage.promptTokenCount ?? 0,\n+    // Tool-use prompt tokens are input and counted in totalTokenCount.\n+    promptTokens:\n+      (usage.promptTokenCount ?? 0) + (usage.toolUsePromptTokenCount ?? 0),\n     totalTokens: usage.totalTokenCount ?? 0,\n   }\n }"
+  },
+  {
+   "filename": "packages/ai-gemini/src/usage.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -123,7 +123,12 @@ export function buildGeminiUsage(\n ): TokenUsage<GeminiProviderUsageDetails> | undefined {\n   if (!usageMetadata) return undefined\n \n-  const promptTokens = usageMetadata.promptTokenCount ?? 0\n+  // Built-in tool results (URL context, Google Search) are fed back to the\n+  // model as input and reported apart from promptTokenCount, but\n+  // totalTokenCount includes them, so fold them into promptTokens.\n+  const promptTokens =\n+    (usageMetadata.promptTokenCount ?? 0) +\n+    (usageMetadata.toolUsePromptTokenCount ?? 0)\n   // Gemini reports thinking tokens apart from candidatesTokenCount but bills\n   // them as output, so completionTokens includes them (reasoningTokens is the\n   // detail of that total, as with OpenAI)."
+  },
+  {
+   "filename": "packages/ai-gemini/tests/realtime-usage.test.ts",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -13,6 +13,17 @@ describe('toRealtimeUsage', () => {\n     ).toEqual({ promptTokens: 10, completionTokens: 50, totalTokens: 60 })\n   })\n \n+  it('counts tool-use prompt tokens in promptTokens', () => {\n+    expect(\n+      toRealtimeUsage({\n+        promptTokenCount: 10,\n+        toolUsePromptTokenCount: 5,\n+        responseTokenCount: 20,\n+        totalTokenCount: 35,\n+      }),\n+    ).toEqual({ promptTokens: 15, completionTokens: 20, totalTokens: 35 })\n+  })\n+\n   it('defaults missing counts to 0', () => {\n     expect(toRealtimeUsage({ totalTokenCount: 5 })).toEqual({\n       promptTokens: 0,"
+  },
+  {
+   "filename": "packages/ai-gemini/tests/usage-extraction.test.ts",
+   "status": "modified",
+   "additions": 39,
+   "deletions": 0,
+   "patch": "@@ -384,6 +384,45 @@ describe('Gemini usage extraction', () => {\n     })\n   })\n \n+  it('counts tool-use prompt tokens in promptTokens', async () => {\n+    const mockStream = createMockStream([\n+      {\n+        candidates: [\n+          {\n+            content: {\n+              parts: [{ text: 'Hello world' }],\n+            },\n+            finishReason: 'STOP',\n+          },\n+        ],\n+        usageMetadata: {\n+          promptTokenCount: 100,\n+          candidatesTokenCount: 50,\n+          toolUsePromptTokenCount: 20,\n+          totalTokenCount: 170,\n+        },\n+      },\n+    ])\n+\n+    mocks.generateContentStreamSpy.mockResolvedValueOnce(mockStream)\n+\n+    const chunks: Array<AdapterYieldChunk> = []\n+    for await (const chunk of chat({\n+      threadId: 'thread-1',\n+      adapter: createAdapter(),\n+      messages: [{ role: 'user', content: 'Hello' }],\n+    })) {\n+      chunks.push(chunk)\n+    }\n+\n+    const doneChunk = chunks.find((c) => c.type === 'RUN_FINISHED')\n+    expect(doneChunk?.usage).toMatchObject({\n+      promptTokens: 120,\n+      completionTokens: 50,\n+      totalTokens: 170,\n+    })\n+  })\n+\n   it('handles response with no usage metadata', async () => {\n     const mockStream = createMockStream([\n       {"
+  },
+  {
+   "filename": "testing/e2e/src/routeTree.gen.ts",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 0,
+   "patch": "@@ -282,6 +282,7 @@ import { Route as ApiAiSdkResumeSplatRouteImport } from './routes/api.ai-sdk-res\n import { Route as ApiAudioStreamRouteImport } from './routes/api.audio.stream'\n import { Route as ApiGeminiAbnormalFinishReasonSplatRouteImport } from './routes/api.gemini-abnormal-finish-reason.$'\n import { Route as ApiGeminiIncompleteStreamSplatRouteImport } from './routes/api.gemini-incomplete-stream.$'\n+import { Route as ApiGeminiToolUseUsageSplatRouteImport } from './routes/api.gemini-tool-use-usage.$'\n import { Route as ApiHarnessHandoffSplatRouteImport } from './routes/api.harness-handoff.$'\n import { Route as ApiHarnessObservabilitySplatRouteImport } from './routes/api.harness-observability.$'\n import { Route as ApiHarnessProtocolSplatRouteImport } from './routes/api.harness-protocol.$'\n@@ -1740,6 +1741,12 @@ const ApiGeminiIncompleteStreamSplatRoute =\n     path: '/api/gemini-incomplete-stream/$',\n     getParentRoute: () => rootRouteImport,\n   } as any)\n+const ApiGeminiToolUseUsageSplatRoute =\n+  ApiGeminiToolUseUsageSplatRouteImport.update({\n+    id: '/api/gemini-tool-use-usage/$',\n+    path: '/api/gemini-tool-use-usage/$',\n+    getParentRoute: () => rootRouteImport,\n+  } as any)\n const ApiHarnessHandoffSplatRoute = ApiHarnessHandoffSplatRouteImport.update({\n   id: '/api/harness-handoff/$',\n   path: '/api/harness-handoff/$',\n@@ -2068,6 +2075,7 @@ export interface FileRoutesByFullPath {\n   '/api/audio/stream': typeof ApiAudioStreamRoute\n   '/api/gemini-abnormal-finish-reason/$': typeof ApiGeminiAbnormalFinishReasonSplatRoute\n   '/api/gemini-incomplete-stream/$': typeof ApiGeminiIncompleteStreamSplatRoute\n+  '/api/gemini-tool-use-usage/$': typeof ApiGeminiToolUseUsageSplatRoute\n   '/api/harness-handoff/$': typeof ApiHarnessHandoffSplatRoute\n   '/api/harness-observability/$': typeof ApiHarnessObservabilitySplatRoute\n   '/api/harness-protocol/$': typeof ApiHarnessProtocolSplatRoute\n@@ -2353,6 +2361,7 @@ export interface FileRoutesByTo {\n   '/api/audio/stream': typeof ApiAudioStreamRoute\n   '/api/gemini-abnormal-finish-reason/$': typeof ApiGeminiAbnormalFinishReasonSplatRoute\n   '/api/gemini-incomplete-stream/$': typeof ApiGeminiIncompleteStreamSplatRoute\n+  '/api/gemini-tool-use-usage/$': typeof ApiGeminiToolUseUsageSplatRoute\n   '/api/harness-handoff/$': typeof ApiHarnessHandoffSplatRoute\n   '/api/harness-observability/$': typeof ApiHarnessObservabilitySplatRoute\n   '/api/harness-protocol/$': typeof ApiHarnessProtocolSplatRoute\n@@ -2639,6 +2648,7 @@ export interface FileRoutesById {\n   '/api/audio/stream': typeof ApiAudioStreamRoute\n   '/api/gemini-abnormal-finish-reason/$': typeof ApiGeminiAbnormalFinishReasonSplatRoute\n   '/api/gemini-incomplete-stream/$': typeof ApiGeminiIncompleteStreamSplatRoute\n+  '/api/gemini-tool-use-usage/$': typeof ApiGeminiToolUseUsageSplatRoute\n   '/api/harness-handoff/$': typeof ApiHarnessHandoffSplatRoute\n   '/api/harness-observability/$': typeof ApiHarnessObservabilitySplatRoute\n   '/api/harness-protocol/$': typeof ApiHarnessProtocolSplatRoute\n@@ -2926,6 +2936,7 @@ export interface FileRouteTypes {\n     | '/api/audio/stream'\n     | '/api/gemini-abnormal-finish-reason/$'\n     | '/api/gemini-incomplete-stream/$'\n+    | '/api/gemini-tool-use-usage/$'\n     | '/api/harness-handoff/$'\n     | '/api/harness-observability/$'\n     | '/api/harness-protocol/$'\n@@ -3211,6 +3222,7 @@ export interface FileRouteTypes {\n     | '/api/audio/stream'\n     | '/api/gemini-abnormal-finish-reason/$'\n     | '/api/gemini-incomplete-stream/$'\n+    | '/api/gemini-tool-use-usage/$'\n     | '/api/harness-handoff/$'\n     | '/api/harness-observability/$'\n     | '/api/harness-protocol/$'\n@@ -3496,6 +3508,7 @@ export interface FileRouteTypes {\n     | '/api/audio/stream'\n     | '/api/gemini-abnormal-finish-reason/$'\n     | '/api/gemini-incomplete-stream/$'\n+    | '/api/gemini-tool-use-usage/$'\n     | '/api/harness-handoff/$'\n     | '/api/harness-observability/$'\n     | '/api/harness-protocol/$'\n@@ -3781,6 +3794,7 @@ export interface RootRouteChildren {\n   ApiAiSdkResumeSplatRoute: typeof ApiAiSdkResumeSplatRoute\n   ApiGeminiAbnormalFinishReasonSplatRoute: typeof ApiGeminiAbnormalFinishReasonSplatRoute\n   ApiGeminiIncompleteStreamSplatRoute: typeof ApiGeminiIncompleteStreamSplatRoute\n+  ApiGeminiToolUseUsageSplatRoute: typeof ApiGeminiToolUseUsageSplatRoute\n   ApiHarnessHandoffSplatRoute: typeof ApiHarnessHandoffSplatRoute\n   ApiHarnessObservabilitySplatRoute: typeof ApiHarnessObservabilitySplatRoute\n   ApiHarnessProtocolSplatRoute: typeof ApiHarnessProtocolSplatRoute\n@@ -5702,6 +5716,13 @@ declare module '@tanstack/react-router' {\n       preLoaderRoute: typeof ApiGeminiIncompleteStreamSplatRouteImport\n       parentRoute: typeof rootRouteImport\n     }\n+    '/api/gemini-tool-use-usage/$': {\n+      id: '/api/gemini-tool-use-usage/$'\n+      path: '/api/gemini-tool-use-usage/$'\n+      fullPath: '/api/gemini-tool-use-usage/$'\n+      preLoaderRoute: typeof ApiGeminiToolUseUsageSplatRouteImport\n+      parentRoute: typeof rootRouteImport\n+    }\n     '/api/harness-handoff/$': {\n       id: '/api/harness-handoff/$'\n       path: '/api/harness-handoff/$'\n@@ -6122,6 +6143,7 @@ const rootRouteChildren: RootRouteChildren = {\n   ApiGeminiAbnormalFinishReasonSplatRoute:\n     ApiGeminiAbnormalFinishReasonSplatRoute,\n   ApiGeminiIncompleteStreamSplatRoute: ApiGeminiIncompleteStreamSplatRoute,\n+  ApiGeminiToolUseUsageSplatRoute: ApiGeminiToolUseUsageSplatRoute,\n   ApiHarnessHandoffSplatRoute: ApiHarnessHandoffSplatRoute,\n   ApiHarnessObservabilitySplatRoute: ApiHarnessObservabilitySplatRoute,\n   ApiHarnessProtocolSplatRoute: ApiHarnessProtocolSplatRoute,"
+  },
+  {
+   "filename": "testing/e2e/src/routes/api.gemini-tool-use-usage.$.ts",
+   "status": "added",
+   "additions": 60,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,60 @@\n+import { createFileRoute } from '@tanstack/react-router'\n+import { chat } from '@tanstack/ai'\n+import { createGeminiChat } from '@tanstack/ai-gemini'\n+\n+const model = 'gemini-2.5-flash'\n+\n+/**\n+ * POST /api/gemini-tool-use-usage runs chat() against this same route as the\n+ * Gemini upstream. The upstream answers like Gemini with a built-in tool (URL\n+ * context, Google Search): the tool results are billed as input and reported\n+ * in `toolUsePromptTokenCount`, which `totalTokenCount` includes.\n+ */\n+export const Route = createFileRoute('/api/gemini-tool-use-usage/$')({\n+  server: {\n+    handlers: {\n+      POST: async ({ request, params }) => {\n+        if ((params._splat ?? '').length > 0) {\n+          const chunk = {\n+            candidates: [\n+              {\n+                content: { role: 'model', parts: [{ text: 'done' }] },\n+                index: 0,\n+                finishReason: 'STOP',\n+              },\n+            ],\n+            usageMetadata: {\n+              promptTokenCount: 100,\n+              candidatesTokenCount: 50,\n+              toolUsePromptTokenCount: 20,\n+              totalTokenCount: 170,\n+            },\n+            modelVersion: model,\n+          }\n+          return new Response(`data: ${JSON.stringify(chunk)}\\r\\n\\r\\n`, {\n+            headers: { 'Content-Type': 'text/event-stream' },\n+          })\n+        }\n+\n+        const origin = new URL(request.url).origin\n+        const adapter = createGeminiChat(model, 'test-placeholder', {\n+          httpOptions: {\n+            baseUrl: `${origin}/api/gemini-tool-use-usage/upstream`,\n+          },\n+        })\n+        let usage: unknown\n+        for await (const event of chat({\n+          threadId: 'gemini-tool-use-usage',\n+          adapter,\n+          messages: [{ role: 'user', content: 'Reply' }],\n+          debug: false,\n+        })) {\n+          if (event.type === 'RUN_FINISHED') usage = event.usage\n+        }\n+        return new Response(JSON.stringify({ usage }), {\n+          headers: { 'Content-Type': 'application/json' },\n+        })\n+      },\n+    },\n+  },\n+})"
+  },
+  {
+   "filename": "testing/e2e/tests/gemini-tool-use-usage.spec.ts",
+   "status": "added",
+   "additions": 14,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,14 @@\n+import { test, expect } from './fixtures'\n+\n+test('Gemini counts built-in tool-use prompt tokens as input', async ({\n+  request,\n+}) => {\n+  const response = await request.post('/api/gemini-tool-use-usage')\n+  expect(response.ok()).toBe(true)\n+  const { usage } = await response.json()\n+  expect(usage).toMatchObject({\n+    promptTokens: 120,\n+    completionTokens: 50,\n+    totalTokens: 170,\n+  })\n+})"
+  }
+ ],
+ "test_files": [
+  "packages/ai-gemini/tests/realtime-usage.test.ts",
+  "packages/ai-gemini/tests/usage-extraction.test.ts",
+  "testing/e2e/src/routeTree.gen.ts",
+  "testing/e2e/src/routes/api.gemini-tool-use-usage.$.ts",
+  "testing/e2e/tests/gemini-tool-use-usage.spec.ts"
+ ]
+}

@@ -1,0 +1,32 @@
+{
+ "repo": "OpenCSGs/csghub-sdk",
+ "number": 169,
+ "url": "https://github.com/OpenCSGs/csghub-sdk/pull/169",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-23T01:32:57Z",
+   "body": "lgtm"
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-22T09:14:55Z",
+   "body": "[Automated Review]\n\n**结论**：修复正确，可以合并。但 PR 描述里提到的“无限重试”在续传场景和其它 LFS 错误下仍存在，建议跟进。\n\n## 根因确认\n\n`_get_upload_mode()` 直接采用服务端返回的 `uploadMode`，0 字节文件如果命中 `.gitattributes` 的 LFS 规则，服务端返回 `\"lfs\"`；进入 `_preupload_lfs()` 后 `chunk_size` 被 pop、header 为空，`sorted_keys[0]` 抛 `IndexError`；`_execute_job_pre_upload_lfs()` 捕获异常后无退避、无上限地放回队列，形成死循环。改为 0 字节文件强制走 `regular`，与 huggingface_hub 的处理一致；regular 路径下空文件 base64 为空串，通过 commit 的 `content: \"\"` 落库，逻辑正确。\n\n## 验证\n\n- 本地应用本 PR diff 后跑 `pycsghub/test/upload_large_folder_test.py`：**17 passed**。\n- 把 `workers.py` 还原为 main 后跑同一测试：新增的两个用例失败（**2 failed / 15 passed**），确认测试有效。\n- 第二个用例走完整的 `_worker_job` 流程（sha256 → get_upload_mode → commit），并断言不会调用 `fetch_lfs_batch_info`、commit payload 的 `content` 为 `\"\"`，覆盖较完整。\n\n## 需要跟进的问题\n\n1. **续传（resume）场景仍可能绕过修复**：`LargeUploadStatus.__init__`（`status.py:75-89`）按已保存的 metadata 分队列。如果旧版本运行后本地 metadata 已保存 `upload_mode == \"lfs\"`、`sha256` 已计算且 `remote_oid` 非空（例如远端已存在同名文件时），恢复后不会再次进入 `queue_get_upload_mode`，而是直接进 `queue_preupload_lfs`，0 字节文件依然会卡在无限重试。建议在分队列/加载 metadata 时同样对 `size == 0 and upload_mode == lfs` 做纠正，或在 `_preupload_lfs` 入口做一次兜底检查。\n2. **通用的无限重试仍在**：`_execute_job_pre_upload_lfs()` 对任何异常都是 `except Exception` 后原样放回 `queue_preupload_lfs`，没有失败计数/退避/上限（目前只有 LFS complete 阶段有 `record_lfs_complete_failure`）。其它持久性错误（batch 响应格式异常、持续 5xx 等）仍会死循环且只刷日志。建议后续给 preupload 加失败计数/退避或上限，至少能中止并给出可读错误。\n\n## 其他\n\n- 远端已存在空 LFS 对象的文件在改为 regular 后会用 sha1 与远端 oid 比较，可能重新提交一次空文件（覆盖为普通空文件），属于预期修正，无害。\n- 非空文件行为不变。\n\n## 安全\n\n未发现新增安全风险。\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-22T09:32:21Z",
+   "body": "Thanks for the review!\n\n1. **Resume path**: Good catch — I updated `LargeUploadStatus.__init__` in `pycsghub/upload_large_folder/status.py` to coerce cached 0-byte files with `upload_mode == \"lfs\"` (and `not is_committed`) to `\"regular\"` and persist the updated metadata, so resumed uploads route directly to `queue_commit` instead of `queue_preupload_lfs`. Added a unit test (`test_resume_coerces_cached_empty_lfs_file_to_regular`) covering this case.\n2. **General preupload retry limit/backoff**: Agreed — keeping this PR focused on the 0-byte LFS bug, and adding a failure counter/backoff to `_execute_job_pre_upload_lfs` can be handled in a separate follow-up PR.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-23T01:31:12Z",
+   "body": "[Automated Review]（复审）\n\n**结论**：上一轮的续传问题已修复，无新增问题，LGTM，可以合并。\n\n## 更新确认\n\n- `LargeUploadStatus.__init__`（`status.py`）在分队列之前把 `size == 0 and upload_mode == \"lfs\" and not is_committed` 的缓存条目改为 `regular` 并 `metadata.save(paths)`。\n- 该 coerce 在队列路由之前执行：`sha256` 已有且 `remote_oid` 非空的条目会走 `queue_commit`，不会再进 `queue_preupload_lfs`；已 `is_committed` 的条目不处理，合理。\n- 新增 `test_resume_coerces_cached_empty_lfs_file_to_regular` 覆盖该路径。\n\n## 验证\n\n- 本地应用最新 diff 后跑 `pycsghub/test/upload_large_folder_test.py`：**18 passed**。\n- 把 `workers.py` / `status.py` 还原为 main 后跑同一测试：**3 failed, 15 passed**（含新增的 resume 用例），确认测试有效。\n\n## 可选建议（不阻塞）\n\n1. resume 用例目前只断言内存中的 `metadata.upload_mode`，可再重新加载持久化的 metadata 确认 `upload_mode == \"regular\"` 已落盘。\n2. `workers._get_upload_mode()` 与 `status.__init__` 里各有一份相同的“空文件 LFS → regular”逻辑，可抽成一个小 helper，避免后续改动不一致。\n3. 通用 preupload 失败计数/退避/上限同意放到后续 PR 处理。\n"
+  }
+ ]
+}
