@@ -1,0 +1,61 @@
+{
+ "repo": "securego/gosec",
+ "number": 1925,
+ "url": "https://github.com/securego/gosec/pull/1925",
+ "title": "fix(autofix): honor -ai-base-url and -ai-skip-ssl for claude and gemini",
+ "merged_at": "2026-12-23T09:59:36Z",
+ "files": [
+  {
+   "filename": "README.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -425,8 +425,9 @@ line arguments:\n   - For OpenAI, get your API key from\n     [OpenAI Platform](https://platform.openai.com/api-keys)\n - `ai-base-url`: (optional) custom base URL for\n-  OpenAI-compatible APIs (e.g., Azure OpenAI, LocalAI,\n-  Ollama)\n+  the selected provider, such as a gateway for Claude or\n+  Gemini, or an OpenAI-compatible API (e.g., Azure OpenAI,\n+  LocalAI, Ollama)\n   - Atlas Cloud uses `https://api.atlascloud.ai/v1` by default,\n     so `ai-base-url` is optional for the built-in `atlas`\n     provider"
+  },
+  {
+   "filename": "autofix/ai.go",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 2,
+   "patch": "@@ -2,8 +2,10 @@ package autofix\n \n import (\n \t\"context\"\n+\t\"crypto/tls\"\n \t\"errors\"\n \t\"fmt\"\n+\t\"net/http\"\n \t\"strings\"\n \t\"time\"\n \n@@ -29,6 +31,16 @@ type GenAIClient interface {\n \tGenerateSolution(ctx context.Context, prompt string) (string, error)\n }\n \n+// insecureHTTPClient returns a client which skips certificate verification.\n+// It clones the default transport so proxy settings and timeouts are preserved.\n+func insecureHTTPClient() *http.Client {\n+\ttransport := http.DefaultTransport.(*http.Transport).Clone()\n+\ttransport.TLSClientConfig = &tls.Config{\n+\t\tInsecureSkipVerify: true, // #nosec G402\n+\t}\n+\treturn &http.Client{Transport: transport}\n+}\n+\n // GenerateSolution generates a solution for the given issues using the specified AI provider\n func GenerateSolution(model, aiAPIKey, baseURL string, skipSSL bool, issues []*issue.Issue) (err error) {\n \tvar client GenAIClient\n@@ -52,9 +64,9 @@ func GenerateSolution(model, aiAPIKey, baseURL string, skipSSL bool, issues []*i\n \t\t}\n \t\tclient, err = newAtlasClient(config)\n \tcase strings.HasPrefix(model, \"claude\"):\n-\t\tclient, err = NewClaudeClient(model, aiAPIKey)\n+\t\tclient, err = newClaudeClient(model, aiAPIKey, baseURL, skipSSL)\n \tcase strings.HasPrefix(model, \"gemini\"):\n-\t\tclient, err = NewGeminiClient(model, aiAPIKey)\n+\t\tclient, err = newGeminiClient(model, aiAPIKey, baseURL, skipSSL)\n \tcase strings.HasPrefix(model, \"gpt\"):\n \t\tconfig := OpenAIConfig{\n \t\t\tModel:   model,"
+  },
+  {
+   "filename": "autofix/baseurl_test.go",
+   "status": "added",
+   "additions": 59,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,59 @@\n+package autofix\n+\n+import (\n+\t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"testing\"\n+\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+\n+\t\"github.com/securego/gosec/v2/issue\"\n+)\n+\n+func TestGenerateSolutionUsesBaseURLAndSkipSSL(t *testing.T) {\n+\ttests := []struct {\n+\t\tmodel  string\n+\t\tenvVar string\n+\t\treply  string\n+\t}{\n+\t\t{\n+\t\t\tmodel:  \"claude\",\n+\t\t\tenvVar: \"ANTHROPIC_BASE_URL\",\n+\t\t\treply:  `{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"from the gateway\"}]}`,\n+\t\t},\n+\t\t{\n+\t\t\tmodel:  \"gemini\",\n+\t\t\tenvVar: \"GOOGLE_GEMINI_BASE_URL\",\n+\t\t\treply:  `{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"from the gateway\"}]}}]}`,\n+\t\t},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.model, func(t *testing.T) {\n+\t\t\thandler := func(reply string) http.HandlerFunc {\n+\t\t\t\treturn func(w http.ResponseWriter, _ *http.Request) {\n+\t\t\t\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\t\t\t\t_, _ = io.WriteString(w, reply)\n+\t\t\t\t}\n+\t\t\t}\n+\n+\t\t\t// Stands in for the endpoint used without -ai-base-url, so that\n+\t\t\t// the test never reaches the public API.\n+\t\t\tother := httptest.NewServer(handler(`{}`))\n+\t\t\tdefer other.Close()\n+\t\t\tt.Setenv(tt.envVar, other.URL)\n+\n+\t\t\t// Self-signed certificate: needs -ai-skip-ssl.\n+\t\t\tgateway := httptest.NewTLSServer(handler(tt.reply))\n+\t\t\tdefer gateway.Close()\n+\n+\t\t\tissues := []*issue.Issue{{What: \"weak random number generator\"}}\n+\t\t\terr := GenerateSolution(tt.model, \"test-key\", gateway.URL, true, issues)\n+\n+\t\t\trequire.NoError(t, err)\n+\t\t\tassert.Equal(t, \"from the gateway\", issues[0].Autofix)\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "autofix/claude.go",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -24,12 +24,25 @@ type claudeWrapper struct {\n }\n \n func NewClaudeClient(model, apiKey string) (GenAIClient, error) {\n+\treturn newClaudeClient(model, apiKey, \"\", false)\n+}\n+\n+func newClaudeClient(model, apiKey, baseURL string, skipSSL bool) (GenAIClient, error) {\n \tvar options []option.RequestOption\n \n \tif apiKey != \"\" {\n \t\toptions = append(options, option.WithAPIKey(apiKey))\n \t}\n \n+\t// An empty base URL keeps the SDK default, including ANTHROPIC_BASE_URL.\n+\tif baseURL != \"\" {\n+\t\toptions = append(options, option.WithBaseURL(baseURL))\n+\t}\n+\n+\tif skipSSL {\n+\t\toptions = append(options, option.WithHTTPClient(insecureHTTPClient()))\n+\t}\n+\n \tanthropicModel := parseAnthropicModel(model)\n \n \treturn &claudeWrapper{"
+  },
+  {
+   "filename": "autofix/gemini.go",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 0,
+   "patch": "@@ -27,6 +27,10 @@ type geminiWrapper struct {\n }\n \n func NewGeminiClient(model, apiKey string) (GenAIClient, error) {\n+\treturn newGeminiClient(model, apiKey, \"\", false)\n+}\n+\n+func newGeminiClient(model, apiKey, baseURL string, skipSSL bool) (GenAIClient, error) {\n \tctx := context.Background()\n \n \tgenaiModel, err := parseGeminiModel(model)\n@@ -37,6 +41,11 @@ func NewGeminiClient(model, apiKey string) (GenAIClient, error) {\n \tconfig := genai.ClientConfig{\n \t\tAPIKey:  apiKey,\n \t\tBackend: genai.BackendUnspecified,\n+\t\t// An empty base URL keeps the SDK default, including GOOGLE_GEMINI_BASE_URL.\n+\t\tHTTPOptions: genai.HTTPOptions{BaseURL: baseURL},\n+\t}\n+\tif skipSSL {\n+\t\tconfig.HTTPClient = insecureHTTPClient()\n \t}\n \n \tclient, err := genai.NewClient(ctx, &config)"
+  },
+  {
+   "filename": "autofix/openai.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 9,
+   "patch": "@@ -2,10 +2,8 @@ package autofix\n \n import (\n \t\"context\"\n-\t\"crypto/tls\"\n \t\"errors\"\n \t\"fmt\"\n-\t\"net/http\"\n \n \t\"github.com/openai/openai-go/v4\"\n \t\"github.com/openai/openai-go/v4/option\"\n@@ -50,13 +48,7 @@ func NewOpenAIClient(config OpenAIConfig) (GenAIClient, error) {\n \n \t// Support skip SSL verification\n \tif config.SkipSSL {\n-\t\t// Clone the default transport so proxy settings and timeouts are preserved\n-\t\ttransport := http.DefaultTransport.(*http.Transport).Clone()\n-\t\ttransport.TLSClientConfig = &tls.Config{\n-\t\t\tInsecureSkipVerify: true, // #nosec G402\n-\t\t}\n-\t\thttpClient := &http.Client{Transport: transport}\n-\t\toptions = append(options, option.WithHTTPClient(httpClient))\n+\t\toptions = append(options, option.WithHTTPClient(insecureHTTPClient()))\n \t}\n \n \topenaiModel := parseOpenAIModel(config.Model)"
+  },
+  {
+   "filename": "cmd/gosec/main.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -183,7 +183,7 @@ Use \"*\" to exclude all rules for a path: \"scripts/.*:*\"`)\n \tflagAiAPIKey = flag.String(\"ai-api-key\", \"\", \"Key to access the AI API\")\n \n \t// base URL for AI API (optional, for OpenAI-compatible APIs)\n-\tflagAiBaseURL = flag.String(\"ai-base-url\", \"\", \"Base URL for AI API (e.g., for OpenAI-compatible services)\")\n+\tflagAiBaseURL = flag.String(\"ai-base-url\", \"\", \"Base URL for AI API (e.g., for a gateway, proxy or OpenAI-compatible service)\")\n \n \t// skip SSL verification for AI API\n \tflagAiSkipSSL = flag.Bool(\"ai-skip-ssl\", false, \"Skip SSL certificate verification for AI API\")"
+  }
+ ],
+ "test_files": [
+  "autofix/baseurl_test.go"
+ ]
+}

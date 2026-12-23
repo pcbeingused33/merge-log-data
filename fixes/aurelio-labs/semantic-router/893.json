@@ -1,0 +1,41 @@
+{
+ "repo": "aurelio-labs/semantic-router",
+ "number": 893,
+ "url": "https://github.com/aurelio-labs/semantic-router/pull/893",
+ "title": "fix: score zero-norm embeddings 0 in dense similarity",
+ "merged_at": "2026-12-23T08:00:12Z",
+ "files": [
+  {
+   "filename": "semantic_router/index/hybrid_local.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -150,7 +150,11 @@ def query(\n             # the caller scales the query by its dense weight (alpha), and dividing by\n             # the query's norm would cancel that weight\n             index_norm = norm(self.index, axis=1)\n-            sim_d = np.squeeze(np.dot(self.index, xq_d.T)) / index_norm\n+            dot_d = np.dot(self.index, xq_d.T).reshape(index_norm.shape)\n+            # a zero row would divide to NaN and rank above every real match\n+            sim_d = np.divide(\n+                dot_d, index_norm, out=np.zeros(dot_d.shape), where=index_norm != 0\n+            )\n             # calculate sparse vec similarity\n             sim_s = np.array(self._sparse_index_dot_product(xq_s))\n             total_sim = sim_d + sim_s"
+  },
+  {
+   "filename": "semantic_router/linear.py",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 2,
+   "patch": "@@ -15,8 +15,15 @@ def similarity_matrix(xq: np.ndarray, index: np.ndarray) -> np.ndarray:\n \n     index_norm = norm(index, axis=1)\n     xq_norm = norm(xq.T)\n-    sim = np.dot(index, xq.T) / (index_norm * xq_norm)\n-    return sim\n+    dot = np.dot(index, xq.T)\n+    denom = index_norm * xq_norm\n+    # a zero vector has no direction: score it 0, as NaN would rank above any match\n+    return np.divide(\n+        dot,\n+        denom,\n+        out=np.zeros(dot.shape, dtype=np.result_type(dot, denom)),\n+        where=denom != 0,\n+    )\n \n \n def top_scores(sim: np.ndarray, top_k: int = 5) -> Tuple[np.ndarray, np.ndarray]:"
+  },
+  {
+   "filename": "tests/functional/test_linear.py",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -76,3 +76,32 @@ def test_top_scores_returns_sorted_ascending():\n     scores, idx = top_scores(sim, top_k=3)\n     assert np.allclose(scores, np.array([0.5, 0.7, 0.9])), f\"scores={scores}\"\n     assert np.array_equal(idx, np.array([2, 4, 1])), f\"idx={idx}\"\n+\n+\n+def test_similarity_matrix__zero_norm_index_row_does_not_outrank_match():\n+    # a zero row has no direction: it must score 0, not NaN, which argpartition\n+    # would rank above every real similarity\n+    xq = np.array([1.0, 0.0])\n+    index = np.array([[1.0, 0.0], [0.0, 0.0]])\n+    sim = similarity_matrix(xq, index)\n+    assert np.array_equal(sim, np.array([1.0, 0.0]))\n+    scores, idx = top_scores(sim, top_k=1)\n+    assert np.array_equal(scores, np.array([1.0]))\n+    assert np.array_equal(idx, np.array([0]))\n+\n+\n+def test_similarity_matrix__zero_norm_query():\n+    sim = similarity_matrix(np.zeros(2), np.identity(2))\n+    assert np.array_equal(sim, np.zeros(2))\n+\n+\n+def test_similarity_matrix__preserves_float32_dtype():\n+    xq = np.array([1.0, 0.0], dtype=np.float32)\n+    index = np.array([[1.0, 0.0], [0.0, 0.0]], dtype=np.float32)\n+    sim = similarity_matrix(xq, index)\n+    assert sim.dtype == np.float32\n+    assert np.array_equal(sim, np.array([1.0, 0.0], dtype=np.float32))\n+\n+    sim_int = similarity_matrix(np.array([1, 0]), np.array([[1, 0], [0, 0]]))\n+    assert np.issubdtype(sim_int.dtype, np.floating)\n+    assert np.array_equal(sim_int, np.array([1.0, 0.0]))"
+  },
+  {
+   "filename": "tests/unit/test_local_index.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 0,
+   "patch": "@@ -90,6 +90,18 @@ def test_alpha_weights_the_dense_side(self):\n         assert low[\"b\"] == pytest.approx(0.8)\n         assert high[\"b\"] == pytest.approx(0.2)\n \n+    def test_zero_norm_row_does_not_outrank_match(self):\n+        index = hybrid_index()\n+        index.add(\n+            embeddings=[[0.0, 0.0]],\n+            routes=[\"z\"],\n+            utterances=[\"zero\"],\n+            sparse_embeddings=[SparseEmbedding.from_dict({3: 1.0})],\n+        )\n+        scores = hybrid_query(index, [1.0, 0.0], {0: 1.0}, alpha=0.5)\n+        assert scores.get(\"z\", 0.0) == 0.0\n+        assert scores[\"a\"] == pytest.approx(1.0)\n+\n     def test_scores_stay_at_or_below_one_with_unit_norm_inputs(self):\n         index = hybrid_index()\n         for alpha in (0.0, 0.3, 0.5, 1.0):"
+  }
+ ],
+ "test_files": [
+  "tests/functional/test_linear.py",
+  "tests/unit/test_local_index.py"
+ ]
+}

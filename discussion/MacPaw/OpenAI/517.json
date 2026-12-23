@@ -1,0 +1,39 @@
+{
+ "repo": "MacPaw/OpenAI",
+ "number": 517,
+ "url": "https://github.com/MacPaw/OpenAI/pull/517",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-22T05:30:10Z",
+   "body": "The streaming changes look good. Please keep those and simplify the decoding change by leaving ResponseObject’s synthesized `Codable` conformance in place.\n\nOnly two counts need custom decoding. Handwriting the entire encoder and decoder duplicates the field list, makes future changes easier to miss, and introduces four deprecation warnings for `promptCacheRetention` and `user`. We can replace the changes in `ResponseObject.swift` with this extension in a separate file, leaving the generated source untouched.\n\n```swift\nimport Foundation\n\nextension Components.Schemas.ResponseUsage.InputTokensDetailsPayload {\n    public init(from decoder: Decoder) throws {\n        let container = try decoder.container(keyedBy: CodingKeys.self)\n        let options = decoder.userInfo[.parsingOptions] as? ParsingOptions ?? []\n\n        self.init(\n            cachedTokens: try container.decodeInt(\n                forKey: .cachedTokens,\n                parsingOptions: options\n            ),\n            cacheWriteTokens: try container.decodeInt(\n                forKey: .cacheWriteTokens,\n                parsingOptions: options\n            )\n        )\n    }\n}\n```\n\nThis applies the same parsing options wherever the payload is decoded, including direct schema decoding. With no options set, both counts remain required.\n\nI verified the extension locally on macOS. All 28 tests in `ResponseObjectCodingTests` and `ModelResponseEventsStreamInterpreterTests` passed both on 9781e69 and with the suggested implementation. The extension also eliminated the four new deprecation warnings."
+  },
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-22T05:40:10Z",
+   "body": "Please refactor the two new tests in `ModelResponseEventsStreamInterpreterTests.swift` to share the callback and expectation handling already in `parseEvent`.\n\nThe existing helper adds an explicit `event:` line. The new tests send only `data:` and rely on the interpreter to read the event type from the JSON. We can preserve both formats by moving the shared logic into an overload that accepts the raw SSE data and parsing options.\n\n```swift\nprivate func parseEvent(type: String, payload: [String: Any]) async throws -> ResponseStreamEvent {\n    let body = payload.merging([\"type\": type]) { _, new in new }\n    let json = String(decoding: try JSONSerialization.data(withJSONObject: body), as: UTF8.self)\n    return try await parseEvent(data: Data(\"event: \\(type)\\ndata: \\(json)\\n\\n\".utf8))\n}\n\nprivate func parseEvent(data: Data, parsingOptions: ParsingOptions = []) async throws -> ResponseStreamEvent {\n    let interpreter = ModelResponseEventsStreamInterpreter(parsingOptions: parsingOptions)\n    let expectation = XCTestExpectation(description: \"Event or error received\")\n    var result: Result<ResponseStreamEvent, Error>?\n\n    interpreter.setCallbackClosures { event in\n        Task {\n            await MainActor.run {\n                result = .success(event)\n                expectation.fulfill()\n            }\n        }\n    } onError: { error in\n        Task {\n            await MainActor.run {\n                result = .failure(error)\n                expectation.fulfill()\n            }\n        }\n    }\n\n    interpreter.processData(data)\n    await fulfillment(of: [expectation], timeout: 1.0)\n\n    return try XCTUnwrap(result, \"No event or error received\").get()\n}\n```\n\nStore `completedResponseOmittingCacheWriteTokens` as the complete SSE frame using `Data(\"data: \\(json)\\n\\n\".utf8)`, where `json` is the existing fixture. The relaxed test can then go straight from this call to its existing `.completed` and output assertions.\n\n```swift\nlet receivedEvent = try await parseEvent(\n    data: Self.completedResponseOmittingCacheWriteTokens,\n    parsingOptions: .relaxed\n)\n```\n\nThe default-options test can check exactly which key was missing. Any unrelated error will propagate and fail the test.\n\n```swift\nfunc testCompletedResponseOmittingCacheWriteTokensWithoutOptionsErrors() async throws {\n    do {\n        _ = try await parseEvent(data: Self.completedResponseOmittingCacheWriteTokens)\n        XCTFail(\"Expected a missing cache_write_tokens error\")\n    } catch DecodingError.keyNotFound(let key, _) {\n        XCTAssertEqual(key.stringValue, \"cache_write_tokens\")\n    }\n}\n```\n\nI verified this refactoring locally on macOS against 9781e69. All 19 tests in `ModelResponseEventsStreamInterpreterTests` passed."
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-22T09:37:11Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-22T05:35:02Z",
+   "body": "This https://github.com/MacPaw/OpenAI/pull/517#pullrequestreview-6453633736 is a Codex suggestion to simplify things. It's actually interesting that it works (it checked that it works by testing). This way we can change decoding of nested types. I wonder if it can simplify other similar places in the codebase. But I'll maybe check that myself later."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-22T06:17:07Z",
+   "body": "Thanks for the review and the suggested simplifications, @nezhyborets! I've applied both changes:\n\n- Reverted the manual `Codable` changes in `ResponseObject.swift` and moved the `InputTokensDetailsPayload` decoding into `Sources/OpenAI/Private/Extensions for generated code/ResponseUsage+ParsingOptions.swift`.\n- Refactored the two new tests in `ModelResponseEventsStreamInterpreterTests.swift` to share the `parseEvent(data:parsingOptions:)` helper and assert `DecodingError.keyNotFound` for `cache_write_tokens`.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

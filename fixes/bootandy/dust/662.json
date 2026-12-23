@@ -1,0 +1,33 @@
+{
+ "repo": "bootandy/dust",
+ "number": 662,
+ "url": "https://github.com/bootandy/dust/pull/662",
+ "title": "fix: prioritize explicit path-list flags over config",
+ "merged_at": "2026-12-23T09:44:08Z",
+ "files": [
+  {
+   "filename": "src/config.rs",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 13,
+   "patch": "@@ -46,21 +46,16 @@ pub struct Config {\n }\n \n impl Config {\n-    pub fn get_files0_from(&self, options: &Cli) -> Option<String> {\n-        let from_file = &options.files0_from;\n-        match from_file {\n-            None => self.files0_from.as_ref().map(|x| x.to_string()),\n-            Some(x) => Some(x.to_string()),\n-        }\n+    pub fn get_path_list<'a>(&'a self, options: &'a Cli) -> Option<(&'a str, bool)> {\n+        options\n+            .files0_from\n+            .as_deref()\n+            .map(|path| (path, true))\n+            .or_else(|| options.files_from.as_deref().map(|path| (path, false)))\n+            .or_else(|| self.files0_from.as_deref().map(|path| (path, true)))\n+            .or_else(|| self.files_from.as_deref().map(|path| (path, false)))\n     }\n \n-    pub fn get_files_from(&self, options: &Cli) -> Option<String> {\n-        let from_file = &options.files_from;\n-        match from_file {\n-            None => self.files_from.as_ref().map(|x| x.to_string()),\n-            Some(x) => Some(x.to_string()),\n-        }\n-    }\n     pub fn get_no_colors(&self, options: &Cli) -> bool {\n         Some(true) == self.no_colors || options.no_colors\n     }"
+  },
+  {
+   "filename": "src/main.rs",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 4,
+   "patch": "@@ -127,10 +127,8 @@ fn main() {\n     })\n     .expect(\"Error setting Ctrl-C handler\");\n \n-    let target_dirs = if let Some(path) = config.get_files0_from(&options) {\n-        read_paths_from_source(&path, true)\n-    } else if let Some(path) = config.get_files_from(&options) {\n-        read_paths_from_source(&path, false)\n+    let target_dirs = if let Some((path, nul_delimited)) = config.get_path_list(&options) {\n+        read_paths_from_source(path, nul_delimited)\n     } else {\n         match options.params {\n             Some(ref values) => values.clone(),"
+  },
+  {
+   "filename": "tests/test_flags.rs",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -213,6 +213,35 @@ pub fn test_files0_from_flag_file() {\n     assert!(output.contains(\"hello_file\"));\n }\n \n+#[test]\n+fn test_files_from_overrides_configured_files0_from() {\n+    let temp_dir = tempfile::tempdir().unwrap();\n+    let config = temp_dir.path().join(\"dust.toml\");\n+    std::fs::write(&config, \"files0-from = 'configured-list'\").unwrap();\n+    std::fs::write(\n+        temp_dir.path().join(\"configured-list\"),\n+        b\"configured-target\\0\",\n+    )\n+    .unwrap();\n+    std::fs::write(temp_dir.path().join(\"cli-list\"), b\"cli-target\\n\").unwrap();\n+    std::fs::write(temp_dir.path().join(\"configured-target\"), b\"configured\").unwrap();\n+    std::fs::write(temp_dir.path().join(\"cli-target\"), b\"cli\").unwrap();\n+\n+    let mut cmd = cargo_bin_cmd!(\"dust\");\n+    cmd.current_dir(temp_dir.path())\n+        .args([\"-P\", \"--config\"])\n+        .arg(&config);\n+    let output = cmd.assert().success();\n+    let stdout = str::from_utf8(&output.get_output().stdout).unwrap();\n+    assert!(stdout.contains(\"configured-target\"), \"{stdout}\");\n+\n+    cmd.args([\"--files-from\", \"cli-list\"]);\n+    let output = cmd.assert().success();\n+    let stdout = str::from_utf8(&output.get_output().stdout).unwrap();\n+    assert!(stdout.contains(\"cli-target\"), \"{stdout}\");\n+    assert!(!stdout.contains(\"configured-target\"), \"{stdout}\");\n+}\n+\n #[test]\n pub fn test_files_from_flag_stdin() {\n     let mut cmd = cargo_bin_cmd!(\"dust\");"
+  }
+ ],
+ "test_files": [
+  "tests/test_flags.rs"
+ ]
+}

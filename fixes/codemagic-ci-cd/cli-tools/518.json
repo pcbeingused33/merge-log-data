@@ -1,0 +1,68 @@
+{
+ "repo": "codemagic-ci-cd/cli-tools",
+ "number": 518,
+ "url": "https://github.com/codemagic-ci-cd/cli-tools/pull/518",
+ "title": "fix(git-changelog): resolve --previous-commit refs with git rev-parse",
+ "merged_at": "2026-12-23T11:10:32Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -1,3 +1,10 @@\n+Version 0.73.4\n+-------------\n+\n+**Bugfixes**\n+- Fix `git-changelog generate --previous-commit` ignoring short commit hashes and tags, which resulted in too many changelog entries.\n+- Show a warning in `git-changelog generate` when the `--previous-commit` value cannot be resolved or is not found in the git log.\n+\n Version 0.73.3\n -------------\n "
+  },
+  {
+   "filename": "docs/git-changelog/README.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -21,7 +21,7 @@ git-changelog [-h] [--log-stream STREAM] [--no-color] [--version] [-s] [-v]\n ##### `--previous-commit=PREVIOUS_COMMIT`\n \n \n-Commit ID starting from which to generate the log\n+Commit hash, tag or other ref up to which to generate the log. The commit itself is excluded\n ##### `--skip-pattern=SKIP_PATTERN`\n \n "
+  },
+  {
+   "filename": "docs/git-changelog/generate.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -16,7 +16,7 @@ git-changelog generate [-h] [--log-stream STREAM] [--no-color] [--version] [-s]\n ##### `--previous-commit=PREVIOUS_COMMIT`\n \n \n-Commit ID starting from which to generate the log\n+Commit hash, tag or other ref up to which to generate the log. The commit itself is excluded\n ##### `--skip-pattern=SKIP_PATTERN`\n \n "
+  },
+  {
+   "filename": "pyproject.toml",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -1,6 +1,6 @@\n [project]\n name = \"codemagic-cli-tools\"\n-version = \"0.73.3\"\n+version = \"0.73.4\"\n description = \"CLI tools used in Codemagic builds\"\n authors = [{ name = \"Priit Lätt\", email = \"priit@nevercode.io\" }]\n requires-python = \">=3.8,<4\""
+  },
+  {
+   "filename": "src/codemagic/__version__.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -1,5 +1,5 @@\n __title__ = \"codemagic-cli-tools\"\n __description__ = \"CLI tools used in Codemagic builds\"\n-__version__ = \"0.73.3.dev\"\n+__version__ = \"0.73.4.dev\"\n __url__ = \"https://github.com/codemagic-ci-cd/cli-tools\"\n __licence__ = \"GNU General Public License v3.0\""
+  },
+  {
+   "filename": "src/codemagic/tools/git_changelog.py",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 2,
+   "patch": "@@ -17,7 +17,7 @@ class GitChangelogArgument(cli.Argument):\n     PREVIOUS_COMMIT = cli.ArgumentProperties(\n         flags=(\"--previous-commit\",),\n         key=\"previous_commit\",\n-        description=\"Commit ID starting from which to generate the log\",\n+        description=\"Commit hash, tag or other ref up to which to generate the log. The commit itself is excluded\",\n         argparse_kwargs={\"required\": False, \"default\": None},\n     )\n \n@@ -90,17 +90,35 @@ def _get_raw_git_log(self):\n             raise GitChangelogError(\"Aborting due to empty output from git log. Nothing to generate\")\n         return raw_log\n \n+    def _resolve_previous_commit(self) -> Optional[str]:\n+        if not self.previous_commit:\n+            return None\n+        process = self.execute(\n+            [\"git\", \"rev-parse\", \"--verify\", \"--quiet\", f\"{self.previous_commit}^{{commit}}\"],\n+            show_output=False,\n+        )\n+        if process.returncode == 0:\n+            return process.stdout.strip()\n+        warning = f'Unable to resolve previous commit \"{self.previous_commit}\"'\n+        self.logger.warning(cli.Colors.YELLOW(warning))\n+        return None\n+\n     def _get_changelog_list(self, changelog) -> Iterator[ChangelogEntry]:\n         changelog_entries = changelog.strip(f\"\\n{self.ENTRY_SEPARATOR}\").split(f\"{self.ENTRY_SEPARATOR}\\n\")\n+        previous_commit = self._resolve_previous_commit()\n         previous_description = None\n         for changelog_entry in changelog_entries:\n             entry = ChangelogEntry(*changelog_entry.strip().split(self.PARAM_SEPARATOR))\n-            if self.previous_commit and entry.hash == self.previous_commit:\n+            if previous_commit and entry.hash == previous_commit:\n                 break\n             description = entry.description.strip()\n             if description and description != previous_description:\n                 yield entry\n             previous_description = description\n+        else:\n+            if previous_commit:\n+                warning = f'Previous commit \"{self.previous_commit}\" was not found in the git log'\n+                self.logger.warning(cli.Colors.YELLOW(warning))\n \n     def _format_log(self, entries):\n         descriptions = []"
+  },
+  {
+   "filename": "tests/tools/test_git_changelog.py",
+   "status": "added",
+   "additions": 118,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,118 @@\n+from __future__ import annotations\n+\n+import re\n+import subprocess\n+from pathlib import Path\n+from typing import List\n+from typing import Optional\n+from typing import Tuple\n+from unittest import mock\n+\n+import pytest\n+\n+from codemagic.tools.git_changelog import GitChangelog\n+\n+\n+def _run_git(repo: Path, *args: str) -> str:\n+    result = subprocess.run(\n+        [\"git\", *args],\n+        cwd=repo,\n+        check=True,\n+        capture_output=True,\n+        text=True,\n+    )\n+    return result.stdout.strip()\n+\n+\n+@pytest.fixture()\n+def git_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Tuple[Path, List[str]]:\n+    _run_git(tmp_path, \"init\")\n+    _run_git(tmp_path, \"config\", \"user.name\", \"Test Author\")\n+    _run_git(tmp_path, \"config\", \"user.email\", \"test@example.com\")\n+    _run_git(tmp_path, \"config\", \"commit.gpgsign\", \"false\")\n+\n+    commits: List[str] = []\n+    for index, message in enumerate((\"Initial commit\", \"Add feature A\", \"Fix bug B\"), start=1):\n+        (tmp_path / f\"file_{index}.txt\").write_text(f\"content {index}\\n\")\n+        _run_git(tmp_path, \"add\", f\"file_{index}.txt\")\n+        _run_git(tmp_path, \"commit\", \"-m\", message)\n+        commits.append(_run_git(tmp_path, \"rev-parse\", \"HEAD\"))\n+\n+    _run_git(tmp_path, \"tag\", \"v0.1.0\", commits[0])\n+    _run_git(tmp_path, \"tag\", \"-a\", \"v0.1.0-annotated\", commits[0], \"-m\", \"Release 0.1.0\")\n+\n+    monkeypatch.chdir(tmp_path)\n+    return tmp_path, commits\n+\n+\n+def _make_tool(previous_commit: Optional[str] = None, commit_limit: int = 50) -> GitChangelog:\n+    return GitChangelog(\n+        previous_commit=previous_commit,\n+        skip_pattern=re.compile(r\"^[Mm]erged? (remote-tracking )?(branch|pull request|in) .*\"),\n+        commit_limit=commit_limit,\n+    )\n+\n+\n+def test_generate_previous_commit_short_sha(git_repo: Tuple[Path, List[str]]):\n+    _, commits = git_repo\n+    tool = _make_tool(previous_commit=commits[0][:7])\n+\n+    with mock.patch.object(tool, \"echo\", wraps=tool.echo) as mock_echo:\n+        tool.generate()\n+\n+    output = mock_echo.call_args[0][0]\n+    assert \"* Fix bug B\" in output\n+    assert \"* Add feature A\" in output\n+    assert \"Initial commit\" not in output\n+\n+\n+def test_generate_previous_commit_beyond_commit_limit(git_repo: Tuple[Path, List[str]]):\n+    _, commits = git_repo\n+    tool = _make_tool(previous_commit=commits[0], commit_limit=1)\n+\n+    with mock.patch.object(tool.logger, \"warning\") as mock_warning:\n+        tool.generate()\n+\n+    mock_warning.assert_called_once()\n+    assert \"was not found in the git log\" in mock_warning.call_args[0][0]\n+\n+\n+@pytest.mark.parametrize(\"tag_name\", [\"v0.1.0\", \"v0.1.0-annotated\"])\n+def test_generate_previous_commit_tag(git_repo: Tuple[Path, List[str]], tag_name: str):\n+    tool = _make_tool(previous_commit=tag_name)\n+\n+    with mock.patch.object(tool, \"echo\", wraps=tool.echo) as mock_echo:\n+        tool.generate()\n+\n+    output = mock_echo.call_args[0][0]\n+    assert \"* Fix bug B\" in output\n+    assert \"* Add feature A\" in output\n+    assert \"Initial commit\" not in output\n+\n+\n+def test_generate_previous_commit_full_sha(git_repo: Tuple[Path, List[str]]):\n+    _, commits = git_repo\n+    tool = _make_tool(previous_commit=commits[0])\n+\n+    with mock.patch.object(tool, \"echo\", wraps=tool.echo) as mock_echo:\n+        tool.generate()\n+\n+    output = mock_echo.call_args[0][0]\n+    assert \"* Fix bug B\" in output\n+    assert \"* Add feature A\" in output\n+    assert \"Initial commit\" not in output\n+\n+\n+def test_generate_previous_commit_unknown_ref(git_repo: Tuple[Path, List[str]]):\n+    tool = _make_tool(previous_commit=\"nonexistent-ref-12345\")\n+\n+    with mock.patch.object(tool, \"echo\", wraps=tool.echo) as mock_echo:\n+        with mock.patch.object(tool.logger, \"warning\") as mock_warning:\n+            tool.generate()\n+\n+    mock_warning.assert_called_once()\n+    assert \"Unable to resolve previous commit\" in mock_warning.call_args[0][0]\n+    output = mock_echo.call_args[0][0]\n+    assert \"* Fix bug B\" in output\n+    assert \"* Add feature A\" in output\n+    assert \"* Initial commit\" in output"
+  },
+  {
+   "filename": "uv.lock",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -550,7 +550,7 @@ wheels = [\n \n [[package]]\n name = \"codemagic-cli-tools\"\n-version = \"0.73.3\"\n+version = \"0.73.4\"\n source = { editable = \".\" }\n dependencies = [\n     { name = \"cryptography\" },"
+  }
+ ],
+ "test_files": [
+  "tests/tools/test_git_changelog.py"
+ ]
+}

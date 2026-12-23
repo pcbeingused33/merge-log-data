@@ -1,0 +1,112 @@
+{
+ "repo": "growthbook/growthbook-flutter",
+ "number": 210,
+ "url": "https://github.com/growthbook/growthbook-flutter/pull/210",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-02T14:20:15Z",
+   "body": "Thanks for picking this up: losing the stream after a single failed reconnect is a real gap, and the backoff shape is right. Tests pass locally (604) and `flutter analyze` is clean.\n\nTwo things block merging; details inline:\n\n1. The reconnect loop can't be stopped, so it outlives the SDK instance.\n2. Some typical deployment failures (`HttpException` → `DioExceptionType.unknown`, 429) still end the loop, which is the case this PR sets out to fix.\n\nThe rest are non-blocking.\n\nquestion: the description says this mirrors the JS SDK, but `feature-repository.ts` caps at 5 min with factor 3 (`MAX_BACKOFF_MS`, `backoffDelay(1000, 3, errors - 3)`), and JS also retries after 4xx since `EventSource` can't see the status. Stopping on 4xx seems reasonable to me. Could you either align the numbers or describe them as Flutter's own choice?\n\nFYI: #215 (`requestTimeout`) also changes the `DioClient` constructor and the SSE request. Whichever lands second keeps both constructor parameters and wraps the `_dio.get` inside the loop with `_withDeadline`. I tried that locally and the merged suite passes. The two PRs complement each other: #215 turns a hung header wait into `receiveTimeout`, which this PR then retries."
+  },
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-07T09:17:16Z",
+   "body": "Thanks, `ae35383` addresses everything from the first round: the loop now stops, deploy-time `HttpException`/408/429 are retried, retries are logged, and the new tests pin initial-connection and cancel behaviour. Locally the full suite (611) passes and `analyze` / `format` are clean.\n\nTwo follow-ups on the new `closeSseConnection()` before merging, both about *where* the closed state lives; details inline:\n\n1. `_sseClosed` is per client and permanent, so disposing one SDK silently disables SSE for any other SDK sharing the same `DioClient`.\n2. `_sseSubscription` / `_sseCancelToken` hold only the latest stream, so an older one survives `dispose()`.\n\nThe rest are non-blocking. For the short-lived 200 stream backoff you deferred: could you open an issue for it so it doesn't get lost?\n\nFYI on conflicts: #211 also edits `dispose()` (keep both sets of lines), and #215 wraps the SSE `_dio.get` in `_withDeadline`, which creates its own `CancelToken`. Whichever lands second will need `_withDeadline` to accept the token from this loop."
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "collaborator",
+   "path": "lib/src/Network/network.dart",
+   "created_at": "2026-12-02T14:19:18Z",
+   "body": "nit: `DioClient` is exported, so `waitBeforeSseRetry` becomes public API. Someone could pass `(_) async {}` to \"speed things up\" and get a hot reconnect loop in production with no analyzer warning, and changing it later would be breaking. Consider `@visibleForTesting` on the parameter."
+  },
+  {
+   "role": "collaborator",
+   "path": "lib/src/Network/network.dart",
+   "created_at": "2026-12-02T14:19:22Z",
+   "body": "**Blocking: the loop can't be stopped, so it outlives the SDK**\n\nNothing outside `_listenAndRetry` can end this loop, and `GrowthBookSDK.dispose()` doesn't touch SSE. The SDK constructor always starts SSE via `autoRefresh()`, so an app that builds a new SDK after login (or hot-restarts in debug) leaves the old instance's loop running. Before this PR a dead instance made at most one extra request; now, during a host outage, each one retries every ≤60 s for the life of the process.\n\nSuggestion: add a cancel flag (or `CancelToken`) on `DioClient`, check it before each attempt and again after `_waitBeforeSseRetry`, and set it from `GrowthBookSDK.dispose()`. JS does the equivalent in `destroyChannel` and the `streams.get(channel.key) !== channel` check before reconnecting. #211 adds a `_disposed` flag to `dispose()` that this could hook into."
+  },
+  {
+   "role": "collaborator",
+   "path": "lib/src/Network/network.dart",
+   "created_at": "2026-12-02T14:19:27Z",
+   "body": "suggestion (pre-existing, not introduced here): a stream that opens with 200 and closes immediately reconnects in a tight loop with no delay. `onDone` calls `_listenAndRetry` straight away, and the backoff only applies when the request throws. A misconfigured proxy that returns an empty `text/event-stream` body would make every client spin.\n\nSince this PR already owns the reconnect policy, could it also back off after short-lived streams (closed with no event, or within a few seconds)? JS gets this for free because every close goes through `onSSEError`. Fine as a follow-up if you'd rather keep scope."
+  },
+  {
+   "role": "collaborator",
+   "path": "lib/src/Network/network.dart",
+   "created_at": "2026-12-02T14:19:30Z",
+   "body": "nit (pre-existing): `statusCode` is the status the stream opened with, and Dio throws on non-2xx before we get here, so this condition is always true. Either drop it or base the decision on something that can actually vary."
+  },
+  {
+   "role": "collaborator",
+   "path": "lib/src/Network/network.dart",
+   "created_at": "2026-12-02T14:19:35Z",
+   "body": "suggestion: in the retry path nothing is logged and `onError` isn't called, so during an outage the logs stop at \"Establishing SSE connection\" and there's no sign the SDK is retrying. A line like `log('SSE reconnect failed: $error; retrying in ${delay.inMilliseconds}ms')` would make this debuggable. #216 logs its retries the same way."
+  },
+  {
+   "role": "collaborator",
+   "path": "lib/src/Network/network.dart",
+   "created_at": "2026-12-02T14:19:39Z",
+   "body": "**Blocking: common deploy-time failures still end the loop**\n\nOnly `connectionError`, the three timeouts and 5xx count as transient. During a rolling deploy a load balancer often closes the socket mid-handshake. dart:io throws `HttpException` (\"Connection closed before full header was received\"), and Dio reports it as `DioExceptionType.unknown`. That path, plus 429 and 408 from a CDN, goes to `onError` and stops streaming for good, the same outcome as before this PR.\n\nSuggestion: reuse `isRetryableFetchError` from #216 (`lib/src/Utils/fetch_retry.dart`). It covers `unknown` with a socket/HTTP cause and 408/429, and keeps one definition of \"transient\" across fetch and SSE. If #216 lands after this one, at least handle `unknown` (with an `HttpException`/`SocketException` cause) and 429 here."
+  },
+  {
+   "role": "collaborator",
+   "path": "test/common_test/dio_client_test.dart",
+   "created_at": "2026-12-02T14:19:43Z",
+   "body": "suggestion: nothing pins \"initial connection failures retain their existing behavior\". This adapter moved from `connectionError` to `cancel` so the old test stops looping, and the new tests only fail on reconnects. Could you add:\n\n- the first request throws `connectionError` → exactly one request, one `onError`, no wait;\n- a reconnect throws `cancel` → the loop ends via `onError`.\n\nOtherwise passing `retryOnFailure: true` from `listenAndRetry` in a later refactor would make `initialize()` against an unreachable host loop forever with all tests green."
+  },
+  {
+   "role": "collaborator",
+   "path": "lib/src/growth_book_sdk.dart",
+   "created_at": "2026-12-07T09:14:53Z",
+   "body": "**Blocking: disposing one SDK permanently disables SSE on a shared client**\n\n`closeSseConnection()` sets `_sseClosed` on the `DioClient` for good, and `_listenAndRetry` checks it before opening any stream. An app that injects one client and rebuilds the SDK (e.g. after login) ends up with a second SDK that never streams, with no error or log:\n\n```dart\nfinal client = DioClient();\nsdkA = await GBSDKBuilderApp(client: client, backgroundSync: true, ...).initialize();\nawait sdkA.dispose();          // _sseClosed = true\nsdkB = await GBSDKBuilderApp(client: client, backgroundSync: true, ...).initialize();\n// sdkB: `while (!_sseClosed)` is false at once\n```\n\nBefore this PR `dispose()` didn't touch SSE, so this is new. Suggestion: scope the closed state to a stream rather than the client, e.g. a small handle or token created per `consumeSseConnections` call and cancelled by `dispose()`. If you'd rather keep it simple, at least document on `DioClient` / `GBSDKBuilderApp.client` that a client must not be shared between SDK instances."
+  },
+  {
+   "role": "collaborator",
+   "path": "lib/src/Network/network.dart",
+   "created_at": "2026-12-07T09:15:07Z",
+   "body": "**Blocking: `closeSseConnection()` only closes the most recent stream**\n\n`_sseSubscription` and `_sseCancelToken` are single fields, and each new connection overwrites them. `autoRefresh()` is public and the constructor already calls it, so an app calling `sdk.autoRefresh()` on resume (or a shared client, see the comment on `dispose()`) has two open streams. `dispose()` then cancels only the second; the first stays open until the server closes it and keeps delivering features into the disposed SDK. It won't reconnect, since `onDone` checks the flag, but it can live for hours.\n\nSuggestion: keep a set of active subscriptions and tokens and cancel all of them, or don't open a second stream while one is active (JS: `if (streams.has(key)) return;`)."
+  },
+  {
+   "role": "collaborator",
+   "path": "lib/src/Network/network.dart",
+   "created_at": "2026-12-07T09:15:17Z",
+   "body": "suggestion (pre-existing, but this PR changes its meaning): every mid-stream drop is forwarded to `onError` → `featuresFetchFailed` → `onInitializationFailure` and the refresh handlers with `false`, and then `onDone` reconnects. Before this PR that error effectively meant \"streaming is dead\"; now the SDK recovers by itself, so it's a false alarm. An app that wires alerts or analytics to `onInitializationFailure` will report an outage on every Wi-Fi → LTE switch.\n\nCould transient stream errors just be logged, with `onError` reserved for when the loop gives up?"
+  },
+  {
+   "role": "collaborator",
+   "path": "lib/src/Network/network.dart",
+   "created_at": "2026-12-07T09:15:29Z",
+   "body": "nit: the listen callback is async, so cancelling the subscription stops new events but not one that is already being handled. An event that arrives just before `dispose()` still runs `onSuccess` → `featuresFetchedSuccessfully` and the refresh handlers on the disposed SDK. A `if (_sseClosed) return;` before `onSuccess` would cover it."
+  },
+  {
+   "role": "collaborator",
+   "path": "lib/src/Network/network.dart",
+   "created_at": "2026-12-07T09:15:45Z",
+   "body": "nit: a reconnect interrupted during the TLS handshake (\"Connection terminated during handshake\") raises `HandshakeException`, a `TlsException` that is neither `SocketException` nor `HttpException`. It still ends the loop, and that's fairly common on flaky mobile networks. Consider also accepting `TlsException` (but not certificate failures), or switching to `isRetryableFetchError` once #216 lands, as you suggested."
+  },
+  {
+   "role": "collaborator",
+   "path": "lib/src/Network/network.dart",
+   "created_at": "2026-12-07T09:15:55Z",
+   "body": "nit: `closeSseConnection()` doesn't end a backoff wait already in progress; the loop only sees the flag when the `Future.delayed` (up to 60 s) fires. Harmless in production, but an app's widget test that disposes the SDK mid-backoff fails with \"A Timer is still pending even after the widget tree was disposed\". Waiting on a `Completer` that `closeSseConnection()` completes, raced against the delay, would end the wait immediately."
+  }
+ ],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-02T16:40:03Z",
+   "body": "Thanks for the careful review. Addressed in ae35383:\n\n- **Loop outlives the SDK (blocking):** `DioClient.closeSseConnection()` sets a closed flag, cancels an in-flight request (via `CancelToken`) and the open stream subscription; the loop checks the flag before each attempt and after the backoff wait. `GrowthBookSDK.dispose()` calls it when the client is a `DioClient` (`BaseClient` is left unchanged so custom implementations don't break). If #211 lands first, this can move next to its `_disposed` flag.\n- **Deploy-time failures still end the loop (blocking):** `DioExceptionType.unknown` with a `SocketException`/`HttpException` cause, 408 and 429 are now retried. I kept the check local so this PR doesn't depend on #216; once that lands, happy to switch to `isRetryableFetchError`.\n- `waitBeforeSseRetry` is now `@visibleForTesting`.\n- Each retry logs `SSE reconnect failed: <error>; retrying in <n>ms`.\n- Dropped the always-true `statusCode` condition in `onDone` (kept `shouldReconnect` itself since it's public).\n- New tests: initial `connectionError` → one request, one `onError`, no wait; reconnect `cancel` → loop ends via `onError`; `HttpException`/429/408 reconnects recover; `closeSseConnection()` stops both a pending backoff and a reconnect after the stream ends.\n- Description updated: the 1 s → 60 s doubling with jitter and stopping on 4xx are Flutter's own choices, not a copy of the JS numbers.\n\nI left the backoff after short-lived 200 streams out of this PR to keep scope; I can send it as a follow-up.\n\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-07T10:01:43Z",
+   "body": "\nThanks, both blocking points are addressed in 5c942d1.\n\n- **Shared client:** the closed state now lives in a per-SDK `SseScope` instead of on `DioClient`, so disposing one SDK leaves the others streaming. The scope is passed through a `Zone`, which keeps the `consumeSseConnections` signature unchanged for custom clients. `closeSseConnection()` is gone.\n- **Only the latest stream closed:** the scope tracks every request, stream and backoff it owns. Cancelling the subscription turned out not to close the HTTP response at all (Dio's response stream has no `onCancel`, and the `async*` SSE transformers only unwind on the next event), so closing now also cancels the request's `CancelToken`.\n- Dropped connections that are followed by a reconnect are only logged; `onError` is called when the loop gives up. Non-network stream errors are still reported.\n- An event being handled during `dispose()` no longer reaches `onSuccess`.\n- `HandshakeException` is retried, except `CERTIFICATE_VERIFY_FAILED`.\n- Closing ends a pending backoff and cancels its timer.\n\n`sse_dispose_test.dart` covers the shared-client scenario at SDK level and fails on ae35383. The full suite (616) passes on Flutter 3.27.0, and `analyze` is clean.\n\nOpened #217 for the backoff after short-lived 200 streams.\n\nThis comment was drafted with Claude Code.\n\n"
+  }
+ ]
+}

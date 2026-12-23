@@ -1,0 +1,121 @@
+{
+ "repo": "Tencent/WeKnora",
+ "number": 6870,
+ "url": "https://github.com/Tencent/WeKnora/pull/6870",
+ "title": "fix(agent): preserve explicit temperature=0 across model API adapters",
+ "merged_at": "2026-12-23T06:24:50Z",
+ "files": [
+  {
+   "filename": "cli/cmd/agent/create.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 5,
+   "patch": "@@ -209,7 +209,8 @@ func NewCmdCreate(f *cmdutil.Factory) *cobra.Command {\n \tcmd.Flags().StringSliceVar(&opts.KBs, \"attach-kb\", nil, \"Attach a knowledge base id (repeatable); aligns with 'agent update --add-kb'\")\n \tcmd.Flags().StringVar(&opts.KBSelectionMode, \"kb-selection-mode\", \"\", \"KB selection mode: \"+strings.Join(kbSelectionModeValues, \" | \"))\n \tcmd.Flags().StringVar(&opts.RerankModel, \"rerank-model\", \"\", \"Rerank model id or name\")\n-\tcmd.Flags().Float64Var(&opts.Temperature, \"temperature\", 0.0, \"Generation temperature (0.0..2.0)\")\n+\tcmd.Flags().Float64Var(&opts.Temperature, \"temperature\", 0.0,\n+\t\t\"Generation temperature (0.0..2.0; default 0.7 unless --from or --config-file sets it)\")\n \n \t// Power-user / utility\n \tcmd.Flags().StringVar(&opts.From, \"from\", \"\", \"Copy from existing agent id (then apply other flags)\")\n@@ -236,12 +237,13 @@ func runCreate(ctx context.Context, opts *CreateOptions, fopts *cmdutil.FormatOp\n \t\treturn cmdutil.GenerateAgentSkeleton(iostreams.IO.Out)\n \t}\n \n-\t// 1. Build base AgentConfig from --config-file (if any), else zero.\n+\t// 1. Build base AgentConfig from --config-file (if any), else defaults.\n+\t// The SDK always sends temperature, so an omitted one is defaulted here.\n \t// (For --from, the copied agent's existing config becomes the base\n \t// instead — set after CopyAgent below, before MergeAgentConfig.)\n-\tvar base sdk.AgentConfig\n+\tbase := sdk.AgentConfig{Temperature: 0.7}\n \tif opts.ConfigFileBody != nil {\n-\t\tparsed, err := cmdutil.LoadAgentConfig(opts.ConfigFileBody, opts.ConfigFileKind)\n+\t\tparsed, err := cmdutil.LoadAgentConfigOver(base, opts.ConfigFileBody, opts.ConfigFileKind)\n \t\tif err != nil {\n \t\t\treturn cmdutil.NewError(cmdutil.CodeInputInvalidArgument, err.Error())\n \t\t}\n@@ -292,7 +294,7 @@ func runCreate(ctx context.Context, opts *CreateOptions, fopts *cmdutil.FormatOp\n \t}\n \n \t// 4. Plain create path: apply hot-path flag overrides onto base\n-\t// (zero-valued unless --config-file supplied content).\n+\t// (defaults unless --config-file supplied content).\n \tcfg := applyCreateOverrides(&base, opts)\n \n \treq := &sdk.CreateAgentRequest{"
+  },
+  {
+   "filename": "cli/cmd/agent/create_test.go",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 0,
+   "patch": "@@ -295,3 +295,27 @@ func TestCreate_AttachKBFlagExists(t *testing.T) {\n \told := cmd.Flags().Lookup(\"kb\")\n \tassert.Nil(t, old, \"old --kb flag must not exist on 'agent create' (renamed to --attach-kb)\")\n }\n+\n+func TestCreate_OmittedTemperatureDefaults(t *testing.T) {\n+\tfor name, tc := range map[string]struct {\n+\t\tfile string\n+\t\twant float64\n+\t}{\n+\t\t\"no config file\":       {\"\", 0.7},\n+\t\t\"file without the key\": {`{\"agent_mode\":\"smart-reasoning\"}`, 0.7},\n+\t\t\"file with explicit 0\": {`{\"temperature\":0}`, 0},\n+\t} {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\t_, _ = iostreams.SetForTest(t)\n+\t\t\tsvc := &fakeCreateSvc{createResp: &sdk.Agent{ID: \"ag_new\"}}\n+\t\t\topts := &CreateOptions{Name: \"Test\", Model: \"model-x\"}\n+\t\t\tif tc.file != \"\" {\n+\t\t\t\topts.ConfigFileBody, opts.ConfigFileKind = bytes.NewBufferString(tc.file), \"json\"\n+\t\t\t}\n+\t\t\tfopts := &cmdutil.FormatOptions{Mode: cmdutil.FormatJSON}\n+\t\t\trequire.NoError(t, runCreate(context.Background(), opts, fopts, svc))\n+\t\t\trequire.NotNil(t, svc.createReq.Config)\n+\t\t\tassert.Equal(t, tc.want, svc.createReq.Config.Temperature)\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "cli/internal/cmdutil/agentconfig.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 4,
+   "patch": "@@ -43,11 +43,17 @@ type AgentConfigFlags struct {\n // alone would lowercase field names (KnowledgeBases → knowledgebases),\n // which doesn't match the JSON schema users see elsewhere.\n func LoadAgentConfig(r io.Reader, kind string) (*sdk.AgentConfig, error) {\n+\treturn LoadAgentConfigOver(sdk.AgentConfig{}, r, kind)\n+}\n+\n+// LoadAgentConfigOver is LoadAgentConfig starting from defaults: keys the\n+// file does not carry keep their value from defaults.\n+func LoadAgentConfigOver(defaults sdk.AgentConfig, r io.Reader, kind string) (*sdk.AgentConfig, error) {\n \tbody, err := io.ReadAll(r)\n \tif err != nil {\n \t\treturn nil, fmt.Errorf(\"read config: %w\", err)\n \t}\n-\tvar cfg sdk.AgentConfig\n+\tcfg := defaults\n \tswitch strings.ToLower(kind) {\n \tcase \"yaml\", \"yml\":\n \t\tvar raw map[string]any\n@@ -101,8 +107,8 @@ func MergeAgentConfig(base *sdk.AgentConfig, ov AgentConfigFlags) *sdk.AgentConf\n \treturn &out\n }\n \n-// GenerateAgentSkeleton writes a commented YAML template with every\n-// AgentConfig field at its zero value to w. Used by\n+// GenerateAgentSkeleton writes a commented YAML template listing every\n+// AgentConfig field to w, at its zero value except temperature (0.7). Used by\n // `agent create --generate-skeleton` so users get a ready-to-edit\n // starting point without authoring the full schema from memory.\n func GenerateAgentSkeleton(w io.Writer) error {\n@@ -128,7 +134,7 @@ model_id: \"\"\n rerank_model_id: \"\"\n \n # Generation tuning\n-temperature: 0.0\n+temperature: 0.7\n max_completion_tokens: 0\n max_iterations: 0\n "
+  },
+  {
+   "filename": "internal/agent/finalize.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -80,6 +80,7 @@ func (e *AgentEngine) streamFinalAnswerToEventBus(\n \t\t\t&chat.ChatOptions{\n \t\t\t\tRuntimeNotice:       runtimeNotice,\n \t\t\t\tTemperature:         e.config.Temperature,\n+\t\t\t\tTemperatureSet:      true,\n \t\t\t\tMaxCompletionTokens: budget,\n \t\t\t\tPromptCacheKey:      sessionID,\n \t\t\t\tToolChoice:          \"none\","
+  },
+  {
+   "filename": "internal/agent/temperature_zero_test.go",
+   "status": "added",
+   "additions": 100,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,100 @@\n+package agent\n+\n+import (\n+\t\"context\"\n+\t\"testing\"\n+\n+\t\"github.com/Tencent/WeKnora/internal/models/api\"\n+\t\"github.com/Tencent/WeKnora/internal/models/api/anthropicmessages\"\n+\t\"github.com/Tencent/WeKnora/internal/models/api/googlegenai\"\n+\t\"github.com/Tencent/WeKnora/internal/models/api/openaicompletions\"\n+\t\"github.com/Tencent/WeKnora/internal/models/api/openairesponses\"\n+\t\"github.com/Tencent/WeKnora/internal/models/chat\"\n+\t\"github.com/Tencent/WeKnora/internal/types\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestAgentTemperatureZero_SentToAllAdapters(t *testing.T) {\n+\tmodel := &mockChat{\n+\t\tresponses: []mockResponse{\n+\t\t\t{chunks: []types.StreamResponse{{\n+\t\t\t\tResponseType: types.ResponseTypeAnswer,\n+\t\t\t\tContent:      \"ok\",\n+\t\t\t\tFinishReason: \"stop\",\n+\t\t\t\tDone:         true,\n+\t\t\t}}},\n+\t\t\t{chunks: []types.StreamResponse{{\n+\t\t\t\tResponseType: types.ResponseTypeAnswer,\n+\t\t\t\tContent:      \"final\",\n+\t\t\t\tFinishReason: \"stop\",\n+\t\t\t\tDone:         true,\n+\t\t\t}}},\n+\t\t},\n+\t}\n+\tengine := newTestEngine(t, model)\n+\tengine.config.Temperature = 0\n+\n+\tmsgs := []chat.Message{\n+\t\t{Role: \"user\", Content: \"hi\"},\n+\t}\n+\n+\t_, err := engine.streamThinkingToEventBus(context.Background(), msgs, nil, 0, \"sess-1\")\n+\trequire.NoError(t, err)\n+\n+\terr = engine.streamFinalAnswerToEventBus(context.Background(), \"hi\", &types.AgentState{}, \"sess-1\", msgs)\n+\trequire.NoError(t, err)\n+\n+\trequire.Len(t, model.opts, 2)\n+\n+\toaiComp := openaicompletions.New(openaicompletions.Config{\n+\t\tEndpoint: api.Endpoint{BaseURL: \"https://api.openai.com/v1\", Model: \"gpt-4o\", ModelID: \"m1\"},\n+\t\tSettings: api.DefaultOpenAICompletions(),\n+\t})\n+\toaiResp := openairesponses.New(openairesponses.Config{\n+\t\tEndpoint: api.Endpoint{BaseURL: \"https://api.openai.com/v1\", Model: \"gpt-4o\", ModelID: \"m1\"},\n+\t\tSettings: api.DefaultOpenAIResponses(),\n+\t})\n+\tanth := anthropicmessages.New(anthropicmessages.Config{\n+\t\tEndpoint: api.Endpoint{BaseURL: \"https://api.anthropic.com/v1\", Model: \"claude-sonnet-4-5\", ModelID: \"m1\"},\n+\t\tSettings: api.DefaultAnthropicMessages(),\n+\t})\n+\tgem := googlegenai.New(googlegenai.Config{\n+\t\tEndpoint: api.Endpoint{\n+\t\t\tBaseURL: \"https://generativelanguage.googleapis.com/v1beta\",\n+\t\t\tModel:   \"gemini-2.5-pro\",\n+\t\t\tModelID: \"m1\",\n+\t\t},\n+\t\tSettings: api.DefaultGoogleGenerativeAI(),\n+\t})\n+\n+\tfor i, phase := range []string{\"think\", \"finalize\"} {\n+\t\topts := model.opts[i]\n+\n+\t\tbody, err := oaiComp.BuildRequestBody(msgs, opts, true)\n+\t\trequire.NoError(t, err, phase)\n+\t\ttemp, ok := body[\"temperature\"]\n+\t\tassert.True(t, ok, \"%s: openaicompletions must include temperature=0\", phase)\n+\t\tassert.Equal(t, 0.0, temp, \"%s: openaicompletions temperature\", phase)\n+\n+\t\tbody, err = oaiResp.BuildRequestBody(msgs, opts, true)\n+\t\trequire.NoError(t, err, phase)\n+\t\ttemp, ok = body[\"temperature\"]\n+\t\tassert.True(t, ok, \"%s: openairesponses must include temperature=0\", phase)\n+\t\tassert.Equal(t, 0.0, temp, \"%s: openairesponses temperature\", phase)\n+\n+\t\tbody, err = anth.BuildRequestBody(msgs, opts, true)\n+\t\trequire.NoError(t, err, phase)\n+\t\ttemp, ok = body[\"temperature\"]\n+\t\tassert.True(t, ok, \"%s: anthropicmessages must include temperature=0\", phase)\n+\t\tassert.Equal(t, 0.0, temp, \"%s: anthropicmessages temperature\", phase)\n+\n+\t\tbody, err = gem.BuildRequestBody(msgs, opts, true)\n+\t\trequire.NoError(t, err, phase)\n+\t\tgen, ok := body[\"generationConfig\"].(map[string]any)\n+\t\trequire.True(t, ok, \"%s: googlegenai must include generationConfig\", phase)\n+\t\ttemp, ok = gen[\"temperature\"]\n+\t\tassert.True(t, ok, \"%s: googlegenai must include temperature=0\", phase)\n+\t\tassert.Equal(t, 0.0, temp, \"%s: googlegenai temperature\", phase)\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/agent/think.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -332,6 +332,7 @@ func (e *AgentEngine) streamThinkingToEventBus(\n \topts := &chat.ChatOptions{\n \t\tRuntimeNotice:       runtimeNotice,\n \t\tTemperature:         e.config.Temperature,\n+\t\tTemperatureSet:      true,\n \t\tMaxCompletionTokens: budget,\n \t\tTools:               tools,\n \t\tThinking:            e.config.Thinking,"
+  },
+  {
+   "filename": "internal/handler/custom_agent.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -241,8 +241,9 @@ func (h *CustomAgentHandler) CreateAgent(c *gin.Context) {\n \n \tlogger.Info(ctx, \"Start creating custom agent\")\n \n-\t// Parse request body\n-\tvar req CreateAgentRequest\n+\t// Parse request body. The temperature is preset so that only an omitted\n+\t// value gets the default; an explicit 0 is kept.\n+\treq := CreateAgentRequest{Config: types.CustomAgentConfig{Temperature: 0.7}}\n \tif err := c.ShouldBindJSON(&req); err != nil {\n \t\tlogger.Error(ctx, \"Failed to parse request parameters\", err)\n \t\tc.Error(errors.NewBadRequestError(\"Invalid request parameters\").WithDetails(err.Error()))"
+  },
+  {
+   "filename": "internal/handler/custom_agent_asr_test.go",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 0,
+   "patch": "@@ -215,3 +215,22 @@ func TestUpdateAgentRechecksOnlyAChangedASRModel(t *testing.T) {\n \trec = serveASRAgent(t, http.MethodPut, \"/agents/custom-1\", body(\"Renamed\", \"asr-other\"), h)\n \trequire.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())\n }\n+\n+func TestCreateAgentDefaultsOnlyAnOmittedTemperature(t *testing.T) {\n+\tfor _, tc := range []struct {\n+\t\tbody string\n+\t\twant float64\n+\t}{\n+\t\t{`{\"name\":\"A\"}`, 0.7},\n+\t\t{`{\"name\":\"A\",\"config\":{\"model_id\":\"m\"}}`, 0.7},\n+\t\t{`{\"name\":\"A\",\"config\":{\"temperature\":0}}`, 0},\n+\t} {\n+\t\tsvc := &asrAgentService{}\n+\t\th := &CustomAgentHandler{service: svc}\n+\n+\t\tserveASRAgent(t, http.MethodPost, \"/agents\", tc.body, h)\n+\n+\t\trequire.NotNil(t, svc.created, tc.body)\n+\t\tassert.Equal(t, tc.want, svc.created.Config.Temperature, tc.body)\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/models/api/anthropicmessages/request.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -208,7 +208,7 @@ func (c *Client) BuildRequestBody(messages []api.Message, opts *api.Options, str\n \t\tacceptsTemperature := s.SupportsTemperature && (!plan.enabled || s.TemperatureWithThinking)\n \t\tif opts.Isolated && acceptsTemperature {\n \t\t\tbody[\"temperature\"] = 0.0\n-\t\t} else if acceptsTemperature && opts.Temperature > 0 {\n+\t\t} else if acceptsTemperature && (opts.Temperature > 0 || opts.TemperatureSet) {\n \t\t\tbody[\"temperature\"] = opts.Temperature\n \t\t} else if s.SupportsTopP && opts.TopP > 0 && !plan.enabled {\n \t\t\t// temperature and top_p are mutually exclusive on current models;"
+  },
+  {
+   "filename": "internal/models/api/anthropicmessages/temperature_test.go",
+   "status": "added",
+   "additions": 24,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,24 @@\n+package anthropicmessages\n+\n+import (\n+\t\"testing\"\n+\n+\t\"github.com/Tencent/WeKnora/internal/models/api\"\n+\t\"github.com/stretchr/testify/assert\"\n+)\n+\n+func TestBuildRequestBody_ExplicitZeroTemperature(t *testing.T) {\n+\tc := newClient(t, \"https://api.anthropic.com/v1\", func(cfg *Config) {\n+\t\tcfg.Reasoning = false\n+\t})\n+\tmsgs := []api.Message{{Role: \"user\", Content: \"hi\"}}\n+\n+\tout := bodyJSON(t, c, msgs, &api.Options{Temperature: 0, TemperatureSet: true}, false)\n+\ttemp, ok := out[\"temperature\"]\n+\tassert.True(t, ok, \"explicit Temperature: 0 with TemperatureSet must be sent\")\n+\tassert.Equal(t, 0.0, temp)\n+\n+\toutUnset := bodyJSON(t, c, msgs, &api.Options{}, false)\n+\t_, ok = outUnset[\"temperature\"]\n+\tassert.False(t, ok, \"unset zero-value Options must omit temperature\")\n+}"
+  },
+  {
+   "filename": "internal/models/api/googlegenai/request.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -327,7 +327,7 @@ func (c *Client) applySampling(gen map[string]any, opts *api.Options) {\n \ts := c.cfg.Settings\n \tif opts.Isolated {\n \t\tgen[\"temperature\"] = 0.0\n-\t} else if opts.Temperature > 0 {\n+\t} else if opts.Temperature > 0 || opts.TemperatureSet {\n \t\tgen[\"temperature\"] = opts.Temperature\n \t}\n \tif opts.TopP > 0 {"
+  },
+  {
+   "filename": "internal/models/api/openaicompletions/request.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -283,7 +283,7 @@ func (c *Client) applySampling(body map[string]any, opts *api.Options) {\n \t} else if s.FixedTemperature != nil {\n \t\tbody[\"temperature\"] = *s.FixedTemperature\n \t\treturn\n-\t} else if opts.Temperature > 0 {\n+\t} else if opts.Temperature > 0 || opts.TemperatureSet {\n \t\tbody[\"temperature\"] = opts.Temperature\n \t}\n \tif opts.TopP > 0 {"
+  },
+  {
+   "filename": "internal/models/api/openaicompletions/temperature_test.go",
+   "status": "added",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,28 @@\n+package openaicompletions\n+\n+import (\n+\t\"testing\"\n+\n+\t\"github.com/Tencent/WeKnora/internal/models/api\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestBuildRequestBody_ExplicitZeroTemperature(t *testing.T) {\n+\tc := New(Config{\n+\t\tEndpoint: api.Endpoint{BaseURL: \"https://api.openai.com/v1\", Model: \"gpt-4o\", ModelID: \"m1\"},\n+\t\tSettings: api.DefaultOpenAICompletions(),\n+\t})\n+\tmsgs := []api.Message{{Role: \"user\", Content: \"hi\"}}\n+\n+\tbody, err := c.BuildRequestBody(msgs, &api.Options{Temperature: 0, TemperatureSet: true}, false)\n+\trequire.NoError(t, err)\n+\ttemp, ok := body[\"temperature\"]\n+\tassert.True(t, ok, \"explicit Temperature: 0 with TemperatureSet must be sent\")\n+\tassert.Equal(t, 0.0, temp)\n+\n+\tbodyUnset, err := c.BuildRequestBody(msgs, &api.Options{}, false)\n+\trequire.NoError(t, err)\n+\t_, ok = bodyUnset[\"temperature\"]\n+\tassert.False(t, ok, \"unset zero-value Options must omit temperature\")\n+}"
+  },
+  {
+   "filename": "internal/models/api/openairesponses/request.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -265,7 +265,7 @@ func (c *Client) applySampling(body map[string]any, opts *api.Options) {\n \t}\n \tif opts.Isolated {\n \t\tbody[\"temperature\"] = 0.0\n-\t} else if opts.Temperature > 0 {\n+\t} else if opts.Temperature > 0 || opts.TemperatureSet {\n \t\tbody[\"temperature\"] = opts.Temperature\n \t}\n \tif opts.TopP > 0 {"
+  },
+  {
+   "filename": "internal/models/api/options.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 2,
+   "patch": "@@ -45,8 +45,12 @@ type Options struct {\n \tRuntimeNotice string `json:\"-\"`\n \n \tTemperature float64 `json:\"temperature\"` // 温度参数\n-\tTopP        float64 `json:\"top_p\"`       // Top P 参数\n-\tSeed        int     `json:\"seed\"`        // 随机种子\n+\t// TemperatureSet distinguishes an explicit 0 temperature from an unset\n+\t// zero value so adapters emit temperature=0 instead of falling back to the\n+\t// provider default.\n+\tTemperatureSet bool    `json:\"-\"`\n+\tTopP           float64 `json:\"top_p\"` // Top P 参数\n+\tSeed           int     `json:\"seed\"`  // 随机种子\n \t// MaxTokens and MaxCompletionTokens are aliases for one completion budget.\n \t// Callers may set either; CompletionBudget() prefers MaxCompletionTokens.\n \t// The outbound JSON carries exactly one field, named per vendor."
+  }
+ ],
+ "test_files": [
+  "cli/cmd/agent/create_test.go",
+  "internal/agent/temperature_zero_test.go",
+  "internal/handler/custom_agent_asr_test.go",
+  "internal/models/api/anthropicmessages/temperature_test.go",
+  "internal/models/api/openaicompletions/temperature_test.go"
+ ]
+}

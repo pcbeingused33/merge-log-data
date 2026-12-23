@@ -1,0 +1,56 @@
+{
+ "repo": "dagucloud/dagu",
+ "number": 5515,
+ "url": "https://github.com/dagucloud/dagu/pull/5515",
+ "title": "fix: ignore a UTF-8 BOM in action manifests and browser input",
+ "merged_at": "2026-12-23T12:33:20Z",
+ "files": [
+  {
+   "filename": "internal/runtime/builtin/action/action_test.go",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -192,6 +192,17 @@ func TestLoadManifestAcceptsDAG(t *testing.T) {\n \trequire.NoError(t, err)\n \tassert.Equal(t, \"source-action\", m.Name)\n \tassert.Equal(t, \"workflow.yaml\", m.DAG)\n+\n+\t// Some Windows editors start a UTF-8 file with a byte order mark.\n+\tpath := filepath.Join(dir, manifestFileName)\n+\tdata, err := fileutil.ReadFile(path)\n+\trequire.NoError(t, err)\n+\trequire.NoError(t, os.WriteFile(path, append([]byte(\"\\ufeff\"), data...), 0o600))\n+\n+\tmarked, err := loadManifest(dir)\n+\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, m, marked)\n }\n \n func TestLoadManifestRejectsMissingDAG(t *testing.T) {"
+  },
+  {
+   "filename": "internal/runtime/builtin/action/manifest.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -12,6 +12,7 @@ import (\n \t\"strings\"\n \n \t\"github.com/dagucloud/dagu/v2/internal/cmn/fileutil\"\n+\t\"github.com/dagucloud/dagu/v2/internal/cmn/yamlutil\"\n \t\"github.com/goccy/go-yaml\"\n \t\"github.com/google/jsonschema-go/jsonschema\"\n )\n@@ -35,6 +36,7 @@ func loadManifest(rootDir string) (*manifest, error) {\n \tif err != nil {\n \t\treturn nil, fmt.Errorf(\"read action manifest: %w\", err)\n \t}\n+\tdata = yamlutil.TrimByteOrderMark(data)\n \tif err := validateManifestKeys(data); err != nil {\n \t\treturn nil, err\n \t}"
+  },
+  {
+   "filename": "internal/runtime/builtin/browser/session_state.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -14,6 +14,7 @@ import (\n \t\"strings\"\n \t\"time\"\n \n+\t\"github.com/dagucloud/dagu/v2/internal/cmn/yamlutil\"\n \t\"github.com/dagucloud/dagu/v2/internal/executor/registry\"\n \t\"github.com/dagucloud/dagu/v2/internal/ir\"\n \t\"github.com/dagucloud/dagu/v2/internal/runtime/builtin/internal/agentstep\"\n@@ -167,7 +168,7 @@ func (v *SessionVariable) UnmarshalJSON(data []byte) error {\n //\t \"variables\": {\"password\": {\"env\": \"PORTAL_PASSWORD\"}}}\n func ParseSessionInput(data []byte) (json.RawMessage, map[string]SessionVariable, error) {\n \tvar input map[string]any\n-\tif err := yaml.Unmarshal(data, &input); err != nil {\n+\tif err := yaml.Unmarshal(yamlutil.TrimByteOrderMark(data), &input); err != nil {\n \t\treturn nil, nil, &SessionError{Code: CodeInvalidInput, Message: fmt.Sprintf(\"read the operation: %v\", err)}\n \t}\n \tif len(input) == 0 {"
+  },
+  {
+   "filename": "internal/runtime/builtin/browser/session_test.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -646,6 +646,10 @@ func TestParseSessionInput(t *testing.T) {\n \tassert.JSONEq(t, `{\"expect\":{\"text\":\"Orders\",\"within\":\"5s\"}}`, string(op))\n \tassert.Empty(t, variables)\n \n+\top, _, err = ParseSessionInput([]byte(\"\\ufeffact: Click Sign in\\n\"))\n+\trequire.NoError(t, err)\n+\tassert.JSONEq(t, `{\"act\":\"Click Sign in\"}`, string(op), \"a leading byte order mark is ignored\")\n+\n \tfor _, input := range []string{\"\", \"[1, 2]\", `{\"act\": \"x\", \"variables\": {\"p\": {\"file\": \"/etc/passwd\"}}}`} {\n \t\t_, _, err := ParseSessionInput([]byte(input))\n \t\tassert.Equal(t, CodeInvalidInput, sessionCode(err), input)"
+  },
+  {
+   "filename": "internal/runtime/builtin/browser/write_gate.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -15,6 +15,7 @@ import (\n \t\"github.com/dagucloud/dagu/v2/internal/browserhost/writegate\"\n \tcmnconfig \"github.com/dagucloud/dagu/v2/internal/cmn/config\"\n \t\"github.com/dagucloud/dagu/v2/internal/cmn/masking\"\n+\t\"github.com/dagucloud/dagu/v2/internal/cmn/yamlutil\"\n \t\"github.com/dagucloud/dagu/v2/internal/ir\"\n \t\"github.com/dagucloud/dagu/v2/internal/runtime/builtin/internal/agentstep\"\n \t\"github.com/goccy/go-yaml\"\n@@ -154,7 +155,7 @@ func loadWritePolicy(path string) (writegate.Policy, error) {\n \tif err != nil {\n \t\treturn policy, fmt.Errorf(\"read the write policy: %w\", err)\n \t}\n-\tif err := yaml.UnmarshalWithOptions(data, &policy, yaml.Strict()); err != nil {\n+\tif err := yaml.UnmarshalWithOptions(yamlutil.TrimByteOrderMark(data), &policy, yaml.Strict()); err != nil {\n \t\treturn policy, fmt.Errorf(\"read the write policy %s: %w\", path, err)\n \t}\n \tif err := policy.Validate(); err != nil {"
+  },
+  {
+   "filename": "internal/runtime/builtin/browser/write_gate_test.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -146,12 +146,14 @@ func TestLostWriteGateFailsTheStep(t *testing.T) {\n \tassert.True(t, run.engine.closed)\n }\n \n+// The policy file starts with the byte order mark that some Windows editors\n+// write.\n func TestWriteGateSecretsComeFromTheStep(t *testing.T) {\n \tt.Parallel()\n \n \trun := newTestRun(t, pageModel(nil))\n \tpolicy := filepath.Join(t.TempDir(), \"policy.yaml\")\n-\trequire.NoError(t, os.WriteFile(policy, []byte(\"sign_in:\\n  - host: login.example.com\\n    path: /session\\n    secret: PORTAL_PASSWORD\\n\"), 0o600))\n+\trequire.NoError(t, os.WriteFile(policy, []byte(\"\\ufeffsign_in:\\n  - host: login.example.com\\n    path: /session\\n    secret: PORTAL_PASSWORD\\n\"), 0o600))\n \trun.hostWritePolicy = policy\n \trun.secrets = map[string]string{\"PORTAL_PASSWORD\": \"s3cret\"}\n \trun.engine.handle.WriteGate = runningGate()"
+  }
+ ],
+ "test_files": [
+  "internal/runtime/builtin/action/action_test.go",
+  "internal/runtime/builtin/browser/session_test.go",
+  "internal/runtime/builtin/browser/write_gate_test.go"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "mozilla-ai/any-llm",
+ "number": 1828,
+ "url": "https://github.com/mozilla-ai/any-llm/pull/1828",
+ "title": "fix(messages): send strict=false for tools on the Responses bridge",
+ "merged_at": "2026-12-23T07:58:19Z",
+ "files": [
+  {
+   "filename": "src/any_llm/providers/openai/messages_responses.py",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 1,
+   "patch": "@@ -86,7 +86,10 @@ def messages_params_to_responses_params(params: MessagesParams) -> ResponsesPara\n         result[\"service_tier\"] = params.service_tier\n \n     if params.tools:\n-        result[\"tools\"] = [_flatten_responses_tool(tool) for tool in _convert_tools_to_openai(params.tools)]\n+        result[\"tools\"] = [\n+            _messages_tool_to_responses(tool, converted)\n+            for tool, converted in zip(params.tools, _convert_tools_to_openai(params.tools), strict=True)\n+        ]\n \n     if params.tool_choice is not None:\n         result[\"tool_choice\"] = _tool_choice_to_responses(params.tool_choice)\n@@ -119,6 +122,15 @@ def messages_params_to_responses_params(params: MessagesParams) -> ResponsesPara\n     return ResponsesParams(**result)\n \n \n+def _messages_tool_to_responses(tool: dict[str, Any], converted: dict[str, Any]) -> dict[str, Any]:\n+    flat = cast(\"dict[str, Any]\", _flatten_responses_tool(converted))\n+    # Responses attempts strict mode when the field is omitted, which can turn optional parameters\n+    # into required ones. Messages tools are non-strict unless they ask for it.\n+    if flat.get(\"type\") == \"function\" and not tool.get(\"strict\"):\n+        flat[\"strict\"] = False\n+    return flat\n+\n+\n def _tool_choice_to_responses(tool_choice: dict[str, Any]) -> str | dict[str, Any]:\n     converted = _convert_tool_choice_to_openai(tool_choice)\n     if isinstance(converted, dict) and converted.get(\"type\") == \"function\" and \"function\" in converted:"
+  },
+  {
+   "filename": "tests/unit/providers/test_openai_base_provider.py",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 0,
+   "patch": "@@ -1205,6 +1205,30 @@ def test_messages_params_to_responses_params_sets_summary_auto() -> None:\n     assert converted.tools[0][\"name\"] == \"get_weather\"\n \n \n+@pytest.mark.parametrize(\n+    (\"strict\", \"expected\"),\n+    [\n+        ({}, {\"strict\": False}),\n+        ({\"strict\": False}, {\"strict\": False}),\n+        ({\"strict\": True}, {}),\n+    ],\n+)\n+def test_messages_params_to_responses_params_tool_strictness(\n+    strict: dict[str, bool], expected: dict[str, bool]\n+) -> None:\n+    \"\"\"Responses enforces strict mode when it is omitted, unlike the Completions bridge.\"\"\"\n+    params = MessagesParams(\n+        model=\"gpt-5.6\",\n+        max_tokens=128,\n+        messages=[{\"role\": \"user\", \"content\": \"What's the weather in Paris?\"}],\n+        tools=[{**_WEATHER_TOOL, **strict}],\n+        thinking={\"type\": \"enabled\", \"budget_tokens\": 2048},\n+    )\n+    converted = messages_params_to_responses_params(params)\n+    assert converted.tools is not None\n+    assert {key: value for key, value in converted.tools[0].items() if key == \"strict\"} == expected\n+\n+\n @pytest.mark.parametrize(\n     (\"thinking\", \"expected\"),\n     ["
+  }
+ ],
+ "test_files": [
+  "tests/unit/providers/test_openai_base_provider.py"
+ ]
+}

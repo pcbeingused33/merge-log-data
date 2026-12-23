@@ -1,0 +1,31 @@
+{
+ "repo": "qarmin/czkawka",
+ "number": 2150,
+ "url": "https://github.com/qarmin/czkawka/pull/2150",
+ "title": "[AI] Warn when video audio fingerprinting fails",
+ "merged_at": "2026-12-23T09:56:06Z",
+ "files": [
+  {
+   "filename": "czkawka_core/i18n/en/czkawka_core.ftl",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -82,6 +82,7 @@ core_path_not_directory = Path is not a directory: { $folder }\n core_test_error_for_folder = Test error for folder: { $folder }\n core_unknown_exif_tag_group = Unknown EXIF tag group: { $tag }\n core_error_comparing_fingerprints = Error while comparing fingerprints: { $reason }\n+core_failed_to_calculate_audio_fingerprint = Skipping { $path }: failed to calculate audio fingerprint: { $reason }\n core_failed_to_generate_thumbnail_frames_different_dimensions = Failed to generate thumbnail for \"{ $file }\": extracted frames have different dimensions\n core_failed_to_generate_thumbnail = Failed to generate thumbnail for \"{ $file }\": { $reason }\n core_failed_to_extract_frame_at_seek_time = Failed to extract frame at { $time } seconds from \"{ $file }\": { $reason }"
+  },
+  {
+   "filename": "czkawka_core/src/tools/similar_videos/core.rs",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 8,
+   "patch": "@@ -423,7 +423,7 @@ impl SimilarVideos {\n         let configuration = &self.audio_config;\n \n         let non_cached_vec: Vec<_> = non_cached_files_to_check.into_iter().collect();\n-        let mut vec_audio_entries: Vec<VideoAudioEntry> = non_cached_vec\n+        let (mut vec_audio_entries, warnings): (Vec<_>, Vec<_>) = non_cached_vec\n             .into_par_iter()\n             .with_max_len(2)\n             .map(|(path, mut audio_entry)| {\n@@ -437,23 +437,23 @@ impl SimilarVideos {\n                 progress_handler.increase_items(1);\n \n                 match res {\n-                    Err(_e) => {\n-                        // error!(\"Can't calculate audio fingerprint: {}\", e);\n-                        Some(None)\n-                    }\n+                    Err(e) => Some(Err(flc!(\"core_failed_to_calculate_audio_fingerprint\", path = path, reason = e))),\n                     Ok(None) => None,\n                     Ok(Some((fingerprint, duration_seconds))) => {\n                         audio_entry.fingerprint = fingerprint;\n                         audio_entry.audio_duration_seconds = duration_seconds;\n-                        Some(Some(audio_entry))\n+                        Some(Ok(audio_entry))\n                     }\n                 }\n             })\n             .while_some()\n-            .flatten()\n-            .collect();\n+            .partition_map(|result| match result {\n+                Ok(entry) => itertools::Either::Left(entry),\n+                Err(warning) => itertools::Either::Right(warning),\n+            });\n \n         progress_handler.join_thread();\n+        self.common_data.text_messages.warnings.extend(warnings);\n \n         let progress_handler = prepare_thread_handler_common(progress_sender, ToolStage::SimilarVideos(mode, SimilarVideosStage::SavingAudioCache), 0, 0);\n "
+  },
+  {
+   "filename": "czkawka_core/src/tools/similar_videos/tests.rs",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 0,
+   "patch": "@@ -141,6 +141,38 @@ fn test_similar_videos_audio_mode_ignores_non_video_files() {\n     assert_eq!(info.number_of_groups, 0, \"Should find no groups when only audio (MP3) files are present\");\n }\n \n+#[test]\n+fn test_similar_videos_audio_mode_warns_about_undecodable_file() {\n+    setup_cache_path();\n+\n+    let temp_dir = TempDir::new().unwrap();\n+    let incompatible_path = temp_dir.path().join(\"undecodable.mp4\");\n+    std::fs::write(&incompatible_path, b\"invalid media\").unwrap();\n+\n+    // Audio mode filters by video extension, but the decoder probes the file contents.\n+    let audio = get_audio_resources_path().join(\"base.mp3\");\n+    std::fs::copy(&audio, temp_dir.path().join(\"first.mp4\")).unwrap();\n+    std::fs::copy(&audio, temp_dir.path().join(\"second.mp4\")).unwrap();\n+\n+    let mut finder = SimilarVideos::new(make_params_audio());\n+    finder.set_included_paths(vec![temp_dir.path().to_path_buf()]);\n+    finder.set_use_cache(false);\n+\n+    let stop_flag = Arc::new(AtomicBool::new(false));\n+    finder.search(&stop_flag, None);\n+\n+    assert_eq!(finder.get_information().number_of_groups, 1);\n+    assert_eq!(finder.get_information().number_of_duplicates, 1);\n+    assert!(\n+        finder\n+            .get_text_messages()\n+            .warnings\n+            .iter()\n+            .any(|warning| warning.contains(incompatible_path.to_string_lossy().as_ref()) && warning.contains(\"unsupported format\")),\n+        \"Expected a warning naming the undecodable file and the reason it was skipped\"\n+    );\n+}\n+\n #[cfg(target_family = \"unix\")]\n #[test]\n fn test_similar_videos_hide_hard_links() {"
+  }
+ ],
+ "test_files": []
+}

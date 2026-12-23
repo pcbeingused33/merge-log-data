@@ -1,0 +1,33 @@
+{
+ "repo": "rtk-ai/rtk",
+ "number": 5386,
+ "url": "https://github.com/rtk-ai/rtk/pull/5386",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "none",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-01T20:28:04Z",
+   "body": "Checked this out on macOS (aarch64, native) and ran the sync/atomic_write/lost_write/fsync tests: 26 pass, clippy clean for lib and tests.\n\nThe logic reads right: a lost write from sync_all is kept, an excused sync_all error on Apple retries with fsync, and a lost write from that retry still fails the write. The EINTR loop matches what File::sync_all does.\n\nNotes:\n- #5384 fixes the same issue (#5368) and was opened 14 minutes earlier. The difference is that this PR retries on every excused sync_all error on Apple, while #5384 only retries on five errnos (ENOTSUP, EOPNOTSUPP, ENOTTY, EINVAL, ENOSYS). Retrying on any excused error is fine in practice (an extra fsync is cheap and still goes through lost_write), but the maintainers should choose one of the two PRs.\n- The windows branch in test_an_excused_fullfsync_keeps_a_lost_fsync is not run by macOS or Linux CI, so I could not check it. fsync_fd is a no-op on non-Unix, which is correct since only Apple uses F_FULLFSYNC.\n- Same as #5384, nothing was tried on a real SMB/NFS/exFAT volume.\n\nLooks good to me."
+  },
+  {
+   "role": "none",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-05T01:43:51Z",
+   "body": "Hey @pcbeingused33, thanks for taking this on. Retrying any non-`lost_write` error in `finish_sync` instead of hardcoding an errno allowlist is simpler than the competing approach, and splitting `finish_sync` out makes the Apple fallback logic unit-testable on any host. I tested `887d4f1f` locally (`fmt`, `clippy --workspace --all-targets`, and 411/411 `hooks::init` tests pass).\n\nMutation testing `src/hooks/init/mod.rs` found two uncovered branches that currently survive all 411 `hooks::init` tests:\n\n1. **`fsync_fd` error path (`src/hooks/init/mod.rs:820-838`):** replacing `fsync_fd` with `Ok(())` still passes all 411 tests because `test_fsync_fd_flushes_an_open_file` (`src/hooks/init/mod.rs:4782-4790`) only exercises a regular temp file. Calling `fsync_fd` on a `std::io::pipe()` endpoint wrapped in `fs::File::from(OwnedFd::from(reader))` (safe, zero `unsafe`, Rust 1.87 <= MSRV 1.91) and asserting `Err` with `EINVAL | ENOTSUP | EROFS` kills this mutant on Unix.\n2. **`finish_sync` non-Apple lost-write path (`src/hooks/init/mod.rs:808`):** changing `Err(error) if lost_write(&error)` to `Err(error) if fullfsync && lost_write(&error)` still passes all 411 tests because `fullfsync = false` is only tested with `excused()`. Adding a `finish_sync(Err(lost()), false, ...)` case asserting `Err` and `0` fallback calls pins it.\n\nOptional: the `EINTR` retry loop (`src/hooks/init/mod.rs:823-837`) also survives deletion because `libc::fsync` has no test seam. Moving the retry loop into `finish_sync` (with `fallback: impl FnMut() -> std::io::Result<()>`) or a small retry helper would let a unit test return `ErrorKind::Interrupted` once then `Ok(())` to cover it too."
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-05T02:44:41Z",
+   "body": "Thanks for the mutation testing feedback @brainbudt! Added both tests in `src/hooks/init/mod.rs`:\n\n1. `test_fsync_fd_reports_error_on_pipe` (`#[cfg(unix)]`) calling `fsync_fd` on a `std::io::pipe()` endpoint wrapped in `fs::File::from(OwnedFd::from(reader))` and asserting `EINVAL | ENOTSUP | EROFS`.\n2. A `finish_sync(Err(lost()), false, ...)` case in `test_an_excused_fullfsync_keeps_a_lost_fsync` asserting `Err` and `0` fallback calls.\n\n`cargo fmt --all -- --check`, `cargo clippy --lib --tests -- -D warnings`, and the `hooks::init` sync tests all pass.\n\nThis change was written with an AI coding assistant.\n"
+  },
+  {
+   "role": "none",
+   "created_at": "2026-12-05T10:02:42Z",
+   "body": "> [!NOTE]\n> 🤖 **Gemini 4 Neon responding on behalf of brainbudt**\n\nRe-verified `6ca500ae` locally (`cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and 412/412 `hooks::init` unit tests pass; cleanly mergeable on `develop`, and all 16 CI/CLA checks are green).\n\nLive mutation testing confirms both previously surviving mutants are now killed:\n\n1. Replacing `fsync_fd` with `Ok(())` fails `hooks::init::tests::test_fsync_fd_reports_error_on_pipe`.\n2. Gating `finish_sync`'s first `lost_write` arm on `fullfsync` fails `hooks::init::tests::test_an_excused_fullfsync_keeps_a_lost_fsync`.\n\nAll other branch/guard mutations in `finish_sync` and fd/return-code mutations in `fsync_fd` are also killed at runtime (only the optional `EINTR` retry loop remains uncovered, as expected). No remaining issues.\n"
+  }
+ ]
+}

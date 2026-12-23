@@ -1,0 +1,94 @@
+{
+ "repo": "pixeltable/pixeltable",
+ "number": 2081,
+ "url": "https://github.com/pixeltable/pixeltable/pull/2081",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-11T01:23:14Z",
+   "body": "## Claude review\n\nReviewed ac8714571433d7c285456d358921527888a30198..99822decfb18a891d67387f741bb9e02bf4e76b4.\n\nThe problem is real: in base, an error from `drop_table(temp_name)` in `finally` replaced the write error. Catching and reporting the cleanup error is justified.\n\n- Medium: the cleanup-failure warning reaches only the log file, so an orphaned temp table stays in the user's catalog with no message on screen. [pixeltable/io/iceberg.py#L228-L232](https://github.com/pixeltable/pixeltable/blob/99822decfb18a891d67387f741bb9e02bf4e76b4/pixeltable/io/iceberg.py#L228-L232)\n- Low: the `assert` in `fail_drop` cannot fail the test, and no assertion proves that cleanup was attempted. [tests/io/test_iceberg.py#L253-L267](https://github.com/pixeltable/pixeltable/blob/99822decfb18a891d67387f741bb9e02bf4e76b4/tests/io/test_iceberg.py#L253-L267)\n\n### Maintenance suggestions\n\n- After a successful `rename_table()`, `finally` still calls `drop_table(temp_name)` on a table that no longer exists. Set `temp_created = False` next to `preserve_temp = False` to remove this call. With the new handler, a catalog that raises a non-`NoSuchTableError` for a missing table then logs no false cleanup warning after a successful export. [pixeltable/io/iceberg.py#L202-L205](https://github.com/pixeltable/pixeltable/blob/99822decfb18a891d67387f741bb9e02bf4e76b4/pixeltable/io/iceberg.py#L202-L205)"
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-11T01:46:16Z",
+   "body": ""
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-11T01:46:18Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-11T02:16:54Z",
+   "body": "Thanks for the PR!\n\nLooks good on dfd212e91a8e: one smaller fix below.\n\n**Smaller fixes**\n- Add a comment on _VisibleWarnings saying why the test reads the logger instead of caplog: the pixeltable logger does not propagate, and the console handler keeps only user_visible records.\n\nCI: 7 of 8 check runs green; minimal Windows still running.\n\n<details><summary>Proposed patch</summary>\n\n```diff\ndiff --git a/tests/io/test_iceberg.py b/tests/io/test_iceberg.py\nindex b2887dfb..23b4f2e1 100644\n--- a/tests/io/test_iceberg.py\n+++ b/tests/io/test_iceberg.py\n@@ -260,6 +260,8 @@ class TestIceberg:\n \n         visible: list[str] = []\n \n+        # caplog cannot see this warning: the pixeltable logger does not propagate and the console\n+        # handler keeps only user_visible records, so collect it here with the same check.\n         class _VisibleWarnings(logging.Handler):\n             def emit(self, record: logging.LogRecord) -> None:\n                 if getattr(record, 'user_visible', False):\n```\n\n</details>\n\nFrom Muse"
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-11T02:36:17Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-11T17:44:37Z",
+   "body": "`e2b3851d` looks good: a failed cleanup drop no longer replaces the Iceberg export error, and the cleanup failure now reaches the console.\n\n**Must-fix**\n\nNone.\n\n**Nits**\n\n- `tests/io/test_iceberg.py:265`: Delete `_VisibleWarnings` and use `capture_console_output()`, which already applies `ConsoleMessageFilter`. Muse's [thread on this line](https://github.com/pixeltable/pixeltable/pull/2081#discussion_r4882194513) asked why the test collects the warning itself, and the comment now explains it.\n\nFrom Grok"
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "bot",
+   "path": "pixeltable/io/iceberg.py",
+   "created_at": "2026-12-11T01:23:14Z",
+   "body": "**Medium: The orphaned temp table is reported only in the log file**\n\nThe module `_logger` writes to the `pixeltable` logger. That logger has `propagate=False` (`env.py`), and its console handler passes only `user_visible` records (`ConsoleMessageFilter`). So when the write fails and the drop also fails, the user gets only the write error. The table `<name>__pxt_tmp_<hex>` stays in their catalog, and each retry can leave another one.\n\nUse `Env.get().console_logger.warning(...)` instead. `Env` is already imported, so you can remove the new `import logging` and `_logger`. Use an f-string, because `ConsoleOutputHandler.emit` writes `record.msg` raw. Example: `f'export_iceberg(): failed to drop temporary Iceberg table {temp_name!r}; drop it manually: {e}'`."
+  },
+  {
+   "role": "bot",
+   "path": "tests/io/test_iceberg.py",
+   "created_at": "2026-12-11T01:23:14Z",
+   "body": "**Low: The assertion in `fail_drop` cannot fail the test**\n\n`AssertionError` is an `Exception`, so the new handler in `export_iceberg()` catches it and only logs it. Line 266 also passes if the cleanup call is removed, so the test does not show that cleanup was attempted.\n\nMake `fail_drop` record each identifier, for example `drop_calls.append(identifier)`, and then raise. After the `with` block, assert that `drop_calls` has one entry. Also assert that this entry names the leftover temp table. `caplog` does not see this record, because `propagate=False` is set."
+  },
+  {
+   "role": "author",
+   "path": "pixeltable/io/iceberg.py",
+   "created_at": "2026-12-11T01:46:16Z",
+   "body": "The cleanup warning used the module logger, so it never reached the console (`propagate` is off and the console handler keeps only `user_visible` records). It now goes through the console logger, with the temporary table name and the drop error. After a successful rename the temporary identifier is gone, so that path no longer calls `drop_table`.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "path": "tests/io/test_iceberg.py",
+   "created_at": "2026-12-11T01:46:17Z",
+   "body": "`test_failure_handling` now records the drop call and checks the console warning, instead of asserting inside the handler that swallows the error.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "member",
+   "path": "tests/io/test_iceberg.py",
+   "created_at": "2026-12-11T02:16:54Z",
+   "body": "Missing: why this reads the logger instead of caplog. The pixeltable logger does not propagate, and the console handler keeps only user_visible records.\n\n```suggestion\n        # caplog cannot see this warning: the pixeltable logger does not propagate and the console\n        # handler keeps only user_visible records, so collect it here with the same check.\n        class _VisibleWarnings(logging.Handler):\n```"
+  },
+  {
+   "role": "author",
+   "path": "tests/io/test_iceberg.py",
+   "created_at": "2026-12-11T02:36:17Z",
+   "body": "\n`_VisibleWarnings` now says why the test collects the warning itself. caplog does not see it: the pixeltable logger does not propagate (`propagate = False` in `pixeltable/env.py`) and the console handler keeps only `user_visible` records (`ConsoleMessageFilter`).\n\nThis reply was prepared with AI assistance.\n\n"
+  }
+ ],
+ "comments": [
+  {
+   "role": "contributor",
+   "created_at": "2026-12-11T01:17:37Z",
+   "body": "agent review"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-11T19:21:28Z",
+   "body": "\n`test_failure_handling` no longer defines `_VisibleWarnings`. It uses `capture_console_output()`, which already applies `ConsoleMessageFilter`, and still checks that the console warning names the leftover temporary table and the drop error.\n\nThis reply was prepared with AI assistance (Grok, grok-4.7).\n"
+  }
+ ]
+}

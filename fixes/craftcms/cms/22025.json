@@ -1,0 +1,40 @@
+{
+ "repo": "craftcms/cms",
+ "number": 22025,
+ "url": "https://github.com/craftcms/cms/pull/22025",
+ "title": "[6.x] Fix queue polling never slowing down while a job is stuck",
+ "merged_at": "2026-12-23T09:15:51Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -4,6 +4,7 @@\n \n - Fixed a bug where “This entry has been updated.” notices could appear after saving a nested entry from a slideout. ([#21974](https://github.com/craftcms/cms/pull/21974))\n - Fixed a bug where uploads failed when `upload_max_filesize` or `post_max_size` was set to `0`. ([#22015](https://github.com/craftcms/cms/issues/22015), [#22018](https://github.com/craftcms/cms/pull/22018))\n+- Fixed a bug where the control panel polled the queue every half second while a job was displayed. ([#21895](https://github.com/craftcms/cms/issues/21895), [#22025](https://github.com/craftcms/cms/pull/22025))\n \n ## 6.0.0-beta.6 - 2026-12-22\n "
+  },
+  {
+   "filename": "resources/js/modules/queue/queue.test.ts",
+   "status": "modified",
+   "additions": 53,
+   "deletions": 4,
+   "patch": "@@ -100,6 +100,33 @@ describe('QueueService', () => {\n       expect(queue.isTracking).toBe(false);\n       expect(http.get).toHaveBeenCalledOnce();\n     });\n+\n+    test('polls less often while the displayed job is unchanged', async () => {\n+      const stuckJob = createMockJob({id: 1, status: JobStatus.Reserved});\n+\n+      const delays = await trackPollDelays([\n+        stuckJob,\n+        stuckJob,\n+        stuckJob,\n+        stuckJob,\n+      ]);\n+\n+      expect(delays).toEqual([500, 1000, 1500]);\n+    });\n+\n+    test('polls often again once another job is displayed', async () => {\n+      const firstJob = createMockJob({id: 1, status: JobStatus.Reserved});\n+      const secondJob = createMockJob({id: 2, status: JobStatus.Reserved});\n+\n+      const delays = await trackPollDelays([\n+        firstJob,\n+        firstJob,\n+        secondJob,\n+        secondJob,\n+      ]);\n+\n+      expect(delays).toEqual([500, 1000, 500]);\n+    });\n   });\n \n   describe('setJobData', () => {\n@@ -112,7 +139,7 @@ describe('QueueService', () => {\n         createMockJob({id: 2, status: JobStatus.Reserved}),\n       ]);\n \n-      expect(queue.displayedJob?.id).toBe(2);\n+      expect(queue.displayedJob?.uid).toBe('uid-2');\n     });\n \n     test('selects failed job as displayed job over pending', () => {\n@@ -124,7 +151,7 @@ describe('QueueService', () => {\n         createMockJob({id: 2, status: JobStatus.Failed}),\n       ]);\n \n-      expect(queue.displayedJob?.id).toBe(2);\n+      expect(queue.displayedJob?.uid).toBe('uid-2');\n     });\n \n     test('skips delayed pending jobs when selecting displayed job', () => {\n@@ -136,7 +163,7 @@ describe('QueueService', () => {\n         createMockJob({id: 2, status: JobStatus.Pending, delay: 0}),\n       ]);\n \n-      expect(queue.displayedJob?.id).toBe(2);\n+      expect(queue.displayedJob?.uid).toBe('uid-2');\n     });\n \n     test('emits job-complete event when jobs become empty', () => {\n@@ -164,6 +191,29 @@ describe('QueueService', () => {\n   });\n });\n \n+async function trackPollDelays(jobs: JobInfo[]): Promise<number[]> {\n+  const {http} = await import('@craftcms/ui/utilities/api/http');\n+  const polledAt: number[] = [];\n+\n+  vi.useFakeTimers();\n+  onTestFinished(() => {\n+    vi.useRealTimers();\n+  });\n+  for (const job of jobs) {\n+    vi.mocked(http.get).mockImplementationOnce(async () => {\n+      polledAt.push(Date.now());\n+      return {data: structuredClone({total: 1, jobs: [job]})} as any;\n+    });\n+  }\n+\n+  const queue = QueueService.getInstance();\n+  queue.initialize();\n+  queue.startTracking();\n+  await vi.advanceTimersByTimeAsync(60_000);\n+\n+  return polledAt.slice(1).map((time, i) => time - polledAt[i]!);\n+}\n+\n function createMockJob(overrides: {\n   id?: number;\n   status: JobStatusKey;\n@@ -172,7 +222,6 @@ function createMockJob(overrides: {\n   const id = overrides.id ?? 1;\n   return {\n     uid: `uid-${id}`,\n-    id: id,\n     description: 'Test job',\n     dateCreated: '2024-01-01',\n     progress: 0,"
+  },
+  {
+   "filename": "resources/js/modules/queue/queue.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -270,10 +270,10 @@ export class QueueService extends EventTarget {\n     if (a === null && b === null) return true;\n     if (a === null || b === null) return false;\n     return (\n-      a.id === b.id &&\n+      a.uid === b.uid &&\n       a.progress === b.progress &&\n       a.progressLabel === b.progressLabel &&\n-      a.status === b.status\n+      a.status.value === b.status.value\n     );\n   }\n "
+  },
+  {
+   "filename": "resources/js/modules/queue/types.ts",
+   "status": "modified",
+   "additions": 0,
+   "deletions": 1,
+   "patch": "@@ -13,7 +13,6 @@ export type JobStatusKey = (typeof JobStatus)[keyof typeof JobStatus];\n /** Individual job information from server */\n export interface JobInfo {\n   uid: string;\n-  id: number;\n   description: string;\n   dateCreated: string;\n   progress: number;"
+  }
+ ],
+ "test_files": [
+  "resources/js/modules/queue/queue.test.ts"
+ ]
+}

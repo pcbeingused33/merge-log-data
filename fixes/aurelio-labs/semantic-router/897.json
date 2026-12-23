@@ -1,0 +1,26 @@
+{
+ "repo": "aurelio-labs/semantic-router",
+ "number": 897,
+ "url": "https://github.com/aurelio-labs/semantic-router/pull/897",
+ "title": "fix(pinecone): raise on async list/create index HTTP errors",
+ "merged_at": "2026-12-23T08:00:26Z",
+ "files": [
+  {
+   "filename": "semantic_router/index/pinecone.py",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -1079,6 +1079,11 @@ async def _async_list_indexes(self):\n                 f\"{self.base_url}/indexes\",\n                 headers=self.headers,\n             ) as response:\n+                if response.status != 200:\n+                    error_message = await response.text()\n+                    raise Exception(\n+                        f\"Failed to list indexes: {response.status} : {error_message}\"\n+                    )\n                 return await response.json(content_type=None)\n \n     async def _async_upsert(\n@@ -1149,6 +1154,12 @@ async def _async_create_index(\n                 json=params,\n                 headers=self.headers,\n             ) as response:\n+                # 409: another process has just created it\n+                if response.status not in (200, 201, 409):\n+                    error_message = await response.text()\n+                    raise Exception(\n+                        f\"Failed to create index: {response.status} : {error_message}\"\n+                    )\n                 return await response.json(content_type=None)\n \n     async def _async_delete(self, ids: list[str], namespace: str = \"\"):"
+  },
+  {
+   "filename": "tests/unit/test_pinecone_index.py",
+   "status": "modified",
+   "additions": 68,
+   "deletions": 1,
+   "patch": "@@ -1,5 +1,6 @@\n-\"\"\"Unit tests for PineconeIndex async delete — uses a local HTTP server.\"\"\"\n+\"\"\"Unit tests for PineconeIndex async requests — uses a local HTTP server.\"\"\"\n \n+import json\n from unittest.mock import AsyncMock, patch\n \n import pytest\n@@ -66,3 +67,69 @@ async def test_adelete_returns_ids_on_success():\n             assert await idx.adelete(\"r\") == [\"r#1\", \"r#2\"]\n     finally:\n         await runner.cleanup()\n+\n+\n+async def _init_async(*replies):\n+    \"\"\"Run _init_async_index against a server that gives one reply per request.\"\"\"\n+    pending = list(replies)\n+\n+    async def handler(request):\n+        status, body = pending.pop(0)\n+        return web.Response(\n+            status=status, text=body if isinstance(body, str) else json.dumps(body)\n+        )\n+\n+    app = web.Application()\n+    app.router.add_route(\"*\", \"/{path:.*}\", handler)\n+    runner = web.AppRunner(app)\n+    await runner.setup()\n+    await web.TCPSite(runner, \"127.0.0.1\", 0).start()\n+    idx = PineconeIndex.model_construct(\n+        index_name=\"test\",\n+        dimensions=3,\n+        metric=\"dotproduct\",\n+        cloud=\"aws\",\n+        region=\"us-east-1\",\n+        host=\"\",\n+        base_url=f\"http://127.0.0.1:{runner.addresses[0][1]}\",\n+        headers={},\n+        namespace=\"\",\n+    )\n+    try:\n+        await idx._init_async_index()\n+    finally:\n+        await runner.cleanup()\n+    assert not pending\n+    return idx\n+\n+\n+NO_INDEXES: tuple[int, dict] = (200, {\"indexes\": []})\n+NOT_FOUND = (404, {\"status\": 404, \"error\": {\"code\": \"NOT_FOUND\"}})\n+\n+\n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\n+    (\"status\", \"body\"),\n+    [\n+        (401, {\"status\": 401, \"error\": {\"message\": \"Invalid API Key\"}}),\n+        (503, \"Service Unavailable\"),\n+    ],\n+)\n+async def test_init_async_index_raises_when_the_list_request_fails(status, body):\n+    with pytest.raises(Exception, match=f\"Failed to list indexes: {status}\"):\n+        await _init_async((status, body))\n+\n+\n+@pytest.mark.asyncio\n+async def test_init_async_index_raises_when_the_create_request_fails():\n+    forbidden = (403, {\"status\": 403, \"error\": {\"message\": \"Quota exceeded\"}})\n+    with pytest.raises(Exception, match=\"Failed to create index: 403 .*Quota exceeded\"):\n+        await _init_async(NO_INDEXES, NOT_FOUND, forbidden)\n+\n+\n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\"status\", [201, 409])\n+async def test_init_async_index_uses_the_index_after_creating_it(status):\n+    described = (200, {\"host\": \"test-1a2b.svc.pinecone.io\", \"dimension\": 3})\n+    idx = await _init_async(NO_INDEXES, NOT_FOUND, (status, {}), described)\n+    assert idx.host.endswith(\"test-1a2b.svc.pinecone.io\")"
+  }
+ ],
+ "test_files": [
+  "tests/unit/test_pinecone_index.py"
+ ]
+}
