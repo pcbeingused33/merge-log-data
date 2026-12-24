@@ -1,0 +1,33 @@
+{
+ "repo": "docker/docker-agent",
+ "number": 5269,
+ "url": "https://github.com/docker/docker-agent/pull/5269",
+ "title": "fix(bedrock): preserve large integers in replayed tool call inputs",
+ "merged_at": "2026-12-23T23:28:27Z",
+ "files": [
+  {
+   "filename": "pkg/model/provider/bedrock/convert.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 5,
+   "patch": "@@ -291,15 +291,12 @@ func convertAssistantContent(msg *chat.Message, keepReasoning bool) []types.Cont\n \t// Add tool use blocks for tool calls\n \tfor _, tc := range msg.ToolCalls {\n \t\tvar input map[string]any\n-\t\tif tc.Function.Arguments != \"\" {\n-\t\t\t_ = json.Unmarshal([]byte(tc.Function.Arguments), &input)\n-\t\t}\n-\t\tif input == nil {\n+\t\tif err := decodeJSON([]byte(tc.Function.Arguments), &input); err != nil || input == nil {\n \t\t\tinput = make(map[string]any)\n \t\t}\n \n \t\t// Convert input map to document (required by Bedrock)\n-\t\tinputDoc := document.NewLazyDocument(input)\n+\t\tinputDoc := toolInputDocument(input)\n \n \t\tblocks = append(blocks, &types.ContentBlockMemberToolUse{\n \t\t\tValue: types.ToolUseBlock{"
+  },
+  {
+   "filename": "pkg/model/provider/bedrock/large_integers_test.go",
+   "status": "added",
+   "additions": 56,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,56 @@\n+package bedrock\n+\n+import (\n+\t\"encoding/json\"\n+\t\"testing\"\n+\n+\t\"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+\n+\t\"github.com/docker/docker-agent/pkg/chat\"\n+\t\"github.com/docker/docker-agent/pkg/tools\"\n+)\n+\n+const largeIntArgs = `{\"id\":9007199254740993,\"nested\":{\"ids\":[1234567890123456789]},\"ratio\":1.5,\"zero\":0}`\n+\n+func toolUseInputJSON(t *testing.T, blocks []types.ContentBlock) string {\n+\tt.Helper()\n+\trequire.Len(t, blocks, 1)\n+\tblock, ok := blocks[0].(*types.ContentBlockMemberToolUse)\n+\trequire.True(t, ok)\n+\tdata, err := block.Value.Input.MarshalSmithyDocument()\n+\trequire.NoError(t, err)\n+\treturn string(data)\n+}\n+\n+func TestToolUseInput_KeepsLargeIntegers(t *testing.T) {\n+\tt.Parallel()\n+\n+\tmsg := &chat.Message{\n+\t\tRole: chat.MessageRoleAssistant,\n+\t\tToolCalls: []tools.ToolCall{{\n+\t\t\tID:       \"call_1\",\n+\t\t\tFunction: tools.FunctionCall{Name: \"get\", Arguments: largeIntArgs},\n+\t\t}},\n+\t}\n+\trecorded := []nativeBlock{{Type: \"tool_use\", ID: \"call_1\", Name: \"get\", Input: json.RawMessage(largeIntArgs)}}\n+\n+\tt.Run(\"rebuilt from tool calls\", func(t *testing.T) {\n+\t\tt.Parallel()\n+\t\tassert.Equal(t, largeIntArgs, toolUseInputJSON(t, convertAssistantContent(msg, true))) //nolint:testifylint // JSONEq converts numbers to float64.\n+\t})\n+\n+\tt.Run(\"replayed from recorded blocks\", func(t *testing.T) {\n+\t\tt.Parallel()\n+\t\tblocks, ok := toContentBlocks(recorded)\n+\t\trequire.True(t, ok)\n+\t\tassert.Equal(t, largeIntArgs, toolUseInputJSON(t, blocks)) //nolint:testifylint // JSONEq converts numbers to float64.\n+\t})\n+\n+\tt.Run(\"edited argument is detected\", func(t *testing.T) {\n+\t\tt.Parallel()\n+\t\tassert.True(t, nativeBlocksDescribe(msg, recorded))\n+\t\tassert.False(t, sameJSON(`{\"id\":9007199254740992}`, json.RawMessage(`{\"id\":9007199254740993}`)))\n+\t})\n+}"
+  },
+  {
+   "filename": "pkg/model/provider/bedrock/native_blocks.go",
+   "status": "modified",
+   "additions": 40,
+   "deletions": 3,
+   "patch": "@@ -1,7 +1,9 @@\n package bedrock\n \n import (\n+\t\"bytes\"\n \t\"encoding/json\"\n+\t\"errors\"\n \t\"fmt\"\n \t\"maps\"\n \t\"reflect\"\n@@ -10,6 +12,7 @@ import (\n \n \t\"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/document\"\n \t\"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types\"\n+\tsmithydocument \"github.com/aws/smithy-go/document\"\n \n \t\"github.com/docker/docker-agent/pkg/chat\"\n )\n@@ -252,14 +255,14 @@ func toContentBlocks(blocks []nativeBlock) ([]types.ContentBlock, bool) {\n \t\t\tout = append(out, &types.ContentBlockMemberText{Value: b.Text})\n \t\tcase \"tool_use\":\n \t\t\tvar input map[string]any\n-\t\t\tif err := json.Unmarshal(b.Input, &input); err != nil {\n+\t\t\tif err := decodeJSON(b.Input, &input); err != nil {\n \t\t\t\treturn nil, false\n \t\t\t}\n \t\t\tif input == nil {\n \t\t\t\tinput = map[string]any{}\n \t\t\t}\n \t\t\tout = append(out, &types.ContentBlockMemberToolUse{\n-\t\t\t\tValue: types.ToolUseBlock{ToolUseId: new(b.ID), Name: new(b.Name), Input: document.NewLazyDocument(input)},\n+\t\t\t\tValue: types.ToolUseBlock{ToolUseId: new(b.ID), Name: new(b.Name), Input: toolInputDocument(input)},\n \t\t\t})\n \t\tdefault:\n \t\t\treturn nil, false\n@@ -300,7 +303,7 @@ func sameJSON(arguments string, input json.RawMessage) bool {\n \t\targuments = \"{}\"\n \t}\n \tvar a, b any\n-\tif json.Unmarshal([]byte(arguments), &a) != nil || json.Unmarshal(input, &b) != nil {\n+\tif decodeJSON([]byte(arguments), &a) != nil || decodeJSON(input, &b) != nil {\n \t\treturn false\n \t}\n \treturn reflect.DeepEqual(a, b)\n@@ -327,3 +330,37 @@ func checkReplayableThinking(model string, thinks bool, messages []chat.Message)\n \t}\n \treturn nil\n }\n+\n+// decodeJSON is json.Unmarshal keeping numbers as json.Number, so integers\n+// above 2^53 are not rounded.\n+func decodeJSON(data []byte, v any) error {\n+\tif !json.Valid(data) {\n+\t\treturn errors.New(\"invalid JSON\")\n+\t}\n+\tdec := json.NewDecoder(bytes.NewReader(data))\n+\tdec.UseNumber()\n+\treturn dec.Decode(v)\n+}\n+\n+// toolInputDocument builds the document for a decoded tool_use input.\n+func toolInputDocument(input map[string]any) document.Interface {\n+\treturn document.NewLazyDocument(documentValue(input))\n+}\n+\n+// documentValue replaces each json.Number with the SDK's number type: the\n+// document encoder would send a json.Number as a string.\n+func documentValue(v any) any {\n+\tswitch v := v.(type) {\n+\tcase json.Number:\n+\t\treturn smithydocument.Number(v)\n+\tcase map[string]any:\n+\t\tfor k, e := range v {\n+\t\t\tv[k] = documentValue(e)\n+\t\t}\n+\tcase []any:\n+\t\tfor i, e := range v {\n+\t\t\tv[i] = documentValue(e)\n+\t\t}\n+\t}\n+\treturn v\n+}"
+  }
+ ],
+ "test_files": [
+  "pkg/model/provider/bedrock/large_integers_test.go"
+ ]
+}

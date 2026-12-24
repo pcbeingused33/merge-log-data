@@ -1,0 +1,33 @@
+{
+ "repo": "Unstructured-IO/unstructured",
+ "number": 4667,
+ "url": "https://github.com/Unstructured-IO/unstructured/pull/4667",
+ "title": "fix(embed): default VertexAI embedding model to gemini-embedding-001",
+ "merged_at": "2026-12-24T02:49:51Z",
+ "files": [
+  {
+   "filename": "test_unstructured/embed/test_vertexai.py",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 1,
+   "patch": "@@ -5,7 +5,7 @@\n def test_embed_documents_does_not_break_element_to_dict(mocker):\n     # Mocked client with the desired behavior for embed_documents\n     mock_client = mocker.MagicMock()\n-    mock_client.embed_documents.return_value = [1, 2]\n+    mock_client.embed_documents.side_effect = lambda texts: [1 for _ in texts]\n \n     # Mock create_client to return our mock_client\n     mocker.patch.object(VertexAIEmbeddingConfig, \"get_client\", return_value=mock_client)\n@@ -17,3 +17,35 @@ def test_embed_documents_does_not_break_element_to_dict(mocker):\n     assert len(elements) == 2\n     assert elements[0].to_dict()[\"text\"] == \"This is sentence 1\"\n     assert elements[1].to_dict()[\"text\"] == \"This is sentence 2\"\n+\n+\n+def test_default_model_is_not_the_retired_gecko():\n+    # textembedding-gecko@001 was retired by Google (2025-04-21) and now fails on every call.\n+    config = VertexAIEmbeddingConfig(api_key=\"api_key\")\n+    assert config.model_name == \"gemini-embedding-001\"\n+\n+\n+def test_default_model_gets_one_text_per_request(mocker):\n+    # Vertex AI accepts a single input text per request for gemini-embedding-001.\n+    mock_client = mocker.MagicMock()\n+    mock_client.embed_documents.side_effect = lambda texts: [[float(len(t))] for t in texts]\n+    mocker.patch.object(VertexAIEmbeddingConfig, \"get_client\", return_value=mock_client)\n+    encoder = VertexAIEmbeddingEncoder(config=VertexAIEmbeddingConfig(api_key=\"api_key\"))\n+\n+    elements = encoder.embed_documents(elements=[Text(\"one\"), Text(\"three\")])\n+\n+    assert [c.args[0] for c in mock_client.embed_documents.call_args_list] == [[\"one\"], [\"three\"]]\n+    assert [e.embeddings for e in elements] == [[3.0], [5.0]]\n+\n+\n+def test_other_models_keep_batched_requests(mocker):\n+    mock_client = mocker.MagicMock()\n+    mock_client.embed_documents.return_value = [[1.0], [2.0]]\n+    mocker.patch.object(VertexAIEmbeddingConfig, \"get_client\", return_value=mock_client)\n+    encoder = VertexAIEmbeddingEncoder(\n+        config=VertexAIEmbeddingConfig(api_key=\"api_key\", model_name=\"text-embedding-005\")\n+    )\n+\n+    encoder.embed_documents(elements=[Text(\"one\"), Text(\"three\")])\n+\n+    mock_client.embed_documents.assert_called_once_with([\"one\", \"three\"])"
+  },
+  {
+   "filename": "test_unstructured_ingest/src/local-embed-vertexai.sh",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -25,6 +25,7 @@ if [ -z \"$GCP_INGEST_SERVICE_KEY\" ]; then\n   exit 8\n fi\n \n+# gemini-embedding-001 accepts one text per request; unstructured-ingest still batches.\n RUN_SCRIPT=${RUN_SCRIPT:-unstructured-ingest}\n PYTHONPATH=${PYTHONPATH:-.} \"$RUN_SCRIPT\" \\\n   local \\"
+  },
+  {
+   "filename": "unstructured/embed/vertexai.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 2,
+   "patch": "@@ -19,7 +19,7 @@\n \n class VertexAIEmbeddingConfig(EmbeddingConfig):\n     api_key: SecretStr\n-    model_name: Optional[str] = Field(default=\"textembedding-gecko@001\")\n+    model_name: Optional[str] = Field(default=\"gemini-embedding-001\")\n \n     def register_application_credentials(self):\n         application_credentials_path = os.path.join(\"/tmp\", \"google-vertex-app-credentials.json\")\n@@ -70,7 +70,12 @@ def embed_query(self, query):\n \n     def embed_documents(self, elements: List[Element]) -> List[Element]:\n         client = self.config.get_client()\n-        embeddings = client.embed_documents([str(e) for e in elements])\n+        texts = [str(e) for e in elements]\n+        if self.config.model_name == \"gemini-embedding-001\":\n+            # Vertex AI accepts a single input text per request for this model.\n+            embeddings = [vector for text in texts for vector in client.embed_documents([text])]\n+        else:\n+            embeddings = client.embed_documents(texts)\n         elements_with_embeddings = self._add_embeddings_to_elements(elements, embeddings)\n         return elements_with_embeddings\n "
+  }
+ ],
+ "test_files": [
+  "test_unstructured/embed/test_vertexai.py"
+ ]
+}

@@ -1,0 +1,41 @@
+{
+ "repo": "graphistry/pygraphistry",
+ "number": 2813,
+ "url": "https://github.com/graphistry/pygraphistry/pull/2813",
+ "title": "fix(gfql): reject non-boolean directed in NetworkX CALL at execution time",
+ "merged_at": "2026-12-24T02:46:31Z",
+ "files": [
+  {
+   "filename": "bin/ci/ci_type_hygiene_baseline.json",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -211,7 +211,7 @@\n       \"graphistry/compute/gfql/cypher/lowering.py\": 59,\n       \"graphistry/compute/gfql/cypher/parser.py\": 52,\n       \"graphistry/compute/gfql/cypher/procedures/common.py\": 1,\n-      \"graphistry/compute/gfql/cypher/procedures/networkx.py\": 5,\n+      \"graphistry/compute/gfql/cypher/procedures/networkx.py\": 3,\n       \"graphistry/compute/gfql/cypher/projection_planning.py\": 2,\n       \"graphistry/compute/gfql/cypher/reentry/compiletime.py\": 1,\n       \"graphistry/compute/gfql/cypher/reentry/execution.py\": 24,"
+  },
+  {
+   "filename": "graphistry/compute/gfql/cypher/procedures/networkx.py",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 1,
+   "patch": "@@ -334,7 +334,32 @@ def _networkx_graph(\n \n \n def _networkx_common_inputs(compiled_call: CompiledCypherProcedureCall) -> Tuple[bool, Dict[str, Any]]:\n-    return cast(bool, compiled_call.call_params.get(\"directed\", True)), dict(cast(Mapping[str, Any], compiled_call.call_params.get(\"params\", {})))\n+    if \"directed\" in compiled_call.call_params:\n+        directed = compiled_call.call_params[\"directed\"]\n+        if not isinstance(directed, bool):\n+            raise GFQLValidationError(\n+                ErrorCode.E108,\n+                \"graphistry.nx.* directed must be true or false when provided; omit it to use the default (true)\",\n+                field=\"call.args.directed\",\n+                value=directed,\n+                line=compiled_call.line,\n+                column=compiled_call.column,\n+                language=\"cypher\",\n+            )\n+    else:\n+        directed = True\n+    raw_params = compiled_call.call_params.get(\"params\", {})\n+    if not isinstance(raw_params, Mapping):\n+        raise GFQLValidationError(\n+            ErrorCode.E108,\n+            \"graphistry.nx.* params must be a map when provided\",\n+            field=\"call.args.params\",\n+            value=raw_params,\n+            line=compiled_call.line,\n+            column=compiled_call.column,\n+            language=\"cypher\",\n+        )\n+    return directed, dict(raw_params)\n \n \n def networkx_node_rows(base_graph: Plottable, compiled_call: CompiledCypherProcedureCall) -> DataFrameT:"
+  },
+  {
+   "filename": "graphistry/tests/compute/gfql/cypher/test_call_output_names.py",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -123,3 +123,18 @@ def test_identifiers_survive_custom_names_and_aliases(engine) -> None:\n     rows = _records(edges)\n     assert [(row[\"s\"], row[\"d\"]) for row in rows] == EDGES\n     assert [row[\"source\"] for row in rows] == pytest.approx([1 / 3] * 3)\n+\n+\n+@pytest.mark.parametrize(\n+    \"call, params\",\n+    [\n+        (\"graphistry.nx.pagerank({out_col: 123})\", None),\n+        (\"graphistry.nx.pagerank.write({out_col: false})\", None),\n+        (\"graphistry.nx.edge_betweenness_centrality({out_col: $col})\", {\"col\": 123}),\n+    ],\n+)\n+def test_networkx_out_col_that_is_not_text_is_rejected(call, params) -> None:\n+    with pytest.raises(GFQLValidationError) as exc_info:\n+        compile_cypher(f\"CALL {call}\", params=params)\n+    assert exc_info.value.code == ErrorCode.E108\n+    assert exc_info.value.context[\"field\"] == \"call.args.out_col\""
+  },
+  {
+   "filename": "graphistry/tests/compute/gfql/cypher/test_networkx_call_directed.py",
+   "status": "modified",
+   "additions": 46,
+   "deletions": 1,
+   "patch": "@@ -10,7 +10,13 @@\n import graphistry\n from graphistry.Engine import is_polars_df\n from graphistry.compute.exceptions import ErrorCode, GFQLValidationError\n-from graphistry.compute.gfql.cypher.procedures.networkx import NETWORKX_PROCEDURES\n+from graphistry.compute.gfql.cypher.call_procedures import CompiledCypherProcedureCall\n+from graphistry.compute.gfql.cypher.procedures.networkx import (\n+    NETWORKX_PROCEDURES,\n+    execute_networkx_graph_call,\n+    networkx_edge_rows,\n+    networkx_node_rows,\n+)\n from graphistry.tests.gpu_lanes import skip_unless_cudf\n \n pytest.importorskip(\"networkx\")\n@@ -114,3 +120,42 @@ def test_every_networkx_procedure_rejects_null_directed(procedure) -> None:\n     _assert_rejected_before_any_work(\n         f\"CALL graphistry.nx.{procedure}.write({{directed: null}})\", None, \"pandas\"\n     )\n+\n+\n+def _built_call(row_kind: str, **call_params: object) -> CompiledCypherProcedureCall:\n+    algorithm = {\"node\": \"pagerank\", \"edge\": \"edge_betweenness_centrality\", \"graph_only\": \"k_core\"}[row_kind]\n+    return CompiledCypherProcedureCall(\n+        procedure=f\"graphistry.nx.{algorithm}\",\n+        backend=\"networkx\",\n+        algorithm=algorithm,\n+        call_params=dict(call_params),\n+        result_kind=\"graph\" if row_kind == \"graph_only\" else \"rows\",\n+        row_kind=row_kind,\n+    )\n+\n+\n+_ROW_ROUTES = [(networkx_node_rows, \"node\"), (networkx_edge_rows, \"edge\"), (execute_networkx_graph_call, \"graph_only\")]\n+\n+\n+@pytest.mark.parametrize((\"run\", \"row_kind\"), _ROW_ROUTES, ids=[\"node-rows\", \"edge-rows\", \"graph-call\"])\n+@pytest.mark.parametrize(\"value\", [None, 0, 1, np.True_, \"true\"], ids=[\"none\", \"zero\", \"one\", \"numpy-bool\", \"text\"])\n+def test_directly_built_call_rejects_non_boolean_directed(run, row_kind, value) -> None:\n+    module = \"graphistry.compute.gfql.cypher.procedures.networkx\"\n+    with patch(f\"{module}._networkx_graph\") as convert:\n+        with pytest.raises(GFQLValidationError) as exc_info:\n+            run(_graph(\"pandas\"), _built_call(row_kind, directed=value))\n+    convert.assert_not_called()\n+    assert exc_info.value.code == ErrorCode.E108\n+    assert exc_info.value.context[\"field\"] == \"call.args.directed\"\n+\n+\n+@pytest.mark.parametrize((\"run\", \"row_kind\"), _ROW_ROUTES, ids=[\"node-rows\", \"edge-rows\", \"graph-call\"])\n+@pytest.mark.parametrize(\"value\", [None, [(\"alpha\", 0.5)], \"alpha\"], ids=[\"none\", \"pairs\", \"text\"])\n+def test_directly_built_call_rejects_params_that_are_not_a_map(run, row_kind, value) -> None:\n+    module = \"graphistry.compute.gfql.cypher.procedures.networkx\"\n+    with patch(f\"{module}._networkx_graph\") as convert:\n+        with pytest.raises(GFQLValidationError) as exc_info:\n+            run(_graph(\"pandas\"), _built_call(row_kind, params=value))\n+    convert.assert_not_called()\n+    assert exc_info.value.context[\"field\"] == \"call.args.params\"\n+    assert exc_info.value.code == ErrorCode.E108"
+  }
+ ],
+ "test_files": [
+  "graphistry/tests/compute/gfql/cypher/test_call_output_names.py",
+  "graphistry/tests/compute/gfql/cypher/test_networkx_call_directed.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "tracewayapp/traceway",
+ "number": 587,
+ "url": "https://github.com/tracewayapp/traceway/pull/587",
+ "title": "fix(notifications): mark permanent 4xx webhook rejections as non-retryable",
+ "merged_at": "2026-12-24T00:57:48Z",
+ "files": [
+  {
+   "filename": "backend/app/notifications/adapter_webhook.go",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 1,
+   "patch": "@@ -14,6 +14,8 @@ import (\n \t\"net/url\"\n \t\"strings\"\n \t\"time\"\n+\n+\t\"github.com/tracewayapp/traceway/backend/v2/app/outbox\"\n )\n \n const (\n@@ -76,7 +78,21 @@ func (a *WebhookAdapter) Send(ctx context.Context, msg Message) error {\n \t\t\treturn err\n \t\t}\n \t\tif resp.StatusCode >= 400 {\n-\t\t\treturn fmt.Errorf(\"webhook returned status %d\", resp.StatusCode)\n+\t\t\terr := fmt.Errorf(\"webhook returned status %d\", resp.StatusCode)\n+\t\t\tswitch resp.StatusCode {\n+\t\t\t// The delivery carries a snapshot of the channel, so permanent 4xx\n+\t\t\t// rejections fail the same way on every retry. 408, 425, 429 and 5xx\n+\t\t\t// stay retryable.\n+\t\t\tcase http.StatusBadRequest,\n+\t\t\t\thttp.StatusUnauthorized,\n+\t\t\t\thttp.StatusForbidden,\n+\t\t\t\thttp.StatusNotFound,\n+\t\t\t\thttp.StatusMethodNotAllowed,\n+\t\t\t\thttp.StatusGone,\n+\t\t\t\thttp.StatusUnprocessableEntity:\n+\t\t\t\treturn &outbox.PermanentError{Err: err}\n+\t\t\t}\n+\t\t\treturn err\n \t\t}\n \t\tnext := resendTarget(resp)\n \t\tif next == nil {"
+  },
+  {
+   "filename": "backend/app/notifications/adapter_webhook_test.go",
+   "status": "modified",
+   "additions": 41,
+   "deletions": 0,
+   "patch": "@@ -9,6 +9,8 @@ import (\n \t\"strings\"\n \t\"sync/atomic\"\n \t\"testing\"\n+\n+\t\"github.com/tracewayapp/traceway/backend/v2/app/outbox\"\n )\n \n type webhookHit struct {\n@@ -174,3 +176,42 @@ func TestWebhookFailedRequestKeepsTheURLOutOfTheError(t *testing.T) {\n \t\tt.Errorf(\"error = %q, want %q\", err, want)\n \t}\n }\n+\n+func TestWebhookPermanent4xxIsNotRetried(t *testing.T) {\n+\trespond := func(status int) error {\n+\t\treceiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\t\tw.WriteHeader(status)\n+\t\t}))\n+\t\tdefer receiver.Close()\n+\t\treturn testWebhook(receiver.URL+\"/hook\").Send(context.Background(), Message{Subject: \"s\", Body: \"b\"})\n+\t}\n+\n+\tvar permanent *outbox.PermanentError\n+\tfor _, status := range []int{\n+\t\thttp.StatusBadRequest,\n+\t\thttp.StatusUnauthorized,\n+\t\thttp.StatusForbidden,\n+\t\thttp.StatusNotFound,\n+\t\thttp.StatusMethodNotAllowed,\n+\t\thttp.StatusGone,\n+\t\thttp.StatusUnprocessableEntity,\n+\t} {\n+\t\tif err := respond(status); !errors.As(err, &permanent) {\n+\t\t\tt.Errorf(\"status %d = %v, want a permanent error\", status, err)\n+\t\t}\n+\t}\n+\n+\tfor _, status := range []int{\n+\t\thttp.StatusRequestTimeout,\n+\t\thttp.StatusTooEarly,\n+\t\thttp.StatusTooManyRequests,\n+\t\thttp.StatusInternalServerError,\n+\t\thttp.StatusBadGateway,\n+\t\thttp.StatusServiceUnavailable,\n+\t} {\n+\t\terr := respond(status)\n+\t\tif err == nil || errors.As(err, &permanent) {\n+\t\t\tt.Errorf(\"status %d = %v, want a retryable error\", status, err)\n+\t\t}\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "backend/app/notifications/adapter_webhook_test.go"
+ ]
+}

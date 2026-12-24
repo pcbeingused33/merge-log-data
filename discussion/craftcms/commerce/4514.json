@@ -1,0 +1,15 @@
+{
+ "repo": "craftcms/commerce",
+ "number": 4514,
+ "url": "https://github.com/craftcms/commerce/pull/4514",
+ "state": "open",
+ "reviews": [],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "member",
+   "created_at": "2026-12-09T02:34:30Z",
+   "body": "Swapping `getShippingCategoryById($id)` for `ShippingCategoryRecord::findOne($id)` (and the same for methods and zones) is the right fix here, with one change: the ID needs to be cast to an int first.\n\n**Record lookup vs. service lookup.** `ShippingCategoryRecord::findOne($id)` reads the row from the table. It knows nothing about stores and isn't cached. `getShippingCategoryById($id, $storeId)` returns the `ShippingCategory` model from the service's memoized, per-store collection, and without a `$storeId` it falls back to the current site's store. That fallback caused the bug: the delete request doesn't include a store, so on these CP action requests the controller only searched the primary store.\n\nFor most code the service model is what you want, because the rest of Commerce works with it. Deleting is different. The service's `delete…ById()` methods already call `…Record::findOne($id)` themselves, and the record's `storeId` comes straight from the row, which is exactly what `requireStoreAccess()` needs. Category records use `SoftDeleteTrait`, so trashed categories stay hidden just as in the service's default lookup.\n\n**Why the cast matters.** `findOne()` doesn't only take a primary key. Given an array, it builds a condition from it: `id[storeId]=2` in the request body becomes `WHERE storeId = 2` and returns the first category in that store, and `id[]=1&id[]=2` becomes a primary key `IN` query. The typed `delete…ById(int $id)` call then throws a `TypeError`, so this isn't a hole, but it's a 500 instead of a clean failure. The controllers now cast with `(int)$id` before calling `findOne()`, so a junk value finds nothing and the delete fails normally.\n\nI've also folded in #4513, which fixes the same store bug in `LineItem::getShippingCategory()`.\n"
+  }
+ ]
+}
