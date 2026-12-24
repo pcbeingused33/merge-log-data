@@ -1,0 +1,150 @@
+{
+ "repo": "GreptimeTeam/greptimedb",
+ "number": 11120,
+ "url": "https://github.com/GreptimeTeam/greptimedb/pull/11120",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-14T14:39:09Z",
+   "body": "Checking the requirement at enter staging matches how split rejects file storage at allocation, and it runs before any staging mutation. The new mito test fails under the workspace CI run; see the inline comment.\n\nThe description says MERGE on file storage now returns 1004 like split. On the metasrv side a non-retryable enter-staging reply becomes `error::Unexpected` (`meta-srv/src/procedure/utils.rs:67`), so the user likely sees `Unexpected`. Please either verify end to end or drop that claim.\n\nNon-blocking: repartition is the only sender of `EnterStagingRegion`, so the datanode handler could set `RegionRequirements::object_storage()` itself. That drops the new instruction field and the struct-literal churn, and also covers a metasrv that predates this change."
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-15T07:35:38Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-15T10:24:09Z",
+   "body": "Verified the data-loss gate with one-factor ablations in a local worktree at this head: the new mito test passes; setting `requirements: empty()` or removing the handler check makes staging succeed on file storage; removing `#[serde(default)]` breaks legacy JSON. `cargo fmt --all -- --check` passes. The full mito2/meta-srv suites were not run.\n\nFindings:\n- src/mito2/src/worker/handle_enter_staging.rs:57 — client-visible code is 1002, not 1004.\n- src/meta-srv/src/procedure/repartition/group/enter_staging_region.rs:128 — absorbed-region requirement untested.\n- src/common/meta/src/instruction.rs:911 — wire-compatibility case not registered.\n- src/meta-srv/src/procedure/repartition/group/enter_staging_region.rs:103 — nit: imports/reuse.\n\nThe gate itself is correct for an upgraded metasrv+datanode; the mixed-version window is documented."
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-19T04:13:06Z",
+   "body": "Thanks for the follow-ups. Setting the requirement in the datanode handler covers both directives, and the points from the last round no longer apply. The branch conflicts with main in `src/mito2/src/engine/staging_test.rs`, and main added three `EnterStagingRequest` literals in `src/mito2/src/engine/remap_manifests_test.rs` that will need `requirements: RegionRequirements::empty()` after the merge. Two nits inline; happy to approve once it's rebased."
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-23T11:23:03Z",
+   "body": "LGTM. The fix rejects staging on file storage before any staging mutation, and the earlier review points are addressed. Left a few non-blocking inline comments."
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-23T11:23:08Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-23T11:23:09Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-23T11:23:11Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "member",
+   "path": "src/mito2/src/engine/staging_test.rs",
+   "created_at": "2026-12-14T14:39:09Z",
+   "body": "This test fails in CI (`TRY 3 FAIL`, `unwrap_err()` on `Ok`). `cargo nextest run --workspace` unifies features, and `tests-integration` enables `test-shared-fs-region-migration` on mito2, so `supports_open_region_object_storage_requirement` accepts FS and the request succeeds. Gate it the same way as `test_open_requirement_rejects_fs_object_store` in `opener.rs`.\n```suggestion\n#[tokio::test]\n#[cfg(not(feature = \"test-shared-fs-region-migration\"))]\n```"
+  },
+  {
+   "role": "member",
+   "path": "src/mito2/src/worker/handle_enter_staging.rs",
+   "created_at": "2026-12-15T10:24:09Z",
+   "body": "**P2 — The client-visible code is 1002, not the 1004 described in the PR.**\n\nThis returns `InvalidArguments` at the engine, but the non-retryable reply is collapsed by `instruction_to_error` (`src/meta-srv/src/procedure/utils.rs:63-68`) to `meta_srv::Error::Unexpected` (StatusCode 1002). Merge stages inside a group child, so the parent `Collect` also folds child failures into `Unexpected` (`src/meta-srv/src/procedure/repartition/collect.rs:119-126`), and `WaitProcedure` delegates the source status (`src/common/meta/src/error.rs:1476`). Split keeps 1004 only because its allocation fails in the parent `AllocateRegion` state before dispatch.\n\nImpact: `ALTER TABLE ... MERGE PARTITION` on file storage returns 1002 (\"Unexpected, violated: ... Region ... does not satisfy requirement 'object storage'\"). The message names the requirement, but the 1004 parity claimed in the description does not hold.\n\nSuggestion: drop the 1004 claim/table, or add an end-to-end test and make `Collect` propagate a non-retryable child status (broader change; not needed for the data-loss fix)."
+  },
+  {
+   "role": "member",
+   "path": "src/meta-srv/src/procedure/repartition/group/enter_staging_region.rs",
+   "created_at": "2026-12-15T10:24:09Z",
+   "body": "**P2 — The merge's absorbed-region instruction is untested.**\n\n`requirements: object_storage()` is added on this `RejectAllWrites` branch, but `test_build_enter_staging_instructions` (`:509`) passes `&[]` for `pending_deallocate_region_ids`, so only the target branch (`:103`) is asserted. This is the region whose files the surviving manifest references and that is then dropped.\n\nSuggestion: add a source route for an absorbed region, call the builder with that id in `pending_deallocate_region_ids`, and assert this instruction carries `object_storage()` and `RejectAllWrites`."
+  },
+  {
+   "role": "member",
+   "path": "src/common/meta/src/instruction.rs",
+   "created_at": "2026-12-15T10:24:09Z",
+   "body": "**P2 — Wire-compatibility proof is not registered in the compatibility suite.**\n\nRoot `AGENTS.md` requires a case for any wire/persisted format change, and `tests/compatibility/wire/region_statistic_pending_tails/README.md` is the precedent for a serde JSON field addition (fixtures + README + an owning-crate Rust test). `test_enter_staging_partition_rule_compatibility` is the right test, but the description dismisses the suite because \"this is JSON, not a protobuf\", which contradicts that precedent.\n\nSuggestion: add `tests/compatibility/wire/enter_staging_requirements/` with the legacy/new JSON fixtures and a README pointing at the test (no new test logic needed), or state the exemption explicitly."
+  },
+  {
+   "role": "member",
+   "path": "src/meta-srv/src/procedure/repartition/group/enter_staging_region.rs",
+   "created_at": "2026-12-15T10:24:09Z",
+   "body": "**nit — imports, duplicated requirement check, comment wording.**\n\n`RegionRequirements` is written as a full path repeatedly here while `RegionFlushReason` is already imported; `src/mito2/src/worker/handle_enter_staging.rs:53` also inlines `crate::region::opener::...`. Prefer imports. The predicate and error text also duplicate `RegionOpener::ensure_region_requirements` (`src/mito2/src/region/opener.rs:306-313`); a shared helper would keep the requirement and message in one place. Finally, \"at allocate\" -> \"at allocation\" in the comment.\n\nOptional; no behavior change."
+  },
+  {
+   "role": "member",
+   "path": "src/datanode/src/heartbeat/handler/enter_staging.rs",
+   "created_at": "2026-12-19T04:13:06Z",
+   "body": "nit: `EnterStagingRegion` no longer has a requirements field, so building it from JSON proves nothing extra. A struct literal like the other tests is enough."
+  },
+  {
+   "role": "member",
+   "path": "src/mito2/src/worker/handle_enter_staging.rs",
+   "created_at": "2026-12-19T04:13:06Z",
+   "body": "nit: mito applies whatever requirement the caller passes, and the reason is already stated where it is decided (`src/datanode/src/heartbeat/handler/enter_staging.rs`). \"A later drop\" also doesn't apply to split. This comment can go."
+  },
+  {
+   "role": "member",
+   "path": "src/mito2/src/region/opener.rs",
+   "created_at": "2026-12-23T11:23:08Z",
+   "body": "This helper is now shared by both region opening and enter-staging, but the predicate still says `open_region`. Could we rename it to something like `supports_object_storage_requirement` and update the opener tests so the name reflects both callers?"
+  },
+  {
+   "role": "member",
+   "path": "src/store-api/src/region_request.rs",
+   "created_at": "2026-12-23T11:23:09Z",
+   "body": "`with_partition_expr` currently has no callers and now defaults to empty requirements, while repartition staging always requires object storage. A future staging caller using this constructor could bypass the new requirement without noticing. Could we either remove the unused constructor or document/require the requirements explicitly?"
+  },
+  {
+   "role": "member",
+   "path": "src/mito2/src/engine/staging_test.rs",
+   "created_at": "2026-12-23T11:23:11Z",
+   "body": "The new rejection test is gated off when `test-shared-fs-region-migration` is enabled. Both `datanode` and `tests-integration` enable that feature in their dev-dependencies, so `cargo nextest run --workspace` compiles this test out and workspace CI does not execute it. It still runs with `cargo nextest run -p mito2`, but could we ensure CI covers this regression or document the gap?"
+  }
+ ],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-14T16:17:42Z",
+   "body": "\nDone — gated `test_enter_staging_rejects_file_storage_when_object_storage_required` with `#[cfg(not(feature = \"test-shared-fs-region-migration\"))]` matching `test_open_requirement_rejects_fs_object_store` in `opener.rs`.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-15T07:35:30Z",
+   "body": "Looks GTM!\r\n@WenyXu  Please take a look."
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-15T07:37:17Z",
+   "body": "@pcbeingused33 \r\nThanks for fixing the test gate. Could we simplify this by setting `RegionRequirements::object_storage()` directly when the datanode builds `EnterStagingRequest` in `src/datanode/src/heartbeat/handler/enter_staging.rs`?\r\n\r\nRepartition is the only sender of `EnterStagingRegions` today. Both the surviving and absorbed regions need the check, so we can drop the new `requirements` field from the heartbeat instruction and keep the check in Mito before any staging mutation. That also protects an upgraded datanode if it receives an instruction without the field."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-17T00:42:50Z",
+   "body": "\n@killme2008 Done in 5a061a417: the datanode handler sets `RegionRequirements::object_storage()` when it builds `EnterStagingRequest`, and the `requirements` field is gone from the heartbeat instruction (`instruction.rs` and the metasrv file are identical to main again). The check stays in Mito before any staging mutation. A new handler test sends an instruction without the field and asserts the request carries the requirement. The two existing handler tests run real mito on a local FS, so datanode's mito2 dev-dependency now enables `test-shared-fs-region-migration`, as `tests-integration` already does.\n\n@WenyXu Thanks for the ablations.\n- 1002 vs 1004: agreed, the claim and the table row are dropped from the description. Propagating the child status through `Collect` is left out of this PR.\n- Absorbed-region instruction: there is no per-branch requirement anymore. Both directives go through the same handler, which sets it unconditionally.\n- Wire compatibility: there is no wire change anymore, so no compatibility case is needed.\n- Nits: \"at allocate\" is now \"at allocation\". The repeated paths in metasrv are gone with the field. In 37146281b the open path and the enter-staging handler share one helper for the check and its message (`ensure_object_store_requirements` in `opener.rs`), imported with `use`, and the new datanode test imports `RegionRequirements`.\n\nThis comment was drafted with Claude Code.\n\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-20T10:38:24Z",
+   "body": "\n@killme2008 Merged main into the branch (no rebase, to keep the history you reviewed) and resolved the conflict in `staging_test.rs`. The three new `EnterStagingRequest` literals in `remap_manifests_test.rs` now set `requirements: RegionRequirements::empty()`, and both nits are applied: a struct literal in the datanode test, and the comment in `handle_enter_staging.rs` is gone. The last commit makes `staging_test.rs` use the `RegionRequirements` import everywhere: with `test-shared-fs-region-migration` enabled, clippy reported it as unused.\n\nThis comment was drafted with Claude Code.\n\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-23T21:08:15Z",
+   "body": "@WenyXu Thanks for the review. All three are addressed in c0d1be144:\n\n- The predicate is now `supports_object_storage_requirement`, and the opener tests are named `test_object_storage_requirement_*`.\n- `EnterStagingRequest::with_partition_expr` is removed, so every caller has to spell out `requirements`. Main has since gained one use of it, in a `worker/pending.rs` test; that test now builds the struct directly.\n- The CI gap is documented on the rejection test: `cargo nextest run --workspace` compiles it out, and `cargo nextest run -p mito2` runs it. Covering it in CI needs a separate step that builds mito2 without `test-shared-fs-region-migration`. I left that out because of the extra build time, but can add it if you want it.\n\nI also merged main and resolved an import conflict in `handle_enter_staging.rs`. A new `EnterStagingRequest` literal in `scheduler_test.rs` needed the `requirements` field to compile.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

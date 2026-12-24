@@ -1,0 +1,62 @@
+{
+ "repo": "docker/docker-agent",
+ "number": 5306,
+ "url": "https://github.com/docker/docker-agent/pull/5306",
+ "title": "fix(fetch): decode non-UTF-8 text responses",
+ "merged_at": "2026-12-24T12:47:29Z",
+ "files": [
+  {
+   "filename": "cmd/wasm/README.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -110,6 +110,7 @@ task build-wasm-small  # writes cmd/wasm/web/docker-agent.wasm\n | `${...}` | JavaScript | `${env.NAME}` and bound `${name}` placeholders; any other expression stays as text |\n | `code_mode_tools` | yes | no |\n | Builtin hooks | see *Limits* | the same, without `add_context` |\n+| `fetch` of non-UTF-8 text | converted to UTF-8 | returned as is |\n | Config versions | all | the current one |\n | models.dev catalog | embedded | none: context limits, costs and capabilities are unknown |\n "
+  },
+  {
+   "filename": "docs/tools/fetch/index.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -9,7 +9,7 @@ canonical: https://docs.docker.com/ai/docker-agent/tools/fetch/\n \n ## Overview\n \n-The fetch tool lets agents retrieve content from one or more HTTP/HTTPS URLs. It is **read-only** — only `GET` requests are supported. The tool respects `robots.txt`, limits response size (1 MB per URL), and can return content as plain text, Markdown (converted from HTML), or raw HTML.\n+The fetch tool lets agents retrieve content from one or more HTTP/HTTPS URLs. It is **read-only** — only `GET` requests are supported. The tool respects `robots.txt`, limits response size (1 MB per URL), and can return content as plain text, Markdown (converted from HTML), or raw HTML. Text responses in other character encodings are converted to UTF-8.\n \n > [!NOTE]\n > **GET only**"
+  },
+  {
+   "filename": "e2e/dependencies_test.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -243,6 +243,7 @@ func TestWasmSmallBinaryDependencies(t *testing.T) {\n \t\t\"github.com/aws/aws-sdk-go-v2\",\n \t\t\"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp\",\n \t\t\"golang.org/x/image/webp\",\n+\t\t\"golang.org/x/net/html/charset\",\n \t\t\"image/jpeg\",\n \t\t\"image/png\",\n \t\t\"google.golang.org/genai\","
+  },
+  {
+   "filename": "pkg/tools/builtin/fetch/decode.go",
+   "status": "added",
+   "additions": 58,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,58 @@\n+//go:build !js || !wasm || !docker_agent_wasm_small\n+\n+package fetch\n+\n+import (\n+\t\"bytes\"\n+\t\"strings\"\n+\t\"unicode/utf8\"\n+\n+\t\"golang.org/x/net/html/charset\"\n+)\n+\n+// decodeBody converts a text/* body to UTF-8. Other media types are returned\n+// unchanged.\n+func decodeBody(body []byte, contentType string) string {\n+\tmediaType := strings.ToLower(contentType)\n+\tif !strings.HasPrefix(mediaType, \"text/\") {\n+\t\treturn string(body)\n+\t}\n+\n+\tsniffed := body\n+\tif !strings.HasPrefix(mediaType, \"text/html\") {\n+\t\t// A <meta> tag only declares the encoding of an HTML document: hide\n+\t\t// the tags that other text quotes.\n+\t\tsniffed = bytes.ReplaceAll(body, []byte(\"<\"), []byte(\" \"))\n+\t}\n+\tenc, name, certain := charset.DetermineEncoding(sniffed, contentType)\n+\t// \"replacement\" would discard the whole body.\n+\tif name == \"utf-8\" || name == \"replacement\" {\n+\t\treturn string(body)\n+\t}\n+\t// Without a BOM or a charset in the header, the encoding is a guess based\n+\t// on the first 1024 bytes: don't let it garble a body that is valid UTF-8.\n+\tif !certain && isUTF8(body) {\n+\t\treturn string(body)\n+\t}\n+\n+\tdecoded, err := enc.NewDecoder().Bytes(body)\n+\tif err != nil {\n+\t\treturn string(body)\n+\t}\n+\treturn strings.TrimPrefix(string(decoded), \"\\ufeff\")\n+}\n+\n+func isUTF8(body []byte) bool {\n+\tif len(body) == maxBodySize {\n+\t\t// The size limit may have cut the last rune.\n+\t\tfor i := 1; i < utf8.UTFMax; i++ {\n+\t\t\tif tail := body[len(body)-i:]; utf8.RuneStart(tail[0]) {\n+\t\t\t\tif !utf8.FullRune(tail) {\n+\t\t\t\t\tbody = body[:len(body)-i]\n+\t\t\t\t}\n+\t\t\t\tbreak\n+\t\t\t}\n+\t\t}\n+\t}\n+\treturn utf8.Valid(body)\n+}"
+  },
+  {
+   "filename": "pkg/tools/builtin/fetch/decode_small.go",
+   "status": "added",
+   "additions": 9,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,9 @@\n+//go:build js && wasm && docker_agent_wasm_small\n+\n+package fetch\n+\n+// decodeBody returns the body unchanged in the small browser build: the\n+// encoding tables don't fit its size budget.\n+func decodeBody(body []byte, _ string) string {\n+\treturn string(body)\n+}"
+  },
+  {
+   "filename": "pkg/tools/builtin/fetch/fetch.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -34,6 +34,8 @@ type headerExpander interface {\n \n const (\n \tToolNameFetch = types.ToolNameFetch\n+\n+\tmaxBodySize = 1 << 20 // 1MB\n )\n \n type ToolSet struct {\n@@ -256,14 +258,13 @@ func (h *fetchHandler) fetchURL(ctx context.Context, client *http.Client, urlStr\n \tresult.ContentType = resp.Header.Get(\"Content-Type\")\n \n \t// Read response body\n-\tmaxSize := int64(1 << 20) // 1MB\n-\tbody, err := io.ReadAll(io.LimitReader(resp.Body, maxSize))\n+\tbody, err := io.ReadAll(io.LimitReader(resp.Body, maxBodySize))\n \tif err != nil {\n \t\tresult.Error = fmt.Sprintf(\"failed to read response body: %v\", err)\n \t\treturn result\n \t}\n \n-\tresult.Body = string(body)\n+\tresult.Body = decodeBody(body, result.ContentType)\n \tif fmtHandler.convertFromHTML != nil && strings.Contains(result.ContentType, \"text/html\") {\n \t\tresult.Body = fmtHandler.convertFromHTML(result.Body)\n \t}"
+  },
+  {
+   "filename": "pkg/tools/builtin/fetch/fetch_test.go",
+   "status": "modified",
+   "additions": 62,
+   "deletions": 0,
+   "patch": "@@ -9,6 +9,7 @@ import (\n \t\"net/http/httptest\"\n \tneturl \"net/url\"\n \t\"strconv\"\n+\t\"strings\"\n \t\"sync/atomic\"\n \t\"testing\"\n \t\"time\"\n@@ -375,6 +376,67 @@ func TestFetch_Text(t *testing.T) {\n \tassert.Contains(t, result.Output, \"Hello docker agent\")\n }\n \n+func TestFetch_DecodesCharset(t *testing.T) {\n+\tt.Parallel()\n+\n+\tlongASCII := strings.Repeat(\"a\", 2048)\n+\ttests := []struct {\n+\t\tname        string\n+\t\tcontentType string\n+\t\tformat      string\n+\t\tbody        string\n+\t\twant        string\n+\t}{\n+\t\t{\"header charset as text\", \"text/html; charset=iso-8859-1\", \"text\", \"<p>caf\\xe9</p>\", \"café\"},\n+\t\t{\"header charset as markdown\", \"text/html; charset=iso-8859-1\", \"markdown\", \"<p>caf\\xe9</p>\", \"café\"},\n+\t\t{\"header charset as html\", \"text/html; charset=iso-8859-1\", \"html\", \"<p>caf\\xe9</p>\", \"<p>café</p>\"},\n+\t\t{\"plain text\", \"text/plain; charset=Shift_JIS\", \"text\", \"\\x93\\xfa\\x96\\x7b\", \"日本\"},\n+\t\t{\"meta charset\", \"text/html\", \"html\", `<meta charset=\"windows-1251\"><p>` + \"\\xcc\\xe8\\xf0</p>\", `<meta charset=\"windows-1251\"><p>Мир</p>`},\n+\t\t{\"UTF-16 BOM\", \"text/plain\", \"text\", \"\\xff\\xfeh\\x00\\xe9\\x00\", \"hé\"},\n+\t\t{\"undeclared legacy charset\", \"text/plain\", \"text\", \"caf\\xe9\", \"café\"},\n+\t\t{\"plain text quoting a meta charset\", \"text/plain\", \"text\", `<meta charset=\"utf-8\"> caf` + \"\\xe9\", `<meta charset=\"utf-8\"> café`},\n+\t\t{\"declared UTF-8\", \"text/plain; charset=utf-8\", \"text\", \"café\", \"café\"},\n+\t\t{\"undeclared UTF-8 after the sniffed prefix\", \"text/plain\", \"text\", longASCII + \"café\", longASCII + \"café\"},\n+\t\t{\"stale meta charset on UTF-8\", \"text/html\", \"html\", `<meta charset=\"iso-8859-1\">café`, `<meta charset=\"iso-8859-1\">café`},\n+\t\t{\"unsupported charset\", \"text/plain; charset=hz-gb-2312\", \"text\", \"hello\", \"hello\"},\n+\t\t{\"not text\", \"application/octet-stream\", \"text\", \"caf\\xe9\", \"caf\\xe9\"},\n+\t}\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\t\t\turl := runHTTPServer(t, func(w http.ResponseWriter, _ *http.Request) {\n+\t\t\t\tw.Header().Set(\"Content-Type\", tt.contentType)\n+\t\t\t\tfmt.Fprint(w, tt.body)\n+\t\t\t})\n+\n+\t\t\tresult, err := newFetchToolForTest().handler.CallTool(t.Context(), ToolArgs{\n+\t\t\t\tURLs:   []string{url},\n+\t\t\t\tFormat: tt.format,\n+\t\t\t})\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\t_, body, found := strings.Cut(result.Output, \"\\n\\n\")\n+\t\t\trequire.True(t, found)\n+\t\t\tassert.Equal(t, tt.want, body)\n+\t\t})\n+\t}\n+}\n+\n+func TestFetch_KeepsUTF8CutBySizeLimit(t *testing.T) {\n+\tt.Parallel()\n+\turl := runHTTPServer(t, func(w http.ResponseWriter, _ *http.Request) {\n+\t\tw.Header().Set(\"Content-Type\", \"text/plain\")\n+\t\tfmt.Fprint(w, strings.Repeat(\"a\", 1<<20-3)+\"é€\")\n+\t})\n+\n+\tresult, err := newFetchToolForTest().handler.CallTool(t.Context(), ToolArgs{\n+\t\tURLs:   []string{url},\n+\t\tFormat: \"text\",\n+\t})\n+\trequire.NoError(t, err)\n+\tassert.True(t, strings.HasSuffix(result.Output, \"aé\\xe2\"))\n+}\n+\n func runHTTPServer(t *testing.T, handler http.HandlerFunc) string {\n \tt.Helper()\n "
+  }
+ ],
+ "test_files": [
+  "e2e/dependencies_test.go",
+  "pkg/tools/builtin/fetch/fetch_test.go"
+ ]
+}

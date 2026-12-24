@@ -1,0 +1,46 @@
+{
+ "repo": "bytedance/deer-flow",
+ "number": 9116,
+ "url": "https://github.com/bytedance/deer-flow/pull/9116",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-10T02:55:27Z",
+   "body": "Reviewed at head 8b9d4913. I ran the PR's test file from the head tree against both the base and head versions of generate.py: the three new cases fail on main with `cannot write mode I;16 as JPEG` and all 20 pass at the head, so the fix is verified red/green. A full-range 256x256 gradient covering all values 0..65535 embeds as JPEG-L with extrema (0,255) and value v maps to v//256 (32768 stays 128), so no contrast is crushed; `I;16L` is covered by the `startswith` check; `ruff format --check` is clean. One shape of the same input class is left broken, detailed inline: an `I;16` image carrying a PNG transparency key matches the alpha branch first and ends up a fully opaque white slide. That behavior is pre-existing on main, not a regression of this diff, but the fix's branch order is exactly what routes it away from the new scaling. Coordination note: sibling PR #9115 fixes the same issue #9112 and additionally scales 32-bit `I` and normalizes float `F` (I confirmed at this head that both still raise `cannot write mode ... as JPEG`, as this PR's body documents; signed 16-bit TIFFs also reopen as `I`, so they stay in the crashing set). The two PRs touch the same elif chain and will conflict, and `I`/`F` coverage differs between them."
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-10T03:07:15Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "skills/public/ppt-generation/scripts/generate.py",
+   "created_at": "2026-12-10T02:55:27Z",
+   "body": "Branch order note: an `I;16` image carrying a transparency key (16-bit grayscale PNG with a `tRNS` chunk) matches the `\"A\" in img.getbands() or \"transparency\" in img.info` branch first, so it never reaches this scaling and goes through `img.convert(\"RGBA\")`, which clamps 16-bit values above 255 to white and silently drops the key. Reproduced at this head: a 64x64 `I;16` PNG with the left half at value 5000 (gray 19 once scaled) and the right half at the key 32768, saved with `transparency=32768`, embeds as RGBA with every pixel (255,255,255,255) — the slide becomes a fully opaque white rectangle, i.e. content is lost silently instead of erroring. Same result on `main`, so this is pre-existing rather than a regression of this diff, but it is the same 16-bit-grayscale input class this PR targets and the alpha branch is one line above the new `elif`. Suggest scaling `I;16` to 8-bit before (or inside) the alpha branch and re-applying the remapped key before `convert(\"RGBA\")`, plus adding a tRNS case to the new parametrize list."
+  },
+  {
+   "role": "author",
+   "path": "skills/public/ppt-generation/scripts/generate.py",
+   "created_at": "2026-12-10T03:07:15Z",
+   "body": "Fixed in the latest commit: `I;16` images are now scaled before the alpha check, and the transparency key is matched against the 16-bit values, so a pixel that only shares the key's 8-bit gray stays opaque. Added a test for the `tRNS` case.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ],
+ "comments": [
+  {
+   "role": "none",
+   "created_at": "2026-12-10T05:49:07Z",
+   "body": "Hi @pcbeingused33 — we both opened a fix for #9115/#9112's high-bit-depth slide image problem within minutes of each other (#9115 mine, #9116 yours), and reviewer @willem-bd noted the two PRs edit the same `elif` chain with different semantics. Just flagging so we don't land conflicting behavior.\n\nMy #9115 now uses a single unified path: `img.convert(\"F\")` then min/max normalization via `getextrema()`. This covers all the modes yours handles (`I;16`, `I;16B`, `I;16L`) **and** `I` and `F`, so it also fixes 32-bit `I` values above 65535 and signed float data that would otherwise collapse to black/white. Reviewer confirmed the earlier fixed-`/256` approach in my first commit was insufficient, which is why I switched to actual-range scaling.\n\nGiven the overlap, I'd suggest we converge on one PR to avoid a messy second merge. Happy to let you take it over if you prefer — just say so and I'll close #9115 and add my test cases to yours. Otherwise, if you're good with it, aligning your branch to the unified approach in #9115 (commit `98d3ec7`) would make the two consistent. Either way, no hard feelings — just want whichever lands to be correct."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-10T11:45:45Z",
+   "body": "Thanks for flagging this, and #9115 was opened first.\n\nI'd rather not switch #9116 to min/max normalization. For `I;16` the mode already gives the value range, and stretching each image to its own extrema changes its exposure: a low-contrast scan with values between 30000 and 32000 would come out as pure black and white, while the fixed scale keeps it as the mid-gray it is. That is also why #9116 leaves `I` and `F` alone, since their range isn't given by the mode and the right scaling is a judgment call.\n\nOne thing to check if #9115 is the one that goes in: an `I;16` image with a `tRNS` key takes the alpha branch before reaching the new `elif`, so it needs separate handling.\n\nWhich behavior to take is the maintainers' call. @willem-bd, would you prefer the narrow `I;16` fix here or the broader normalization in #9115? Either is fine to land, as long as it's only one of them.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

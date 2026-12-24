@@ -1,0 +1,47 @@
+{
+ "repo": "docker/docker-agent",
+ "number": 5298,
+ "url": "https://github.com/docker/docker-agent/pull/5298",
+ "title": "fix(bedrock): omit sampling parameters for Claude Opus 4.7+",
+ "merged_at": "2026-12-24T12:47:29Z",
+ "files": [
+  {
+   "filename": "docs/providers/bedrock/index.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -169,6 +169,8 @@ Docker Agent recognizes these models (including Bedrock-style IDs) and transpare\n > **Temperature, top_p and top_k**\n >\n > Bedrock Claude suppresses `temperature`, `top_p` and `top_k` while extended thinking is active — Anthropic requires `temperature=1.0` internally.\n+>\n+> Claude Opus 4.7 and 4.8 reject these parameters in every mode, so they are never sent for those models. Disabling thinking does not restore them.\n \n ### Claude 5.x models\n "
+  },
+  {
+   "filename": "pkg/model/provider/anthropic/capabilities.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 5,
+   "patch": "@@ -81,11 +81,7 @@ func checksThinkingPrefix(model string) bool {\n }\n \n func rejectsSampling(model string) bool {\n-\tif _, ok := modelinfo.LookupClaude5(model); ok {\n-\t\treturn true\n-\t}\n-\tm, ok := parseClaudeModel(model)\n-\treturn ok && (m.atLeast(\"opus\", 4, 7) || m.atLeast(\"sonnet\", 5, 0) || m.atLeast(\"haiku\", 5, 0) || m.family == \"fable\" || m.family == \"mythos\")\n+\treturn modelinfo.RejectsSampling(model)\n }\n \n func supportsProgressUpdates(model string) bool {"
+  },
+  {
+   "filename": "pkg/model/provider/bedrock/client.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 6,
+   "patch": "@@ -271,19 +271,20 @@ func (c *Client) buildInferenceConfig(thinkingEnabled bool) *types.InferenceConf\n \n \t// Temperature and TopP cannot be set when extended thinking is enabled\n \t// (Claude requires temperature=1.0 which is the default when thinking is on).\n-\t// Claude 5.x rejects them in every mode.\n-\tif _, isClaude5 := modelinfo.LookupClaude5(c.ModelConfig.Model); isClaude5 {\n+\t// Opus 4.7+ and Claude 5.x reject them in every mode.\n+\tswitch {\n+\tcase modelinfo.RejectsSampling(c.ModelConfig.Model):\n \t\tif c.ModelConfig.Temperature != nil || c.ModelConfig.TopP != nil {\n-\t\t\tslog.Debug(\"Bedrock: Claude 5.x rejects sampling parameters, ignoring temperature/top_p\", \"model\", c.ModelConfig.Model)\n+\t\t\tslog.Debug(\"Bedrock: model rejects sampling parameters, ignoring temperature/top_p\", \"model\", c.ModelConfig.Model)\n \t\t}\n-\t} else if !thinkingEnabled {\n+\tcase !thinkingEnabled:\n \t\tif c.ModelConfig.Temperature != nil {\n \t\t\tcfg.Temperature = new(float32(*c.ModelConfig.Temperature))\n \t\t}\n \t\tif c.ModelConfig.TopP != nil {\n \t\t\tcfg.TopP = new(float32(*c.ModelConfig.TopP))\n \t\t}\n-\t} else if c.ModelConfig.Temperature != nil || c.ModelConfig.TopP != nil {\n+\tcase c.ModelConfig.Temperature != nil || c.ModelConfig.TopP != nil:\n \t\tslog.Debug(\"Bedrock extended thinking enabled, ignoring temperature/top_p settings\")\n \t}\n \n@@ -411,7 +412,7 @@ func (c *Client) buildAdditionalModelRequestFields() document.Interface {\n \tclaude5, isClaude5 := modelinfo.LookupClaude5(c.ModelConfig.Model)\n \n \t// Forward top_k from provider_opts (Anthropic on Bedrock supports it)\n-\tif topK, ok := providerutil.GetProviderOptInt64(c.ModelConfig.ProviderOpts, \"top_k\"); ok && !isClaude5 && !c.isThinkingEnabled() {\n+\tif topK, ok := providerutil.GetProviderOptInt64(c.ModelConfig.ProviderOpts, \"top_k\"); ok && !modelinfo.RejectsSampling(c.ModelConfig.Model) && !c.isThinkingEnabled() {\n \t\tfields[\"top_k\"] = topK\n \t\tslog.Debug(\"Bedrock provider_opts: set top_k\", \"value\", topK)\n \t}"
+  },
+  {
+   "filename": "pkg/model/provider/bedrock/client_test.go",
+   "status": "modified",
+   "additions": 45,
+   "deletions": 0,
+   "patch": "@@ -1562,6 +1562,51 @@ func TestBuildRequest_Claude5(t *testing.T) {\n \t}\n }\n \n+func TestBuildRequest_RejectsSampling(t *testing.T) {\n+\tt.Parallel()\n+\n+\tcases := []struct {\n+\t\tname           string\n+\t\tmodel          string\n+\t\trejectSampling bool\n+\t}{\n+\t\t{name: \"opus 4.7 regional\", model: \"us.anthropic.claude-opus-4-7-v1\", rejectSampling: true},\n+\t\t{name: \"opus 4.7 dated\", model: \"anthropic.claude-opus-4-7-20260401-v1:0\", rejectSampling: true},\n+\t\t{name: \"opus 4.8 global\", model: \"global.anthropic.claude-opus-4-8-v1:0\", rejectSampling: true},\n+\t\t{name: \"opus 4.6 still accepts sampling\", model: \"us.anthropic.claude-opus-4-6-v1\", rejectSampling: false},\n+\t\t{name: \"sonnet 4.6 still accepts sampling\", model: \"us.anthropic.claude-sonnet-4-6-v1\", rejectSampling: false},\n+\t}\n+\n+\tfor _, tc := range cases {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\n+\t\t\tclient := bedrockThinkingClient(tc.model, nil)\n+\t\t\tclient.ModelConfig.Temperature = new(0.2)\n+\t\t\tclient.ModelConfig.TopP = new(0.9)\n+\t\t\tclient.ModelConfig.ProviderOpts = map[string]any{\"top_k\": 5}\n+\n+\t\t\tcfg := client.buildInferenceConfig(client.isThinkingEnabled())\n+\t\t\tfields := map[string]any{}\n+\t\t\tif result := client.buildAdditionalModelRequestFields(); result != nil {\n+\t\t\t\tfields = decodeRequestFields(t, result)\n+\t\t\t}\n+\n+\t\t\tif tc.rejectSampling {\n+\t\t\t\tassert.Nil(t, cfg.Temperature)\n+\t\t\t\tassert.Nil(t, cfg.TopP)\n+\t\t\t\tassert.NotContains(t, fields, \"top_k\")\n+\t\t\t} else {\n+\t\t\t\trequire.NotNil(t, cfg.Temperature)\n+\t\t\t\tassert.InDelta(t, 0.2, *cfg.Temperature, 0.001)\n+\t\t\t\trequire.NotNil(t, cfg.TopP)\n+\t\t\t\tassert.InDelta(t, 0.9, *cfg.TopP, 0.001)\n+\t\t\t\tassert.InDelta(t, 5, fields[\"top_k\"], 0)\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n func TestCreateChatCompletionStream_Claude5RejectsFinalAssistantPrefill(t *testing.T) {\n \tt.Parallel()\n "
+  },
+  {
+   "filename": "pkg/modelinfo/modelinfo.go",
+   "status": "modified",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -197,6 +197,49 @@ func RejectsTokenThinking(modelID string) bool {\n \treturn isAdaptiveOnlyOpus(modelID)\n }\n \n+// RejectsSampling reports whether an Anthropic Claude model rejects sampling\n+// parameters (temperature, top_p, top_k) in every mode, even when extended\n+// thinking is disabled.\n+//\n+// Applies to every model in the Claude 5.x table ([LookupClaude5]), Claude\n+// Opus 4.7+, and the Claude 5+ families (Opus/Sonnet/Haiku 5+, Fable, Mythos).\n+// Bare, gateway-qualified, Bedrock, and Vertex identifiers are all recognised.\n+func RejectsSampling(modelID string) bool {\n+\tif _, ok := LookupClaude5(modelID); ok {\n+\t\treturn true\n+\t}\n+\tm := normalize(modelID)\n+\tif bare, ok := bedrockClaudeModelName(m); ok {\n+\t\tm = bare\n+\t}\n+\tm, _, _ = strings.Cut(m, \"@\")\n+\trest, ok := strings.CutPrefix(m, \"claude-\")\n+\tif !ok {\n+\t\treturn false\n+\t}\n+\tfamily, rest, _ := strings.Cut(rest, \"-\")\n+\tmajor, w := leadingInt(rest)\n+\tif w == 0 || w > 2 {\n+\t\treturn false\n+\t}\n+\tvar minor int\n+\tif rest = rest[w:]; rest != \"\" && (rest[0] == '-' || rest[0] == '.') {\n+\t\tif n, mw := leadingInt(rest[1:]); mw > 0 && mw <= 2 {\n+\t\t\tminor = n\n+\t\t}\n+\t}\n+\tswitch family {\n+\tcase \"opus\":\n+\t\treturn major > 4 || (major == 4 && minor >= 7)\n+\tcase \"sonnet\", \"haiku\":\n+\t\treturn major >= 5\n+\tcase \"fable\", \"mythos\":\n+\t\treturn true\n+\tdefault:\n+\t\treturn false\n+\t}\n+}\n+\n // SupportsAdaptiveThinking reports whether an Anthropic Claude model accepts\n // adaptive extended thinking (`thinking.type=adaptive`) together with the\n // `output_config.effort` parameter."
+  }
+ ],
+ "test_files": [
+  "pkg/model/provider/bedrock/client_test.go"
+ ]
+}

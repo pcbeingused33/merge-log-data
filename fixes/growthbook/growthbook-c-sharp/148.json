@@ -1,0 +1,34 @@
+{
+ "repo": "growthbook/growthbook-c-sharp",
+ "number": 148,
+ "url": "https://github.com/growthbook/growthbook-c-sharp/pull/148",
+ "title": "fix: don't abort an evaluation when the URL is invalid",
+ "merged_at": "2026-12-24T07:46:59Z",
+ "files": [
+  {
+   "filename": "GrowthBook.Tests/MultiUser/GrowthBookClientTests.cs",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -470,6 +470,35 @@ public async Task SetTrackingCallback_IsInvokedOnExperimentEval()\n         trackedExperiment.Key.Should().Be(\"dark-mode\");\n     }\n \n+    [Theory]\n+    [InlineData(\"http://[invalid\", 0, true)]\n+    [InlineData(\"http://[invalid?my-exp=1\", 1, false)]\n+    [InlineData(\"/pricing?my-exp=1\", 1, false)]\n+    public async Task Run_WithAnInvalidOrRelativeUrl_StillAssignsAVariation(string url, int expectedVariation, bool expectedHashUsed)\n+    {\n+        using var client = CreateClient();\n+        await client.InitializeAsync();\n+\n+        var trackedCount = 0;\n+        client.SetTrackingCallback((exp, res) => trackedCount++);\n+\n+        // Every hashed user lands in variation 0, so variation 1 can only come from the query string.\n+        var experiment = new Experiment\n+        {\n+            Key = \"my-exp\",\n+            Variations = new JArray(\"control\", \"treatment\"),\n+            Weights = new List<double> { 1, 0 }\n+        };\n+\n+        var result = client.Run(experiment,\n+            new UserContext { Attributes = JObject.Parse(\"{\\\"id\\\": \\\"user-1\\\"}\"), Url = url });\n+\n+        result.InExperiment.Should().BeTrue();\n+        result.VariationId.Should().Be(expectedVariation);\n+        result.HashUsed.Should().Be(expectedHashUsed);\n+        trackedCount.Should().Be(expectedHashUsed ? 1 : 0, \"a query string override is not a real exposure\");\n+    }\n+\n     [Fact]\n     public async Task GetFeature_WithAJsonNullValue_ReturnsTheFallback()\n     {"
+  },
+  {
+   "filename": "GrowthBook.Tests/StandardTests/UtilitiesTests/GetQueryStringOverrideTests.cs",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 0,
+   "patch": "@@ -34,4 +34,19 @@ public void GetQueryStringOverride(GetQueryStringOverrideTestCase testCase)\n \n         actualResult.Should().Be(testCase.ExpectedResult, \"because the override should function correctly\");\n     }\n+\n+    [Theory]\n+    [InlineData(\"not-a-valid-url\", null)]\n+    [InlineData(\"http://[invalid?my-exp=1\", 1)]\n+    [InlineData(\"http://example.com:notaport?my-exp=1\", 1)]\n+    [InlineData(\"example.com/pricing?my-exp=1\", 1)]\n+    [InlineData(\"/pricing?my-exp=1\", 1)]\n+    [InlineData(\"/pricing?my-exp=1#plans\", 1)]\n+    [InlineData(\"/pricing#plans\", null)]\n+    public void GetQueryStringOverride_InvalidOrRelativeUrl_ReadsTheTextAfterTheQuestionMark(string url, int? expected)\n+    {\n+        var actualResult = ExperimentUtilities.GetQueryStringOverride(\"my-exp\", url, 2);\n+\n+        actualResult.Should().Be(expected, \"because the URL is not parsed, only its query string is read\");\n+    }\n }"
+  },
+  {
+   "filename": "GrowthBook/Utilities/ExperimentUtilities.cs",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 3,
+   "patch": "@@ -29,14 +29,17 @@ internal static class ExperimentUtilities\n                 return null;\n             }\n \n-            var res = new Uri(url);\n+            // Read the text after the first '?' instead of parsing the URL, so a malformed or relative\n+            // URL doesn't throw and gives the same override as the JavaScript SDK.\n+            var parts = url.Split('?');\n+            var query = parts.Length > 1 ? parts[1].Split('#')[0] : null;\n \n-            if (res.Query.IsNullOrWhitespace())\n+            if (query.IsNullOrWhitespace())\n             {\n                 return null;\n             }\n \n-            NameValueCollection qs = HttpUtility.ParseQueryString(res.Query);\n+            NameValueCollection qs = HttpUtility.ParseQueryString(query);\n             var variation = qs.Get(id);\n \n             if (variation.IsNullOrWhitespace())"
+  }
+ ],
+ "test_files": [
+  "GrowthBook.Tests/MultiUser/GrowthBookClientTests.cs",
+  "GrowthBook.Tests/StandardTests/UtilitiesTests/GetQueryStringOverrideTests.cs"
+ ]
+}

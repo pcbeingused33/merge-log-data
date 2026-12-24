@@ -15,6 +15,16 @@
    "role": "author",
    "created_at": "2026-12-11T03:20:35Z",
    "body": "Hi, just a gentle ping on this one in case it slipped through. Happy to adjust anything if needed. Thanks!"
+  },
+  {
+   "role": "none",
+   "created_at": "2026-12-24T09:04:13Z",
+   "body": "I tested this against upstream main and found two regressions worth addressing before merging.\n\n**1. Nested `CubeTypeMut` structs stop compiling.**\n\n```rust\n#[derive(CubeType, CubeTypeMut)]\npub struct Inner { pub x: u32 }\n\n#[derive(CubeType, CubeTypeMut)]\npub struct Outer { pub inner: Inner }\n\n#[cube]\npub fn choose(flag: bool, a: Inner, b: Inner) -> Outer {\n    if flag { Outer { inner: a } }\n    else { Outer { inner: b } }\n}\n```\n\nThis compiles on main but fails here with `E0277: InnerExpand: ConstRuntimeAssign<InnerExpand>` because `struct_field_slot` introduces a stronger bound than the existing assignment path.\n\nCould we use `RuntimeAssign` and `witness.init_mut(scope)` instead of `ConstRuntimeAssign` and `T::const_init_mut(scope)`?\n\n**2. The new expansion drops `#[likely_uniform]`.**\n\nI adapted the existing `likely_uniform_if_marks_branch_op` test to return a struct literal. It passes on main but fails here because `if_else_struct_lit_expand` constructs `IfOp` directly. Forwarding `likely_uniform` through the macro and using `new_if_op(scope, cond, likely_uniform)` preserves the attribute.\n\nI tried both changes locally. The nested example compiled, the attribute regression passed, and the existing core/macro unit tests and reordered-field regression remained green.\n\n*Reviewed with assistance from OpenAI Codex.*"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-24T10:21:14Z",
+   "body": "Thanks for testing this. I reproduced the nested case, and both points are fixed:\n\n- Fields are now stored with `RuntimeAssign` / `init_mut`, so nested `CubeTypeMut` structs compile again.\n- `likely_uniform` is forwarded and the op is built with `new_if_op`.\n\nWhile checking, I found two more cases that compile on main but not on this branch: structs with `#[cube(comptime)]` fields, and arms where one borrows a value the other moves. Comptime fields are now cloned and overwritten the way `CubeTypeMut` does it, and the else arm goes through `.or_else`, like the existing expansion.\n\n`tests/struct_if_return.rs` covers all four.\n\nThis comment was drafted with Claude Code.\n"
   }
  ]
 }

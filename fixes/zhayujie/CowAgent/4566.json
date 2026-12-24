@@ -1,0 +1,26 @@
+{
+ "repo": "zhayujie/CowAgent",
+ "number": 4566,
+ "url": "https://github.com/zhayujie/CowAgent/pull/4566",
+ "title": "fix(claude): keep the reply when usage is null",
+ "merged_at": "2026-12-24T12:08:12Z",
+ "files": [
+  {
+   "filename": "models/claudeapi/claude_api_bot.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -332,7 +332,7 @@ def reply_text(self, session: BaiduWenxinSession, retry_count=0, tools=None):\n                     })\n \n             res_content = res_content.strip().replace(\"<|endoftext|>\", \"\")\n-            usage = claude_response.get(\"usage\", {})\n+            usage = claude_response.get(\"usage\", {}) or {}\n             total_tokens = usage.get(\"input_tokens\", 0) + usage.get(\"output_tokens\", 0)\n             completion_tokens = usage.get(\"output_tokens\", 0)\n \n@@ -514,7 +514,7 @@ def call_vision(self, image_url: str, question: str,\n             body = resp.json()\n             text_parts = [b.get(\"text\", \"\") for b in body.get(\"content\", [])\n                           if b.get(\"type\") == \"text\"]\n-            usage = body.get(\"usage\", {})\n+            usage = body.get(\"usage\", {}) or {}\n             return {\n                 \"model\": actual_model,\n                 \"content\": \"\".join(text_parts),\n@@ -852,7 +852,7 @@ def _handle_sync_response(self, request_params):\n             message[\"tool_calls\"] = tool_calls\n \n         # Format response to match OpenAI structure\n-        usage = claude_response.get(\"usage\", {})\n+        usage = claude_response.get(\"usage\", {}) or {}\n         formatted_response = {\n             \"id\": claude_response.get(\"id\", \"\"),\n             \"object\": \"chat.completion\","
+  },
+  {
+   "filename": "tests/test_claude_null_usage.py",
+   "status": "added",
+   "additions": 56,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,56 @@\n+\"\"\"Claude replies must survive a 200 response whose ``usage`` is JSON null.\n+\n+``dict.get(\"usage\", {})`` only defaults when the key is absent, so a null\n+``usage`` reached ``usage.get(...)`` and the AttributeError discarded a reply\n+that had already been parsed.\n+\"\"\"\n+from types import SimpleNamespace\n+from unittest.mock import MagicMock\n+\n+import pytest\n+\n+from models.claudeapi import claude_api_bot\n+\n+MESSAGES = [{\"role\": \"user\", \"content\": \"hi\"}]\n+\n+\n+@pytest.fixture\n+def bot(monkeypatch):\n+    response = MagicMock(status_code=200, text=\"\")\n+    response.json.return_value = {\n+        \"content\": [{\"type\": \"text\", \"text\": \"A cat\"}], \"stop_reason\": \"end_turn\", \"usage\": None,\n+    }\n+    monkeypatch.setattr(claude_api_bot, \"conf\", lambda: {\n+        \"model\": \"claude-sonnet-4-5\", \"claude_api_key\": \"k\",\n+        \"claude_api_base\": \"https://api.anthropic.com/v1\",\n+    })\n+    monkeypatch.setattr(claude_api_bot.requests, \"post\", lambda *args, **kwargs: response)\n+    bot = claude_api_bot.ClaudeAPIBot.__new__(claude_api_bot.ClaudeAPIBot)\n+    bot.sessions = MagicMock()\n+    return bot\n+\n+\n+def _assert_zeroed(usage):\n+    assert (usage[\"prompt_tokens\"], usage[\"completion_tokens\"], usage[\"total_tokens\"]) == (0, 0, 0)\n+\n+\n+def test_reply_text_null_usage(bot):\n+    result = bot.reply_text(SimpleNamespace(messages=MESSAGES, session_id=\"s\"))\n+\n+    assert result == {\"total_tokens\": 0, \"completion_tokens\": 0, \"content\": \"A cat\"}\n+    bot.sessions.clear_session.assert_not_called()\n+\n+\n+def test_call_vision_null_usage(bot):\n+    result = bot.call_vision(\"https://example.com/img.png\", \"describe\")\n+\n+    assert result.get(\"content\") == \"A cat\", result\n+    _assert_zeroed(result[\"usage\"])\n+\n+\n+def test_call_with_tools_null_usage(bot):\n+    result = bot.call_with_tools(MESSAGES, stream=False)\n+\n+    assert \"choices\" in result, result\n+    assert result[\"choices\"][0][\"message\"][\"content\"] == \"A cat\"\n+    _assert_zeroed(result[\"usage\"])"
+  }
+ ],
+ "test_files": [
+  "tests/test_claude_null_usage.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "lancedb/lancedb-go",
+ "number": 70,
+ "url": "https://github.com/lancedb/lancedb-go/pull/70",
+ "title": "fix(index): let IndexTypeAuto build scalar indexes",
+ "merged_at": "2026-12-24T08:17:32Z",
+ "files": [
+  {
+   "filename": "pkg/internal/index.go",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 4,
+   "patch": "@@ -144,7 +144,7 @@ func (t *Table) createIndexWithStrings(columns []string, indexType contracts.Ind\n \t\tdefer runtime.KeepAlive(languageData)\n \t}\n \tvar errorMessage *byte\n-\tcode := api.TableCreateIndex(t.handle, columnPtrs, uintptr(len(columns)), indexTypeToNative(indexType), options, &errorMessage)\n+\tcode := api.TableCreateIndex(t.handle, columnPtrs, uintptr(len(columns)), indexTypeToNative(indexType, options), options, &errorMessage)\n \treturn check(api, code, errorMessage, \"failed to create index\")\n }\n \n@@ -369,7 +369,7 @@ func boolInt(value bool) int32 {\n \treturn 0\n }\n \n-func indexTypeToNative(indexType contracts.IndexType) int32 {\n+func indexTypeToNative(indexType contracts.IndexType, options *native.IndexOptions) int32 {\n \tswitch indexType {\n \tcase contracts.IndexTypeIvfPq:\n \t\treturn native.IndexIVFPQ\n@@ -388,13 +388,26 @@ func indexTypeToNative(indexType contracts.IndexType) int32 {\n \tcase contracts.IndexTypeFts:\n \t\treturn native.IndexFTS\n \tcase contracts.IndexTypeAuto:\n-\t\t// v0.1.2 mapped Auto to the vector IVF-PQ path.\n-\t\treturn native.IndexIVFPQ\n+\t\t// Native Auto picks IVF-PQ for vectors and BTree for scalars, but it\n+\t\t// ignores the tuning options, so requests that set any stay on IVF-PQ.\n+\t\tif hasIVFPQOptions(options) {\n+\t\t\treturn native.IndexIVFPQ\n+\t\t}\n+\t\treturn native.IndexAuto\n \tdefault:\n \t\treturn native.IndexIVFPQ\n \t}\n }\n \n+// hasIVFPQOptions reports whether any option used by IVF-PQ is set. Unset\n+// options are -1.\n+func hasIVFPQOptions(options *native.IndexOptions) bool {\n+\treturn options.NumPartitions >= 0 || options.SampleRate >= 0 ||\n+\t\toptions.MaxIterations >= 0 || options.TargetPartitionSize >= 0 ||\n+\t\toptions.NumSubVectors >= 0 || options.NumBits >= 0 ||\n+\t\toptions.DistanceType >= 0\n+}\n+\n func indexTypeStringToGo(indexType string) string {\n \tswitch strings.ToUpper(indexType) {\n \tcase \"IVF_PQ\", \"IVFPQ\":"
+  },
+  {
+   "filename": "pkg/tests/create_index_v2_test.go",
+   "status": "modified",
+   "additions": 53,
+   "deletions": 0,
+   "patch": "@@ -125,6 +125,59 @@ func TestCreateIndexWithParams_IvfPq_FullTuning(t *testing.T) {\n \trequire.True(t, found, \"expected an index named emb_ivfpq; got %v\", indexes)\n }\n \n+// TestCreateIndex_Auto_PicksTypeFromColumn — Auto without tuning builds a\n+// BTree on scalar columns and IVF_PQ on vector columns.\n+func TestCreateIndex_Auto_PicksTypeFromColumn(t *testing.T) {\n+\tcases := []struct {\n+\t\tcolumn, wantType string\n+\t}{\n+\t\t{\"id\", \"BTree\"},\n+\t\t{\"text\", \"BTree\"},\n+\t\t{\"embedding\", \"IvfPq\"},\n+\t}\n+\tfor _, tc := range cases {\n+\t\tt.Run(tc.column, func(t *testing.T) {\n+\t\t\ttable, cleanup := setupIndexBuilderTable(t)\n+\t\t\tdefer cleanup()\n+\n+\t\t\trequire.NoError(t, table.CreateIndex(context.Background(), []string{tc.column}, contracts.IndexTypeAuto))\n+\n+\t\t\tindexes, err := table.GetAllIndexes(context.Background())\n+\t\t\trequire.NoError(t, err)\n+\t\t\trequire.Len(t, indexes, 1)\n+\t\t\trequire.Equal(t, []string{tc.column}, indexes[0].Columns)\n+\t\t\trequire.Equal(t, tc.wantType, indexes[0].IndexType)\n+\t\t})\n+\t}\n+}\n+\n+// TestCreateIndexWithParams_Auto_KeepsVectorTuning — the native Auto index\n+// ignores tuning options, so Auto with any of them set must still build the\n+// requested IVF_PQ index.\n+func TestCreateIndexWithParams_Auto_KeepsVectorTuning(t *testing.T) {\n+\ttable, cleanup := setupIndexBuilderTable(t)\n+\tdefer cleanup()\n+\n+\terr := table.CreateIndexWithParams(\n+\t\tcontext.Background(),\n+\t\t[]string{\"embedding\"},\n+\t\tcontracts.IndexTypeAuto,\n+\t\tcontracts.IndexParams{\n+\t\t\tNumPartitions: u32Ptr(4),\n+\t\t\tDistanceType:  distanceTypePtr(contracts.DistanceTypeCosine),\n+\t\t},\n+\t\t&contracts.CreateIndexOptions{Name: \"emb_auto\"},\n+\t)\n+\trequire.NoError(t, err)\n+\n+\tstats, err := table.IndexStats(context.Background(), \"emb_auto\")\n+\trequire.NoError(t, err)\n+\trequire.NotNil(t, stats)\n+\trequire.Equal(t, \"IvfPq\", stats.IndexType)\n+\trequire.NotNil(t, stats.DistanceType)\n+\trequire.Equal(t, \"cosine\", *stats.DistanceType)\n+}\n+\n // TestCreateIndexWithParams_HnswPq_TuningKnobs — IVF_HNSW_PQ with m /\n // ef_construction / num_sub_vectors set. Smoke-tests the HNSW tuning\n // parameters reach the FFI."
+  }
+ ],
+ "test_files": [
+  "pkg/tests/create_index_v2_test.go"
+ ]
+}

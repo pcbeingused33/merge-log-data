@@ -1,0 +1,157 @@
+{
+ "repo": "versity/versitygw",
+ "number": 2778,
+ "url": "https://github.com/versity/versitygw/pull/2778",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-14T10:00:56Z",
+   "body": "#995 asks for S3-style opaque tokens (AWS answers `400 InvalidArgument: The continuation token provided is incorrect` when a key or an empty value is used as the token). This PR keeps key tokens and fixes the pagination problem from the issue's last comment. Please change `Fixes #995` to `Refs #995` in the description and the commit message, so merging doesn't close the issue."
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-18T23:02:37Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-22T15:48:40Z",
+   "body": "Please update the description for the second commit: `processDir` now skips a directory whose common prefix is not after the marker (this applies to every posix listing with a delimiter, v1 and v2), `DecodeContinuationToken` only decodes canonical base64, and `teardown` lists with `encoding-type=url`."
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-24T13:37:50Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "s3api/utils/utils.go",
+   "created_at": "2026-12-14T09:57:30Z",
+   "body": "This misses invalid UTF-8. `range` yields U+FFFD for an invalid byte, which is inside the accepted range, but `encoding/xml` also replaces invalid bytes with U+FFFD (`r == 0xFFFD && width == 1` in `escapeText`). So the token is left unwrapped and still changes on the way out.\n\nThe gateway stores such keys: `PUT /bucket/caf%E9` answers 200, and posix lists files created on disk with Latin-1 names. On this branch, with keys `a`, `caf\\xe9`, `caf\\xe9s`, `d` and `max-keys=2`:\n\n- page 1: `a`, `caf%E9`, `NextContinuationToken` = `caf` + U+FFFD\n- page 2: `d`, `IsTruncated=false`; `caf\\xe9s` is never listed\n\nWith `a`, `b\\xff`, `c` the key `b\\xff` is listed twice. Same results as on main.\n\nPlease return false when the token is not valid UTF-8 (`utf8.ValidString`), and add `caf\\xe9` and `b\\xff` to the unit tests."
+  },
+  {
+   "role": "contributor",
+   "path": "s3api/controllers/list_objects_v2_xml_token_test.go",
+   "created_at": "2026-12-14T09:58:00Z",
+   "body": "`TestListObjectsV2XMLContinuationToken/noncharacter` fails on macOS: APFS refuses the file name `b\\uFFFF` (`rename ...: illegal byte sequence`), so `go test ./s3api/controllers` is red there. NTFS refuses `\\x01` too.\n\nThis is also the only test under `s3api/` that builds a real posix backend (with a sidecar fallback); the controller tests use `BackendMock`. Please drop this file and add cases to `TestS3ApiController_ListObjectsV2` in `bucket-get_test.go` instead:\n\n- backend returns `NextContinuationToken: \"b\\x01\"` -> the response carries `vgwxml1.YgE`\n- request with `continuation-token=vgwxml1.YgE` -> the backend receives `b\\x01`\n\nThe page-to-page behaviour belongs in an integration test (see my other comment)."
+  },
+  {
+   "role": "contributor",
+   "path": "s3api/controllers/bucket-get.go",
+   "created_at": "2026-12-14T09:58:34Z",
+   "body": "Please add an integration test for this in `tests/integration/ListObjectsV2.go` and register it in `TestListObjectsV2` (`group-tests.go`): put `a`, `b\\x01`, `b-`, `c`, list with `MaxKeys: 2` and `EncodingType: url`, resume with the returned `NextContinuationToken`, and expect `b-` and `c` on the second page with `IsTruncated` false.\n\nGate it with `!ts.conf.azureTests && !ts.conf.windowsTests`: on Azurite every listing answers 500 once a blob with such a name exists (not related to this PR), and NTFS can't store the name. Keep it to `\\x01`; `U+FFFF` and invalid UTF-8 names can't be created on macOS, so leave those to the unit tests."
+  },
+  {
+   "role": "contributor",
+   "path": "s3api/controllers/bucket-get.go",
+   "created_at": "2026-12-14T09:58:58Z",
+   "body": "S3 returns `ContinuationToken` exactly as the request sent it. Here it is rebuilt from the decoded key, so it can differ: `continuation-token=vgwxml1.Yi0` comes back as `b-`. Please echo the query value as received instead of re-encoding the decoded token."
+  },
+  {
+   "role": "contributor",
+   "path": "s3api/utils/utils.go",
+   "created_at": "2026-12-14T09:59:28Z",
+   "body": "On main a key used directly as the token works for every key. With this change a key that starts with `vgwxml1.` followed by valid base64 is decoded instead. With keys `a`, `b\\x01`, `b-`, `c`, `vgwxml1.YgE`, `w`, `x`, the request `continuation-token=vgwxml1.YgE` returns `w`, `x` on main and `b-`, `c`, `vgwxml1.YgE`, `w`, `x` here.\n\nThe description mentions it, but this comment reads as if every plain key still resumes after itself. Please state the exception here, and add a unit test that pins it."
+  },
+  {
+   "role": "contributor",
+   "path": "s3api/utils/utils_test.go",
+   "created_at": "2026-12-14T10:00:07Z",
+   "body": "Please make this table-driven with `assert`, like the other tests in this file (input, expected token, expected decode). The check that `xmlContinuationTokenPrefix` equals `\"vgwxml1.\"` (lines 2258–2260) only compares a constant with its own literal; please remove it. The hand-written XML decode loop is repeated in the controller test; one small helper is enough."
+  },
+  {
+   "role": "contributor",
+   "path": "s3api/utils/utils.go",
+   "created_at": "2026-12-14T10:00:27Z",
+   "body": "Only the azure backend mints `vgw1.` tokens (`azTokenPrefix`), not \"other backends\"; please name it. Also `ContinuationTokenFromXML` doesn't read XML, it decodes the query value: `EncodeContinuationToken` / `DecodeContinuationToken` would say what the pair does."
+  },
+  {
+   "role": "contributor",
+   "path": "tests/integration/ListObjectsV2.go",
+   "created_at": "2026-12-18T22:59:13Z",
+   "body": "This test leaves its bucket behind, and that turns `full-flow` red. `teardown` (`tests/integration/utils.go`) lists the bucket without `EncodingType`, so `b\\x01` comes back as `b\\uFFFD`. The delete of that name succeeds without removing anything, `DeleteBucket` answers 409 `BucketNotEmpty`, and the leftover bucket then fails `ListBuckets_empty_success`. This happens on the posix, `-vs` and `--sidecar` runs.\n\nPlease make `teardown` list with `EncodingType: types.EncodingTypeUrl` (both the `ListObjectsV2` and the `ListObjectVersions` call) and run `url.QueryUnescape` on each key before deleting it. With that change, full-flow passes on posix (955), `-vs` (1085), `--sidecar` (953) and `--azure` (787)."
+  },
+  {
+   "role": "contributor",
+   "path": "tests/integration/group-tests.go",
+   "created_at": "2026-12-18T22:59:40Z",
+   "body": "`ListObjectsV2_xml_unsafe_continuation_token` is missing from the `GetIntTests()` map, so it can't be run on its own: `versitygw test ... ListObjectsV2_xml_unsafe_continuation_token` answers `No help topic`. Please add it next to `ListObjectsV2_ignores_request_body`."
+  },
+  {
+   "role": "contributor",
+   "path": "s3api/utils/utils.go",
+   "created_at": "2026-12-18T23:00:22Z",
+   "body": "Follow-up to this: invalid UTF-8 tokens are now wrapped, so the next page resumes at the exact key, and that exposes a posix walker bug. With keys `a`, `d\\xe9/x`, `d\\xe9/y`, `e`, `f`, `delimiter=/` and `max-keys=2`, page 1 is `a`, `d%E9/` and page 2 answers 500 (`readdir \"d\\xe9\": invalid argument`). On main, page 2 returns `e`, `f`.\n\nThe marker `d\\xe9/` equals the directory's common prefix, so `processDir` reads the directory, and `os.DirFS` rejects names that are not valid UTF-8. The read is wasted anyway: every key under the directory rolls up into `d\\xe9/`, which is not after the marker. Please skip the directory in that case:\n\n```go\n// processDir, else branch, after the HasPrefix check\nif cp, ok := dirCommonPrefix(fullObjectName, walkstate); ok && cp <= walkstate.marker {\n\treturn entriesIndex\n}\n\n// dirCommonPrefix returns the common prefix every key under dir rolls up into.\nfunc dirCommonPrefix(dir string, walkstate *walkState) (string, bool) {\n\tif walkstate.delimiter == \"\" || !strings.HasPrefix(dir, walkstate.prefix) {\n\t\treturn \"\", false\n\t}\n\tbefore, _, found := strings.Cut(strings.TrimPrefix(dir, walkstate.prefix), walkstate.delimiter)\n\tif !found {\n\t\treturn \"\", false\n\t}\n\treturn walkstate.prefix + before + walkstate.delimiter, true\n}\n```\n\nWith this, the case above returns `e`, `f`, and full-flow and the posix test group pass. It also speeds up the next page after a large common prefix: with 200k entries under it, 9 ms instead of 81–321 ms. Please add a case to `backend/walk_test.go`."
+  },
+  {
+   "role": "contributor",
+   "path": "s3api/utils/utils_test.go",
+   "created_at": "2026-12-18T23:01:04Z",
+   "body": "Nit: `xml.Decoder` keeps returning the same error after a syntax error, so on any error other than EOF this loop calls `assert.NoError` forever and the test hangs until the timeout. `xml.Unmarshal(raw, &v)` into the same struct replaces the loop."
+  },
+  {
+   "role": "contributor",
+   "path": "tests/integration/ListObjectsV2.go",
+   "created_at": "2026-12-18T23:01:46Z",
+   "body": "Nit: printing `page2.Contents` with `%v` shows pointers (on main: `[{[CRC64NVME] FULL_OBJECT 0x1d2c50d78020 ...}]`). Please print the keys. While you're here, please also check the page 1 keys (`a`, `b%01`) and that `page2.ContinuationToken` equals the token you sent."
+  },
+  {
+   "role": "contributor",
+   "path": "s3api/utils/utils.go",
+   "created_at": "2026-12-18T23:02:20Z",
+   "body": "`RawURLEncoding` accepts non-canonical trailing bits, so `vgwxml1.YgF` also decodes to `b\\x01`. `base64.RawURLEncoding.Strict()` decodes only what `EncodeContinuationToken` emits, which narrows the set of keys that can't be used directly as a token."
+  },
+  {
+   "role": "contributor",
+   "path": "tests/integration/ListObjectsV2.go",
+   "created_at": "2026-12-22T15:47:13Z",
+   "body": "`objStrings` in `tests/integration/utils.go` already does this. Please use it and remove `objectKeys`."
+  },
+  {
+   "role": "contributor",
+   "path": "tests/integration/group-tests.go",
+   "created_at": "2026-12-22T15:47:56Z",
+   "body": "I was wrong to ask for the `windowsTests` part of this gate. On Windows the posix backend stores `b\\x01` under an encoded name (`encodeWindowsName`), and `PutObject_windows_reserved_names` already covers a tab key there. Please gate this on `!ts.conf.azureTests` only."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/walk.go",
+   "created_at": "2026-12-22T15:48:21Z",
+   "body": "Nit: this isn't true for `start-after` or a v1 `marker` sent by the client: with `start-after=d/x` and `delimiter=/`, `d/` was never listed. Suggested wording: \"every key under the directory rolls up into a common prefix that is not after the marker, so none of them is listed\"."
+  }
+ ],
+ "comments": [
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-12T11:37:05Z",
+   "body": "This won't automatically run in continuous integration without approval. A member of the Versity organization must allow it."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-17T00:12:32Z",
+   "body": "Thanks for the thorough review! Addressed all points:\n\n1. **Invalid UTF-8 (`s3api/utils/utils.go`)**: added `utf8.ValidString` check in `xml10Text` and added `caf\\xe9` and `b\\xff` cases to the unit tests.\n2. **Naming & comments (`s3api/utils/utils.go`)**: renamed to `EncodeContinuationToken` / `DecodeContinuationToken`, named the azure backend's `azTokenPrefix` (`vgw1.`), and documented + pinned in unit tests the exception for keys starting with `vgwxml1.` followed by valid raw URL base64.\n3. **Echoing `ContinuationToken` (`s3api/controllers/bucket-get.go`)**: echoed the query value as received instead of re-encoding the decoded key.\n4. **Controller & unit tests**: removed `list_objects_v2_xml_token_test.go`, added `BackendMock` cases to `TestS3ApiController_ListObjectsV2` in `bucket-get_test.go`, and refactored `TestEncodeDecodeContinuationToken` in `utils_test.go` to be table-driven with `assert` and a small XML helper (removing the constant-literal check).\n5. **Integration test**: added `ListObjectsV2_xml_unsafe_continuation_token` in `tests/integration/ListObjectsV2.go` and registered it in `TestListObjectsV2` (`group-tests.go`) gated with `!ts.conf.azureTests && !ts.conf.windowsTests`.\n6. **Issue link**: changed to `Refs #995` in the commit message and PR description."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-18T20:06:39Z",
+   "body": "Thanks for the thorough review! Addressed all points:\n\n1. **Invalid UTF-8 (`s3api/utils/utils.go`)**: added `utf8.ValidString` check in `xml10Text` and added `caf\\xe9` and `b\\xff` cases to the unit tests.\n2. **Naming & comments (`s3api/utils/utils.go`)**: renamed to `EncodeContinuationToken` / `DecodeContinuationToken`, named the azure backend's `azTokenPrefix` (`vgw1.`), and documented + pinned in unit tests the exception for keys starting with `vgwxml1.` followed by valid raw URL base64.\n3. **Echoing `ContinuationToken` (`s3api/controllers/bucket-get.go`)**: echoed the query value as received instead of re-encoding the decoded key.\n4. **Controller & unit tests**: removed `list_objects_v2_xml_token_test.go`, added `BackendMock` cases to `TestS3ApiController_ListObjectsV2` in `bucket-get_test.go`, and refactored `TestEncodeDecodeContinuationToken` in `utils_test.go` to be table-driven with `assert` and a small XML helper (removing the constant-literal check).\n5. **Integration test**: added `ListObjectsV2_xml_unsafe_continuation_token` in `tests/integration/ListObjectsV2.go` and registered it in `TestListObjectsV2` (`group-tests.go`) gated with `!ts.conf.azureTests && !ts.conf.windowsTests`.\n6. **Issue link**: changed to `Refs #995` in the commit message and PR description.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-18T23:42:54Z",
+   "body": "Thanks, all points are addressed in a new commit:\n\n- `teardown` now lists with `EncodingType: url` in both calls and unescapes each key before deleting it.\n- `ListObjectsV2_xml_unsafe_continuation_token` is in `GetIntTests()`, has a doc comment, checks the page 1 keys and the echoed `ContinuationToken`, and prints keys instead of pointers.\n- `processDir` skips a directory whose common prefix is not after the marker, using your `dirCommonPrefix`. The case in `backend/walk_test.go` fails without it with `readdir \"d\\xe9\": invalid argument`.\n- `DecodeContinuationToken` uses `base64.RawURLEncoding.Strict()`, with a unit case for `vgwxml1.YgF`.\n- The XML helper uses `xml.Unmarshal`.\n\n`full-flow` passes on posix (955), `-vs` (1085) and `--sidecar` (955). `--azure` was not run.\n\nThis change was prepared with the help of an AI coding assistant (Claude).\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-22T22:54:14Z",
+   "body": "Thanks! Done in a new commit:\n\n- The description now covers the second commit (`processDir` skip, canonical base64, `teardown` with `encoding-type=url`).\n- `objectKeys` is removed in favour of `objStrings`.\n- The integration test is gated on `!ts.conf.azureTests` only.\n- Reworded the `processDir` comment as you suggested.\n\n`full-flow` passes on posix (955), `-vs` (1085) and `--sidecar` (955); one posix run had a connection reset in `UploadPart_concurrent_complete` and passed on rerun. It was not run on Windows or Azure.\n\nThis change was prepared with the help of an AI coding assistant (Claude).\n"
+  }
+ ]
+}

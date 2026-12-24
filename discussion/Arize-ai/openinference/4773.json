@@ -1,0 +1,38 @@
+{
+ "repo": "Arize-ai/openinference",
+ "number": 4773,
+ "url": "https://github.com/Arize-ai/openinference/pull/4773",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "none",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-16T00:30:02Z",
+   "body": "Tested on 3781caf on Windows 11 with Python 3.12.16 and vertexai 1.63.0, the version test-requirements pins. The 7 new tests pass, and all 7 fail with the base `_wrapper.py` (a9fcf90). The full vertexai suite gives 162 passed. ruff 0.9.2 `check` and `format --check` are clean.\n\nOne thing to fix before CI runs: `mypy .`, which the `ci` tox env runs, reports\n\n```\ntests/test_non_finite_struct.py:6: error: Library stubs not installed for \"google.protobuf.struct_pb2\"  [import-untyped]\n```\n\nNothing else in the package imports `google.protobuf`, and nothing installs `types-protobuf`. The mypy overrides only cover `wrapt`, `proto.*` and `grpc`. Python CI hasn't run on this PR yet, because it's waiting for approval, which is why this hasn't shown up there. Building the struct from a dict avoids the import, since proto-plus marshals the dict into a `Struct`:\n\n```python\ndef _make_struct(key: str, value: float) -> Dict[str, float]:\n    return {key: value}\n```\n\nWith that change, mypy is clean, and the 7 tests still pass on this branch and fail on the base.\n\nTo test it end to end, I used a real `GenerativeModel` with a mocked gRPC transport. I made 38 calls (sync, async, `stream=True` and async stream) with NaN, Infinity or -Infinity in a tool result, in function-call args, or in both:\n\n| | Base | This PR |\n|---|---|---|\n| Calls whose result differs from the same call uninstrumented | 22 of 38 | 0 |\n| Spans never ended | 25 | 0 |\n\nOn the base:\n- A non-finite tool result raises in all four modes, before the request is sent.\n- Non-finite args raise in sync. In async, the caller gets the right answer but the span never ends.\n\nWith this PR, every call has one ended span with status OK. Only `input.value` / `output.value` are missing, as the description says. Two more cases also raised on the base and work now: a NaN in `response_schema.example`, and `count_tokens` with an Infinity tool result.\n\nNot blocking, and none of these is a regression, since all of these paths crashed before. Some data is still lost wherever another `to_dict` call fails:\n- Streaming: the chunk with the non-finite value is skipped, so the span has no tool call, token counts or finish reason.\n- A non-finite tool result in the request loses that message's content and drops every later input message. Nothing is logged, because the `except BaseException: pass` around `_update_span` swallows it.\n- A NaN in `response_schema.example` drops the invocation parameters and all input messages, also without a log.\n- If the first function call has a non-finite arg, it loses its args, and any later call in the same message is dropped.\n\nIf you'd rather keep `input.value` / `output.value`, there's another option: when conversion fails, convert a copy with each non-finite `number_value` replaced by `\"NaN\"`, `\"Infinity\"` or `\"-Infinity\"`, the strings protobuf's JSON mapping uses for non-finite doubles. Used at every `to_dict` site, it closed all of the gaps above in my probe and kept the 162 tests passing. That could just as well be a follow-up.\n"
+  },
+  {
+   "role": "none",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-16T21:04:49Z",
+   "body": "Re-tested 39ccede on Windows 11 with Python 3.12.16 and vertexai 1.63.0. The test file no longer imports `google.protobuf`, and mypy 1.11.2 `mypy .` is now clean (14 source files). ruff 0.9.2 `check` and `format --check` are clean. The 7 new tests pass, and all 7 still fail with the base `_wrapper.py` (a9fcf90). The full suite, run like CI with `pytest -n auto -x`, gives 162 passed.\n\nKeeping the non-finite replacement as a follow-up sounds good to me."
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "bot",
+   "created_at": "2026-12-15T17:33:38Z",
+   "body": "The factory's **review** session [`sesn_012cqexVu83r3n2NBvwsdVdV`](https://platform.claude.com/workspaces/wrkspc_01P7k888EhFQdCHm2iyi4ThZ/sessions/sesn_012cqexVu83r3n2NBvwsdVdV) ended without a valid review report."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-16T17:19:19Z",
+   "body": "\nThanks for the detailed review. Applied the dict version of `_make_struct` and dropped the `google.protobuf` import. The `ci-vertexai` tox env passes on Python 3.12: ruff, `mypy .` clean, 162 tests passed.\n\nReplacing non-finite values with `\"NaN\"` / `\"Infinity\"` / `\"-Infinity\"` at every `to_dict` site sounds like a good way to close the remaining gaps. I'd keep it as a follow-up so this PR stays limited to the crash.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-16T17:19:37Z",
+   "body": "\nThanks for the detailed review. Applied the dict version of `_make_struct` and dropped the `google.protobuf` import. The `ci-vertexai` tox env passes on Python 3.12: ruff, `mypy .` clean, 162 tests passed.\n\nReplacing non-finite values with `\"NaN\"` / `\"Infinity\"` / `\"-Infinity\"` at every `to_dict` site sounds like a good way to close the remaining gaps. I'd keep it as a follow-up so this PR stays limited to the crash.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

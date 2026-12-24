@@ -1,0 +1,22 @@
+{
+ "repo": "topoteretes/cognee",
+ "number": 7097,
+ "url": "https://github.com/topoteretes/cognee/pull/7097",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "none",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-11T01:24:14Z",
+   "body": "The credential encoding itself is correct (`quote(..., safe='')` on both parts, all six builders). One remaining gap in the same f-strings: host and database name are still interpolated raw, so two configurations still produce unparseable URLs:\n\n- IPv6 host: with `VECTOR_DB_HOST=::1` the builder emits `postgresql+asyncpg://user:pass@::1:5432/vectors`. Verified locally with `urllib.parse.urlsplit` on exactly that string: `ValueError: Port could not be cast to integer value as ':1:5432'`. The bracketed form `@[::1]:5432` parses fine.\n- Database name containing `/`, `?` or `#` similarly leaks into path/query/fragment.\n\nSince the relational engine, `postgres/admin.py` and `cache/get_cache_engine.py` already build these URLs with SQLAlchemy `URL.create(...)` (which brackets IPv6 hosts and encodes credentials and database), using the same here would close all three at once and remove the duplicated f-string in six places:\n\n```python\nconnection_string = URL.create(\n    \"postgresql+asyncpg\",\n    username=vector_db_username,\n    password=vector_db_password,\n    host=vector_db_host,\n    port=int(vector_db_port),\n    database=vector_db_name,\n).render_as_string(hide_password=False)\n```\n\n(`hide_password=False` matters — plain `str(URL)` masks the password as `***`, which would break the adapter.) Port is already validated truthy in each branch, but note it's typed `str` in config, hence the `int()`.\n\nIf you'd rather keep this PR scoped to credentials only, that's reasonable — but then an IPv6-host test case documenting the current failure would at least pin the known limitation. The new test's host assertion (`db.local`, 5432) wouldn't catch either case above.\n"
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-11T02:01:34Z",
+   "body": "Thanks for checking the IPv6 case. The six builders now use `URL.create(...).render_as_string(hide_password=False)`, so `::1` is rendered as `@[::1]:5432` and parses. `hide_password=False` keeps the password; plain `str(URL)` would store `***`.\n\n`render_as_string` appends the database name raw. The parser takes that component as `[^\\?]*` and does not percent-decode it, so `/` and `#` come back unchanged, and encoding a `/` would make the adapter open a different database. A `?` still starts the query string in this rendered form. The relational engine passes the URL object through, so that limit applies to the graph and pgvector adapters, which need a string. The new tests cover `::1` on the access-control, own-settings and relational-fallback paths for both.\n"
+  }
+ ]
+}

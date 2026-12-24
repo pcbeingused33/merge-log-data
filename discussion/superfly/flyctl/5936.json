@@ -1,0 +1,20 @@
+{
+ "repo": "superfly/flyctl",
+ "number": 5936,
+ "url": "https://github.com/superfly/flyctl/pull/5936",
+ "state": "closed",
+ "reviews": [],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "none",
+   "created_at": "2026-12-10T19:14:19Z",
+   "body": "Ran the new test, then took the fix away in the two ways that matter.\n\n**It holds.** `go test -run TestWaitForDNSShowsProgressWhileWaiting ./agent/` is ok in 0.009s, and ok under `-race` in 1.0s. Two mutations:\n\n- deleting `defer io.StopProgressIndicator()` fails it with `progress indicator left running`;\n- putting the `StopProgressIndicator()` call back where it was, before the loop, fails it with `progress indicator stopped before the host resolved`.\n\nSo the test pins the regression itself, not just the presence of a spinner, which is more than most spinner tests do.\n\n**What it misses: the failure path.** The wait this comes from is a four-minute wait that usually ends with the host never registering, and nothing here pins that the indicator is taken down when `waitForDNS` returns an error. That is the case a user is most likely to hit, and the one where a stuck spinner is worst. This passes at the current head in 0.309s and fails with the `defer` removed (`progress indicator left running after the wait failed`):\n\n```go\nfunc TestWaitForDNSStopsProgressWhenTheHostNeverResolves(t *testing.T) {\n\tlistener, err := net.Listen(\"tcp\", \"127.0.0.1:0\")\n\trequire.NoError(t, err)\n\tt.Cleanup(func() { _ = listener.Close() })\n\n\tgo func() {\n\t\tfor {\n\t\t\tconn, err := listener.Accept()\n\t\t\tif err != nil {\n\t\t\t\treturn\n\t\t\t}\n\t\t\tdefer conn.Close()\n\t\t}\n\t}()\n\n\tios, _, _, _ := iostreams.Test()\n\tfield(ios, \"progressIndicatorEnabled\").SetBool(true)\n\n\tfs := pflag.NewFlagSet(\"test\", pflag.ContinueOnError)\n\tfs.Bool(\"quiet\", false, \"\")\n\tctx := flag.NewContext(iostreams.NewContext(t.Context(), ios), fs)\n\tclient := newClient(\"tcp\", listener.Addr().String())\n\tclient.agentRefusedTokens = true\n\n\terr = client.waitForDNS(ctx, &dialer{}, \"acme\", \"example.internal\", \"\", 300*time.Millisecond, 50*time.Millisecond)\n\trequire.Error(t, err)\n\trequire.True(t, field(ios, \"progressIndicator\").IsNil(), \"progress indicator left running after the wait failed\")\n}\n```\n\nIt accepts and never answers, so the resolve runs into the deadline; the short timeout keeps it at 300ms.\n\n**One thing to know about what the test measures.** It pins the indicator's lifetime, not that anything is drawn: with `iostreams.Test()` the streams are buffers, and `spinner.Start()` returns early when its writer is not a character device, so `ErrOut` stays at 0 bytes through a 600ms wait with two 250ms ticks due. That is the right thing to pin, since the bug was the lifetime, but it does mean the test would stay green if the indicator stopped reaching a real terminal. Worth a comment on the test so the next reader does not read it as proof that the user sees a spinner.\n\nAI disclosure: written by an AI assistant working with @AmmarBasha2011, who is responsible for it.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-10T19:29:39Z",
+   "body": "Thanks for checking this. I added `TestWaitForDNSStopsProgressWhenTheWaitFails`, based on your snippet: it fails with the `defer` removed and passes with it. I also noted on the helper that these tests cover the indicator's lifetime, not what is drawn on a terminal.\n\nThis reply was prepared with AI assistance.\n"
+  }
+ ]
+}
