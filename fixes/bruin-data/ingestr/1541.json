@@ -1,0 +1,41 @@
+{
+ "repo": "bruin-data/ingestr",
+ "number": 1541,
+ "url": "https://github.com/bruin-data/ingestr/pull/1541",
+ "title": "fix(source): preserve large integers in blobstore JSONL and json:// sources",
+ "merged_at": "2026-12-24T16:50:07Z",
+ "files": [
+  {
+   "filename": "pkg/source/blobstore/blobstore.go",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 1,
+   "patch": "@@ -1492,7 +1492,15 @@ func (s *BlobstoreSource) readJSONLFile(ctx context.Context, reader io.Reader, r\n \t\t}\n \n \t\tvar item map[string]interface{}\n-\t\tif err := json.Unmarshal([]byte(line), &item); err != nil {\n+\t\tdecoder := json.NewDecoder(strings.NewReader(line))\n+\t\tdecoder.UseNumber()\n+\t\tif err := decoder.Decode(&item); err != nil {\n+\t\t\treturn fmt.Errorf(\"failed to parse JSON at line %d: %w\", lineNum, err)\n+\t\t}\n+\t\tif err := decoder.Decode(&struct{}{}); err != io.EOF {\n+\t\t\tif err == nil {\n+\t\t\t\terr = fmt.Errorf(\"multiple JSON values\")\n+\t\t\t}\n \t\t\treturn fmt.Errorf(\"failed to parse JSON at line %d: %w\", lineNum, err)\n \t\t}\n "
+  },
+  {
+   "filename": "pkg/source/blobstore/blobstore_test.go",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -32,6 +32,7 @@ import (\n \t\"github.com/bruin-data/ingestr/internal/config\"\n \t\"github.com/bruin-data/ingestr/internal/output\"\n \t\"github.com/bruin-data/ingestr/pkg/arrowconv\"\n+\t\"github.com/bruin-data/ingestr/pkg/schema\"\n \t\"github.com/bruin-data/ingestr/pkg/source\"\n \t\"github.com/pkg/sftp\"\n \t\"github.com/stretchr/testify/assert\"\n@@ -836,6 +837,34 @@ func TestReadJSONLFileLimitWithByteFlush(t *testing.T) {\n \trequire.Equal(t, []int64{1, 1, 1}, batchRows)\n }\n \n+func TestReadJSONLFilePreservesLargeIntegers(t *testing.T) {\n+\ts := NewBlobstoreSource()\n+\tinput := strings.NewReader(\"{\\\"id\\\":1234567890123456789}\\n{\\\"id\\\":9007199254740993}\\n\")\n+\tresults := make(chan source.RecordBatchResult, 5)\n+\tvar totalRows int64\n+\tvar batchNum int\n+\n+\terr := s.readJSONLFile(context.Background(), input, results, &totalRows, &batchNum, 10, source.ReadOptions{}, blobstoreFileMetadata{})\n+\trequire.NoError(t, err)\n+\tclose(results)\n+\n+\tvar values []string\n+\tfor result := range results {\n+\t\trequire.NoError(t, result.Err)\n+\t\trequire.NotNil(t, result.Batch)\n+\t\tcolumn := result.Batch.Column(0)\n+\t\tunknown, ok := column.(*schema.UnknownArray)\n+\t\trequire.True(t, ok, \"expected unknown column, got %T (%s)\", column, column.DataType())\n+\t\tstorage, ok := unknown.Storage().(*array.String)\n+\t\trequire.True(t, ok)\n+\t\tfor i := 0; i < storage.Len(); i++ {\n+\t\t\tvalues = append(values, storage.Value(i))\n+\t\t}\n+\t\tresult.Batch.Release()\n+\t}\n+\trequire.Equal(t, []string{\"1234567890123456789\", \"9007199254740993\"}, values)\n+}\n+\n func TestReadCSVFileLimitWithByteFlush(t *testing.T) {\n \ts := NewBlobstoreSource()\n \tinput := strings.NewReader(\"id\\n1\\n2\\n3\\n4\\n5\\n\")"
+  },
+  {
+   "filename": "pkg/source/json/json.go",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 1,
+   "patch": "@@ -1,9 +1,11 @@\n package json\n \n import (\n+\t\"bytes\"\n \t\"context\"\n \t\"encoding/json\"\n \t\"fmt\"\n+\t\"io\"\n \t\"os\"\n \t\"strings\"\n \t\"time\"\n@@ -106,7 +108,16 @@ func (s *JSONSource) read(ctx context.Context, opts source.ReadOptions) (<-chan\n \t\t}\n \n \t\tvar items []map[string]interface{}\n-\t\tif err := json.Unmarshal(data, &items); err != nil {\n+\t\tdecoder := json.NewDecoder(bytes.NewReader(data))\n+\t\tdecoder.UseNumber()\n+\t\tif err := decoder.Decode(&items); err != nil {\n+\t\t\tresults <- source.RecordBatchResult{Err: fmt.Errorf(\"failed to parse JSON array: %w\", err)}\n+\t\t\treturn\n+\t\t}\n+\t\tif err := decoder.Decode(&struct{}{}); err != io.EOF {\n+\t\t\tif err == nil {\n+\t\t\t\terr = fmt.Errorf(\"multiple JSON values\")\n+\t\t\t}\n \t\t\tresults <- source.RecordBatchResult{Err: fmt.Errorf(\"failed to parse JSON array: %w\", err)}\n \t\t\treturn\n \t\t}"
+  },
+  {
+   "filename": "pkg/source/json/json_test.go",
+   "status": "modified",
+   "additions": 38,
+   "deletions": 0,
+   "patch": "@@ -8,6 +8,8 @@ import (\n \t\"strings\"\n \t\"testing\"\n \n+\t\"github.com/apache/arrow-go/v18/arrow/array\"\n+\t\"github.com/bruin-data/ingestr/pkg/schema\"\n \t\"github.com/bruin-data/ingestr/pkg/source\"\n )\n \n@@ -56,3 +58,39 @@ func TestJSONByteCap(t *testing.T) {\n \t\tt.Fatalf(\"row mismatch off=%d on=%d\", offR, onR)\n \t}\n }\n+\n+func TestJSONReadPreservesLargeIntegers(t *testing.T) {\n+\tfp := filepath.Join(t.TempDir(), \"data.json\")\n+\tif err := os.WriteFile(fp, []byte(`[{\"id\":1234567890123456789},{\"id\":9007199254740993}]`), 0o644); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\n+\ts := &JSONSource{filePath: fp}\n+\tresults, err := s.read(context.Background(), source.ReadOptions{})\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\n+\tvar values []string\n+\tfor res := range results {\n+\t\tif res.Err != nil {\n+\t\t\tt.Fatal(res.Err)\n+\t\t}\n+\t\tcolumn := res.Batch.Column(0)\n+\t\tunknown, ok := column.(*schema.UnknownArray)\n+\t\tif !ok {\n+\t\t\tt.Fatalf(\"expected unknown column, got %T (%s)\", column, column.DataType())\n+\t\t}\n+\t\tstorage, ok := unknown.Storage().(*array.String)\n+\t\tif !ok {\n+\t\t\tt.Fatalf(\"expected string storage, got %T\", unknown.Storage())\n+\t\t}\n+\t\tfor i := 0; i < storage.Len(); i++ {\n+\t\t\tvalues = append(values, storage.Value(i))\n+\t\t}\n+\t\tres.Batch.Release()\n+\t}\n+\tif len(values) != 2 || values[0] != \"1234567890123456789\" || values[1] != \"9007199254740993\" {\n+\t\tt.Fatalf(\"values=%v, want [1234567890123456789 9007199254740993]\", values)\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "pkg/source/blobstore/blobstore_test.go",
+  "pkg/source/json/json_test.go"
+ ]
+}

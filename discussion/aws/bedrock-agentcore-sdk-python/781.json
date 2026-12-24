@@ -1,0 +1,22 @@
+{
+ "repo": "aws/bedrock-agentcore-sdk-python",
+ "number": 781,
+ "url": "https://github.com/aws/bedrock-agentcore-sdk-python/pull/781",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "none",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-21T17:25:19Z",
+   "body": "I tested  **877a77e**  against main (be21280) with a local stub HTTP server that counts inbound requests, not real AWS. Setup: macOS, Python 3.12.16, botocore 1.45.5, read timeout lowered from 300s to 1s.\n\nRequests received per single `executeCommand` call (`start()` where noted):\n\n| Case | main | PR |\n|---|---|---|\n| Read timeout | 3 | 1 |\n| Read timeout, `AWS_RETRY_MODE=standard` | 3 | 1 |\n| Read timeout, `AWS_MAX_ATTEMPTS=3` | 3 | 1 |\n| ThrottlingException (429) | 3 | 1 |\n| InternalServerException (500) | 3 | 1 |\n| `start()` read timeout | 3 | 3 |\n| Read timeout, `Config(read_timeout=1)` | n/a | 1 |\n| Read timeout, `Config(retries={\"mode\": \"standard\"})` | n/a | 3 |\n| Read timeout, `Config(retries={\"total_max_attempts\": 3})` | n/a | 3 |\n\n#777 reports 5 attempts because botocore 1.43.75 defaults to legacy mode. Re-running there gives 5 on main and 1 on the PR.\n\nThe fix handles the duplicate execution bug cleanly. Two things to clarify before merging:\n\n1. **429s are no longer retried either.** `_disable_invoke_retry` returns False for every error, but the issue is about read timeouts. Not retrying a 500 makes sense since the command may already have run, but a throttled request is normally rejected before it runs. Is dropping throttling retries intentional? Either way, a test for 429/5xx on invoke would lock in the behavior.\n\n2. **Setting only `retries={\"mode\": \"standard\"}` brings the duplicate runs back.** A caller who only wants to change the mode gets 3 requests again. There's no test for this and the docstring doesn't warn about it.\n\nTests: `tests/bedrock_agentcore/tools` has 384 passed on the PR vs 379 on main, and 4 of the 5 new tests fail on main as expected. The rest of the unit suite gives the same results on both (2814 passed, same failures, mostly from optional deps I didn't install). ruff is clean."
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-22T06:12:00Z",
+   "body": "@Ajay150313 thanks for the detailed testing. Both points were right, and both are fixed in the new commits:\n\n1. Dropping throttling retries was not intended. A 429 is rejected before the command runs, so `invoke_code_interpreter` retries it again. Timeouts and 5xx are still sent once. There is a test for 429 and one for 500.\n2. Setting only `retries={\"mode\": ...}` no longer brings the retries back. Only `max_attempts` or `total_max_attempts` does, and the docstring now says that a command may then run more than once. This also holds when `AWS_MAX_ATTEMPTS` is set: botocore writes that value into the `retries` dict it is given, so the client now passes it a copy. The tests cover `legacy`, `standard` and `adaptive`, and a mode combined with `AWS_MAX_ATTEMPTS=3`.\n\nRequests per `executeCommand` call, counted with a local stub server (botocore 1.44.15, `read_timeout=1`):\n\n| Case | 877a77e | now |\n|---|---|---|\n| Read timeout | 1 | 1 |\n| ThrottlingException (429) | 1 | 3 |\n| InternalServerException (500) | 1 | 1 |\n| Read timeout, `mode: legacy` | 5 | 1 |\n| Read timeout, `mode: standard` | 3 | 1 |\n| Read timeout, `mode: adaptive` | 3 | 1 |\n| Read timeout, `mode: standard` and `AWS_MAX_ATTEMPTS=3` | 3 | 1 |\n| Read timeout, `total_max_attempts: 3` | 3 | 3 |\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

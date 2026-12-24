@@ -1,0 +1,48 @@
+{
+ "repo": "callstack/linaria",
+ "number": 1569,
+ "url": "https://github.com/callstack/linaria/pull/1569",
+ "title": "fix(postcss): keep expressions followed by a digit when stringifying",
+ "merged_at": "2026-12-24T19:30:05Z",
+ "files": [
+  {
+   "filename": ".changeset/keep-digits-after-expressions.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+'@linaria/postcss-linaria': patch\n+---\n+\n+Keep expressions that are followed by a digit when stringifying. `stylelint --fix` could replace `${color}80` with a placeholder or with another expression, or drop the `0` of `${size}0px`."
+  },
+  {
+   "filename": "packages/postcss-linaria/__tests__/stringify.test.ts",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 0,
+   "patch": "@@ -157,6 +157,30 @@ describe('stringify', () => {\n       expect(output).toEqual(source);\n     });\n \n+    // The digits after the expression must not be read as part of the index of\n+    // its placeholder.\n+    it.each([\n+      ['a value', `color: \\${a}80;`],\n+      ['a value with two expressions', `margin: \\${a}0px \\${b}1px;`],\n+      ['at-rule params', `@media (min-width: \\${a}0px) { color: red; }`],\n+      ['a selector', `.col-\\${a}5 {\\n    color: red;\\n  }`],\n+      ['a value with a `z` after it', `margin: \\${a}z1 \\${b}px;`],\n+    ])('should keep the text right after an expression in %s', (_, css) => {\n+      const { source, ast } = createTestAst(`css\\`\\n  ${css}\\n\\`;`);\n+      const output = ast.toString(syntax);\n+      expect(output).toEqual(source);\n+    });\n+\n+    it('should keep the digits after an expression in a value that a rule changed', () => {\n+      const { source, ast } = createTestAst(\n+        `css\\`\\n  border: 1px SOLID \\${a}80;\\n\\`;`\n+      );\n+      const border = (ast.nodes[0] as Root).nodes[0] as Declaration;\n+      border.value = border.value.replace('SOLID', 'solid');\n+      const output = ast.toString(syntax);\n+      expect(output).toEqual(source.replace('SOLID', 'solid'));\n+    });\n+\n     it('should stringify adjacent expressions when an index is two digits', () => {\n       const { source, ast } = createTestAst(\n         adjacentExpressionsWithDoubleDigitIndex"
+  },
+  {
+   "filename": "packages/postcss-linaria/__tests__/utils.test.ts",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 0,
+   "patch": "@@ -70,4 +70,18 @@ describe('createPlaceholder', () => {\n     );\n     expect(result).toEqual(`${placeholderText}${expressionCounter}`);\n   });\n+\n+  it.each(['80', 'z1'])(\n+    'should end the index when the expression is followed by %s',\n+    (suffix) => {\n+      const sourceAsString = `\n+      css\\`\n+        color: \\${expr}${suffix};\n+      \\`;\n+    `;\n+      const indexAfterExpression = sourceAsString.indexOf('}') + 1;\n+      const result = createPlaceholder(0, sourceAsString, indexAfterExpression);\n+      expect(result).toEqual(`${placeholderText}0z`);\n+    }\n+  );\n });"
+  },
+  {
+   "filename": "packages/postcss-linaria/src/stringify.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -16,7 +16,7 @@ import {\n   isOriginalField,\n   isOriginalRaw,\n } from './originalState';\n-import { placeholderText } from './util';\n+import { indexTerminator, placeholderText } from './util';\n \n const commentPlaceholderPattern = new RegExp(\n   `/\\\\*\\\\s*${placeholderText}:(\\\\d+)\\\\s*\\\\*/`,\n@@ -26,9 +26,10 @@ const commentPlaceholderPattern = new RegExp(\n // Matches one placeholder occurrence, together with the synthetic marker\n // (`.` or `--`) `createPlaceholder` may have prefixed it with to keep it\n // parseable in its original context. Global so that adjacent placeholders,\n-// as in an attribute selector like `[${a}][${b}]`, are all substituted.\n+// as in an attribute selector like `[${a}][${b}]`, are all substituted. The\n+// terminator is there when a digit or a `z` follows the expression in the source.\n const placeholderOccurrencePattern = new RegExp(\n-  `(?:\\\\.|--)?${placeholderText}(\\\\d+)`,\n+  `(?:\\\\.|--)?${placeholderText}(\\\\d+)${indexTerminator}?`,\n   'g'\n );\n "
+  },
+  {
+   "filename": "packages/postcss-linaria/src/util.ts",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 3,
+   "patch": "@@ -56,21 +56,33 @@ const isRuleSet = (sourceAsString: string, indexAfterExpression: number) => {\n \n export const placeholderText = 'pcss-lin';\n \n+// Ends the index of a placeholder when the source continues with a digit, so\n+// that `${a}80` becomes `pcss-lin0z80` and not `pcss-lin080`. A `z` in the\n+// source needs it too, or it would be taken for the terminator.\n+export const indexTerminator = 'z';\n+\n+const terminatedCharacterPattern = new RegExp(`[\\\\d${indexTerminator}]`);\n+\n export const createPlaceholder = (\n   i: number,\n   sourceAsString: string,\n   indexAfterExpression: number\n ): string => {\n+  const nextCharacter = sourceAsString.charAt(indexAfterExpression);\n+  const index = terminatedCharacterPattern.test(nextCharacter)\n+    ? `${i}${indexTerminator}`\n+    : `${i}`;\n+\n   if (isSelector(sourceAsString, indexAfterExpression)) {\n-    return `.${placeholderText}${i}`;\n+    return `.${placeholderText}${index}`;\n   }\n   if (isProperty(sourceAsString, indexAfterExpression)) {\n-    return `--${placeholderText}${i}`;\n+    return `--${placeholderText}${index}`;\n   }\n   if (isRuleSet(sourceAsString, indexAfterExpression)) {\n     return `/* ${placeholderText}:${i} */`;\n   }\n \n   // assume it's a property value or part of another string;\n-  return `${placeholderText}${i}`;\n+  return `${placeholderText}${index}`;\n };"
+  }
+ ],
+ "test_files": [
+  "packages/postcss-linaria/__tests__/stringify.test.ts",
+  "packages/postcss-linaria/__tests__/utils.test.ts"
+ ]
+}

@@ -1,0 +1,64 @@
+{
+ "repo": "callstack/linaria",
+ "number": 1568,
+ "url": "https://github.com/callstack/linaria/pull/1568",
+ "title": "fix(postcss): keep CRLF line endings when stringifying",
+ "merged_at": "2026-12-24T19:29:56Z",
+ "files": [
+  {
+   "filename": ".changeset/keep-crlf-line-endings.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+'@linaria/postcss-linaria': patch\n+---\n+\n+Fix templates in files with CRLF line endings. `stylelint --fix` rewrote their line endings, warnings pointed at wrong positions, and an expression before `{` at the end of a line was not read as a selector."
+  },
+  {
+   "filename": "packages/postcss-linaria/__tests__/locationCorrection.test.ts",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 0,
+   "patch": "@@ -255,6 +255,24 @@ describe('locationCorrection', () => {\n     expect(getSourceForNodeByRange(source, color)).toEqual('color: hotpink;');\n   });\n \n+  it('should account for CRLF line endings', () => {\n+    const { source, ast } = createTestAst(\n+      `\n+      css\\`\n+        .foo {\n+          margin: \\${expr1} 7px;\n+          color: hotpink;\n+        }\n+      \\`;\n+    `.replace(/\\n/g, '\\r\\n')\n+    );\n+    const rule = (ast.nodes[0] as Root).nodes[0] as Rule;\n+    const color = rule.nodes[1] as Declaration;\n+    expect(color.type).toEqual('decl');\n+    expect(getSourceForNodeByLoc(source, color)).toEqual('color: hotpink;');\n+    expect(getSourceForNodeByRange(source, color)).toEqual('color: hotpink;');\n+  });\n+\n   it('should account for mixed indentation', () => {\n     const { source, ast } = createTestAst(`\n       css\\`"
+  },
+  {
+   "filename": "packages/postcss-linaria/__tests__/stringify.test.ts",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -536,6 +536,16 @@ export const style = {\n     expect(output).toEqual(source);\n   });\n \n+  it.each(Object.entries(sourceWithExpression))(\n+    'should keep CRLF line endings (%s)',\n+    (_name, lfSource) => {\n+      const { source, ast } = createTestAst(lfSource.replace(/\\n/g, '\\r\\n'));\n+      const output = ast.toString(syntax);\n+\n+      expect(output).toEqual(source);\n+    }\n+  );\n+\n   it('should deal with multi-line rules', () => {\n     const { source, ast } = createTestAst(`\n       css\\`"
+  },
+  {
+   "filename": "packages/postcss-linaria/__tests__/stylelint.test.ts",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 0,
+   "patch": "@@ -119,6 +119,26 @@ describe('stylelint', () => {\n     `);\n   });\n \n+  it('should keep CRLF line endings when fixing', async () => {\n+    const source = `\n+      css\\`\n+        \\${expr1} {\n+          COLOR: \\${expr2};\n+        }\n+      \\`;\n+    `.replace(/\\n/g, '\\r\\n');\n+    const result = await stylelint.lint({\n+      code: source,\n+      config: {\n+        customSyntax: postcssLinaria,\n+        rules: { 'property-case': 'lower' },\n+      } as Config,\n+      fix: true,\n+      configBasedir,\n+    });\n+    expect(result.output).toEqual(source.replace('COLOR', 'color'));\n+  });\n+\n   it('should lint top-level declarations as template literal CSS', async () => {\n     const source = `\n import { css } from '@linaria/core';"
+  },
+  {
+   "filename": "packages/postcss-linaria/__tests__/utils.test.ts",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -20,6 +20,19 @@ describe('createPlaceholder', () => {\n     expect(result).toEqual(`.${placeholderText}${expressionCounter}`);\n   });\n \n+  it('should create a placeholder for a selector expression in a CRLF file', () => {\n+    const sourceAsString = `\n+      css\\`\n+        \\${expr} {\n+          color: black;\n+        }\n+      \\`;\n+    `.replace(/\\n/g, '\\r\\n');\n+    const indexAfterExpression = sourceAsString.indexOf('}') + 1;\n+    const result = createPlaceholder(0, sourceAsString, indexAfterExpression);\n+    expect(result).toEqual(`.${placeholderText}0`);\n+  });\n+\n   it('should create a placeholder for a property expression', () => {\n     const expressionCounter = 0;\n     const sourceAsString = `"
+  },
+  {
+   "filename": "packages/postcss-linaria/src/parse.ts",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -35,7 +35,11 @@ const generateStyleTextWithExpressionPlaceholders = (\n     const expr = node.quasi.expressions[i];\n     const nextTemplate = node.quasi.quasis[i + 1];\n     if (template) {\n-      styleText += template.value.raw;\n+      // `value.raw` has CRLF normalized to LF, which would lose the line endings\n+      // and shift every offset, so take the text from the source instead.\n+      styleText += template.range\n+        ? sourceAsString.slice(template.range[0], template.range[1])\n+        : template.value.raw;\n \n       if (expr && nextTemplate && nextTemplate.range && template.range) {\n         const exprText = sourceAsString.slice("
+  },
+  {
+   "filename": "packages/postcss-linaria/src/util.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -16,7 +16,7 @@ const isSelector = (sourceAsString: string, indexAfterExpression: number) => {\n   const isSingleLineRule =\n     line.indexOf('{', indexAfterExpression) > 0 &&\n     line.indexOf('}', indexAfterExpression) > 0;\n-  return isSingleLineRule || line[line.length - 2] === '{';\n+  return isSingleLineRule || /\\{\\r?\\n$/.test(line);\n };\n \n const isProperty = (sourceAsString: string, indexAfterExpression: number) => {"
+  }
+ ],
+ "test_files": [
+  "packages/postcss-linaria/__tests__/locationCorrection.test.ts",
+  "packages/postcss-linaria/__tests__/stringify.test.ts",
+  "packages/postcss-linaria/__tests__/stylelint.test.ts",
+  "packages/postcss-linaria/__tests__/utils.test.ts"
+ ]
+}

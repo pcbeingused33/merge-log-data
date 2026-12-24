@@ -1,0 +1,35 @@
+{
+ "repo": "porsager/postgres",
+ "number": 1412,
+ "url": "https://github.com/porsager/postgres/pull/1412",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "none",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-24T03:45:55Z",
+   "body": ""
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-24T04:14:30Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "none",
+   "path": "src/subscribe.js",
+   "created_at": "2026-12-24T03:45:55Z",
+   "body": "Clearing the timer here leaves a `subscribe()` that is waiting for the reconnect pending forever. `restart()` sets `connection` to a promise that only resolves inside the timer callback, and `subscribe()` returns `connection.then(...)`.\n\nTo reproduce: subscribe, drop the connection, call `subscribe()` again during the backoff, then call `sql.end()`. I ran this against Postgres 16 through a local proxy with 10 different delays before the second `subscribe()`. On this branch 9 of 10 were still pending 11 s after `sql.end()`. On the base commit all 10 settled, because the timer still fired and `ended || init()` skipped the reconnect.\n\nKeeping the resolver next to the timer fixed it for me, and no timer is left armed:\n\n```js\n  sql.end = async() => {\n    ended = true\n    timer && (timers.clearTimeout(timer), timer = null, wake())\n```\n\nwith `let wake = null` beside `timer`, and `wake = r` inside the `new Promise(r => ...)` in `restart()`. I have a unit test for this in the style of `tests/unit/subscribe.js` and can post it if useful."
+  },
+  {
+   "role": "author",
+   "path": "src/subscribe.js",
+   "created_at": "2026-12-24T04:14:30Z",
+   "body": "You're right, thanks for the clear repro. It reproduces against Postgres 16 through a local proxy: every `subscribe()` still waiting when `sql.end()` was called stayed pending on the previous commit. With your fix, in 0732ce0, they all settle right away and no timer is left armed.\n\nThe `clearTimeout` this PR had added in `restart()` had the same problem. If the connection closes during a reconnect attempt, `restart()` runs twice, and a `subscribe()` made in between (for example from `onerror`) waited on the replaced promise. `restart()` now keeps the reconnect that is already pending.\n\nThere is now a unit test for each case; both fail on the previous commit. If yours covers something these don't, please post it.\n\n(Disclosure: this reply and the change were prepared, and the runs above were done, with AI assistance.)\n\n"
+  }
+ ],
+ "comments": []
+}

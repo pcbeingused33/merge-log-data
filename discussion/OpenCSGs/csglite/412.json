@@ -1,0 +1,46 @@
+{
+ "repo": "OpenCSGs/csglite",
+ "number": 412,
+ "url": "https://github.com/OpenCSGs/csglite/pull/412",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-20T04:11:37Z",
+   "body": ""
+  },
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-22T02:28:35Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "collaborator",
+   "path": "internal/server/handlers_anthropic.go",
+   "created_at": "2026-12-20T04:11:37Z",
+   "body": "[P0] Unconditionally forwarding `top_k` in `anthropicRequestToProxyBody` breaks strict third-party OpenAI-compatible providers\n\nWhen an Anthropic client sends a `POST /v1/messages` request with standard `top_k` to a third-party OpenAI-compatible provider (constructed via `NewOpenAICompatibleEngine`), `tryNativeAnthropicMessages` falls back on `404` to `handleAnthropicMessagesProxy` / `handleAnthropicMessagesWithTools`, which calls `anthropicRequestToProxyBody` -> `openAIEngine.ChatCompletion`. Because `anthropicRequestToProxyBody` now unconditionally injects `body[\"top_k\"]` and `openAIEngine.ChatCompletion` (`sanitizeOpenAIRequestBody`) does not strip `top_k` when `extendedSamplingParams` is false, strict OpenAI-compatible endpoints (such as OpenAI API / Azure OpenAI) will reject previously working requests with `400 Bad Request` (`Unrecognized request argument supplied: top_k`).\n\nThis violates the invariant documented in `internal/inference/openai.go` (`extendedSamplingParams`: *\"Only the CSGHub cloud gateway accepts [top_k, repetition_penalty]; strict third-party OpenAI providers reject requests containing unknown arguments (issue #68)\"*) and breaks backward compatibility on `/v1/messages` -> OpenAI provider translation. The new test only exercises `fakeChatCompletionEngine`, so it does not cover `NewOpenAICompatibleEngine`.\n\nSuggested fix: Gate `top_k` emission in the `/v1/messages` -> `/chat/completions` translation path on whether the target engine supports extended OpenAI sampling parameters (keeping it for local llama.cpp, CSGHub cloud gateway, and native `/v1/messages`, while omitting it when `extendedSamplingParams` is false — without affecting explicit extension passthrough on `/v1/chat/completions`). Add a regression test using `NewOpenAICompatibleEngine` verifying that `POST /v1/messages` with `top_k` omits `top_k` when falling back to `/chat/completions`."
+  },
+  {
+   "role": "collaborator",
+   "path": "internal/inference/engine.go",
+   "created_at": "2026-12-22T02:28:35Z",
+   "body": "[P1] `providerPoolEngine` does not implement `SupportsExtendedSamplingParams()`, so `/v1/messages` requests with `top_k` routed through a provider pool still send `top_k` to strict third-party OpenAI members\n\nWhen a user configures a Provider Pool containing a third-party OpenAI-compatible provider (backed by `NewOpenAICompatibleEngine`) and sends `POST /v1/messages` with `top_k`, `eng` is `*providerPoolEngine`. Because `providerPoolEngine` does not implement `AnthropicMessagesProxier` or `extendedSamplingParamsSupporter`, `SupportsExtendedSamplingParams(eng)` falls into the default `return true` branch. `anthropicRequestToProxyBodyForEngine` then retains `body[\"top_k\"]`, and `providerPoolEngine.ChatCompletion` forwards it directly to the strict OpenAI member, which rejects the request with a non-retryable `400 Bad Request` (failing the entire pool request instead of succeeding or falling back).\n\nThis leaves the issue #68 constraint (`internal/inference/openai.go`: strict third-party OpenAI providers reject `top_k`) broken for Provider Pool routes, which are not covered by the new `TestHandleAnthropicMessagesTopKOpenAICompatibleFallback` test (it exercises `NewOpenAICompatibleEngine` directly).\n\nSuggested fix: Implement `SupportsExtendedSamplingParams() bool` on `providerPoolEngine` (e.g., returning `false` if any configured pool member is a third-party provider via `providerIDFromSource(m.member.Source) != \"\"`, or handling per-member capability in the pool proxy path), and add a unit test verifying that `POST /v1/messages` with `top_k` routed through a `providerPoolEngine` with a third-party OpenAI member omits `top_k`."
+  }
+ ],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-20T05:04:01Z",
+   "body": "\nThanks for catching that! Updated in `e2ea6cc`:\n\n- Exposed `inference.SupportsExtendedSamplingParams(eng)` (backed by `openAIEngine.extendedSamplingParams`, defaulting to `true` for local/unspecified engines and `false` for `NewOpenAICompatibleEngine`).\n- Gated `top_k` emission in the `/v1/messages` -> `/chat/completions` translation path (`anthropicRequestToProxyBodyForEngine`) so strict third-party OpenAI-compatible providers omit `top_k` on fallback while local llama.cpp, CSGHub cloud gateway, and native `/v1/messages` keep forwarding it.\n- Added `TestHandleAnthropicMessagesTopKOpenAICompatibleFallback` using `NewOpenAICompatibleEngine` (non-stream, stream, and with tools) and `NewOpenAIEngine`.\n\n\n*This comment was drafted with Claude Code.*\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-22T03:39:34Z",
+   "body": "Thanks for catching that! Updated in `05e893b`:\n\n- Implemented `SupportsExtendedSamplingParams() bool` on `providerPoolEngine`, returning `false` if any configured pool member is a third-party provider (`providerIDFromSource(m.member.Source) != \"\"`).\n- Added `TestHandleAnthropicMessagesTopKProviderPool` verifying that `POST /v1/messages` with `top_k` omits `top_k` when routed through a pool with a third-party OpenAI member and still forwards it for cloud members.\n\n*Drafted with AI assistance.*\n"
+  }
+ ]
+}

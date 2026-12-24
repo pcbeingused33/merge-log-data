@@ -1,0 +1,61 @@
+{
+ "repo": "gptme/gptme",
+ "number": 6589,
+ "url": "https://github.com/gptme/gptme/pull/6589",
+ "title": "fix: split JSONL rows on newlines only, not every Unicode line separator",
+ "merged_at": "2026-12-24T21:48:17Z",
+ "files": [
+  {
+   "filename": "gptme/cli/cmd_resume.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -133,7 +133,7 @@ def _user_message(session_dir: Path) -> str | None:\n     if not conv.exists():\n         return None\n \n-    for line in conv.read_text(errors=\"replace\").splitlines():\n+    for line in conv.read_text(errors=\"replace\").split(\"\\n\"):\n         try:\n             msg = json.loads(line)\n         except json.JSONDecodeError:\n@@ -152,7 +152,7 @@ def _last_reasoning(session_dir: Path) -> str | None:\n         return None\n \n     last = None\n-    for line in conv.read_text(errors=\"replace\").splitlines():\n+    for line in conv.read_text(errors=\"replace\").split(\"\\n\"):\n         try:\n             msg = json.loads(line)\n         except json.JSONDecodeError:"
+  },
+  {
+   "filename": "gptme/lessons/skill_events.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -96,7 +96,7 @@ def read_skill_events(logdir: Path) -> list[SkillEvent]:\n     if not path.exists():\n         return []\n     events = []\n-    for line in path.read_text(encoding=\"utf-8\").splitlines():\n+    for line in path.read_text(encoding=\"utf-8\").split(\"\\n\"):\n         if not line.strip():\n             continue\n         event = SkillEvent(**json.loads(line))"
+  },
+  {
+   "filename": "gptme/logmanager/manager.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -311,7 +311,7 @@ def _disk_snapshot(\n         return merged\n     disk = [\n         msg\n-        for line in raw.decode(\"utf-8\", \"replace\").splitlines()\n+        for line in raw.decode(\"utf-8\", \"replace\").split(\"\\n\")\n         if (msg := _parse_jsonl_message(line, target, mtime)) is not None\n     ]\n     if len(disk) != len(merged.messages):"
+  },
+  {
+   "filename": "gptme/prompt_queue.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 4,
+   "patch": "@@ -179,7 +179,7 @@ def _write_parked_lines(\n                 line\n                 for line in queue_path.read_text(\n                     encoding=\"utf-8\", errors=\"surrogateescape\"\n-                ).splitlines()\n+                ).split(\"\\n\")\n                 if line.strip()\n             ]\n         lines = new_lines + existing if prepend else existing + new_lines\n@@ -398,9 +398,11 @@ def _drain_prompts(\n         if not queue_path.exists():\n             return []\n \n-        lines = queue_path.read_text(\n-            encoding=\"utf-8\", errors=\"surrogateescape\"\n-        ).splitlines()\n+        # JSONL: str.splitlines() would also split on U+2028/U+2029/U+0085,\n+        # which are valid unescaped inside JSON strings.\n+        lines = queue_path.read_text(encoding=\"utf-8\", errors=\"surrogateescape\").split(\n+            \"\\n\"\n+        )\n         drained: list[Message] = []\n         remaining: list[str] = []\n         for line in lines:"
+  },
+  {
+   "filename": "gptme/server/session_step.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -191,7 +191,8 @@ def _pending_peer_branches(logdir: Path) -> set[str]:\n         text = (logdir / \"prompt-queue.jsonl\").read_text(encoding=\"utf-8\")\n     except OSError:\n         return branches\n-    for line in text.splitlines():\n+    lines = text.split(\"\\n\")\n+    for line in lines:\n         line = line.strip()\n         if not line:\n             continue"
+  },
+  {
+   "filename": "gptme/util/context_savings.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -77,7 +77,7 @@ def summarize_context_savings(logdir: Path) -> ContextSavingsSummary:\n     total_saved_tokens = 0\n     max_saved_tokens = 0\n \n-    for line in ledger_path.read_text(encoding=\"utf-8\").splitlines():\n+    for line in ledger_path.read_text(encoding=\"utf-8\").split(\"\\n\"):\n         if not line.strip():\n             continue\n         try:"
+  },
+  {
+   "filename": "tests/test_jsonl_line_separators.py",
+   "status": "added",
+   "additions": 125,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,125 @@\n+\"\"\"JSONL readers must split rows on newlines only.\n+\n+``str.splitlines()`` also splits on U+2028, U+2029 and U+0085, which JSON allows\n+unescaped inside strings (``JSON.stringify``, ``jq``, ``ensure_ascii=False``).\n+\"\"\"\n+\n+import json\n+from pathlib import Path\n+\n+import pytest\n+\n+from gptme.cli.cmd_resume import _last_reasoning, _user_message\n+from gptme.lessons.skill_events import EVENTS_FILENAME, read_skill_events\n+from gptme.logmanager.manager import Log, _disk_snapshot, _MergedSnapshot\n+from gptme.prompt_queue import (\n+    _write_parked_lines,\n+    drain_prompt_queue,\n+    get_prompt_queue_path,\n+)\n+from gptme.util.context_savings import (\n+    CONTEXT_SAVINGS_FILENAME,\n+    summarize_context_savings,\n+)\n+\n+separators = pytest.mark.parametrize(\n+    \"sep\", [\"\\u2028\", \"\\u2029\", \"\\x85\"], ids=[\"u2028\", \"u2029\", \"u0085\"]\n+)\n+\n+\n+def _row(**record) -> str:\n+    return json.dumps(record, ensure_ascii=False)\n+\n+\n+def _write(path: Path, *rows: str) -> Path:\n+    path.write_text(\"\".join(row + \"\\n\" for row in rows), encoding=\"utf-8\")\n+    return path\n+\n+\n+@separators\n+def test_drain_prompt_queue(tmp_path, sep):\n+    _write(get_prompt_queue_path(tmp_path), _row(content=f\"a{sep}b\"))\n+\n+    assert [m.content for m in drain_prompt_queue(tmp_path)] == [f\"a{sep}b\"]\n+\n+\n+@separators\n+def test_parking_keeps_existing_row(tmp_path, sep):\n+    row = _row(content=f\"a{sep}b\")\n+    path = _write(get_prompt_queue_path(tmp_path), row)\n+    new = _row(content=\"c\")\n+\n+    _write_parked_lines(tmp_path, path, [new], prepend=False)\n+\n+    assert path.read_text(encoding=\"utf-8\") == f\"{row}\\n{new}\\n\"\n+\n+\n+@separators\n+def test_pending_peer_branches(tmp_path, sep):\n+    pytest.importorskip(\"flask\", reason=\"flask not installed; install -E server\")\n+    from gptme.server.session_step import _pending_peer_branches\n+\n+    _write(\n+        get_prompt_queue_path(tmp_path),\n+        _row(content=f\"a{sep}b\", peer_sender=\"other\", branch=\"side\"),\n+    )\n+\n+    assert _pending_peer_branches(tmp_path) == {\"main\", \"side\"}\n+\n+\n+@separators\n+def test_disk_snapshot(tmp_path, sep):\n+    path = _write(\n+        tmp_path / \"conversation.jsonl\", _row(role=\"user\", content=f\"a{sep}b\")\n+    )\n+    log = Log.read_jsonl(path)\n+    merged = _MergedSnapshot((0, 0), path.stat().st_size, tuple(log.messages))\n+\n+    snapshot = _disk_snapshot(merged, path.read_bytes(), path)\n+\n+    assert snapshot is not merged\n+    assert [m.content for m in snapshot.messages] == [f\"a{sep}b\"]\n+\n+\n+@separators\n+def test_resume_readers(tmp_path, sep):\n+    _write(\n+        tmp_path / \"conversation.jsonl\",\n+        _row(role=\"user\", content=f\"first{sep}second\"),\n+        _row(role=\"assistant\", content=f\"third{sep}fourth\"),\n+    )\n+\n+    assert _user_message(tmp_path) == f\"first{sep}second\"\n+    assert _last_reasoning(tmp_path) == f\"third{sep}fourth\"\n+\n+\n+@separators\n+def test_read_skill_events(tmp_path, sep):\n+    _write(\n+        tmp_path / EVENTS_FILENAME,\n+        _row(\n+            invocation_id=\"inv-1\",\n+            session_id=\"sess-1\",\n+            skill_name=f\"skill{sep}name\",\n+            skill_path=f\"/skills/a{sep}b\",\n+            surface=\"cli\",\n+            phase=\"started\",\n+            timestamp=\"2026-01-01T00:00:00+00:00\",\n+        ),\n+    )\n+\n+    events = read_skill_events(tmp_path)\n+    assert [e.skill_name for e in events] == [f\"skill{sep}name\"]\n+\n+\n+@separators\n+def test_summarize_context_savings(tmp_path, sep):\n+    _write(\n+        tmp_path / CONTEXT_SAVINGS_FILENAME,\n+        _row(source=f\"shell{sep}tool\", saved_tokens=42),\n+    )\n+\n+    summary = summarize_context_savings(tmp_path)\n+    assert summary.entries == 1\n+    assert summary.total_saved_tokens == 42\n+    assert summary.saved_tokens_by_source == {f\"shell{sep}tool\": 42}"
+  }
+ ],
+ "test_files": [
+  "tests/test_jsonl_line_separators.py"
+ ]
+}

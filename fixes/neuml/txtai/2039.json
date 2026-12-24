@@ -1,0 +1,26 @@
+{
+ "repo": "neuml/txtai",
+ "number": 2039,
+ "url": "https://github.com/neuml/txtai/pull/2039",
+ "title": "fix: skip empty audio segments in TextToSpeech streaming",
+ "merged_at": "2026-12-24T16:18:14Z",
+ "files": [
+  {
+   "filename": "src/python/txtai/pipeline/audio/texttospeech.py",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 6,
+   "patch": "@@ -158,11 +158,15 @@ def stream(self, texts, speaker, encoding, **kwargs):\n \n             if x == \"\\n\" or (x.strip().endswith(\".\") and len([y for y in buffer if y]) > 2):\n                 data, buffer = \"\".join(buffer), []\n-                yield self.execute(data, speaker, encoding, **kwargs)\n+                audio = self.execute(data, speaker, encoding, **kwargs)\n+                if len(audio if encoding else audio[0]):\n+                    yield audio\n \n         if buffer:\n             data = \"\".join(buffer)\n-            yield self.execute(data, speaker, encoding, **kwargs)\n+            audio = self.execute(data, speaker, encoding, **kwargs)\n+            if len(audio if encoding else audio[0]):\n+                yield audio\n \n     def execute(self, text, speaker, encoding, **kwargs):\n         \"\"\"\n@@ -182,6 +186,10 @@ def execute(self, text, speaker, encoding, **kwargs):\n         # Run pipeline model\n         audio, rate = self.pipeline(text, speaker, **kwargs)\n \n+        # Return empty result if no audio generated\n+        if len(audio) == 0:\n+            return b\"\" if encoding else (audio, self.rate if self.rate else rate)\n+\n         # Resample, if necessary and return\n         audio, rate = (Signal.resample(audio, rate, self.rate), self.rate) if self.rate else (audio, rate)\n \n@@ -308,8 +316,8 @@ def __call__(self, text, speaker):\n             output = self.model.run(None, params)\n             results.append(Signal.trim(output[0], rate, trailing=False) if i > 0 else output[0])\n \n-        # Concatenate results and return\n-        return (np.concatenate(results), rate)\n+        # Concatenate results and return, text without any tokens has no audio\n+        return (np.concatenate(results) if results else np.array([], dtype=np.float32), rate)\n \n \n class Kokoro(SpeechPipeline):\n@@ -389,8 +397,8 @@ def __call__(self, text, speaker=None, speed=1.0, transcribe=True):\n             output = self.model.run(None, params)\n             results.append(Signal.trim(output[0], rate, trailing=False) if i > 0 else output[0])\n \n-        # Concatenate results and return\n-        return (np.concatenate(results), rate)\n+        # Concatenate results and return, text without any tokens has no audio\n+        return (np.concatenate(results) if results else np.array([], dtype=np.float32), rate)\n \n \n class SpeechT5(SpeechPipeline):"
+  },
+  {
+   "filename": "test/python/testpipeline/testaudio/testtexttospeech.py",
+   "status": "modified",
+   "additions": 34,
+   "deletions": 0,
+   "patch": "@@ -16,6 +16,20 @@ class TestTextToSpeech(unittest.TestCase):\n     TextToSpeech tests.\n     \"\"\"\n \n+    def testEmpty(self):\n+        \"\"\"\n+        Test generating speech for text with no speakable content\n+        \"\"\"\n+\n+        for path in [None, \"neuml/kokoro-int8-onnx\"]:\n+            tts = TextToSpeech(path)\n+\n+            for text in [\"\", \"\\n\", \"---\"]:\n+                speech, rate = tts(text)\n+\n+                self.assertEqual(len(speech), 0)\n+                self.assertEqual(rate, 22050)\n+\n     def testESPnet(self):\n         \"\"\"\n         Test generating speech for text with an ESPnet model\n@@ -97,6 +111,26 @@ def testStreaming(self):\n         self.assertGreater(len(speech), 0)\n         self.assertEqual(rate, 22050)\n \n+    def testStreamingEmpty(self):\n+        \"\"\"\n+        Test streaming speech generation skips empty segments\n+        \"\"\"\n+\n+        tts = TextToSpeech()\n+\n+        # Newlines without text are skipped\n+        chunks = list(tts(iter([\"Hello\", \" there\", \".\", \"\\n\", \"\\n\", \"Second\", \" line\", \".\"]), stream=True))\n+        self.assertEqual(len(chunks), 2)\n+        for speech, rate in chunks:\n+            self.assertGreater(len(speech), 0)\n+            self.assertEqual(rate, 22050)\n+\n+        # Encoded stream also skips empty segments\n+        encoded = list(tts(iter([\"Hello\", \" there\", \".\", \"\\n\", \"---\", \"\\n\", \"Second\", \" line\", \".\"]), stream=True, encoding=\"wav\"))\n+        self.assertEqual(len(encoded), 2)\n+        for chunk in encoded:\n+            self.assertGreater(len(chunk), 0)\n+\n     @patch(\"txtai.pipeline.audio.texttospeech.Kokoro\")\n     @patch.object(TextToSpeech, \"hasfile\")\n     def testStreamingOptions(self, hasfile, kokoro):"
+  }
+ ],
+ "test_files": [
+  "test/python/testpipeline/testaudio/testtexttospeech.py"
+ ]
+}

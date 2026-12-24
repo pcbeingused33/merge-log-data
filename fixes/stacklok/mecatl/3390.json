@@ -1,0 +1,26 @@
+{
+ "repo": "stacklok/mecatl",
+ "number": 3390,
+ "url": "https://github.com/stacklok/mecatl/pull/3390",
+ "title": "fix(anthropic): read input_tokens from message_delta",
+ "merged_at": "2026-12-24T14:47:01Z",
+ "files": [
+  {
+   "filename": "provider/anthropic/stream.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -115,7 +115,7 @@ func (s *streamState) block(index int64) *blockState {\n //   - content_block_delta signature_delta    -> accumulate signature\n //   - content_block_stop (tool_use)          -> ChunkToolCall (assembled)\n //   - content_block_stop (thinking/redacted) -> append to reasoning list\n-//   - message_delta                          -> record stop_reason + output tokens\n+//   - message_delta                          -> record stop_reason + cumulative usage\n //   - message_stop                           -> ChunkReasoningItem (packed)? +\n //     ChunkUsage + ChunkDone\n //\n@@ -148,6 +148,9 @@ func translate(event sdk.MessageStreamEventUnion, st *streamState) ([]port.Chunk\n \t\tif event.Delta.StopReason != \"\" {\n \t\t\tst.stopReason = event.Delta.StopReason\n \t\t}\n+\t\tif event.Usage.InputTokens != 0 {\n+\t\t\tst.inputTokens = event.Usage.InputTokens\n+\t\t}\n \t\tif event.Usage.OutputTokens != 0 {\n \t\t\tst.outputTokens = event.Usage.OutputTokens\n \t\t}"
+  },
+  {
+   "filename": "provider/anthropic/stream_test.go",
+   "status": "modified",
+   "additions": 41,
+   "deletions": 0,
+   "patch": "@@ -141,6 +141,47 @@ func TestTranslateCacheDeltaTurn(t *testing.T) {\n \tassertChunks(t, got, want)\n }\n \n+// TestTranslateInputTokensFromMessageDelta pins the precedence between the two\n+// input_tokens fields: a non-zero message_delta value wins (some\n+// Anthropic-compatible gateways report 0 on message_start), while an absent one\n+// keeps the message_start value.\n+func TestTranslateInputTokensFromMessageDelta(t *testing.T) {\n+\tfor _, tc := range []struct {\n+\t\tname               string\n+\t\tstart, delta, want int64\n+\t}{\n+\t\t{name: \"only on delta\", start: 0, delta: 30, want: 30},\n+\t\t{name: \"only on start\", start: 30, delta: 0, want: 30},\n+\t\t{name: \"delta overrides start\", start: 10, delta: 30, want: 30},\n+\t\t{name: \"absent from both\", start: 0, delta: 0, want: 0},\n+\t} {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tvar st streamState\n+\t\t\tstart := sdk.MessageStreamEventUnion{Type: \"message_start\"}\n+\t\t\tstart.Message.Usage.InputTokens = tc.start\n+\t\t\tdelta := sdk.MessageStreamEventUnion{Type: \"message_delta\"}\n+\t\t\tdelta.Usage.InputTokens = tc.delta\n+\t\t\tvar chunks []port.Chunk\n+\t\t\tfor _, ev := range []sdk.MessageStreamEventUnion{start, delta, {Type: \"message_stop\"}} {\n+\t\t\t\tgot, err := translate(ev, &st)\n+\t\t\t\tif err != nil {\n+\t\t\t\t\tt.Fatalf(\"%s: %v\", ev.Type, err)\n+\t\t\t\t}\n+\t\t\t\tchunks = append(chunks, got...)\n+\t\t\t}\n+\t\t\tfor _, c := range chunks {\n+\t\t\t\tif c.Kind == port.ChunkUsage {\n+\t\t\t\t\tif got := int64(c.Usage.InputTokens); got != tc.want {\n+\t\t\t\t\t\tt.Errorf(\"InputTokens = %d, want %d\", got, tc.want)\n+\t\t\t\t\t}\n+\t\t\t\t\treturn\n+\t\t\t\t}\n+\t\t\t}\n+\t\t\tt.Fatal(\"no ChunkUsage emitted at message_stop\")\n+\t\t})\n+\t}\n+}\n+\n // TestUsageCacheReadSubsetOfInput is the anthropic half of the cross-provider\n // parity guard: every Usage chunk produced from the recorded fixtures must\n // satisfy CacheReadTokens <= InputTokens (the engine/session contract that"
+  }
+ ],
+ "test_files": [
+  "provider/anthropic/stream_test.go"
+ ]
+}

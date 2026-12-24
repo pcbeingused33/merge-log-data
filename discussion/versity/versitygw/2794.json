@@ -1,0 +1,94 @@
+{
+ "repo": "versity/versitygw",
+ "number": 2794,
+ "url": "https://github.com/versity/versitygw/pull/2794",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-21T21:47:27Z",
+   "body": "Please cover this with the existing integration tests, not only a mock-server unit test. `tests/integration/group-tests.go` skips the whole `TestUploadPartCopy` group under `azureTests`, on the grounds that Azurite answers 500. That 500 was this bug: Azurite 3.37.0 implements Put Block From URL. Running the group with `--azure` against HTTPS Azurite (the CI setup), main passes 8/24, this PR 17/24, and 22/24 once the missing-source, expected-owner and conditional-header comments are fixed. Please:\n- remove the `if !ts.conf.azureTests` gate around `TestUploadPartCopy(ts)` in the full-flow list;\n- move `UploadPartCopy_conditional_reads` and `UploadPartCopy_conditional_reads_date_formats` out of the Azure-gated block;\n- keep only `UploadPartCopy_should_calculate_the_checksum` gated (Azure has no checksums);\n- give `UploadPartCopy_copy_source_encoded_version_id_separator` an Azure branch: the part ETag is the block id there, so compare the `ListParts` size (200) instead of the ETag.\nThe signed source URL is HTTPS-only (`spr=https`), so this works against HTTPS Azurite, which is what CI uses."
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "backend/azure/azure.go",
+   "created_at": "2026-12-21T21:40:42Z",
+   "body": "The source is only looked up when a range is sent. Without one, a missing source bucket or key goes straight to `StageBlockFromURL`, Azure answers `404 CannotVerifyCopySource`, and `parseMpError` passes it through as a 500. AWS answers `NoSuchBucket` / `NoSuchKey`. On Azurite, `UploadPartCopy_non_existing_source_bucket` and `UploadPartCopy_non_existing_source_object_key` both fail with `InternalError`. Please call `GetProperties` on the source every time, before the range branch. The comments below need those properties too."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/azure/azure.go",
+   "created_at": "2026-12-21T21:41:09Z",
+   "body": "`ExpectedSourceBucketOwner` is never checked. Before this PR the call always failed, so it didn't matter. Now a copy with a wrong `x-amz-source-expected-bucket-owner` succeeds, where AWS, posix and Azure `CopyObject` (L1399) all answer 403 AccessDenied. On Azurite, `UploadPartCopy_incorrect_source_bucket_expected_owner` gets no error instead of AccessDenied. Please add the same check, ideally as a helper shared with `CopyObject`."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/azure/azure.go",
+   "created_at": "2026-12-21T21:41:46Z",
+   "body": "The copy-source conditional headers (`x-amz-copy-source-if-match`, `-if-none-match`, `-if-modified-since`, `-if-unmodified-since`) are ignored, so a copy AWS refuses with 412 succeeds here. On Azurite, `UploadPartCopy_conditional_reads` and `UploadPartCopy_conditional_reads_date_formats` get 200 instead of 412. Please check them against the source properties, as `CopyObject` does: `backend.EvaluateCopySourcePreconditions(convertAzureEtag(props.ETag), *props.LastModified, ...)`."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/azure/azure.go",
+   "created_at": "2026-12-21T21:42:47Z",
+   "body": "The range is checked against the blob `GetProperties` saw, but Azure copies whatever blob is current when it runs Put Block From URL. If another client or gateway overwrites the source in between, the part comes from a blob that was never checked. If the new blob is shorter, Azure answers `416 CannotVerifyCopySource`, which reaches the client as a 500. I ran 2 writers (100- and 50-byte bodies) against 4 copiers sending `bytes=60-99` for 20 s on Azurite: 11 of about 1,900 copies got 500, where AWS only ever answers 200 or 400. Please pin the checked blob with `SourceModifiedAccessConditions: &blob.SourceModifiedAccessConditions{SourceIfMatch: props.ETag}`, and on `bloberror.SourceConditionNotMet` re-read the source and retry a bounded number of times. The pin alone makes it worse (807 copies got 500 in the same run). Pin plus 3 attempts gave 0 of about 4,700, and it needs no locks."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/azure/azure.go",
+   "created_at": "2026-12-21T21:43:25Z",
+   "body": "AWS rejects open-ended ranges on UploadPartCopy: `bytes=90-` and `bytes=0-` both get 400 InvalidArgument (\"The x-amz-copy-source-range value must be of the form bytes=first-last ...\"), measured on S3. This clamp works around an off-by-one in `backend.ParseCopySourceRange`, which returns `size-start+1` for `bytes=N-`, but for a format S3 doesn't accept. Please make `ParseCopySourceRange` return `InvalidArgCopySourceRange` when the last offset is empty, drop the clamp, and add `bytes=0-` / `bytes=90-` rows to `UploadPartCopy_by_range_invalid_ranges`. Posix gets the same fix, which matches AWS."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/azure/azure.go",
+   "created_at": "2026-12-21T21:44:01Z",
+   "body": "No size limit is checked. Posix refuses a part over `copyObjectThreshold` with `InvalidRequest` (posix.go:5514), and so does Azure `CopyObject`. Azure also caps a Put Block From URL block at 4000 MiB, below S3's 5 GiB part limit, so copying a large whole source here ends in a 500 from Azure. Please check `length > az.copyObjectThreshold` once the size is known (see comment 1)."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/azure/azure.go",
+   "created_at": "2026-12-21T21:44:32Z",
+   "body": "The copy-source `versionId` is parsed and thrown away, so `bucket/key?versionId=abc` silently copies the current blob. On an unversioned bucket, AWS answers 400 InvalidArgument \"Invalid version id specified\" for any id except `null`. Since Azure has no versions, please reject any id other than `null` with `s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, ...)`. `CopyObject` has the same gap and could be fixed alongside."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/azure/azure.go",
+   "created_at": "2026-12-21T21:45:06Z",
+   "body": "`UploadPart` never stages zero-byte parts, because Azure `StageBlock` rejects `Content-Length: 0`; it records them with `trackZeroBytePart` instead. A copy from an empty source goes straight to `StageBlockFromURL` here. Azurite accepts that, but it hasn't been tried on real Azure. Once the size is known, please send `size == 0` to `trackZeroBytePart`, as `UploadPart` does."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/azure/azure.go",
+   "created_at": "2026-12-21T21:45:43Z",
+   "body": "In `CopyObject`, failing to build the signed URL falls back to download and re-upload. One example is `GetUserDelegationCredential` when the gateway identity lacks the Storage Blob Delegator role. Here the same failure is a bare 500 on every UploadPartCopy. Please add a fallback, or at least wrap the error with its cause and document that UploadPartCopy needs a source URL the gateway can sign."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/azure/azure.go",
+   "created_at": "2026-12-21T21:46:11Z",
+   "body": "Azurite does implement this. Version 3.37.0, the `latest` image CI pulls, stages ranged blocks from a URL, and a two-part ranged copy completed on it with identical content. Please remove this comment and the matching one in the test (L31-33), and update the PR description."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/azure/upload_part_copy_test.go",
+   "created_at": "2026-12-21T21:46:29Z",
+   "body": "`assert.Error` passes on any error, including a failed HEAD. Please assert the exact error, `s3err.GetInvalidArgExceedingRange(100)`. Also, the other tests in `backend/azure` use the standard `testing` package (`copy_test.go` already has `testSharedKeyAzure`). Consider putting this case in `copy_test.go` in that style rather than adding testify to the package. Drop the \"open ended range\" case (L43) as well, per the open-ended range comment."
+  }
+ ],
+ "comments": [
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-20T10:17:06Z",
+   "body": "This won't automatically run in continuous integration without approval. A member of the Versity organization must allow it."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-21T23:14:38Z",
+   "body": "Thanks for the detailed review. All the points are addressed in the new commit:\n\n- The source is looked up on every copy, before the range. The expected owner and `versionId` checks are in a helper shared with `CopyObject`; conditional headers, the size limit and empty sources are handled once the size is known. The limit is the lower of `copyObjectThreshold` and Azure's 4000 MiB block limit.\n- The copy is pinned with `SourceIfMatch` and retried up to 3 times, also when the source is deleted in between. When every attempt loses the race the answer is `SlowDown`. With your setup (2 writers, 4 copiers, 20 s) there were no 500s in about 3,600 copies, and 14 `SlowDown`. With deletes added, none in about 5,800, and 36 `SlowDown`.\n- If the source URL can't be signed, the range is streamed through the gateway without holding it in memory. Only unit tests cover this path.\n- `ParseCopySourceRange` rejects open-ended ranges, the clamp is gone, and `bytes=0-` / `bytes=90-` are in `UploadPartCopy_by_range_invalid_ranges`.\n- The group runs in the Azure full-flow with only the checksum calculation test gated, and the encoded version id test compares the `ListParts` size on Azure. `AccessControl_copy_source_version_id_explicit_deny` was gated for the same reason, so it is enabled too.\n- The unit tests moved to `copy_test.go` with the standard `testing` package and exact errors. The Azurite comments are removed and the description is updated.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

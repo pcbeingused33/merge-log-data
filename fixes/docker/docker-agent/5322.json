@@ -1,0 +1,33 @@
+{
+ "repo": "docker/docker-agent",
+ "number": 5322,
+ "url": "https://github.com/docker/docker-agent/pull/5322",
+ "title": "fix(rag): keep unrelated documents out of BM25 results",
+ "merged_at": "2026-12-24T18:26:24Z",
+ "files": [
+  {
+   "filename": "docs/tools/rag/index.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -432,7 +432,7 @@ Look for log tags: `[RAG Manager]`, `[Chunked-Embeddings Strategy]`, `[BM25 Stra\n | `database`         | string | —       | Path to local SQLite database                   |\n | `k1`               | float  | `1.5`   | Term frequency saturation (1.2–2.0 recommended) |\n | `b`                | float  | `0.75`  | Length normalization (0–1)                      |\n-| `threshold`        | float  | `0.0`   | Minimum BM25 score                              |\n+| `threshold`        | float  | `0.0`   | Minimum BM25 score; non-matches never returned  |\n | `limit`            | int    | `5`     | Max results                                     |\n | `chunking.size`    | int    | `1500`  | Chunk size in characters                        |\n | `chunking.overlap` | int    | `75`    | Overlap between chunks                          |"
+  },
+  {
+   "filename": "pkg/rag/strategy/bm25.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -227,6 +227,10 @@ func (s *BM25Strategy) initialize(ctx context.Context, src documentSource, docPa\n \t}\n \n \tif filesToIndex == 0 {\n+\t\t// The average is not persisted, and the cleanup above may have removed documents.\n+\t\tif err := s.calculateAvgDocLength(ctx); err != nil {\n+\t\t\tslog.ErrorContext(ctx, \"Failed to calculate average document length\", \"error\", err)\n+\t\t}\n \t\tslog.InfoContext(ctx, \"All files up to date, no indexing needed\", \"name\", s.name)\n \t\treturn nil\n \t}\n@@ -328,7 +332,8 @@ func (s *BM25Strategy) Query(ctx context.Context, query string, numResults int,\n \tscores := make([]database.SearchResult, 0, len(allDocs))\n \tfor i, doc := range allDocs {\n \t\tscore := s.calculateBM25Score(queryTerms, docTermFreqs[i], docLengths[i], df, len(allDocs), avgDocLength)\n-\t\tif score >= threshold {\n+\t\t// Zero means no query term matched, even when the threshold allows it.\n+\t\tif score > 0 && score >= threshold {\n \t\t\tscores = append(scores, database.SearchResult{\n \t\t\t\tDocument:   doc,\n \t\t\t\tSimilarity: score,"
+  },
+  {
+   "filename": "pkg/rag/strategy/source_test.go",
+   "status": "modified",
+   "additions": 56,
+   "deletions": 0,
+   "patch": "@@ -3,11 +3,14 @@ package strategy\n import (\n \t\"crypto/sha256\"\n \t\"encoding/hex\"\n+\t\"path/filepath\"\n+\t\"strings\"\n \t\"testing\"\n \n \t\"github.com/stretchr/testify/assert\"\n \t\"github.com/stretchr/testify/require\"\n \n+\t\"github.com/docker/docker-agent/pkg/rag/database\"\n \t\"github.com/docker/docker-agent/pkg/rag/embed\"\n \t\"github.com/docker/docker-agent/pkg/rag/types\"\n )\n@@ -80,6 +83,59 @@ collectEvents:\n \t\tremaining = append(remaining, meta.SourcePath)\n \t}\n \tassert.Equal(t, []string{\"cats.md\", \"empty.md\"}, remaining)\n+\tassert.InEpsilon(t, 4.0, s.avgDocLength, 1e-9, \"only the four terms of cats.md are left\")\n+}\n+\n+func TestBM25QuerySkipsDocumentsWithoutQueryTerms(t *testing.T) {\n+\tt.Parallel()\n+\ts := newBM25Strategy(\"bm25\", newMemoryBM25DB(), nil, 1.5, 0.75, ChunkingConfig{Size: 1024}, nil)\n+\tt.Cleanup(func() { require.NoError(t, s.Close()) })\n+\n+\tdocs := map[string][]byte{\n+\t\t\"cats.md\":  []byte(\"cats purr\"),\n+\t\t\"dogs.md\":  []byte(\"dogs bark\"),\n+\t\t\"birds.md\": []byte(\"birds sing\"),\n+\t}\n+\trequire.NoError(t, s.InitializeDocuments(t.Context(), docs, ChunkingConfig{Size: 1024}))\n+\n+\tresults, _, err := s.Query(t.Context(), \"cats\", 5, 0)\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, []string{\"cats.md\"}, sourcePaths(results))\n+\n+\tresults, _, err = s.Query(t.Context(), \"kubernetes\", 5, 0)\n+\trequire.NoError(t, err)\n+\tassert.Empty(t, sourcePaths(results))\n+}\n+\n+func TestBM25RankingSurvivesRestart(t *testing.T) {\n+\tt.Parallel()\n+\tdbPath := filepath.Join(t.TempDir(), \"bm25.db\")\n+\tdocs := map[string][]byte{\n+\t\t\"long.md\":  []byte(\"timeout timeout \" + strings.Repeat(\"filler words about other subjects \", 24)),\n+\t\t\"short.md\": []byte(\"set the timeout here\"),\n+\t\t\"other.md\": []byte(\"nothing relevant lives in this note\"),\n+\t}\n+\tquery := func() []string {\n+\t\tdb, err := newBM25DB(t.Context(), dbPath, \"bm25\")\n+\t\trequire.NoError(t, err)\n+\t\ts := newBM25Strategy(\"bm25\", db, nil, 1.5, 0.75, ChunkingConfig{Size: 4096}, nil)\n+\t\tdefer func() { require.NoError(t, s.Close()) }()\n+\t\trequire.NoError(t, s.InitializeDocuments(t.Context(), docs, ChunkingConfig{Size: 4096}))\n+\t\tresults, _, err := s.Query(t.Context(), \"timeout\", 5, 0.01)\n+\t\trequire.NoError(t, err)\n+\t\treturn sourcePaths(results)\n+\t}\n+\n+\tassert.Equal(t, []string{\"short.md\", \"long.md\"}, query())\n+\tassert.Equal(t, []string{\"short.md\", \"long.md\"}, query(), \"nothing to index on the second start\")\n+}\n+\n+func sourcePaths(results []database.SearchResult) []string {\n+\tvar paths []string\n+\tfor _, result := range results {\n+\t\tpaths = append(paths, result.Document.SourcePath)\n+\t}\n+\treturn paths\n }\n \n func TestVectorStoreInitializeDocuments(t *testing.T) {"
+  }
+ ],
+ "test_files": [
+  "pkg/rag/strategy/source_test.go"
+ ]
+}

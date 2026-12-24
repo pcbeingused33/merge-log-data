@@ -1,0 +1,26 @@
+{
+ "repo": "stacklok/toolhive",
+ "number": 7724,
+ "url": "https://github.com/stacklok/toolhive/pull/7724",
+ "title": "fix(runner): close HTTP response body per retry in waitForInitializeSuccess",
+ "merged_at": "2026-12-24T14:23:15Z",
+ "files": [
+  {
+   "filename": "pkg/runner/runner.go",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 7,
+   "patch": "@@ -1363,19 +1363,25 @@ func waitForInitializeSuccess(\n \n \t\t\tresp, err := httpClient.Do(req) // #nosec G704 -- endpoint is the local MCP server readiness URL\n \t\t\tif err == nil {\n-\t\t\t\t//nolint:errcheck // Ignoring close error on response body in error path\n-\t\t\t\tdefer resp.Body.Close()\n-\n-\t\t\t\tif isReadyStatus(resp.StatusCode, authExpected) {\n+\t\t\t\tstatusCode := resp.StatusCode\n+\t\t\t\tif isReadyStatus(statusCode, authExpected) {\n+\t\t\t\t\t//nolint:errcheck // Ignoring close error on response body\n+\t\t\t\t\t_ = resp.Body.Close()\n \t\t\t\t\telapsed := time.Since(startTime)\n \t\t\t\t\tslog.Debug(\"MCP server is ready\", //nolint:gosec // G706: status code and attempt are integers\n-\t\t\t\t\t\t\"elapsed\", elapsed, \"attempt\", attempt, \"status_code\", resp.StatusCode)\n+\t\t\t\t\t\t\"elapsed\", elapsed, \"attempt\", attempt, \"status_code\", statusCode)\n \t\t\t\t\treturn nil\n \t\t\t\t}\n \n+\t\t\t\t// Drain and close the response body before the next retry so the\n+\t\t\t\t// underlying connection can be reused instead of leaking until return.\n+\t\t\t\t_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))\n+\t\t\t\t//nolint:errcheck // Ignoring close error on response body in retry path\n+\t\t\t\t_ = resp.Body.Close()\n+\n \t\t\t\tslog.Debug(\"Server returned status\", //nolint:gosec // G706: status code and attempt are integers\n-\t\t\t\t\t\"status_code\", resp.StatusCode, \"attempt\", attempt)\n-\t\t\t\tlastObserved = fmt.Sprintf(\"HTTP %d\", resp.StatusCode)\n+\t\t\t\t\t\"status_code\", statusCode, \"attempt\", attempt)\n+\t\t\t\tlastObserved = fmt.Sprintf(\"HTTP %d\", statusCode)\n \t\t\t} else {\n \t\t\t\tslog.Debug(\"Failed to reach endpoint\", \"attempt\", attempt, \"error\", err)\n \t\t\t\tlastObserved = fmt.Sprintf(\"unreachable: %v\", err)"
+  },
+  {
+   "filename": "pkg/runner/runner_test.go",
+   "status": "modified",
+   "additions": 30,
+   "deletions": 0,
+   "patch": "@@ -532,6 +532,36 @@ func TestWaitForInitializeSuccess(t *testing.T) {\n \t})\n }\n \n+//nolint:paralleltest // Sibling tests call httptest.Server.Close(), closing idle connections on http.DefaultTransport.\n+func TestWaitForInitializeSuccessReusesConnection(t *testing.T) {\n+\tvar attempts atomic.Int32\n+\tvar mu sync.Mutex\n+\tremoteAddrs := make(map[string]struct{})\n+\n+\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\t_, _ = io.Copy(io.Discard, r.Body)\n+\t\tmu.Lock()\n+\t\tremoteAddrs[r.RemoteAddr] = struct{}{}\n+\t\tmu.Unlock()\n+\n+\t\tif attempts.Add(1) < 4 {\n+\t\t\tw.WriteHeader(http.StatusServiceUnavailable)\n+\t\t\t_, _ = w.Write([]byte(\"server starting\"))\n+\t\t\treturn\n+\t\t}\n+\t\tw.WriteHeader(http.StatusOK)\n+\t}))\n+\tt.Cleanup(server.Close)\n+\n+\terr := waitForInitializeSuccess(context.Background(), server.URL, \"streamable-http\", false, 5*time.Second)\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, int32(4), attempts.Load())\n+\tmu.Lock()\n+\tuniqueConns := len(remoteAddrs)\n+\tmu.Unlock()\n+\tassert.Equal(t, 1, uniqueConns, \"expected HTTP connection reuse across retries\")\n+}\n+\n func TestIsReadyStatus(t *testing.T) {\n \tt.Parallel()\n "
+  }
+ ],
+ "test_files": [
+  "pkg/runner/runner_test.go"
+ ]
+}

@@ -1,0 +1,117 @@
+{
+ "repo": "versity/versitygw",
+ "number": 2791,
+ "url": "https://github.com/versity/versitygw/pull/2791",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-21T21:17:36Z",
+   "body": "This makes some deletes durable with `--fsync`, but these still answer 204 with nothing synced:\n- `DeleteObject` on an unversioned bucket (`os.Remove(objpath)` and `removeParents` at the end of `DeleteObject`, and the directory-object etag removal). Crash test: 8/8 acknowledged deletes come back, on main and on this PR.\n- `DeleteObject` without a versionId on a directory object (`markDeleteMarker`). It sets attributes in place and never flushes them, while `createObjVersion` flushes the archived copy. After a crash the marker is gone and the version is listed twice. A delete marker is a new version, so this is already inside the documented `--fsync` scope.\nPlease cover both with the same helpers, so a 204 from `DeleteObject` means the same thing in every bucket state."
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-22T15:50:44Z",
+   "body": ""
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-22T22:52:53Z",
+   "body": ""
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-22T22:53:21Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-24T13:40:16Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-24T19:02:17Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "backend/posix/fsync.go",
+   "created_at": "2026-12-21T21:14:34Z",
+   "body": "Only ENOENT counts as gone here. If a concurrent PUT puts a file where a removed parent was (deleting the only version of `a/b/k` removes `a/b` and `a`, then a PUT of `a`), opening `a/b` fails with ENOTDIR. The delete has already happened, and it answers 500. On a shared filesystem ESTALE does the same. Deleting `a/b/k` by version id while another client puts and deletes `a` failed 4–17 times in 20,000 with `fsync directory \".../a/b\": open ...: not a directory`. main had 0 failures. Please use `IsEntryGone(err)` here, and don't stop at something that isn't a directory (open with `O_DIRECTORY`, or check `IsDir`), so the walk goes on to the real parent. Please add a unit test for a parent replaced by a file."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/posix.go",
+   "created_at": "2026-12-21T21:15:24Z",
+   "body": "This turns a race into a 500. Once the directory's attributes are cleared, it's a plain parent. A concurrent delete of the last object under it (`a/x`) removes it in `removeParents`, and `syncObjectMeta` then fails with `stat object for fsync: ... no such file or directory`. Deleting the only version of `a/` while deleting the only version of `a/x` failed in 7 of 5,000 rounds with `--fsync`, and in 0 without it. A directory that's gone has nothing left to flush, and the request that removed it syncs its parent. Please treat an `IsEntryGone` error from this sync as success."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/posix.go",
+   "created_at": "2026-12-21T21:16:15Z",
+   "body": "Two problems with this placement:\n1. With `--sidecar` (`!onFile`), the restored version's attributes are only written below (`storeAttrs(nil)`), and they're never flushed. This line now makes the source removal durable first, which is the order the issue warns about. Crash test on ext4, journal aborted after the 204s: on main, the survivor of the last current-version delete is still listed and readable by its id. With this PR it's gone: not listed, not readable by id, and its bytes show as current under the deleted version's id and metadata. For sidecar, please don't sync the removal before the attributes are stored and flushed. If flushing sidecar files is out of scope, skip this sync for `!onFile` and document that `--fsync` doesn't cover `--sidecar`.\n2. Returning here skips `ReplaceObject`, the sidecar `storeAttrs(nil)` and `recordEtagStat`, so a failed sync leaves the restore half done (with sidecar, the object keeps the deleted version's attributes). The function already finishes the restore and returns `recordErr` last. Please keep the sync error the same way and return it at the end."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/posix.go",
+   "created_at": "2026-12-21T21:16:45Z",
+   "body": "The restored version's mtime is set by `os.Chtimes` at the end of this function, after both syncs, so it isn't flushed. Crash test: with this PR, the last directory-object restore came back with the deleted version's LastModified. Everything else was correct. Please move the `Chtimes` above this `syncObjectMeta`. It's safe there: if `errVersionDeleted` follows, the next restore sets its own time."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/fsync_test.go",
+   "created_at": "2026-12-21T21:17:02Z",
+   "body": "Please add these cases:\n- `Fsync: false`: no file or directory is synced on these delete paths, as `TestFsyncPutObject` checks for PUT.\n- A noncurrent delete where the version directory survives (three versions, delete the oldest): the version directory itself is synced, not only `<vdir>/<bucket>`.\n- Restoring a file version: the restored object is flushed while the source version file still exists. The fix depends on that order, and only the directory test checks it.\n- `syncRemoveParent` with a parent replaced by a file, and the cleared-directory sync with the directory removed (see the comments above).\nNit: the `_ =` in `_ = putWithMeta(...)` isn't needed."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/posix.go",
+   "created_at": "2026-12-22T15:49:42Z",
+   "body": "With `--fsync`, a delete in a directory the gateway can write but not read (mode 0333, for example) now answers 403 AccessDenied after the object is already gone, because the directory can't be opened for the flush. On main it answers 204. Deleting the only version by version id does the same. PUT avoids this by opening the directories before it publishes (`openDirForSync`, `TestFsyncUnreadableAncestor`). Please do the same here: with `Fsync`, check that the parent can be opened before removing anything, so the request is refused with nothing changed. The same check before `removeVersionFile` in `deleteCurrentObjVersion` would also fix a case that is already on main: there the current version is removed, restoring the previous one fails with 403, and the key is left with no current version. Please add a test like `TestFsyncUnreadableAncestor` for deletes."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/fsync_test.go",
+   "created_at": "2026-12-22T15:50:12Z",
+   "body": "Two flushes in `deleteDirObjectLatestVersion` have no test: removing either one leaves all the tests passing. Please add a delete of the only version of a directory object, once without children (the parent directory is flushed) and once with a child (the cleared directory is flushed after its etag is removed). `TestFsyncDeleteUnversionedObject` already has both cases for buckets without versioning."
+  },
+  {
+   "role": "author",
+   "path": "backend/posix/posix.go",
+   "created_at": "2026-12-22T22:52:53Z",
+   "body": "With `Fsync`, `DeleteObject` now opens the directories it may flush before anything is removed, so an unreadable one answers AccessDenied with nothing changed. This covers unversioned deletes, delete markers of directory objects, noncurrent versions, and `deleteCurrentObjVersion` (the object's directories and the versioning ones), including the case already on main. Like `openDirForSync` for PUT, it checks every directory up to the bucket, since `removeParents` can move the flush to an ancestor. `TestFsyncDeleteUnreadableDir` covers these paths.\n\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "path": "backend/posix/fsync_test.go",
+   "created_at": "2026-12-22T22:53:21Z",
+   "body": "Added `TestFsyncDeleteOnlyDirObjectVersion`, without and with a child. Removing either flush now fails the matching case.\n\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ],
+ "comments": [
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-17T14:47:08Z",
+   "body": "This won't automatically run in continuous integration without approval. A member of the Versity organization must allow it."
+  },
+  {
+   "role": "contributor",
+   "created_at": "2026-12-21T21:18:02Z",
+   "body": "`--fsync` now covers deletes too, but the flag usage in `cmd/internal/gwcli/posix.go`, the `PosixOpts.Fsync` comment and the wiki's \"Write durability\" section still say only new objects are flushed. Please update them to describe the new scope."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-21T22:17:43Z",
+   "body": "Thanks for the crash tests and the race numbers. The new commit addresses all the points:\n\n- Unversioned deletes, the directory-object etag removal and the directory-object delete marker are flushed with the same helpers.\n- `syncRemoveParent` uses `IsEntryGone` and skips anything that isn't a directory. A cleared directory that is gone counts as success.\n- With `--sidecar` the removal of the restored version isn't synced, for files and directory objects, and this is documented. The sync error is returned at the end of the restore.\n- `deleteDirObjectLatestVersion` had the same early return: a failed sync after removing an archived copy of the deleted version left the key without a current version. That is fixed too.\n- `Chtimes` runs before `syncObjectMeta`, the requested tests are in, and the `_ =` is gone. `TestFsyncConcurrentDelete` now expects the bucket sync of its DELETE.\n\nOnly the unit tests were run, not a crash test. The wiki isn't part of this repository, so here is a proposed text for \"Write durability\":\n\n> `--fsync` (`VGW_FSYNC`) flushes newly published object data, metadata and the enclosing directory entries through the bucket before acknowledging the write. It also flushes the changes of each object delete (removed entries, delete markers and restored versions). Metadata stored with `--sidecar` is not flushed. Enable it when acknowledged objects and deletes must survive power loss on storage that honors `fsync`. It adds I/O latency and is off by default.\n\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}
