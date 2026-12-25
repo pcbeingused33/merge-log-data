@@ -1,0 +1,41 @@
+{
+ "repo": "Termix-SSH/Termix",
+ "number": 2209,
+ "url": "https://github.com/Termix-SSH/Termix/pull/2209",
+ "title": "fix(nginx): omit Cross-Origin-Opener-Policy on plain HTTP origins",
+ "merged_at": "2026-12-25T03:32:15Z",
+ "files": [
+  {
+   "filename": "docker/nginx.conf",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 7,
+   "patch": "@@ -61,13 +61,12 @@ http {\n         ''      $scheme;\n     }\n \n-    # Chromium ignores Cross-Origin-Opener-Policy on untrustworthy (plain HTTP)\n-    # origins and logs a console warning. Emit it only when the client arrived\n-    # over HTTPS (directly or via a TLS-terminating proxy). An empty value tells\n-    # nginx to omit the header.\n-    map $proxy_x_forwarded_proto $coop_header {\n-        ~*^\\s*https(\\s*,|$) \"same-origin\";\n-        default             \"\";\n+    # Browsers ignore COOP on plain HTTP origins and warn in the console, so\n+    # send it only over HTTPS or on loopback. An empty value omits the header.\n+    map \"$proxy_x_forwarded_proto|$host\" $coop_header {\n+        ~*^\\s*https(\\s*,|\\|)                       \"same-origin\";\n+        ~*\\|(localhost|127\\.[0-9.]+|\\[::1\\]|::1)$     \"same-origin\";\n+        default                                   \"\";\n     }\n \n     map $http_x_forwarded_host $proxy_x_forwarded_host {"
+  },
+  {
+   "filename": "scripts/check-nginx-headers.test.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -73,8 +73,8 @@ describe(\"check-nginx-headers\", () => {\n       path.join(ROOT, \"docker/nginx.conf\"),\n       \"utf8\",\n     );\n-    expect(httpConf).toMatch(\n-      /map \\$proxy_x_forwarded_proto \\$coop_header \\{[\\s\\S]*~\\*\\^\\\\s\\*https\\(\\\\s\\*,\\|\\$\\)\\s+\"same-origin\";[\\s\\S]*default\\s+\"\";[\\s\\S]*\\}/,\n+    expect(httpConf).toContain(\n+      'map \"$proxy_x_forwarded_proto|$host\" $coop_header {',\n     );\n     expect(httpConf).toContain(\n       'add_header Cross-Origin-Opener-Policy \"$coop_header\" always;',"
+  },
+  {
+   "filename": "src/backend/http/security-headers.ts",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -185,6 +185,12 @@ export function isSecureRequest(req: Request): boolean {\n   return forwarded?.split(\",\")[0].trim().toLowerCase() === \"https\";\n }\n \n+// Browsers treat loopback as a secure context, so COOP still applies there.\n+function isLoopbackHost(hostname: string | undefined): boolean {\n+  const host = (hostname ?? \"\").toLowerCase().replace(/^\\[|\\]$/g, \"\");\n+  return host === \"localhost\" || host === \"::1\" || host.startsWith(\"127.\");\n+}\n+\n const IMPORT_MAP = /<script type=\"importmap\">([\\s\\S]*?)<\\/script>/;\n \n /** Hash of the inline import map in a frame page, or null if none. */\n@@ -213,6 +219,8 @@ export function securityHeadersMiddleware(\n     }\n     if (isSecureRequest(req)) {\n       res.setHeader(\"Strict-Transport-Security\", HSTS_VALUE);\n+    }\n+    if (isSecureRequest(req) || isLoopbackHost(req.hostname)) {\n       res.setHeader(\"Cross-Origin-Opener-Policy\", COOP_VALUE);\n     }\n     const apiId = pluginApiId(req.path);"
+  },
+  {
+   "filename": "src/backend/tests/http/security-headers.test.ts",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 2,
+   "patch": "@@ -101,10 +101,17 @@ describe(\"security headers\", () => {\n     expect(proxied.headers[\"strict-transport-security\"]).toBe(HSTS_VALUE);\n   });\n \n-  it(\"sends Cross-Origin-Opener-Policy only over HTTPS\", async () => {\n-    const plain = await request(app()).get(\"/users/me\");\n+  it(\"sends Cross-Origin-Opener-Policy only over HTTPS or loopback\", async () => {\n+    const plain = await request(app())\n+      .get(\"/users/me\")\n+      .set(\"Host\", \"termix.lan:8080\");\n     expect(plain.headers[\"cross-origin-opener-policy\"]).toBeUndefined();\n \n+    const loopback = await request(app())\n+      .get(\"/users/me\")\n+      .set(\"Host\", \"localhost:8080\");\n+    expect(loopback.headers[\"cross-origin-opener-policy\"]).toBe(\"same-origin\");\n+\n     const proxied = await request(app())\n       .get(\"/users/me\")\n       .set(\"X-Forwarded-Proto\", \"https\");"
+  }
+ ],
+ "test_files": [
+  "scripts/check-nginx-headers.test.ts",
+  "src/backend/tests/http/security-headers.test.ts"
+ ]
+}

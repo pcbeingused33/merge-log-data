@@ -1,0 +1,26 @@
+{
+ "repo": "lancedb/lancedb",
+ "number": 7249,
+ "url": "https://github.com/lancedb/lancedb/pull/7249",
+ "title": "fix(nodejs): store null for fields left out of structs next to dates",
+ "merged_at": "2026-12-25T04:26:18Z",
+ "files": [
+  {
+   "filename": "nodejs/__test__/arrow.test.ts",
+   "status": "modified",
+   "additions": 69,
+   "deletions": 0,
+   "patch": "@@ -4075,6 +4075,75 @@ describe.each(arrowVersions)(\"Arrow %#\", (arrow: ApacheArrow) => {\n       ).toThrow(/Invalid Date/);\n     });\n \n+    it(\"stores null for fields left out of a struct next to a timestamp or date inside a list or map\", () => {\n+      const meta = new Struct([\n+        new Field(\"score\", new Int32(), true),\n+        new Field(\"price\", new Float64(), true),\n+        new Field(\"ok\", new Bool(), true),\n+        new Field(\"note\", new Utf8(), true),\n+        new Field(\"tag\", new Struct([new Field(\"name\", new Utf8(), true)])),\n+      ]);\n+      const [event, dayEvent] = [new TimestampMillisecond(), new DateDay()].map(\n+        (time) =>\n+          new Field(\n+            \"item\",\n+            new Struct([new Field(\"at\", time), new Field(\"meta\", meta)]),\n+          ),\n+      );\n+      const schema = new Schema([\n+        new Field(\"list\", new List(event)),\n+        new Field(\"days\", new List(dayEvent)),\n+        new Field(\"fixed\", new FixedSizeList(2, event)),\n+        new Field(\n+          \"map\",\n+          new Map_(\n+            new Field(\n+              \"entries\",\n+              new Struct([\n+                new Field(\"key\", new Utf8(), false),\n+                new Field(\"value\", event.type, true),\n+              ]),\n+              false,\n+            ),\n+          ),\n+        ),\n+      ]);\n+      const at = new Date(\"2025-01-01T00:00:00Z\");\n+      const events = [\n+        { at, meta: { score: 7, tag: {} } },\n+        { at, meta: { note: \"n\", ok: undefined, tag: { name: \"t\" } } },\n+      ];\n+      const table = makeArrowTable(\n+        [\n+          {\n+            list: events,\n+            days: events,\n+            fixed: events,\n+            map: new Map(events.map((value, i) => [`k${i}`, value])),\n+          },\n+        ],\n+        { schema },\n+      );\n+\n+      const expected = [\n+        { score: 7, price: null, ok: null, note: null, tag: { name: null } },\n+        { score: null, price: null, ok: null, note: \"n\", tag: { name: \"t\" } },\n+      ];\n+      const row = table.get(0)!;\n+      for (const items of [\n+        row.list,\n+        row.days,\n+        row.fixed,\n+        Array.from(row.map, ([, value]) => value),\n+      ]) {\n+        const metas = Array.from(\n+          items as Iterable<{ meta: { tag: object } }>,\n+          ({ meta }) => ({ ...meta, tag: { ...meta.tag } }),\n+        );\n+        expect(metas).toEqual(expected);\n+      }\n+    });\n+\n     it(\"handles __proto__ and Object.prototype column names across makeArrowTable, ensureNestedFieldsExist, and embeddings\", async () => {\n       // 1. makeArrowTable with __proto__, toString, constructor columns.\n       const protoSchema = new Schema(["
+  },
+  {
+   "filename": "nodejs/lancedb/arrow.ts",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -979,13 +979,14 @@ function vectorFromArray(\n       isList(type) ||\n       isLargeList(type) ||\n       isFixedSizeList(type) ||\n+      DataType.isStruct(type) ||\n       DataType.isMap(type);\n     const nullValues = isContainer ? [null, undefined] : [null];\n     const binaryOpts = binaryDictOptions(type, nullValues);\n     if (isContainer || binaryOpts !== undefined) {\n       // Arrow's own vectorFromArray only treats null as null.  For undefined\n-      // elements or a field that a struct inside the list or map leaves out,\n-      // it would store 0, \"\" or false.\n+      // elements or a field that a struct, also one inside a list or map,\n+      // leaves out, it would store 0, \"\" or false.\n       const builder = makeBuilder(binaryOpts ?? { type, nullValues });\n       for (const value of data) {\n         builder.append(value);"
+  }
+ ],
+ "test_files": [
+  "nodejs/__test__/arrow.test.ts"
+ ]
+}

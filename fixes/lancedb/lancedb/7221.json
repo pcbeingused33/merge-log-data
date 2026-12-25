@@ -1,0 +1,31 @@
+{
+ "repo": "lancedb/lancedb",
+ "number": 7221,
+ "url": "https://github.com/lancedb/lancedb/pull/7221",
+ "title": "fix(rust): accept Lance-normalized schemas in Enterprise exist_ok",
+ "merged_at": "2026-12-25T01:01:19Z",
+ "files": [
+  {
+   "filename": "rust/lancedb/src/database.rs",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -1125,6 +1125,16 @@ fn inherit_managed_blob_policy<'a>(requested: &'a Schema, existing: &Schema) ->\n     }\n }\n \n+/// Whether a table with the `existing` schema can be reopened by an exist-ok request.\n+///\n+/// Lance doesn't store every Arrow detail (such as the name and nullability of a fixed-size\n+/// list's child), so also accept a schema that it stores as the existing one.\n+pub(crate) fn matches_existing_schema(requested: &Schema, existing: &Schema) -> bool {\n+    requested == existing\n+        || lance::datatypes::Schema::try_from(requested)\n+            .is_ok_and(|schema| Schema::from(&schema) == *existing)\n+}\n+\n /// Build base-store grants for idempotent `create_table(..., exist_ok=True)` retries.\n ///\n /// Preserves explicit caller `base_store_params` (including parent-prefix grants) and"
+  },
+  {
+   "filename": "rust/lancedb/src/database/listing.rs",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 7,
+   "patch": "@@ -992,13 +992,7 @@ impl ListingDatabase {\n \n                 let table_schema = table.schema().await?;\n                 let data_schema = super::inherit_managed_blob_policy(data_schema, &table_schema);\n-                // Lance doesn't store every Arrow detail (such as the name and nullability of a\n-                // fixed-size list's child), so also accept a schema that it stores as this one.\n-                let matches = table_schema.as_ref() == data_schema.as_ref()\n-                    || lance::datatypes::Schema::try_from(data_schema.as_ref())\n-                        .is_ok_and(|schema| arrow_schema::Schema::from(&schema) == *table_schema);\n-\n-                if !matches {\n+                if !super::matches_existing_schema(&data_schema, &table_schema) {\n                     return Err(Error::Schema {\n                         message: \"Provided schema does not match existing table schema\".to_string(),\n                     });"
+  },
+  {
+   "filename": "rust/lancedb/src/remote/db.rs",
+   "status": "modified",
+   "additions": 50,
+   "deletions": 2,
+   "patch": "@@ -22,7 +22,7 @@ use crate::Error;\n use crate::database::{\n     CloneTableRequest, CreateTableMode, CreateTableRequest, Database, DatabaseOptions,\n     ExecuteQueryRequest, JobInfo, JobListFilter, OpenTableRequest, ReadConsistency,\n-    TableNamesRequest,\n+    TableNamesRequest, matches_existing_schema,\n };\n use crate::error::Result;\n use crate::function::{\n@@ -1696,7 +1696,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {\n                         let table = self.open_table(req).await?;\n                         let table_schema = table.schema().await?;\n \n-                        if table_schema.as_ref() != data_schema.as_ref() {\n+                        if !matches_existing_schema(&data_schema, &table_schema) {\n                             return Err(Error::Schema {\n                                 message: \"Provided schema does not match existing table schema\"\n                                     .to_string(),\n@@ -3483,6 +3483,54 @@ mod tests {\n         );\n     }\n \n+    /// Lance stores these types as a different Arrow type, which is what describe returns.\n+    #[rstest]\n+    #[case::non_nullable_list_item(\n+        DataType::new_fixed_size_list(DataType::Float32, 2, false),\n+        DataType::new_fixed_size_list(DataType::Float32, 2, true)\n+    )]\n+    #[case::renamed_list_item(\n+        DataType::FixedSizeList(Arc::new(Field::new(\"element\", DataType::Float32, true)), 2),\n+        DataType::new_fixed_size_list(DataType::Float32, 2, true)\n+    )]\n+    #[case::string_view(DataType::Utf8View, DataType::Utf8)]\n+    #[tokio::test]\n+    async fn test_create_table_exist_ok_with_lance_normalized_type(\n+        #[case] requested_type: DataType,\n+        #[case] stored_type: DataType,\n+    ) {\n+        let stored_schema = Schema::new(vec![Field::new(\"x\", stored_type, false)]);\n+        let description = serde_json::json!({\n+            \"version\": 1,\n+            \"schema\": lance::arrow::json::JsonSchema::try_from(&stored_schema).unwrap(),\n+        })\n+        .to_string();\n+        let db = super::RemoteDatabase::new_mock(move |request| {\n+            let (status, body) = match request.url().path() {\n+                \"/v1/table/table1/create/\" => (400, \"Table table1 already exists\".to_string()),\n+                \"/v1/table/table1/describe/\" => (200, description.clone()),\n+                path => panic!(\"unexpected path: {path}\"),\n+            };\n+            http::Response::builder().status(status).body(body).unwrap()\n+        });\n+        let conn = Connection::new(\n+            Arc::new(db),\n+            Arc::new(crate::embeddings::MemoryRegistry::new()),\n+        );\n+        let open = |nullable| {\n+            let field = Field::new(\"x\", requested_type.clone(), nullable);\n+            conn.create_empty_table(\"table1\", Arc::new(Schema::new(vec![field])))\n+                .mode(CreateTableMode::exist_ok(|b| b))\n+                .execute()\n+        };\n+\n+        let table = open(false).await.unwrap();\n+        assert_eq!(*table.schema().await.unwrap(), stored_schema);\n+\n+        assert!(matches!(open(true).await, Err(Error::Schema { message })\n+            if message == \"Provided schema does not match existing table schema\"));\n+    }\n+\n     #[tokio::test]\n     async fn test_create_table_modes() {\n         let test_cases = ["
+  }
+ ],
+ "test_files": []
+}

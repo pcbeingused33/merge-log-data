@@ -1,0 +1,41 @@
+{
+ "repo": "openlit/openlit",
+ "number": 2187,
+ "url": "https://github.com/openlit/openlit/pull/2187",
+ "title": "fix(go-sdk): accept SSE lines over 64 KiB in OpenAI and Anthropic streams",
+ "merged_at": "2026-12-25T04:54:11Z",
+ "files": [
+  {
+   "filename": "sdk/go/instrumentation/anthropic/streaming.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -20,6 +20,9 @@ import (\n \t\"go.opentelemetry.io/otel/trace\"\n )\n \n+// sseScannerBufferSize is the largest SSE line the stream reader accepts.\n+const sseScannerBufferSize = 1024 * 1024 // 1 MiB\n+\n // createMessageStream handles streaming message requests\n func (c *InstrumentedClient) createMessageStream(ctx context.Context, req MessageRequest) (*MessageStream, error) {\n \ttracer := otel.Tracer(\"openlit.anthropic\")\n@@ -114,6 +117,7 @@ func (c *InstrumentedClient) readStream(ctx context.Context, span trace.Span, bo\n \t\tmetric.WithUnit(\"s\"))\n \n \tscanner := bufio.NewScanner(body)\n+\tscanner.Buffer(make([]byte, 0, 64*1024), sseScannerBufferSize)\n \tstartTime := time.Now()\n \tfirstTokenTime := time.Duration(0)\n \tvar tokenTimestamps []time.Time"
+  },
+  {
+   "filename": "sdk/go/instrumentation/anthropic/streaming_test.go",
+   "status": "added",
+   "additions": 53,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,53 @@\n+package anthropic\n+\n+import (\n+\t\"context\"\n+\t\"fmt\"\n+\t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+)\n+\n+// A single SSE data line can exceed bufio.Scanner's 64 KiB default token size.\n+func TestCreateMessage_Streaming_LongLine(t *testing.T) {\n+\tlong := strings.Repeat(\"a\", 100*1024)\n+\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tw.Header().Set(\"Content-Type\", \"text/event-stream\")\n+\t\tfmt.Fprintf(w, \"data: {\\\"type\\\":\\\"content_block_delta\\\",\\\"index\\\":0,\\\"delta\\\":{\\\"type\\\":\\\"text_delta\\\",\\\"text\\\":\\\"%s\\\"}}\\n\\n\", long)\n+\t\tfmt.Fprint(w, \"data: {\\\"type\\\":\\\"message_stop\\\"}\\n\\n\")\n+\t}))\n+\tdefer srv.Close()\n+\n+\tinitSDK(t)\n+\tclient := NewClient(\"sk-test\", WithBaseURL(srv.URL))\n+\n+\tstream, err := client.CreateMessageStream(context.Background(), MessageRequest{\n+\t\tModel:     \"claude-3-haiku-20240307\",\n+\t\tMaxTokens: 40,\n+\t\tMessages:  []Message{{Role: \"user\", Content: \"Hi\"}},\n+\t})\n+\tif err != nil {\n+\t\tt.Fatalf(\"CreateMessageStream: %v\", err)\n+\t}\n+\tdefer stream.Close() //nolint:errcheck\n+\n+\taccumulated := \"\"\n+\tfor {\n+\t\tevent, err := stream.Recv()\n+\t\tif err == io.EOF {\n+\t\t\tbreak\n+\t\t}\n+\t\tif err != nil {\n+\t\t\tt.Fatalf(\"stream.Recv: %v\", err)\n+\t\t}\n+\t\tif event.Delta != nil {\n+\t\t\taccumulated += event.Delta.Text\n+\t\t}\n+\t}\n+\n+\tif accumulated != long {\n+\t\tt.Errorf(\"want %d bytes of content, got %d\", len(long), len(accumulated))\n+\t}\n+}"
+  },
+  {
+   "filename": "sdk/go/instrumentation/openai/streaming.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -21,6 +21,9 @@ import (\n \t\"go.opentelemetry.io/otel/trace\"\n )\n \n+// sseScannerBufferSize is the largest SSE line the stream reader accepts.\n+const sseScannerBufferSize = 1024 * 1024 // 1 MiB\n+\n // createChatCompletionStream handles streaming chat completions\n func (c *InstrumentedClient) createChatCompletionStream(ctx context.Context, req ChatCompletionRequest) (*ChatCompletionStream, error) {\n \ttracer := otel.Tracer(\"openlit.openai\")\n@@ -117,6 +120,7 @@ func (c *InstrumentedClient) readStream(ctx context.Context, span trace.Span, bo\n \t\tmetric.WithUnit(\"s\"))\n \n \tscanner := bufio.NewScanner(body)\n+\tscanner.Buffer(make([]byte, 0, 64*1024), sseScannerBufferSize)\n \tstartTime := time.Now()\n \tfirstTokenTime := time.Duration(0)\n \tvar tokenTimestamps []time.Time"
+  },
+  {
+   "filename": "sdk/go/instrumentation/openai/streaming_test.go",
+   "status": "added",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,52 @@\n+package openai\n+\n+import (\n+\t\"context\"\n+\t\"fmt\"\n+\t\"io\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"strings\"\n+\t\"testing\"\n+)\n+\n+// A single SSE data line can exceed bufio.Scanner's 64 KiB default token size.\n+func TestChatCompletion_Streaming_LongLine(t *testing.T) {\n+\tlong := strings.Repeat(\"a\", 100*1024)\n+\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tw.Header().Set(\"Content-Type\", \"text/event-stream\")\n+\t\tfmt.Fprintf(w, \"data: {\\\"choices\\\":[{\\\"index\\\":0,\\\"delta\\\":{\\\"content\\\":\\\"%s\\\"}}]}\\n\\n\", long)\n+\t\tfmt.Fprint(w, \"data: [DONE]\\n\\n\")\n+\t}))\n+\tdefer srv.Close()\n+\n+\tinitSDK(t)\n+\tclient := NewClient(\"sk-test\", WithBaseURL(srv.URL))\n+\n+\tstream, err := client.CreateChatCompletionStream(context.Background(), ChatCompletionRequest{\n+\t\tModel:    \"gpt-4o-mini\",\n+\t\tMessages: []ChatMessage{{Role: \"user\", Content: \"Hi\"}},\n+\t})\n+\tif err != nil {\n+\t\tt.Fatalf(\"CreateChatCompletionStream: %v\", err)\n+\t}\n+\tdefer stream.Close() //nolint:errcheck\n+\n+\taccumulated := \"\"\n+\tfor {\n+\t\tchunk, err := stream.Recv()\n+\t\tif err == io.EOF {\n+\t\t\tbreak\n+\t\t}\n+\t\tif err != nil {\n+\t\t\tt.Fatalf(\"stream.Recv: %v\", err)\n+\t\t}\n+\t\tif len(chunk.Choices) > 0 {\n+\t\t\taccumulated += chunk.Choices[0].Delta.Content\n+\t\t}\n+\t}\n+\n+\tif accumulated != long {\n+\t\tt.Errorf(\"want %d bytes of content, got %d\", len(long), len(accumulated))\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "sdk/go/instrumentation/anthropic/streaming_test.go",
+  "sdk/go/instrumentation/openai/streaming_test.go"
+ ]
+}

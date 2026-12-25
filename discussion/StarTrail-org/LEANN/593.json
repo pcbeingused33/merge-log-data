@@ -1,0 +1,20 @@
+{
+ "repo": "StarTrail-org/LEANN",
+ "number": 593,
+ "url": "https://github.com/StarTrail-org/LEANN/pull/593",
+ "state": "open",
+ "reviews": [],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-23T02:17:24Z",
+   "body": "Reviewed. The change looks correct — one small type-check fix and I'll merge.\n\n### The failing check, pinpointed\n\n```\nbuild / Type Check with ty\nerror[unresolved-attribute]: Unresolved attribute `embedding_server_manager`\n                             on type `LeannBackendSearcherInterface`\nFound 1 diagnostic\n```\n\nIt's your test, not the production change:\n\n```python\n# tests/test_recompute_prompt_template.py:48\nsearcher.backend_impl.embedding_server_manager = EmbeddingServerManager(\n    \"template_log_hnsw_server\"\n)\n```\n\n`api.py:1490` annotates the field as the abstract interface:\n\n```python\nself.backend_impl: LeannBackendSearcherInterface = backend_factory.searcher(...)\n```\n\nand `LeannBackendSearcherInterface` doesn't declare `embedding_server_manager` — the concrete searcher does, at `searcher_base.py:202`. So `ty` is right, and it's purely a typing matter: at runtime the attribute is there.\n\nCheapest fixes, in the order I'd prefer them:\n\n1. `setattr(searcher.backend_impl, \"embedding_server_manager\", EmbeddingServerManager(\"template_log_hnsw_server\"))` — keeps the interface honest, confines the workaround to the test.\n2. Annotate the local: `backend: Any = searcher.backend_impl`, then assign through it.\n3. Declare `embedding_server_manager` on the interface — only if you think every searcher backend genuinely should have one, which is a bigger call than this PR needs to make.\n\nI'd take (1).\n\nFor what it's worth I tried to confirm the diagnostic locally and couldn't trust the result: `ty` in a bare worktree without installed dependencies reports a pile of unrelated errors on plain `main` too, so I read it off the CI log and traced it in the source instead. Mentioning it so the single-diagnostic count above is understood as CI's, not mine.\n\n### On the change itself\n\nThe bug is a good catch and the kind that silently degrades quality rather than breaking: an index built with `--embedding-prompt-template` embeds passages with the template, but recompute at search time re-embedded them through `_search_provider_options()`, which drops it. So the vectors being ranked weren't the vectors that were indexed — for exactly the providers that honour templates. Nothing errors; results just get quietly worse, which is the hardest class of bug to notice from the outside.\n\nApplying the document template to passages only, and leaving it off text requests because the query is already templated once (#442), is the right split. Good that you checked both the HNSW and DiskANN servers, and clearly said the DiskANN side was exercised with a stand-in embedder rather than a full search — that distinction is exactly what I'd want stated rather than glossed.\n\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-23T02:30:20Z",
+   "body": "\nFixed in efbbb1e, test only. It is your option 1, written as `monkeypatch.setattr(...)` because a plain `setattr` with a constant name trips ruff's B010. With ty 0.0.17 (the version CI pins), `ty check packages/leann-core/src apps tests` now passes, and the 3 tests in the file pass. The interface is unchanged.\n\nAI assistance (Claude Code) was used to prepare this change.\n"
+  }
+ ]
+}

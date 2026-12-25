@@ -1,0 +1,47 @@
+{
+ "repo": "fluree/db",
+ "number": 2653,
+ "url": "https://github.com/fluree/db/pull/2653",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-23T14:51:28Z",
+   "body": "@pcbeingused33 thank you for this one too. Losing text without an error is the worst way for a function like this to be wrong, and translating the replacement in one small function that SPARQL and JSON-LD both go through is the fix I'd want.\n\nMy reading is that replacement strings now follow XPath's rules in both SPARQL and JSON-LD, with no switch, and that `${1}` stays as an extension of ours because queries already lean on it. I'm on board with both. It does change what some existing queries return, so could you add a short entry under \"Behavior changes\" in `docs/reference/compatibility.md`?\n\nOne case still loses text the old way: `$cost` comes back empty, because a `$` with no digit after it is still read as a group name. There's a tested suggestion inline.\n\nFull review below:\n\n---\n\n**✅ Approve.** `$N`, `\\$`, `\\\\`, the `q` flag and `$10` with a single group all now do what XPath says, and `${1}` still works for anyone who was relying on it. The notes inline are optional, though I'd like to see the first one in.\n\n**Notes:**\n- `docs/query/sparql.md` describes `REPLACE` with one word. A short line there on `$1`, `\\$` and `\\\\` would save people from guessing, because in SPARQL text the backslash itself has to be doubled (`\"\\\\$5\"` gives `$5`).\n- #2654 edits the same `use percent_encoding…` line, so whichever of the two merges second gets a one-line conflict there. Keep both changes.\n\n<details><summary>Adherence: patterns ✔ · performance ✔ · deployment targets ✔ n/a · testing ✔ · conventions ✔ · verification</summary>\n\n- **Patterns/abstractions:** ✔ one shared function, so SPARQL and JSON-LD are both fixed. Cypher's `replace` is a separate literal function and doesn't change.\n- **Performance (speed first, memory second):** ✔ one small copy per row, avoidable with the `Cow` inline. The compiled regex is still cached.\n- **Deployment targets:** ✔ n/a: pure string code, the same on every host.\n- **Testing:** ✔ the new unit test fails with the old behavior. A JSON-LD twin is suggested inline.\n- **Conventions:** ✔ clear commit message and PR body.\n\nVerified at `4284deefc`: Claude ran the `eval::` unit tests (191 pass), put the old behavior back (the new test fails), and ran 29 replacement expressions through SPARQL and JSON-LD both ways. CI is green on this commit.\n\n</details>\n\nApproving, but maybe worth folding a few of these in first."
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-24T08:44:09Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "fluree-db-query/src/eval/string.rs",
+   "created_at": "2026-12-23T14:51:05Z",
+   "body": "**Optional: `$cost` still disappears, the same way `$1x` used to.**\n\nA `$` with no digit after it goes through as is, and the `regex` crate then reads `$cost` as a group named `cost`. That group doesn't exist, so it expands to nothing. On this head, `REPLACE(\"price: 5\", \"price\", \"$cost\")` returns `\": 5\"`. The same thing joins up a lone `$` and an escaped one: `$\\$1` with one group gives `$5` where the text should be `$$1`.\n\nStrictly, XPath calls a `$` without a digit an error, which in SPARQL would leave the result unbound. But this function already keeps a `$` as text before a space or at the end of the string, so I'd do the same here. Keeping `${name}` as it was is a good call, since `${1}x` was the only spelling that worked before.\n\n```suggestion\n                    // Only `${name}` keeps its `regex` meaning. Any other `$` is\n                    // text, so it can't name a group that isn't there.\n                    let named = chars.peek() == Some(&'{');\n                    out.push_str(if named { \"$\" } else { \"$$\" });\n```\n\nTwo assertions to go with it: `replace(\"ab\", \"a\", \"$cost\", \"\")` is `\"$costb\"`, and `replace(\"ab\", \"(a)\", r\"$\\$1\", \"\")` is `\"$$1b\"`. Claude ran this with your tests and they all pass; without it, the first assertion fails with `\"b\"`. If you agree it's right, I'd rather see it in this PR, since it's the same bug."
+  },
+  {
+   "role": "contributor",
+   "path": "fluree-db-query/src/eval/string.rs",
+   "created_at": "2026-12-23T14:51:06Z",
+   "body": "**Optional: skip the copy when there's nothing to translate.**\n\nThis runs once per row, and most replacements hold neither `$` nor `\\`, so the new `String` is usually a copy of what came in. I don't think it's a big cost next to the rest of this function, but it's cheap to avoid by returning a `Cow`:\n\n```rust\nfn xpath_replacement(replacement: &str, groups: usize) -> Cow<'_, str> {\n    if !replacement.contains(['$', '\\\\']) {\n        return Cow::Borrowed(replacement);\n    }\n    // … as now …\n    Cow::Owned(out)\n}\n```\n\nWith `use std::borrow::Cow;` at the top and `replacement.as_ref()` in the `replace_all` call below. Claude ran it together with the suggestion above, and the tests and clippy pass. It's minor, but if you agree I'd rather see it folded in now."
+  },
+  {
+   "role": "contributor",
+   "path": "fluree-db-query/src/eval/string.rs",
+   "created_at": "2026-12-23T14:51:06Z",
+   "body": "**Optional: a test through each query language.**\n\nThese cases are well chosen, and the `q` one is easy to forget. `docs/contributing/sparql-compliance.md` (\"Query Surface Parity\") also asks for a JSON-LD test beside a fix like this, because the W3C suite only covers SPARQL. It matters a little more than usual here, since the two languages unescape strings differently before this function sees them.\n\nClaude wrote these for `fluree-db-api/tests/it_query_expression_semantics.rs`. Both pass on this head and fail with the old behavior. Take them as they are if you like them.\n\n```rust\nasync fn seed_replace(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {\n    let ledger0 = genesis_ledger(fluree, ledger_id).await;\n    let tx = json!({\n        \"@context\": ctx(),\n        \"@id\": \"ex:event\",\n        \"ex:on\": \"2026-12-21\",\n        \"ex:price\": \"5 each\"\n    });\n    fluree.insert(ledger0, &tx).await.expect(\"insert\").ledger\n}\n\n// REPLACE reads its replacement by XPath's rules (§17.4.3.15): `$2_$1` is\n// group 2, an underscore and group 1, and `\\$` is a dollar sign.\n#[tokio::test]\nasync fn sparql_replace_reads_the_replacement_as_xpath() {\n    let fluree = FlureeBuilder::memory().build_memory();\n    let ledger = seed_replace(&fluree, \"exprsem/replace:sparql\").await;\n    let rows = sparql_rows(\n        &fluree,\n        &ledger,\n        r#\"PREFIX ex: <http://example.org/ns/>\n           SELECT (REPLACE(?d, \"([0-9]+)-([0-9]+)\", \"$2_$1\") AS ?swapped)\n                  (REPLACE(?p, \"([0-9]+)\", \"\\\\$$1\") AS ?priced)\n           WHERE { ex:event ex:on ?d ; ex:price ?p }\"#,\n    )\n    .await;\n    assert_eq!(rows, json!([[\"12_2026-21\", \"$5 each\"]]));\n}\n\n#[tokio::test]\nasync fn jsonld_replace_reads_the_replacement_as_xpath() {\n    let fluree = FlureeBuilder::memory().build_memory();\n    let ledger = seed_replace(&fluree, \"exprsem/replace:jsonld\").await;\n    let q = json!({\n        \"@context\": ctx(),\n        \"select\": [\"?swapped\", \"?priced\"],\n        \"where\": [\n            { \"@id\": \"ex:event\", \"ex:on\": \"?d\", \"ex:price\": \"?p\" },\n            [\"bind\", \"?swapped\", [\"expr\", [\"replace\", \"?d\", \"([0-9]+)-([0-9]+)\", \"$2_$1\"]]],\n            [\"bind\", \"?priced\", [\"expr\", [\"replace\", \"?p\", \"([0-9]+)\", \"\\\\$$1\"]]]\n        ]\n    });\n    assert_eq!(\n        jsonld_rows(&fluree, &ledger, &q).await,\n        json!([[\"12_2026-21\", \"$5 each\"]])\n    );\n}\n```"
+  },
+  {
+   "role": "author",
+   "path": "fluree-db-query/src/eval/string.rs",
+   "created_at": "2026-12-24T08:44:09Z",
+   "body": "Agreed, it's the same bug. In 95f90f3 a `$` is text unless a digit or `{` follows it, with your two assertions and one that pins `${1}x`. The `Cow` is in as well.\n\nYour two query tests are in `it_query_expression_semantics.rs`, beside the regex `q` flag ones, so they don't conflict with the tests #2654 adds at the end of the file. `docs/query/sparql.md` now describes `$1`, `\\$` and `\\\\`, and there is an entry under \"Behavior changes\" in `docs/reference/compatibility.md`.\n\nThe `eval::string` unit tests and the two query tests pass. I ran them on a local merge with #2648, #2652 and #2654.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ],
+ "comments": []
+}

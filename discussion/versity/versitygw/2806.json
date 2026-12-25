@@ -1,0 +1,69 @@
+{
+ "repo": "versity/versitygw",
+ "number": 2806,
+ "url": "https://github.com/versity/versitygw/pull/2806",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-22T17:44:01Z",
+   "body": ""
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-24T13:44:08Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "backend/posix/with_otmpfile.go",
+   "created_at": "2026-12-22T17:42:02Z",
+   "body": "For an overwrite, this runs after `renameat` has already replaced the old object, which leaves two problems:\n- **Power cut between the rename and this flush:** another PUT in the same bucket can fsync the directory in that window. The key then points to an inode with 0 links on disk, and the old, already acknowledged object is lost. I reproduced it on ext4 without a journal by pausing after `renameat`: GET returns 404 every time. `--disableotmp` survives the same test.\n- **This flush fails:** the PUT returns an error, but the new object has already replaced the old one.\n\nPlease flush between the `linkat` to the temporary name and the `renameat` in `linkatOTmpfile`, and remove the temporary name if the flush fails. For a new key, flushing right after `linkat` is fine. I tried this order: the old object is kept when the flush fails, and the key survives the power cut.\n\n#2771 changes the same function, so please make sure the two work together."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/fsync_linux_test.go",
+   "created_at": "2026-12-22T17:42:30Z",
+   "body": "This test still passes if the `Chown(-1, -1)` is removed, but without it the object is lost again on ext4 without a journal. Please put the chown behind a variable like `syncFile`, and check that it runs after the link and before the last flush.\n\nPlease also add an overwrite case where the second flush fails: the PUT must return an error and the old object must still be there. `TestFsyncFailureFailsThePut` only covers the first flush."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/fsync_test.go",
+   "created_at": "2026-12-22T17:43:14Z",
+   "body": "Counting distinct files hides extra flushes. I added a second `syncFile` call to `syncData`: the tests on `main` fail, but with this change they all pass. `TestFsyncPutObjectMeta` says the attributes \"cost no flush of their own\", and that is no longer checked.\n\nPlease count calls again, and expect 2 when an O_TMPFILE is used and 1 for the rename fallback."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/with_otmpfile.go",
+   "created_at": "2026-12-24T13:43:16Z",
+   "body": "Nit: this only changes the style of the existing `err = tmp.f.Close()` / `if err != nil` lines. Please restore them as they are on `main`, to keep the diff to the fix."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/with_otmpfile.go",
+   "created_at": "2026-12-24T13:43:35Z",
+   "body": "Nit: for an overwrite this now runs before the object is published, so \"flushes a published O_TMPFILE again\" is no longer accurate. \"flushes a linked O_TMPFILE again\" would cover both cases."
+  }
+ ],
+ "comments": [
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-22T12:57:06Z",
+   "body": "This won't automatically run in continuous integration without approval. A member of the Versity organization must allow it."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-22T22:52:21Z",
+   "body": "Thanks for the review and for testing the order on ext4. All three points are addressed, and `main` is merged to resolve the conflict with #2771:\n\n- **Flush order:** the chown and second flush now run inside `linkatOTmpfile`: right after `linkat` for a new key, and between the link to the temporary name and the `renameat` for an overwrite. If that flush fails, the temporary name is removed and the old object stays.\n- **Together with #2771:** the flush covers the temporary name both in `.sgwtmp` and next to the object. A failure also clears `linkedPath`, so a `publishInDir` retry only renames an inode that was already flushed.\n- **Chown and failure tests:** the chown is behind a `chownFile` variable, and `TestFsyncObjectAfterLink` checks that it runs after the link and before the last flush. It fails if the chown is removed. The new `TestFsyncOverwriteSecondFlushFailure` covers the overwrite: the PUT returns the flush error, the old object is still there, and no temporary name is left anywhere in the bucket.\n- **Flush counts:** the fsync tests count calls again, 2 with an O_TMPFILE and 1 with the rename fallback. An extra `syncFile` call in `syncData` makes them fail.\n\nThe description is updated to match. The power-cut script was not run against this version.\n\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-24T14:29:34Z",
+   "body": "Both nits are fixed: the `tmp.f.Close()` lines are back as they are on `main`, and the comment now says \"flushes a linked O_TMPFILE again\". The PR title and description use the same wording. No behavior change.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

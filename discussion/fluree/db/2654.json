@@ -1,0 +1,41 @@
+{
+ "repo": "fluree/db",
+ "number": 2654,
+ "url": "https://github.com/fluree/db/pull/2654",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-23T14:51:34Z",
+   "body": "@pcbeingused33 welcome back, and thank you for this one. The spec is on your side, the set you spelled out is exactly the RFC 3986 one, and a named constant next to the function is how I'd have fixed it too.\n\nMy reading is that this changes what existing queries return, on purpose and with no switch: a key holding a date or a dotted name comes out spelled differently, so a pipeline that mints IRIs with this function would mint new ones on its next run. I think that's right, since the old spelling was simply wrong, but let's say it in `docs/reference/compatibility.md`, so nobody learns it from duplicate nodes.\n\nTwo small additions inline, both drafted for you to take if you agree: that note, and a test through each query language.\n\nFull review below:\n\n---\n\n**✅ Approve.** A small, correct fix with an honest description, including the part about IRIs that were already stored. It also brings the function in line with how our R2RML mappings mint IRIs, which already leave these four characters alone, so an IRI built in a query can now match one a mapping produced from the same key.\n\n**Notes:**\n- #2653 edits the same `use percent_encoding…` line, so whichever of the two merges second gets a one-line conflict there. Keep both changes: `AsciiSet` in the import, and the new `use regex::NoExpand`.\n- The W3C test for this function has none of the four characters in its data, which is why the suite stayed green with the bug.\n\n<details><summary>Adherence: patterns ✔ · performance ✔ · deployment targets ✔ n/a · testing ✔ · conventions ✔ · verification</summary>\n\n- **Patterns/abstractions:** ✔ one shared function, so SPARQL and JSON-LD are both fixed. There is no second evaluator for this function.\n- **Performance (speed first, memory second):** ✔ a constant set in place of another, and fewer bytes to escape.\n- **Deployment targets:** ✔ n/a: pure string code, the same on every host.\n- **Testing:** ✔ the new unit test fails with the old set. A JSON-LD twin is suggested inline.\n- **Conventions:** ✔ clear commit message and PR body; the compatibility note is suggested inline.\n\nVerified at `cac119916`: Claude ran the `eval::` unit tests (191 pass), put the old set back (the new test fails), and ran the same expressions through SPARQL and JSON-LD both ways. CI is green on this commit.\n\n</details>\n\nApproving, and thanks again. These are easy to miss and nice to have right."
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-24T08:42:58Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "fluree-db-query/src/eval/string.rs",
+   "created_at": "2026-12-23T14:51:05Z",
+   "body": "**Optional: tell people who already store IRIs built with this function.**\n\nYou say this well in the PR body: an IRI or key built earlier from a value holding `-`, `_`, `.` or `~` was stored with the escapes, and the same expression now gives the plain form. Most readers won't see the PR, though, and dates are the likeliest thing to have been encoded this way.\n\n`docs/reference/compatibility.md` has a \"Behavior changes\" section for this. Something like the following, near the top of it:\n\n```markdown\n#### `ENCODE_FOR_URI` keeps the unreserved characters (breaking)\n\n`ENCODE_FOR_URI`, and `encodeForUri` in a JSON-LD query, percent-encoded `-`, `_`, `.` and `~`, so `\"2026-12-21\"` came back as `\"2026%2D12%2D21\"`. Both now leave those four characters as they are, as SPARQL 1.1 §17.4.3.11 requires. An IRI or key already stored in the old spelling keeps it, and the same expression no longer produces it, so a pipeline that mints IRIs this way writes a second node unless the stored ones are rewritten first.\n```\n\nIf you agree, I'd rather see it folded in now than left for the release notes to remember."
+  },
+  {
+   "role": "contributor",
+   "path": "fluree-db-query/src/eval/string.rs",
+   "created_at": "2026-12-23T14:51:05Z",
+   "body": "**Optional: a test through each query language.**\n\nThis unit test pins the character set, which is the heart of it. SPARQL and JSON-LD share this function, and `docs/contributing/sparql-compliance.md` (\"Query Surface Parity\") asks for a JSON-LD test beside a fix like this one, since the W3C suite only covers SPARQL.\n\nA test that joins on the built IRI also shows why the bug mattered: with the old set, the query below finds nothing. Claude wrote these for `fluree-db-api/tests/it_query_expression_semantics.rs` and ran them. Both pass on this head, and both return no rows with the old set. Feel free to take them as they are.\n\n```rust\n/// An event on a day, and that day's own node, whose IRI holds the day as is.\nasync fn seed_day(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {\n    let ledger0 = genesis_ledger(fluree, ledger_id).await;\n    let tx = json!({\n        \"@context\": ctx(),\n        \"@graph\": [\n            { \"@id\": \"ex:event\", \"ex:on\": \"2026-12-21\" },\n            { \"@id\": \"http://example.org/ns/day/2026-12-21\", \"ex:label\": \"Monday\" }\n        ]\n    });\n    fluree.insert(ledger0, &tx).await.expect(\"insert\").ledger\n}\n\n// ENCODE_FOR_URI keeps the RFC 3986 unreserved characters (§17.4.3.11), so an\n// IRI built with it reaches the stored node.\n#[tokio::test]\nasync fn sparql_encode_for_uri_builds_the_stored_iri() {\n    let fluree = FlureeBuilder::memory().build_memory();\n    let ledger = seed_day(&fluree, \"exprsem/encode:sparql\").await;\n    let rows = sparql_rows(\n        &fluree,\n        &ledger,\n        r#\"PREFIX ex: <http://example.org/ns/>\n           SELECT ?label WHERE {\n             ex:event ex:on ?d .\n             BIND(IRI(CONCAT(\"http://example.org/ns/day/\", ENCODE_FOR_URI(?d))) AS ?day)\n             ?day ex:label ?label\n           }\"#,\n    )\n    .await;\n    assert_eq!(rows, json!([[\"Monday\"]]));\n}\n\n#[tokio::test]\nasync fn jsonld_encode_for_uri_builds_the_stored_iri() {\n    let fluree = FlureeBuilder::memory().build_memory();\n    let ledger = seed_day(&fluree, \"exprsem/encode:jsonld\").await;\n    let q = json!({\n        \"@context\": ctx(),\n        \"select\": [\"?label\"],\n        \"where\": [\n            { \"@id\": \"ex:event\", \"ex:on\": \"?d\" },\n            [\"bind\", \"?day\", [\"expr\",\n                [\"iri\", [\"concat\", \"http://example.org/ns/day/\", [\"encodeForUri\", \"?d\"]]]]],\n            { \"@id\": \"?day\", \"ex:label\": \"?label\" }\n        ]\n    });\n    assert_eq!(jsonld_rows(&fluree, &ledger, &q).await, json!([[\"Monday\"]]));\n}\n```"
+  },
+  {
+   "role": "author",
+   "path": "fluree-db-query/src/eval/string.rs",
+   "created_at": "2026-12-24T08:42:58Z",
+   "body": "Both are in 72e4f3f, as you wrote them: the note under \"Behavior changes\" and the two query tests in `it_query_expression_semantics.rs`. The tests pass here, on a local merge with #2648, #2652 and #2653. The only conflict in that merge was the import line shared with #2653.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ],
+ "comments": []
+}

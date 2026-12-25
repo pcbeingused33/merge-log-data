@@ -1,0 +1,33 @@
+{
+ "repo": "logto-io/logto",
+ "number": 10318,
+ "url": "https://github.com/logto-io/logto/pull/10318",
+ "title": "fix(core): escape LIKE wildcards in buildSearchSql",
+ "merged_at": "2026-12-25T04:07:55Z",
+ "files": [
+  {
+   "filename": ".changeset/escape-search-sql-like-wildcards.md",
+   "status": "added",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,7 @@\n+---\n+\"@logto/core\": patch\n+---\n+\n+match `_` and `\\` literally when searching with `q` in the organization Management API endpoints\n+\n+Previously, `_` matched any single character and `\\` was treated as an escape character, so a search could return unrelated results or miss exact matches. `%` still works as a wildcard, and values that already escape these characters (`\\%`, `\\_`, or `\\\\`) keep working."
+  },
+  {
+   "filename": "packages/core/src/database/utils.test.ts",
+   "status": "added",
+   "additions": 62,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,62 @@\n+import { Organizations } from '@logto/schemas';\n+import { sql } from '@silverhand/slonik';\n+\n+import { buildSearchSql } from './utils.js';\n+\n+describe('buildSearchSql()', () => {\n+  it('returns empty SQL when search is undefined', () => {\n+    const result = buildSearchSql(Organizations);\n+\n+    expect(result.sql).toBe('');\n+    expect(result.values).toEqual([]);\n+  });\n+\n+  it('builds case-insensitive search SQL for plain keywords', () => {\n+    const result = buildSearchSql(Organizations, {\n+      fields: ['id', 'name'],\n+      keyword: 'acme',\n+    });\n+\n+    expect(result.sql).toBe(\n+      'where (\"organizations\".\"id\" ilike $1 or \"organizations\".\"name\" ilike $2)'\n+    );\n+    expect(result.values).toEqual(['%acme%', '%acme%']);\n+  });\n+\n+  it('escapes _ and \\\\ while preserving % in keyword', () => {\n+    const result = buildSearchSql(\n+      Organizations,\n+      {\n+        fields: ['id', 'name'],\n+        keyword: String.raw`100%_test\\path`,\n+      },\n+      sql`and `\n+    );\n+\n+    expect(result.sql).toBe(\n+      'and (\"organizations\".\"id\" ilike $1 or \"organizations\".\"name\" ilike $2)'\n+    );\n+    expect(result.values).toEqual([String.raw`%100%\\_test\\\\path%`, String.raw`%100%\\_test\\\\path%`]);\n+  });\n+\n+  it('preserves % wildcards for already-wrapped keywords', () => {\n+    const result = buildSearchSql(Organizations, {\n+      fields: ['id', 'name'],\n+      keyword: '%acme%',\n+    });\n+\n+    expect(result.sql).toBe(\n+      'where (\"organizations\".\"id\" ilike $1 or \"organizations\".\"name\" ilike $2)'\n+    );\n+    expect(result.values).toEqual(['%%acme%%', '%%acme%%']);\n+  });\n+\n+  it.each([String.raw`my\\_org`, String.raw`100\\%`, String.raw`a\\\\b`])(\n+    'preserves the existing escapes in %s',\n+    (keyword) => {\n+      const result = buildSearchSql(Organizations, { fields: ['name'], keyword });\n+\n+      expect(result.values).toEqual([`%${keyword}%`]);\n+    }\n+  );\n+});"
+  },
+  {
+   "filename": "packages/core/src/database/utils.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -12,6 +12,10 @@ export type SearchOptions<Keys extends string> = {\n   keyword: string;\n };\n \n+/** Escape bare `_` and `\\`. Existing `\\%`, `\\_`, and `\\\\` escapes are kept for callers that already escape. */\n+const escapeLikePattern = (value: string) =>\n+  value.replaceAll(/\\\\[%\\\\_]|[\\\\_]/g, (match) => (match.length === 2 ? match : `\\\\${match}`));\n+\n /**\n  * Build the SQL for searching for a string within a set of fields (case-insensitive) of a\n  * schema. Fields are joined by `or`.\n@@ -39,8 +43,9 @@ export const buildSearchSql = <\n \n   return conditionalSql(search, (search) => {\n     const { fields: searchFields, keyword } = search;\n+    const escapedKeyword = escapeLikePattern(keyword);\n     const searchSql = sql.join(\n-      searchFields.map((field) => sql`${fields[field]} ilike ${`%${keyword}%`}`),\n+      searchFields.map((field) => sql`${fields[field]} ilike ${`%${escapedKeyword}%`}`),\n       sql` or `\n     );\n     return sql`${prefixSql}(${searchSql})`;"
+  }
+ ],
+ "test_files": [
+  "packages/core/src/database/utils.test.ts"
+ ]
+}

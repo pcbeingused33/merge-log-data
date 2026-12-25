@@ -1,0 +1,26 @@
+{
+ "repo": "openlit/openlit",
+ "number": 2170,
+ "url": "https://github.com/openlit/openlit/pull/2170",
+ "title": "fix(sdk): use prompt_eval_count for Ollama embed() token usage",
+ "merged_at": "2026-12-25T04:53:40Z",
+ "files": [
+  {
+   "filename": "sdk/typescript/src/instrumentation/__tests__/ollama-embeddings-tokens.test.ts",
+   "status": "added",
+   "additions": 79,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,79 @@\n+/**\n+ * Ollama's `embed()` endpoint returns `prompt_eval_count` in the response.\n+ * `_patchEmbeddings` should prefer that count for `gen_ai.usage.input_tokens`\n+ * and cost calculation, falling back to token estimation when absent (e.g.\n+ * legacy `embeddings()`).\n+ */\n+\n+import { Span, Tracer } from '@opentelemetry/api';\n+import OllamaWrapper from '../ollama/wrapper';\n+import OpenlitConfig from '../../config';\n+import OpenLitHelper from '../../helpers';\n+import SemanticConvention from '../../semantic-convention';\n+\n+jest.mock('../../config');\n+jest.mock('../base-wrapper');\n+\n+describe('Ollama _patchEmbeddings input token usage', () => {\n+  let attributes: Record<string, unknown>;\n+  let tracer: Tracer;\n+\n+  beforeEach(() => {\n+    attributes = {};\n+    const span = {\n+      setAttribute: (key: string, value: unknown) => {\n+        attributes[key] = value;\n+      },\n+      end: jest.fn(),\n+    } as unknown as Span;\n+\n+    tracer = {\n+      startSpan: jest.fn(() => span),\n+    } as unknown as Tracer;\n+\n+    (OpenlitConfig as any).pricingInfo = {};\n+    (OpenlitConfig as any).captureMessageContent = false;\n+  });\n+\n+  it('uses response.prompt_eval_count when present on embed() responses', async () => {\n+    const costSpy = jest.spyOn(OpenLitHelper, 'getEmbedModelCost').mockReturnValue(0.0042);\n+    const original = jest.fn(async () => ({\n+      model: 'nomic-embed-text',\n+      embeddings: [[0.1, 0.2, 0.3]],\n+      prompt_eval_count: 42,\n+    }));\n+\n+    const wrapped = OllamaWrapper._patchEmbeddings(tracer)(original);\n+    await wrapped({ model: 'nomic-embed-text', input: 'hi' });\n+\n+    expect(attributes[SemanticConvention.GEN_AI_USAGE_INPUT_TOKENS]).toBe(42);\n+    expect(costSpy).toHaveBeenCalledWith('nomic-embed-text', {}, 42);\n+    costSpy.mockRestore();\n+  });\n+\n+  it('preserves prompt_eval_count of 0 instead of falling back to estimation', async () => {\n+    const original = jest.fn(async () => ({\n+      model: 'nomic-embed-text',\n+      embeddings: [[0.1, 0.2]],\n+      prompt_eval_count: 0,\n+    }));\n+\n+    const wrapped = OllamaWrapper._patchEmbeddings(tracer)(original);\n+    await wrapped({ model: 'nomic-embed-text', input: 'some non-empty input' });\n+\n+    expect(attributes[SemanticConvention.GEN_AI_USAGE_INPUT_TOKENS]).toBe(0);\n+  });\n+\n+  it('falls back to generalTokens when prompt_eval_count is absent (legacy embeddings())', async () => {\n+    const prompt = 'hello world from legacy embeddings';\n+    const expected = OpenLitHelper.generalTokens(prompt);\n+    const original = jest.fn(async () => ({\n+      embedding: [0.1, 0.2, 0.3],\n+    }));\n+\n+    const wrapped = OllamaWrapper._patchEmbeddings(tracer)(original);\n+    await wrapped({ model: 'nomic-embed-text', prompt });\n+\n+    expect(attributes[SemanticConvention.GEN_AI_USAGE_INPUT_TOKENS]).toBe(expected);\n+  });\n+});"
+  },
+  {
+   "filename": "sdk/typescript/src/instrumentation/ollama/wrapper.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -690,7 +690,10 @@ export default class OllamaWrapper extends BaseWrapper {\n \n             const promptVal = args[0]?.input || args[0]?.prompt || '';\n             const promptText = typeof promptVal === 'string' ? promptVal : JSON.stringify(promptVal);\n-            const inputTokens = OpenLitHelper.generalTokens(promptText);\n+            const inputTokens =\n+              typeof response?.prompt_eval_count === 'number'\n+                ? response.prompt_eval_count\n+                : OpenLitHelper.generalTokens(promptText);\n \n             const pricingInfo = OpenlitConfig.pricingInfo || {};\n             const cost = OpenLitHelper.getEmbedModelCost(requestModel, pricingInfo, inputTokens);"
+  }
+ ],
+ "test_files": [
+  "sdk/typescript/src/instrumentation/__tests__/ollama-embeddings-tokens.test.ts"
+ ]
+}

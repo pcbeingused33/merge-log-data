@@ -1,0 +1,26 @@
+{
+ "repo": "lancedb/lancedb",
+ "number": 7217,
+ "url": "https://github.com/lancedb/lancedb/pull/7217",
+ "title": "fix(python): skip job ETA across paused and initializing samples",
+ "merged_at": "2026-12-25T00:50:15Z",
+ "files": [
+  {
+   "filename": "python/python/lancedb/job.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 4,
+   "patch": "@@ -135,6 +135,7 @@ def _normalize_job_progress(progress, *, query=False):\n \n \n _ETA_MAX_SAMPLE_INTERVAL_MILLIS = 10 * 60 * 1_000\n+_ETA_EXCLUDED_PHASES = (\"queued\", \"starting\", \"initializing\", \"paused\")\n _QUERY_PROGRESS_INTERVAL_SECONDS = 1.0\n \n \n@@ -145,10 +146,11 @@ def _progress_eta(previous, current):\n     remaining = current.get(\"rows_remaining\")\n     if current.get(\"state\") == \"finished\":\n         return 0 if remaining == 0 else None\n-    if current.get(\"paused\") or current.get(\"phase\") in (\n-        \"queued\",\n-        \"starting\",\n-        \"paused\",\n+    # An interval that starts or ends in one of these phases includes idle time,\n+    # so it does not measure the row processing rate.\n+    if any(\n+        sample.get(\"paused\") or sample.get(\"phase\") in _ETA_EXCLUDED_PHASES\n+        for sample in (previous, current)\n     ):\n         return None\n     epoch = current.get(\"execution_epoch\")"
+  },
+  {
+   "filename": "python/python/tests/test_job.py",
+   "status": "modified",
+   "additions": 75,
+   "deletions": 0,
+   "patch": "@@ -632,6 +632,81 @@ def test_progress_eta_uses_two_stable_advancing_same_epoch_samples():\n     )\n \n \n+@pytest.mark.parametrize(\"sample\", [\"previous\", \"current\"])\n+@pytest.mark.parametrize(\n+    (\"field\", \"value\"),\n+    [\n+        (\"paused\", True),\n+        (\"phase\", \"queued\"),\n+        (\"phase\", \"starting\"),\n+        (\"phase\", \"initializing\"),\n+        (\"phase\", \"paused\"),\n+    ],\n+)\n+def test_progress_eta_ignores_samples_outside_row_processing(sample, field, value):\n+    now = int(time.time() * 1_000)\n+    samples = {\n+        \"previous\": {\n+            \"state\": \"running\",\n+            \"phase\": \"running\",\n+            \"paused\": False,\n+            \"execution_epoch\": 7,\n+            \"sample_at_millis\": now - 1_000,\n+            \"rows_planned\": 100,\n+            \"rows_computed\": 20,\n+            \"rows_remaining\": 80,\n+        },\n+        \"current\": {\n+            \"state\": \"running\",\n+            \"phase\": \"running\",\n+            \"paused\": False,\n+            \"execution_epoch\": 7,\n+            \"sample_at_millis\": now,\n+            \"rows_planned\": 100,\n+            \"rows_computed\": 40,\n+            \"rows_remaining\": 60,\n+        },\n+    }\n+    assert _progress_eta(**samples) == 3_000\n+    samples[sample][field] = value\n+    assert _progress_eta(**samples) is None\n+\n+\n+@pytest.mark.asyncio\n+async def test_wait_progress_eta_restarts_after_pause():\n+    now = int(time.time() * 1_000)\n+\n+    class PausedJob:\n+        id = \"job-paused\"\n+        job_type = \"refresh_column\"\n+\n+        async def wait(self, progress):\n+            for age_millis, computed, paused in [\n+                (62_000, 20, False),\n+                (61_000, 40, True),\n+                (1_000, 50, False),\n+                (0, 60, False),\n+            ]:\n+                progress(\n+                    {\n+                        \"state\": \"running\",\n+                        \"paused\": paused,\n+                        \"execution_epoch\": 7,\n+                        \"sample_at_millis\": now - age_millis,\n+                        \"rows_planned\": 100,\n+                        \"rows_computed\": computed,\n+                        \"rows_remaining\": 100 - computed,\n+                    }\n+                )\n+\n+    updates = []\n+    await AsyncJob(PausedJob()).wait(progress=updates.append)\n+\n+    # The minute spent paused must not count towards the rate after resuming.\n+    estimates = [update.get(\"estimated_remaining_time_millis\") for update in updates]\n+    assert estimates == [None, None, None, 4_000]\n+\n+\n @pytest.mark.asyncio\n async def test_progress_retains_eta_from_same_handle_observations():\n     now = int(time.time() * 1_000)"
+  }
+ ],
+ "test_files": [
+  "python/python/tests/test_job.py"
+ ]
+}
