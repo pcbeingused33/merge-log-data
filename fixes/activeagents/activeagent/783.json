@@ -1,0 +1,48 @@
+{
+ "repo": "activeagents/activeagent",
+ "number": 783,
+ "url": "https://github.com/activeagents/activeagent/pull/783",
+ "title": "fix: skip leading <think> blocks when reading JSON from replies",
+ "merged_at": "2026-12-25T22:42:24Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -71,6 +71,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n - The dashboard accepts an Ollama host pasted without a scheme\n   (`localhost:11434`, `mini.local`) instead of rejecting it, reading it as\n   the Ollama provider does.\n+- Reading JSON from a model reply skips leading `<think>` blocks, so\n+  reasoning models that emit their reasoning inline no longer break\n+  structured output parsing or evaluation judges.\n \n ## [1.10.0] - 2026-12-07\n "
+  },
+  {
+   "filename": "lib/active_agent/evals/judge.rb",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -299,7 +299,8 @@ def parse_score(content)\n       end\n \n       def parse_object(content)\n-        json = content.to_s[/\\{.*\\}/m]\n+        # A reasoning model's leading <think> block may hold braces of its own.\n+        json = content.to_s.sub(/\\A(?:\\s*<think>.*?<\\/think>)+/m, \"\")[/\\{.*\\}/m]\n         return nil unless json\n \n         parsed = JSON.parse(json)"
+  },
+  {
+   "filename": "lib/active_agent/providers/common/messages/assistant.rb",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -14,11 +14,15 @@ class Assistant < Base\n \n           validates :content, presence: true\n \n+          # Reasoning blocks that some models write ahead of their answer.\n+          LEADING_THINK_BLOCKS = /\\A(?:\\s*<think>.*?<\\/think>)+/m\n+\n           # Extracts and parses JSON object or array from message content.\n           #\n           # Searches for the first occurrence of `{` or `[` and last occurrence of `}` or `]`,\n           # then parses the content between them. Useful for extracting structured data from\n           # assistant messages that may contain additional text around the JSON.\n+          # Leading <think> blocks are skipped.\n           #\n           # @param symbolize_names [Boolean] whether to symbolize hash keys\n           # @param normalize_names [Symbol, nil] key normalization method (e.g., :underscore)\n@@ -30,6 +34,7 @@ def parsed_json(symbolize_names: true, normalize_names: :underscore)\n             else\n               content.to_s\n             end\n+            content_str = content_str.sub(LEADING_THINK_BLOCKS, \"\")\n \n             start_char       = [ content_str.index(\"{\"),  content_str.index(\"[\") ].compact.min\n             end_char         = [ content_str.rindex(\"}\"), content_str.rindex(\"]\") ].compact.max"
+  },
+  {
+   "filename": "test/evals/judge_test.rb",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -49,6 +49,12 @@ def test_fenced_json_scores_are_still_supported\n     assert_in_delta 0.09, judge.score_task(scenario: task, answer: \"The order shipped.\"), 0.0001\n   end\n \n+  def test_a_leading_think_block_with_braces_does_not_hide_the_score\n+    judge = fake_judge { |*| %(<think>\\nShould I answer {\"score\": ...}?\\n</think>\\n\\n{\"score\": 0.8}) }\n+\n+    assert_equal 0.8, judge.score_task(scenario: task, answer: \"The order shipped.\")\n+  end\n+\n   def test_unusable_recommendations_cannot_abort_any_report_format\n     [ true, false, 42, [], [ \"lookup_order\" ], {}, { \"name\" => true }, { \"name\" => [] }, nil ].each do |suggestion|\n       judge = fake_judge do |*|"
+  },
+  {
+   "filename": "test/providers/common/messages/assistant_test.rb",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 0,
+   "patch": "@@ -143,6 +143,20 @@ class AssistantTest < ActiveSupport::TestCase\n             assert_equal \"John\", result[:first_name]\n             assert_equal \"Doe\", result[:last_name]\n           end\n+\n+          test \"parsed_json skips a leading think block that contains braces\" do\n+            content = \"<think>\\nThe user wants {name}.\\n</think>\\n\\n{\\\"firstName\\\": \\\"John\\\"}\"\n+            assistant_message = ActiveAgent::Providers::Common::Messages::Assistant.new(content: content)\n+\n+            assert_equal({ first_name: \"John\" }, assistant_message.parsed_json)\n+          end\n+\n+          test \"parsed_json keeps think tags that are part of the JSON\" do\n+            content = '{\"note\": \"<think>a</think>\"}'\n+            assistant_message = ActiveAgent::Providers::Common::Messages::Assistant.new(content: content)\n+\n+            assert_equal \"<think>a</think>\", assistant_message.parsed_json[:note]\n+          end\n         end\n       end\n     end"
+  }
+ ],
+ "test_files": [
+  "test/evals/judge_test.rb",
+  "test/providers/common/messages/assistant_test.rb"
+ ]
+}

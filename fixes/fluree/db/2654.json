@@ -1,0 +1,33 @@
+{
+ "repo": "fluree/db",
+ "number": 2654,
+ "url": "https://github.com/fluree/db/pull/2654",
+ "title": "fix(query): keep unreserved characters in ENCODE_FOR_URI",
+ "merged_at": "2026-12-25T16:04:49Z",
+ "files": [
+  {
+   "filename": "docs/reference/compatibility.md",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -396,6 +396,10 @@ Current API version: v1. Every HTTP endpoint is under `/v1/fluree/`.\n \n Changes within v1 that a client may need to account for.\n \n+#### `ENCODE_FOR_URI` keeps the unreserved characters (breaking)\n+\n+`ENCODE_FOR_URI`, and `encodeForUri` in a JSON-LD query, percent-encoded `-`, `_`, `.` and `~`, so `\"2026-12-21\"` came back as `\"2026%2D12%2D21\"`. Both now leave those four characters as they are, as SPARQL 1.1 §17.4.3.11 requires. An IRI or key already stored in the old spelling keeps it, and the same expression no longer produces it, so a pipeline that mints IRIs this way writes a second node unless the stored ones are rewritten first.\n+\n #### The CLI applies its policy and tracking flags on every route (breaking)\n \n `fluree query` ran a query whose dataset names another ledger (SPARQL `FROM` / `FROM NAMED`, a JSON-LD `from` list, a history range), a query given `--connection`, and a query of a graph source with none of its policy flags: `--as`, `--policy-class`, `--policy` / `--policy-file`, `--policy-values` / `--policy-values-file`, `--default-allow` / `--no-default-allow`. There was no warning. In local mode such a query ran with no policy at all; through a server it ran with the token's own access. These queries now apply the flags as a single-ledger query does, so **a query that used to over-return now returns what the policy allows**: a preview with `--as` shows what that identity sees, and `--no-default-allow` reads nothing that no policy grants. The same routes now honor `--track`, `--track-fuel`, `--track-time`, `--track-policy` and `--max-fuel`, which they also dropped."
+  },
+  {
+   "filename": "fluree-db-api/tests/it_query_expression_semantics.rs",
+   "status": "modified",
+   "additions": 50,
+   "deletions": 0,
+   "patch": "@@ -2401,3 +2401,53 @@ async fn bind_into_a_bound_variable_compares_indexed_decimals_by_value() {\n         json!([[\"ex:acct\", \"ex:floor\"]])\n     );\n }\n+\n+/// An event on a day, and that day's own node, whose IRI holds the day as is.\n+async fn seed_day(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {\n+    let ledger0 = genesis_ledger(fluree, ledger_id).await;\n+    let tx = json!({\n+        \"@context\": ctx(),\n+        \"@graph\": [\n+            { \"@id\": \"ex:event\", \"ex:on\": \"2026-12-21\" },\n+            { \"@id\": \"http://example.org/ns/day/2026-12-21\", \"ex:label\": \"Monday\" }\n+        ]\n+    });\n+    fluree.insert(ledger0, &tx).await.expect(\"insert\").ledger\n+}\n+\n+// ENCODE_FOR_URI keeps the RFC 3986 unreserved characters (§17.4.3.11), so an\n+// IRI built with it reaches the stored node.\n+#[tokio::test]\n+async fn sparql_encode_for_uri_builds_the_stored_iri() {\n+    let fluree = FlureeBuilder::memory().build_memory();\n+    let ledger = seed_day(&fluree, \"exprsem/encode:sparql\").await;\n+    let rows = sparql_rows(\n+        &fluree,\n+        &ledger,\n+        r#\"PREFIX ex: <http://example.org/ns/>\n+           SELECT ?label WHERE {\n+             ex:event ex:on ?d .\n+             BIND(IRI(CONCAT(\"http://example.org/ns/day/\", ENCODE_FOR_URI(?d))) AS ?day)\n+             ?day ex:label ?label\n+           }\"#,\n+    )\n+    .await;\n+    assert_eq!(rows, json!([[\"Monday\"]]));\n+}\n+\n+#[tokio::test]\n+async fn jsonld_encode_for_uri_builds_the_stored_iri() {\n+    let fluree = FlureeBuilder::memory().build_memory();\n+    let ledger = seed_day(&fluree, \"exprsem/encode:jsonld\").await;\n+    let q = json!({\n+        \"@context\": ctx(),\n+        \"select\": [\"?label\"],\n+        \"where\": [\n+            { \"@id\": \"ex:event\", \"ex:on\": \"?d\" },\n+            [\"bind\", \"?day\", [\"expr\",\n+                [\"iri\", [\"concat\", \"http://example.org/ns/day/\", [\"encodeForUri\", \"?d\"]]]]],\n+            { \"@id\": \"?day\", \"ex:label\": \"?label\" }\n+        ]\n+    });\n+    assert_eq!(jsonld_rows(&fluree, &ledger, &q).await, json!([[\"Monday\"]]));\n+}"
+  },
+  {
+   "filename": "fluree-db-query/src/eval/string.rs",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 2,
+   "patch": "@@ -9,7 +9,7 @@ use crate::context::ExecutionContext;\n use crate::error::{QueryError, Result};\n use crate::ir::Expression;\n use fluree_db_core::FlakeValue;\n-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};\n+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};\n use regex::NoExpand;\n use std::borrow::Cow;\n use std::sync::Arc;\n@@ -715,6 +715,13 @@ pub fn eval_substr<R: RowAccess>(\n     Ok(Some(string_with_lang(&result, lang)))\n }\n \n+/// `fn:encode-for-uri` escapes everything but the RFC 3986 unreserved characters.\n+const ENCODE_FOR_URI_SET: &AsciiSet = &NON_ALPHANUMERIC\n+    .remove(b'-')\n+    .remove(b'_')\n+    .remove(b'.')\n+    .remove(b'~');\n+\n pub fn eval_encode_for_uri<R: RowAccess>(\n     args: &[Expression],\n     row: &R,\n@@ -724,7 +731,7 @@ pub fn eval_encode_for_uri<R: RowAccess>(\n     match args[0].eval_to_comparable(row, ctx)? {\n         Some(v) => match v.as_str() {\n             Some(s) => Ok(Some(ComparableValue::String(Arc::from(\n-                utf8_percent_encode(s, NON_ALPHANUMERIC).to_string(),\n+                utf8_percent_encode(s, ENCODE_FOR_URI_SET).to_string(),\n             )))),\n             None => Err(QueryError::InvalidFilter(\n                 \"ENCODE_FOR_URI requires a string argument\".to_string(),\n@@ -1031,6 +1038,26 @@ mod tests {\n         assert_eq!(result, Some(ComparableValue::Bool(true)));\n     }\n \n+    #[test]\n+    fn test_encode_for_uri_keeps_unreserved_characters() {\n+        let batch = make_string_batch();\n+        let row = batch.row_view(0).unwrap();\n+        let result = eval_encode_for_uri::<_>(\n+            &[Expression::Const(FlakeValue::String(\n+                \"aZ09-_.~ /?#%é\".to_string(),\n+            ))],\n+            &row,\n+            None,\n+        )\n+        .unwrap();\n+        assert_eq!(\n+            result,\n+            Some(ComparableValue::String(Arc::from(\n+                \"aZ09-_.~%20%2F%3F%23%25%C3%A9\"\n+            )))\n+        );\n+    }\n+\n     // STRBEFORE / STRAFTER — SPARQL 1.1 §17.4.3.7/8 datatyping rules.\n \n     fn lang_batch(value: &str, lang: &str) -> Batch {"
+  }
+ ],
+ "test_files": [
+  "fluree-db-api/tests/it_query_expression_semantics.rs"
+ ]
+}

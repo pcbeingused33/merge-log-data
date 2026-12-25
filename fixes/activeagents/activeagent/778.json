@@ -1,0 +1,33 @@
+{
+ "repo": "activeagents/activeagent",
+ "number": 778,
+ "url": "https://github.com/activeagents/activeagent/pull/778",
+ "title": "fix(dashboard): accept an Ollama host pasted without a scheme",
+ "merged_at": "2026-12-25T22:42:11Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -68,6 +68,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n   `Errors::ServiceUnavailable` and `Errors::RateLimited` catch it. The SDK\n   error is preserved as `cause`.\n - Escape SQL `LIKE` wildcards in `ActionAgent::Api::AgentsController#index` name search (`params[:q]`).\n+- The dashboard accepts an Ollama host pasted without a scheme\n+  (`localhost:11434`, `mini.local`) instead of rejecting it, reading it as\n+  the Ollama provider does.\n \n ## [1.10.0] - 2026-12-07\n "
+  },
+  {
+   "filename": "actionagent/app/models/action_agent/provider_key.rb",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 3,
+   "patch": "@@ -176,14 +176,20 @@ def self.kind_of_provider(provider)\n     # address people naturally paste (http://localhost:11434, a tunnel\n     # hostname) and add the path; trailing slashes are dropped so the client\n     # can join paths cleanly. An explicit non-root path is left alone, for\n-    # servers behind a reverse proxy.\n+    # servers behind a reverse proxy. An address pasted without a scheme\n+    # (\"localhost:11434\") is read the way the ollama command reads it\n+    # (ActiveAgent::Providers::Ollama::Cloud.normalize_host, kept in step):\n+    # http on port 11434 unless it names one, https for Ollama Cloud.\n     def self.normalize_host(value)\n       host = value.to_s.strip.chomp(\"/\")\n       return host if host.blank?\n \n-      uri = URI.parse(host)\n-      return host unless uri.is_a?(URI::HTTP)\n+      scheme_less = !host.match?(%r{\\A[a-z][a-z0-9+.-]*://}i)\n+      cloud = scheme_less && OllamaHostProbe.cloud_host?(\"https://#{host}\")\n+      uri = URI.parse(scheme_less ? \"#{cloud ? \"https\" : \"http\"}://#{host}\" : host)\n+      return host unless uri.is_a?(URI::HTTP) && uri.host.present?\n \n+      uri.port = 11_434 if scheme_less && !cloud && !host.match?(%r{\\A[^/]*:\\d+(/|\\z)})\n       uri.path = \"/v1\" if uri.path.blank? || uri.path == \"/\"\n       uri.to_s.chomp(\"/\")\n     rescue URI::InvalidURIError"
+  },
+  {
+   "filename": "actionagent/test/provider_key_test.rb",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 0,
+   "patch": "@@ -154,6 +154,29 @@ def teardown\n     assert_empty config.applied\n   end\n \n+  test \"an ollama host pasted without a scheme is read as the ollama command reads it\" do\n+    {\n+      \"localhost:11434\" => \"http://localhost:11434/v1\",\n+      \"mini.local\" => \"http://mini.local:11434/v1\",\n+      \"10.0.0.5:8080/\" => \"http://10.0.0.5:8080/v1\",\n+      \"mini.local/ollama/v1\" => \"http://mini.local:11434/ollama/v1\",\n+      \"ollama.com\" => \"https://ollama.com/v1\"\n+    }.each do |pasted, expected|\n+      assert_equal expected, ActionAgent::ProviderKey.normalize_host(pasted), pasted\n+    end\n+\n+    assert_equal \"http://localhost:11434/v1\", create_key(\"ollama\", \"localhost:11434\", owner: @owner).credential\n+  end\n+\n+  test \"an ollama host that is not an address is still rejected\" do\n+    [ \"localhost:port\", \"not a host\", \"ftp://mini.local\", \"/proxy\" ].each do |pasted|\n+      key = ActionAgent::ProviderKey.new(provider: \"ollama\", credential: pasted, owner: @owner)\n+\n+      assert_not key.valid?, pasted\n+      assert_includes key.errors[:credential], \"must be an http(s):// URL\"\n+    end\n+  end\n+\n   private\n \n   def create_key(provider, credential, owner:)"
+  }
+ ],
+ "test_files": [
+  "actionagent/test/provider_key_test.rb"
+ ]
+}

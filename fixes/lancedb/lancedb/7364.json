@@ -1,0 +1,75 @@
+{
+ "repo": "lancedb/lancedb",
+ "number": 7364,
+ "url": "https://github.com/lancedb/lancedb/pull/7364",
+ "title": "fix(nodejs): return typed results for reopened refresh jobs",
+ "merged_at": "2026-12-25T21:53:07Z",
+ "files": [
+  {
+   "filename": "docs/src/js/classes/Connection.md",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 0,
+   "patch": "@@ -740,6 +740,14 @@ The returned [Job](Job.md) answers for its own state, specification,\n result, failure and event history, so there is no separate\n connection-level call for any of them.\n \n+For a column refresh, including one started through SQL, `wait()` resolves\n+to a [RefreshColumnJobResult](../interfaces/RefreshColumnJobResult.md). Pass that type explicitly: the default\n+`void` hides the row counts.\n+\n+`wait()` rejects if a finished refresh has a missing or malformed result.\n+Callers that only need completion can catch the rejection and check that\n+[Job.status](Job.md#status) returns `\"finished\"`.\n+\n #### Type Parameters\n \n • **T** = `void`\n@@ -752,6 +760,16 @@ connection-level call for any of them.\n \n `Promise`&lt;[`Job`](Job.md)&lt;`T`&gt;&gt;\n \n+#### Example\n+\n+```ts\n+const job = await db.openJob<RefreshColumnJobResult>(jobId);\n+const result = await job.wait();\n+if (result.rowsFailed > 0n) {\n+  console.log(`${result.rowsFailed} rows failed to refresh`);\n+}\n+```\n+\n ***\n \n ### openMaterializedView()"
+  },
+  {
+   "filename": "docs/src/js/classes/Table.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -1968,7 +1968,7 @@ Get the schema of the table.\n abstract search(\n    query,\n    queryType?,\n-   ftsColumns?): Query | VectorQuery | AutoQuery\n+   ftsColumns?): VectorQuery | Query | AutoQuery\n ```\n \n Create a search query to find the nearest neighbors\n@@ -1995,7 +1995,7 @@ of the given query\n \n #### Returns\n \n-[`Query`](Query.md) \\| [`VectorQuery`](VectorQuery.md) \\| [`AutoQuery`](AutoQuery.md)\n+[`VectorQuery`](VectorQuery.md) \\| [`Query`](Query.md) \\| [`AutoQuery`](AutoQuery.md)\n \n ***\n "
+  },
+  {
+   "filename": "docs/src/js/interfaces/CherryPickResult.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -38,8 +38,8 @@ preview: CherryPickPreview;\n \n ```ts\n status:\n-  | \"failed\"\n   | \"ready\"\n+  | \"failed\"\n   | \"notImplemented\"\n   | \"cherryPicked\"\n   | \"unknown\";"
+  },
+  {
+   "filename": "docs/src/js/interfaces/FunctionColumnAutoRefreshStatus.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -22,11 +22,11 @@ optional activeJobId: string;\n \n ```ts\n optional blockedReason:\n-  | \"cancelled\"\n   | \"table_has_mem_wal\"\n   | \"inputs_not_settled\"\n   | \"dependency_in_flight\"\n   | \"table_capacity\"\n+  | \"cancelled\"\n   | \"preparation_backoff\"\n   | \"failure_threshold_reached\"\n   | \"binding_revision_missing\";\n@@ -86,9 +86,9 @@ optional nextRunAtReason: string;\n \n ```ts\n state:\n-  | \"queued\"\n-  | \"running\"\n   | \"disabled\"\n+  | \"running\"\n+  | \"queued\"\n   | \"ready\"\n   | \"up_to_date\"\n   | \"waiting_interval\""
+  },
+  {
+   "filename": "docs/src/js/interfaces/IndexBuildProgressEvent.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -24,7 +24,7 @@ Work completed in this stage. Unset when unknown.\n ### event\n \n ```ts\n-event: \"complete\" | \"start\" | \"progress\";\n+event: \"start\" | \"progress\" | \"complete\";\n ```\n \n `\"start\"`, `\"progress\"`, or `\"complete\"`."
+  },
+  {
+   "filename": "nodejs/__test__/remote.test.ts",
+   "status": "modified",
+   "additions": 76,
+   "deletions": 3,
+   "patch": "@@ -4347,7 +4347,7 @@ describe(\"remote connection jobs surface\", () => {\n         1000,\n         unknownFleet,\n       )}}`,\n-      `{\"job_id\":\"job-wait\",\"job_type\":\"refresh_column\",\"job_state\":\"DONE\",\"creation_ms\":1000,\"result\":{},\"progress\":${progress(\n+      `{\"job_id\":\"job-wait\",\"job_type\":\"refresh_column\",\"job_state\":\"DONE\",\"creation_ms\":1000,\"result\":{\"rows_assigned\":60,\"rows_failed\":0,\"rows_remaining\":0,\"source_version\":7},\"progress\":${progress(\n         60,\n         0,\n         0,\n@@ -4474,7 +4474,7 @@ describe(\"remote connection jobs surface\", () => {\n   it(\"keeps a thrown progress observer from escaping wait\", async () => {\n     const descriptions = [\n       '{\"job_id\":\"job-throw\",\"job_type\":\"refresh_column\",\"job_state\":\"IN_PROGRESS\",\"creation_ms\":1000,\"progress\":{\"rows_planned\":4,\"rows_computed\":2}}',\n-      '{\"job_id\":\"job-throw\",\"job_type\":\"refresh_column\",\"job_state\":\"DONE\",\"creation_ms\":1000,\"result\":{}}',\n+      '{\"job_id\":\"job-throw\",\"job_type\":\"refresh_column\",\"job_state\":\"DONE\",\"creation_ms\":1000,\"result\":{\"rows_assigned\":4,\"rows_failed\":0,\"rows_remaining\":0,\"source_version\":7}}',\n     ];\n \n     await withMockDatabase(\n@@ -4502,7 +4502,7 @@ describe(\"remote connection jobs surface\", () => {\n             job.wait(() => {\n               throw new Error(\"observer failed\");\n             }),\n-          ).resolves.toBeUndefined();\n+          ).resolves.toMatchObject({ rowsAssigned: 4n });\n           expect(warn).toHaveBeenCalled();\n         } finally {\n           warn.mockRestore();\n@@ -4718,6 +4718,79 @@ describe(\"remote compaction job results\", () => {\n   );\n });\n \n+describe(\"reopened refresh job typed results\", () => {\n+  const jobTypes = [\"function_refresh\", \"computed_refresh\", \"refresh_column\"];\n+\n+  function mockRefreshJob(jobType: string, result: unknown): RequestListener {\n+    return (request, response) => {\n+      if (request.url !== \"/v1/jobs/describe\") {\n+        // Without the wait endpoint, the client falls back to describe.\n+        response.writeHead(404).end();\n+        return;\n+      }\n+      response.writeHead(200, { \"Content-Type\": \"application/json\" });\n+      response.end(\n+        `{\"job_id\":\"refresh-1\",\"job_type\":\"${jobType}\",\"job_state\":\"DONE\",\"result\":${JSON.stringify(result)}}`,\n+      );\n+    };\n+  }\n+\n+  test.each(jobTypes)(\"reopens a %s result\", async (jobType) => {\n+    const terminal = JSON.parse(`{\n+      \"rows_assigned\": 392,\n+      \"rows_failed\": 8,\n+      \"rows_remaining\": 0,\n+      \"source_version\": 7,\n+      \"published_version\": 8,\n+      \"error_groups\": [{\n+        \"column\": \"derived\",\n+        \"error_type\": \"ValueError\",\n+        \"error_message\": \"bad input\",\n+        \"rows_failed\": 8\n+      }]\n+    }`);\n+    await withMockDatabase(mockRefreshJob(jobType, terminal), async (db) => {\n+      const job =\n+        await db.openJob<import(\"../lancedb\").RefreshColumnJobResult>(\n+          \"refresh-1\",\n+        );\n+      const result = await job.wait();\n+      expect(result).toEqual({\n+        rowsAssigned: 392n,\n+        rowsFailed: 8n,\n+        rowsRemaining: 0n,\n+        sourceVersion: 7n,\n+        publishedVersion: 8n,\n+        errorGroups: [\n+          {\n+            column: \"derived\",\n+            errorType: \"ValueError\",\n+            errorMessage: \"bad input\",\n+            rowsFailed: 8n,\n+          },\n+        ],\n+        errorGroupsTruncated: false,\n+      });\n+      expect(await job.wait()).toEqual(result);\n+      expect(job.result).toEqual(terminal);\n+    });\n+  });\n+\n+  test.each([null, {}])(\n+    \"rejects a missing typed outcome (%p)\",\n+    async (result) => {\n+      await withMockDatabase(\n+        mockRefreshJob(\"function_refresh\", result),\n+        async (db) => {\n+          const job = await db.openJob(\"refresh-1\");\n+          await expect(job.wait()).rejects.toThrow();\n+          expect(await job.status()).toBe(\"finished\");\n+        },\n+      );\n+    },\n+  );\n+});\n+\n describe(\"data prewarm typed results\", () => {\n   test.each([null, {}])(\n     \"rejects a missing typed outcome (%p)\","
+  },
+  {
+   "filename": "nodejs/lancedb/connection.ts",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 0,
+   "patch": "@@ -667,6 +667,23 @@ export abstract class Connection {\n    * The returned {@link Job} answers for its own state, specification,\n    * result, failure and event history, so there is no separate\n    * connection-level call for any of them.\n+   *\n+   * For a column refresh, including one started through SQL, `wait()` resolves\n+   * to a {@link RefreshColumnJobResult}. Pass that type explicitly: the default\n+   * `void` hides the row counts.\n+   *\n+   * `wait()` rejects if a finished refresh has a missing or malformed result.\n+   * Callers that only need completion can catch the rejection and check that\n+   * {@link Job.status} returns `\"finished\"`.\n+   *\n+   * @example\n+   * ```ts\n+   * const job = await db.openJob<RefreshColumnJobResult>(jobId);\n+   * const result = await job.wait();\n+   * if (result.rowsFailed > 0n) {\n+   *   console.log(`${result.rowsFailed} rows failed to refresh`);\n+   * }\n+   * ```\n    */\n   abstract openJob<T = void>(jobId: string): Promise<Job<T>>;\n "
+  },
+  {
+   "filename": "nodejs/lancedb/job.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -6,6 +6,7 @@ import { Table as ArrowTable, tableFromIPC } from \"apache-arrow\";\n import { decodeCleanupResult } from \"./cleanup\";\n import { decodeCompactionResult } from \"./compaction\";\n import { bindErrorTranslator } from \"./errors\";\n+import { decodeRefreshColumnJobResult } from \"./function_recovery\";\n import type { JobFailureInfo, Job as NativeJob } from \"./native\";\n import { decodePrewarmDataResult } from \"./prewarm\";\n import {\n@@ -147,7 +148,11 @@ export class Job<T = void> {\n           ? (decodeCompactionResult as (value: unknown) => T)\n           : inner.jobType === \"cleanup\"\n             ? (decodeCleanupResult as (value: unknown) => T)\n-            : undefined);\n+            : inner.jobType === \"function_refresh\" ||\n+                inner.jobType === \"computed_refresh\" ||\n+                inner.jobType === \"refresh_column\"\n+              ? (decodeRefreshColumnJobResult as (value: unknown) => T)\n+              : undefined);\n   }\n \n   /**"
+  },
+  {
+   "filename": "nodejs/src/connection.rs",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 1,
+   "patch": "@@ -696,7 +696,15 @@ impl Connection {\n     #[napi(catch_unwind)]\n     pub async fn open_job(&self, job_id: String) -> napi::Result<crate::job::Job> {\n         let job = self.get_inner()?.open_job(&job_id).await.default_error()?;\n-        if job.job_type().as_deref() == Some(\"prewarm_page_cache\") {\n+        if matches!(\n+            job.job_type().as_deref(),\n+            Some(\"function_refresh\" | \"computed_refresh\" | \"refresh_column\")\n+        ) {\n+            Ok(crate::job::Job::new_typed(\n+                job.into_typed::<lancedb::function::RefreshColumnResult>()\n+                    .default_error()?,\n+            ))\n+        } else if job.job_type().as_deref() == Some(\"prewarm_page_cache\") {\n             Ok(crate::job::Job::new_typed(\n                 job.into_typed::<lancedb::table::PrewarmDataResult>()\n                     .default_error()?,"
+  }
+ ],
+ "test_files": [
+  "nodejs/__test__/remote.test.ts"
+ ]
+}

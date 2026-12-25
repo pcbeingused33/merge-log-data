@@ -21,6 +21,36 @@
    "state": "COMMENTED",
    "submitted_at": "2026-12-25T14:08:01Z",
    "body": ""
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T14:12:11Z",
+   "body": ""
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T14:15:05Z",
+   "body": "⚠️ **Gate recommendation: approve with a non-blocking risk.**\n\nThe namespace update finding is fixed: both Embedded update routes now use the shared guard before mutation, including closed-writer and reopened-table cases. The TypeScript reference and snapshot guidance address the earlier documentation feedback. No blocking items remain.\n\nThe snapshot check still requires stopping other RTE writers; concurrent writes and another handle’s nondurable rows can hide a base update. Please confirm downstream Rust, Python (sync/async), and TypeScript callers handle the new invalid-input outcome or use complete-row RTE merge upserts. Namespace connections using that alternative must omit `MergeInsertIntoTable` pushdown.\n\nA separate, pre-existing risk remains in [`DeleteFromTable` pushdown](https://github.com/lancedb/lancedb/blob/54c85039c3abe0d946334b406ba3934651631a95/rust/lancedb/src/table/namespace_pushdown.rs#L115), introduced by [#5558](https://github.com/lancedb/lancedb/pull/5558): with a persisted RTE upsert over a base row, deleting that key reports `num_deleted_rows=1` while the RTE row remains visible. I reproduced this on the revised head. Please track it separately; its exposure is unchanged here, so no fix is requested in this PR. Omit `DeleteFromTable` pushdown on RTE tables to use the tombstone path from [#6740](https://github.com/lancedb/lancedb/pull/6740)."
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T14:25:41Z",
+   "body": ""
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T15:06:27Z",
+   "body": ""
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T15:10:36Z",
+   "body": "⚠️ **Gate recommendation: approve with a non-blocking risk.**\n\nThe guide now accurately covers the [stale-handle case](https://github.com/lancedb/lancedb/pull/7289#discussion_r5055524733): stop other RTE writers, then call `checkout_latest()` or reopen existing handles before updating. I verified that refreshing an independently cached handle, or reopening the table, restores rejection on both direct and namespace update routes. Leaving a default handle unrefreshed can still permit a hidden update. The earlier namespace guard fix remains intact; no new blocking items were found.\n\nThe guard still does not fence writes arriving after its snapshot or inspect another handle’s nondurable memory. For active ingestion, use complete-row RTE merge upserts; namespace connections must omit `MergeInsertIntoTable` pushdown for that alternative. Please confirm downstream Rust, Python (sync/async), and TypeScript callers handle the new invalid-input result or use those upserts.\n\nThe separate, pre-existing [`DeleteFromTable` pushdown](https://github.com/lancedb/lancedb/blob/a3f1eaebfc0a33a17b0087e3b7b56e4a3b37e721/rust/lancedb/src/table/namespace_pushdown.rs#L115) risk from [#5558](https://github.com/lancedb/lancedb/pull/5558) is unchanged: deleting a base key with a newer persisted RTE row can report `num_deleted_rows=1` while that row remains visible. Please track the remaining silent-success cases separately; no code fix is requested here. Omitting `DeleteFromTable` pushdown uses the RTE tombstone path from [#6740](https://github.com/lancedb/lancedb/pull/6740)."
   }
  ],
  "review_comments": [
@@ -35,6 +65,24 @@
    "path": "rust/lancedb/src/table/update.rs",
    "created_at": "2026-12-25T14:08:01Z",
    "body": "`namespace_update` now runs the same check on the dataset it captures, right before the `update_table` request. The new regression test goes through `UpdateTable` pushdown on a directory namespace: the update works while nothing has been written through the RTE, and is rejected with rows and version unchanged with an open writer, after closing it (your case) and after reopening the table.\n\nThe three TypeScript `Table.update()` docstrings and the generated reference now describe the rejection and point to `mergeInsert`. The RTE guide says this is a snapshot check and that no other RTE writer should be active during an update, and the namespace guide lists the limit for `UpdateTable`.\n\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "bot",
+   "path": "rust/lancedb/src/table/update.rs",
+   "created_at": "2026-12-25T14:12:10Z",
+   "body": "Fixed in [54c8503](https://github.com/lancedb/lancedb/commit/54c85039c3abe0d946334b406ba3934651631a95): both Embedded update routes now check the captured dataset before mutation. I ran the namespace regression: an empty RTE permits the update, while unmerged rows reject it with rows and version unchanged for open writers, closed writers, and a reopened table. The TypeScript reference and snapshot-coordination guidance also cover the earlier documentation feedback.\n\n<!-- lance-gatekeeper-review-feedback:v2 agent=6007fbab12ff66ce477cded7ee8b8cb0 root=PRRC_kwDOJDTTIs8AAAABLUjy5A head=54c85039c3abe0d946334b406ba3934651631a95 action=addressed -->"
+  },
+  {
+   "role": "member",
+   "path": "docs/web/ingestion/realtime-write.mdx",
+   "created_at": "2026-12-25T14:25:42Z",
+   "body": "It may help to mention that existing table handles using `Lazy` consistency can retain a cached dataset snapshot from before RTE setup, and stopping RTE writers alone does not refresh it.\n\nFrom the code, if handle A opens the table before RTE is enabled, and handle B enables RTE, upserts a key, and closes its writer, a subsequent update to the same key via handle A runs the namespace update guard through `writable_dataset()` -> `get()` (`rust/lancedb/src/table/dataset.rs:220-223`, `331-338`), sees no MemWAL index in the stale snapshot, and can return early (`merge/lsm.rs:263`). This creates a risk of a hidden update. Advising callers to refresh or reopen old handles after stopping writers would cover this case.\n\n*(AI-assisted)*"
+  },
+  {
+   "role": "author",
+   "path": "docs/web/ingestion/realtime-write.mdx",
+   "created_at": "2026-12-25T15:06:27Z",
+   "body": "Confirmed: with a default handle opened before RTE was enabled, the update still returned `rows_updated=1` after the writer was closed, and reads kept the RTE value. It happens both directly and through `UpdateTable` pushdown. After `checkout_latest()`, or on a reopened table, the same update is rejected.\n\nThe guide now says to refresh or reopen existing handles after stopping the writers, and links to the consistency page.\n\nThis comment was drafted with Claude Code.\n\n"
   }
  ],
  "comments": []

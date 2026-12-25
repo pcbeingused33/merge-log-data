@@ -1,0 +1,40 @@
+{
+ "repo": "lancedb/lancedb",
+ "number": 7327,
+ "url": "https://github.com/lancedb/lancedb/pull/7327",
+ "title": "fix: ignore trailing slashes in host override and Java endpoint",
+ "merged_at": "2026-12-25T18:27:17Z",
+ "files": [
+  {
+   "filename": "java/lancedb-core/src/main/java/com/lancedb/LanceDbNamespaceClientBuilder.java",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -247,7 +247,7 @@ private void validate() {\n   /** The custom endpoint when set, else the LanceDB Cloud URL for this database and region. */\n   String resolveUri() {\n     if (endpoint.isPresent()) {\n-      return endpoint.get();\n+      return LanceDbRestClient.stripTrailingSlashes(endpoint.get());\n     }\n     return String.format(CLOUD_URL_PATTERN, database, region.orElse(DEFAULT_REGION));\n   }"
+  },
+  {
+   "filename": "java/lancedb-core/src/main/java/com/lancedb/LanceDbRestClient.java",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -150,7 +150,7 @@ private URI resolveRequestUri(String path) {\n     return resolved;\n   }\n \n-  private static String stripTrailingSlashes(String uri) {\n+  static String stripTrailingSlashes(String uri) {\n     int end = uri.length();\n     while (end > 0 && uri.charAt(end - 1) == '/') {\n       end--;"
+  },
+  {
+   "filename": "java/lancedb-core/src/test/java/com/lancedb/RetryingRestNamespaceTest.java",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -54,6 +54,7 @@\n import java.nio.file.Path;\n import java.util.ArrayDeque;\n import java.util.ArrayList;\n+import java.util.Arrays;\n import java.util.Collections;\n import java.util.Deque;\n import java.util.HashMap;\n@@ -350,6 +351,32 @@ private void enqueueTableLocation(String tableUri) throws Exception {\n     enqueue(200, new ObjectMapper().writeValueAsString(body));\n   }\n \n+  @Test\n+  public void endpointTrailingSlashesAreIgnored() {\n+    String origin = \"http://127.0.0.1:\" + server.getAddress().getPort();\n+    for (String suffix : new String[] {\"\", \"/\", \"//\", \"/prefix\", \"/prefix/\"}) {\n+      enqueue(200, \"{\\\"tables\\\":[\\\"events\\\"]}\");\n+      try (RestNamespace namespace =\n+          (RestNamespace)\n+              LanceDbNamespaceClientBuilder.newBuilder()\n+                  .apiKey(\"test-key\")\n+                  .database(\"test-db\")\n+                  .endpoint(origin + suffix)\n+                  .build()) {\n+        namespace.listTables(listTables());\n+      }\n+    }\n+\n+    assertEquals(\n+        Arrays.asList(\n+            \"/v1/namespace/test/table/list\",\n+            \"/v1/namespace/test/table/list\",\n+            \"/v1/namespace/test/table/list\",\n+            \"/prefix/v1/namespace/test/table/list\",\n+            \"/prefix/v1/namespace/test/table/list\"),\n+        requestPaths);\n+  }\n+\n   @Test\n   public void dynamicContextProviderHeaderIsSent() {\n     enqueue(200, \"{\\\"tables\\\":[\\\"events\\\"]}\");"
+  },
+  {
+   "filename": "rust/lancedb/src/remote/client.rs",
+   "status": "modified",
+   "additions": 46,
+   "deletions": 1,
+   "patch": "@@ -752,7 +752,8 @@ impl RestfulLanceDbClient<Sender> {\n         let host = match host_override {\n             Some(host_override) => {\n                 validate_host_override(&host_override)?;\n-                host_override\n+                // Request paths start with `/`, so a trailing slash here would double it.\n+                host_override.trim_end_matches('/').to_string()\n             }\n             None => {\n                 let hostname = format!(\"{}.{}.api.lancedb.com\", parsed_url.db_name, region);\n@@ -3539,6 +3540,50 @@ mod tests {\n         }\n     }\n \n+    #[test]\n+    fn test_host_override_ignores_trailing_slashes() {\n+        for (host_override, expected_host) in [\n+            (\"http://127.0.0.1:8080\", \"http://127.0.0.1:8080\"),\n+            (\"http://127.0.0.1:8080/\", \"http://127.0.0.1:8080\"),\n+            (\"http://127.0.0.1:8080//\", \"http://127.0.0.1:8080\"),\n+            (\n+                \"https://example.com:8443/prefix\",\n+                \"https://example.com:8443/prefix\",\n+            ),\n+            (\n+                \"https://example.com:8443/prefix/\",\n+                \"https://example.com:8443/prefix\",\n+            ),\n+        ] {\n+            let client = RestfulLanceDbClient::<Sender>::try_new(\n+                &parse_db_url(\"db://test\").unwrap(),\n+                \"us-east-1\",\n+                Some(host_override.to_string()),\n+                HeaderMap::new(),\n+                ClientConfig::default(),\n+                None,\n+            )\n+            .unwrap();\n+\n+            // The namespace client is built from this value too.\n+            assert_eq!(client.host(), expected_host, \"{host_override}\");\n+            for request in [\n+                client.get(\"/v1/table/\"),\n+                client.head(\"/v1/table/\"),\n+                client.post(\"/v1/table/\"),\n+                client.put(\"/v1/table/\"),\n+            ] {\n+                let request = request.build().unwrap();\n+                assert_eq!(\n+                    request.url().as_str(),\n+                    format!(\"{expected_host}/v1/table/\"),\n+                    \"{} {host_override}\",\n+                    request.method()\n+                );\n+            }\n+        }\n+    }\n+\n     #[tokio::test]\n     async fn test_send_returns_error_instead_of_panicking_on_invalid_request() {\n         let client = test_utils::client_with_handler(|_| {"
+  }
+ ],
+ "test_files": [
+  "java/lancedb-core/src/test/java/com/lancedb/RetryingRestNamespaceTest.java"
+ ]
+}

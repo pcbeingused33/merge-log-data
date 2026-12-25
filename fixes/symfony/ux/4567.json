@@ -1,0 +1,33 @@
+{
+ "repo": "symfony/ux",
+ "number": 4567,
+ "url": "https://github.com/symfony/ux/pull/4567",
+ "title": "[Upload] Keep the resume token after a network or server error",
+ "merged_at": "2026-12-25T21:52:02Z",
+ "files": [
+  {
+   "filename": "src/Upload/assets/dist/upload_controller.js",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 2,
+   "patch": "@@ -416,8 +416,8 @@ var Uploader = class {\n \t\t\t\t})\n \t\t\t});\n \t\t\tif (response.ok) return response.json();\n+\t\t\tif (isPermanentFailure(response.status)) await this.resumeStore.delete(fingerprint);\n \t\t} catch {}\n-\t\tawait this.resumeStore.delete(fingerprint);\n \t\treturn null;\n \t}\n \tasync fingerprint(file) {\n@@ -490,7 +490,7 @@ var Uploader = class {\n \t\t\t}\n \t\t} catch (error) {\n \t\t\tif (error instanceof DOMException && error.name === \"AbortError\") throw error;\n-\t\t\tif (!(error instanceof ChunkUploadError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429) && attempt < maxRetries) {\n+\t\t\tif (!(error instanceof ChunkUploadError && isPermanentFailure(error.status)) && attempt < maxRetries) {\n \t\t\t\tconst delay = Math.pow(2, attempt) * 1e3;\n \t\t\t\tawait this.sleep(delay, signal);\n \t\t\t\treturn this.uploadChunk(file, uploadId, uploadUrl, chunkIndex, chunkSize, compression, totalChunks, signal, attempt + 1);\n@@ -646,6 +646,9 @@ var Uploader = class {\n \t\tfor (const resolve of resolvers) resolve();\n \t}\n };\n+function isPermanentFailure(status) {\n+\treturn status >= 400 && status < 500 && status !== 408 && status !== 429;\n+}\n var DirectUploadFallbackError = class extends Error {};\n var ChunkUploadError = class extends Error {\n \tstatus;"
+  },
+  {
+   "filename": "src/Upload/assets/src/uploader.ts",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 9,
+   "patch": "@@ -586,10 +586,11 @@ export class Uploader {\n                 }),\n             });\n             if (response.ok) return response.json();\n+            // Any other failure keeps the token: the session may still be there on the next retry.\n+            if (isPermanentFailure(response.status)) await this.resumeStore.delete(fingerprint);\n         } catch {\n             // A failed resume falls back to a fresh session.\n         }\n-        await this.resumeStore.delete(fingerprint);\n         return null;\n     }\n \n@@ -745,14 +746,8 @@ export class Uploader {\n                 throw error;\n             }\n \n-            // A 4xx will not change on retry, so failing fast beats burning the\n-            // whole backoff. 408 and 429 are the exceptions: both invite a retry.\n-            const permanent =\n-                error instanceof ChunkUploadError &&\n-                error.status >= 400 &&\n-                error.status < 500 &&\n-                error.status !== 408 &&\n-                error.status !== 429;\n+            // Failing fast beats burning the whole backoff.\n+            const permanent = error instanceof ChunkUploadError && isPermanentFailure(error.status);\n \n             // Retry with exponential backoff\n             if (!permanent && attempt < maxRetries) {\n@@ -1014,6 +1009,15 @@ export class Uploader {\n     }\n }\n \n+/**\n+ * Tell whether the same request would fail again.\n+ *\n+ * A 4xx will not change on retry. 408 and 429 are the exceptions: both invite a retry.\n+ */\n+function isPermanentFailure(status: number): boolean {\n+    return status >= 400 && status < 500 && status !== 408 && status !== 429;\n+}\n+\n class DirectUploadFallbackError extends Error {}\n \n class ChunkUploadError extends Error {"
+  },
+  {
+   "filename": "src/Upload/assets/test/unit/uploader.resume.test.ts",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 0,
+   "patch": "@@ -156,4 +156,29 @@ describe('Uploader: resume after reload', () => {\n         await expect(second.upload(file)).rejects.toThrow('Init refused');\n         expect(savedRecords()).toEqual([]);\n     });\n+\n+    it.each<[string, () => Promise<Response>]>([\n+        ['gets no response', () => Promise.reject(new TypeError('Failed to fetch'))],\n+        ['gets a 503', () => Promise.resolve({ ok: false, status: 503 } as Response)],\n+        ['gets a 429', () => Promise.resolve({ ok: false, status: 429 } as Response)],\n+    ])('resumes the session on a later retry when the resume request %s', async (_case, unavailable) => {\n+        await interruptFirstUpload();\n+        const offline = new Uploader({\n+            initUrl: '/upload/init',\n+            uploader: 'large',\n+            policyToken: policy(1790284639, 'ODbSHYhR'),\n+            fetch: vi.fn((input: RequestInfo | URL) =>\n+                String(input) === '/upload/resume' ? unavailable() : Promise.reject(new TypeError('Failed to fetch'))\n+            ),\n+        });\n+        await expect(offline.upload(file)).rejects.toThrow('Failed to fetch');\n+        const { second, secondFetch, init } = reloadedUploader(okEmpty);\n+\n+        const result = await second.upload(file);\n+\n+        expect(init).not.toHaveBeenCalled();\n+        expect(putIndices(secondFetch)).toEqual(['1']);\n+        expect(result.uploadId).toBe('up-resume');\n+        expect(savedRecords()).toEqual([]);\n+    });\n });"
+  }
+ ],
+ "test_files": [
+  "src/Upload/assets/test/unit/uploader.resume.test.ts"
+ ]
+}

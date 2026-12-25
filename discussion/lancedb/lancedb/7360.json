@@ -1,0 +1,107 @@
+{
+ "repo": "lancedb/lancedb",
+ "number": 7360,
+ "url": "https://github.com/lancedb/lancedb/pull/7360",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T20:42:19Z",
+   "body": "## Claude Code Review\n\nThis pull request is from a fork — automated review is disabled. A repository maintainer can comment `@claude review` to run a one-time review."
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T20:55:42Z",
+   "body": "❌ **Gate recommendation: request changes.**\n\nThe map-value widening addresses the precision check, but it needs to preserve a recoverable failure for unsupported map-key conversions on PyArrow 16. A narrow guard for differing key types is sufficient; broader map-key casting support can remain separate."
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T21:38:59Z",
+   "body": ""
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T21:46:07Z",
+   "body": ""
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T21:55:54Z",
+   "body": ""
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T21:57:49Z",
+   "body": "❌ **Gate recommendation: request changes.**\n\nThe scalar-key regressions are fixed. Map-key normalization still needs to descend into maps nested inside keys: [those conversions still terminate Python on supported PyArrow 16.1](https://github.com/lancedb/lancedb/pull/7360#discussion_r5057323284).\n\nRecursively normalize the keys before casting, or preserve a catchable rejection for unsupported conversions. This keeps the decimal-value fix safe for applications whose exception handlers previously recovered from the precision error."
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T22:19:19Z",
+   "body": ""
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T22:26:49Z",
+   "body": ""
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T22:29:17Z",
+   "body": "✅ **Gate recommendation: approve.**\n\nThe [remaining map-key process abort](https://github.com/lancedb/lancedb/pull/7360#discussion_r5057437593) is fixed by recursive key preparation. Integer map values now reach the checked decimal conversion, and nested key conversions complete on supported PyArrow 16.1."
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-25T22:53:42Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "bot",
+   "path": "python/python/lancedb/table.py",
+   "created_at": "2026-12-25T20:55:42Z",
+   "body": "This newly reaches a process abort on supported PyArrow 16.1 when the input and target map-key types differ. `target.key_field` makes the intermediate cast convert keys as well as values: an Arrow `map<int32, int64>` written as `map<int64, decimal128(10, 2)>` now terminates Python instead of raising the previous catchable precision error. This can take down the enclosing application, including unrelated in-flight work. The underlying [Arrow key-cast bug](https://github.com/apache/arrow/issues/38553) is pre-existing, but this input's exposure is new.\n\nPreserve the previous rejection when keys need conversion, or cast keys separately and reconstruct the map before widening values. Please cover the newly exposed case in a subprocess regression test.\n\n<details><summary>Reproducer (PyArrow 16.1.0)</summary>\n\n```python\nimport subprocess\nimport sys\n\nresult = subprocess.run(\n    [sys.executable, \"-c\", '''\nimport resource\nimport lancedb\nimport pyarrow as pa\n\nresource.setrlimit(resource.RLIMIT_CORE, (0, 0))\ndata = pa.table({\"prices\": pa.array(\n    [[(1, 5)]], type=pa.map_(pa.int32(), pa.int64())\n)})\nschema = pa.schema({\n    \"prices\": pa.map_(pa.int64(), pa.decimal128(10, 2))\n})\ntry:\n    lancedb.connect(\"memory://\").create_table(\"prices\", data, schema=schema)\nexcept Exception:\n    pass  # A catchable rejection remains acceptable.\n'''],\n    capture_output=True,\n    text=True,\n)\nassert result.returncode == 0, result.stderr\n```\n\nObserved on this head: return code `-6` (`SIGABRT`), with `Map array keys array should have no nulls`.\n</details>"
+  },
+  {
+   "role": "author",
+   "path": "python/python/lancedb/table.py",
+   "created_at": "2026-12-25T21:38:59Z",
+   "body": "Confirmed, and fixed in 5ee5bb1b and 2bb02b4b. Map keys that need a cast are now cast separately, and the map is rebuilt before its values are widened. On PyArrow 16 your reproducer's input is now written instead of aborting the process.\n\nI didn't use the key type guard because it misses one case: a decimal map in one column and another map whose keys need a cast in a second column. That table also went from the precision error to the abort. As a side effect, maps without decimals whose keys need a cast, which already aborted on `main`, are written too.\n\n`test_create_table_casts_map_keys` runs in a subprocess and covers the map, a list of such maps, and the second column. With PyArrow 16 it aborts on a3153622 and passes now. `test_create_table_struct_map_keys` covers struct keys whose fields are in another order than in the schema, or that lack one of them. Both also pass with PyArrow 27. I updated the PR description to match.\n\nThis comment was drafted with Claude Code.\n\n"
+  },
+  {
+   "role": "bot",
+   "path": "python/python/lancedb/table.py",
+   "created_at": "2026-12-25T21:46:07Z",
+   "body": "Fixed in [2bb02b4b](https://github.com/lancedb/lancedb/commit/2bb02b4b73e496e5483ee69cd59360f55fb64a53): I verified that the reported input, a list of those maps, and a decimal map alongside a separate key-cast column all pass the PyArrow 16.1 cast path without aborting. Your separate-column counterexample is valid; a guard confined to the widened map would miss it. Casting keys before widening covers that case too.\n\n<!-- lance-gatekeeper-review-feedback:v2 agent=19dfb1aa48ede67b64276630472679c7 root=PRRC_kwDOJDTTIs8AAAABLW0xIQ head=2bb02b4b73e496e5483ee69cd59360f55fb64a53 action=addressed -->"
+  },
+  {
+   "role": "bot",
+   "path": "python/python/lancedb/table.py",
+   "created_at": "2026-12-25T21:55:53Z",
+   "body": "The scalar-key cases you covered are fixed. One instance of the same process-abort finding remains: a map used as a key, including a list of maps used as a key. The new [`keys.cast(key_type)`](https://github.com/lancedb/lancedb/blob/2bb02b4b73e496e5483ee69cd59360f55fb64a53/python/python/lancedb/table.py#L2962) casts the inner map as a whole, so PyArrow 16.1 still aborts Python rather than raising the base revision's catchable precision error. The enclosing application's exception handling cannot recover from this.\n\nRecursively normalize maps inside the keys before that cast, or retain a catchable rejection for those conversions. I verified that recursively processing `keys` with the aligned `key_type` before casting avoids the abort for both shapes. Please extend the subprocess regression to cover them.\n\n<details><summary>Reproducer on this head, PyArrow 16.1.0</summary>\n\n```python\nimport subprocess\nimport sys\n\nresult = subprocess.run([sys.executable, \"-c\", '''\nimport resource\nimport lancedb\nimport pyarrow as pa\n\nresource.setrlimit(resource.RLIMIT_CORE, (0, 0))\nsource_key = pa.map_(pa.int32(), pa.int64())\ntarget_key = pa.map_(pa.int64(), pa.int64())\ndata = pa.table({\"prices\": pa.array(\n    [[([(1, 2)], 5)]], pa.map_(source_key, pa.int64())\n)})\nschema = pa.schema({\n    \"prices\": pa.map_(target_key, pa.decimal128(10, 2))\n})\ntry:\n    lancedb.connect(\"memory://\").create_table(\"prices\", data, schema=schema)\nexcept Exception:\n    pass  # A catchable rejection is sufficient.\n'''], capture_output=True, text=True)\nassert result.returncode == 0, result.stderr\n```\n\nObserved: return code `-6` (`SIGABRT`), with `Map array keys array should have no nulls`. The same schema writes and reads successfully on PyArrow 26.0.1; on PyArrow 16.1 it also round-trips when `target_key = source_key`. Wrapping each key type in `pa.list_` and using `[[([[(1, 2)]], 5)]]` reproduces the abort too.\n</details>\n\n<!-- lance-gatekeeper-review-feedback:v2 agent=19dfb1aa48ede67b64276630472679c7 root=PRRC_kwDOJDTTIs8AAAABLW0xIQ head=2bb02b4b73e496e5483ee69cd59360f55fb64a53 action=keep -->\n"
+  },
+  {
+   "role": "author",
+   "path": "python/python/lancedb/table.py",
+   "created_at": "2026-12-25T22:19:19Z",
+   "body": "Confirmed, and fixed in 3a32ee6e. Maps inside a map key now have their own keys cast first, with the recursion you suggested. On PyArrow 16 your reproducer's table is now written, and so is the variant with a list of maps as the key.\n\n`test_create_table_casts_map_keys` has a column for each of the two shapes. With PyArrow 16 it aborts on 2bb02b4b and passes now. It also passes with PyArrow 27. Struct keys that contain a map and maps nested two levels deep in the key were also checked on PyArrow 16, and neither aborts.\n\nThis comment was drafted with Claude Code.\n\n"
+  },
+  {
+   "role": "bot",
+   "path": "python/python/lancedb/table.py",
+   "created_at": "2026-12-25T22:26:49Z",
+   "body": "Fixed in [3a32ee6e](https://github.com/lancedb/lancedb/commit/3a32ee6eb5a4ef43d39eb12a93868ab2f911e459): the recursive key preparation now handles maps nested inside map keys before casting. I verified the subprocess regression on PyArrow 16.1 and successful round-trips for map, list-of-map, struct-with-map, and two-level nested map keys through `create_table`, `merge_insert`, and `add(on_bad_vectors=\"drop\")`. The reported process abort no longer occurs.\n\n<!-- lance-gatekeeper-review-feedback:v2 agent=19dfb1aa48ede67b64276630472679c7 root=PRRC_kwDOJDTTIs8AAAABLW0xIQ head=3a32ee6eb5a4ef43d39eb12a93868ab2f911e459 action=addressed -->\n"
+  }
+ ],
+ "comments": []
+}

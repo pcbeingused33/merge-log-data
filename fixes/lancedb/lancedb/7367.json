@@ -1,0 +1,31 @@
+{
+ "repo": "lancedb/lancedb",
+ "number": 7367,
+ "url": "https://github.com/lancedb/lancedb/pull/7367",
+ "title": "fix(rust): report the bytes rows cover in write progress",
+ "merged_at": "2026-12-25T22:08:20Z",
+ "files": [
+  {
+   "filename": "rust/lancedb/src/data/scannable.rs",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -937,7 +937,8 @@ impl Scannable for PeekedScannable {\n     }\n }\n \n-/// Bytes of data that the rows of `batch` cover, for [`estimate_write_partitions`].\n+/// Bytes of data that the rows of `batch` cover, for [`estimate_write_partitions`]\n+/// and write progress.\n ///\n /// [`RecordBatch::get_array_memory_size`] counts the whole allocation behind\n /// every buffer. Columns decoded from Arrow IPC share one allocation, and a"
+  },
+  {
+   "filename": "rust/lancedb/src/table/datafusion/scannable_exec.rs",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 2,
+   "patch": "@@ -21,7 +21,10 @@ use datafusion_physical_plan::{\n use futures::TryStreamExt;\n \n use crate::table::write_progress::WriteProgressTracker;\n-use crate::{arrow::SendableRecordBatchStreamExt, data::scannable::Scannable};\n+use crate::{\n+    arrow::SendableRecordBatchStreamExt,\n+    data::scannable::{Scannable, sample_batch_bytes},\n+};\n \n pub(crate) struct ScannableExec {\n     // We don't require Scannable to be Sync, so we wrap it in a Mutex to allow safe concurrent access.\n@@ -213,7 +216,7 @@ impl ExecutionPlan for ScannableExec {\n         let tracker = self.tracker.clone();\n         let stream = stream.into_df_stream().map_ok(move |batch| {\n             if let Some(ref t) = tracker {\n-                t.record_batch(batch.num_rows(), batch.get_array_memory_size());\n+                t.record_batch(batch.num_rows(), sample_batch_bytes(&batch));\n             }\n             batch\n         });"
+  },
+  {
+   "filename": "rust/lancedb/src/table/write_progress.rs",
+   "status": "modified",
+   "additions": 46,
+   "deletions": 3,
+   "patch": "@@ -43,7 +43,8 @@ impl WriteProgress {\n     ///\n     /// Remote multipart writes report acknowledged IPC part bytes, starting at\n     /// zero. Retransmitted parts are counted once. Other writers report their\n-    /// encoded bytes when available, otherwise the scanned Arrow memory size.\n+    /// encoded bytes when available, otherwise the Arrow bytes that the scanned\n+    /// rows cover.\n     /// This does not indicate that the write has been committed.\n     pub fn output_bytes(&self) -> usize {\n         self.output_bytes\n@@ -305,9 +306,11 @@ mod tests {\n     use std::sync::Arc;\n     use std::sync::atomic::{AtomicUsize, Ordering};\n \n-    use arrow_array::record_batch;\n+    use arrow_array::{RecordBatch, record_batch};\n \n     use crate::connect;\n+    use crate::data::scannable::sample_batch_bytes;\n+    use crate::test_utils::wide_ipc_batches;\n \n     #[tokio::test]\n     async fn test_progress_monitor_fires_callback() {\n@@ -492,7 +495,7 @@ mod tests {\n             .unwrap();\n \n         let new_data = record_batch!((\"id\", Int32, [4, 5, 6])).unwrap();\n-        let in_memory_bytes = new_data.get_array_memory_size();\n+        let in_memory_bytes = sample_batch_bytes(&new_data);\n         let final_bytes = Arc::new(AtomicUsize::new(0));\n         let seen_non_memory_bytes = Arc::new(std::sync::atomic::AtomicBool::new(false));\n         let final_bytes_cb = final_bytes.clone();\n@@ -524,6 +527,46 @@ mod tests {\n         );\n     }\n \n+    /// 1.5 MiB in 128 slices, which all keep the whole allocation.\n+    fn slices_of_one_batch() -> Vec<RecordBatch> {\n+        let ids = arrow_array::Int64Array::from(vec![7; 196_608]);\n+        let batch = RecordBatch::try_from_iter([(\"id\", Arc::new(ids) as _)]).unwrap();\n+        (0..128).map(|i| batch.slice(i * 1536, 1536)).collect()\n+    }\n+\n+    /// Both inputs hold less than 2 MiB, but their batches share allocations.\n+    #[rstest::rstest]\n+    #[case::slices_of_one_batch(slices_of_one_batch())]\n+    #[case::shared_ipc_buffer(wide_ipc_batches())]\n+    #[tokio::test]\n+    async fn test_progress_counts_only_the_bytes_rows_cover(#[case] batches: Vec<RecordBatch>) {\n+        let table = connect(\"memory://\")\n+            .execute()\n+            .await\n+            .unwrap()\n+            .create_empty_table(\"shared_buffers\", batches[0].schema())\n+            .execute()\n+            .await\n+            .unwrap();\n+\n+        let peak_bytes = Arc::new(AtomicUsize::new(0));\n+        let peak_bytes_cb = peak_bytes.clone();\n+        table\n+            .add(batches)\n+            .progress(move |p| {\n+                peak_bytes_cb.fetch_max(p.output_bytes(), Ordering::SeqCst);\n+            })\n+            .execute()\n+            .await\n+            .unwrap();\n+\n+        let peak_bytes = peak_bytes.load(Ordering::SeqCst);\n+        assert!(\n+            (1..4 << 20).contains(&peak_bytes),\n+            \"progress reported {peak_bytes} bytes for less than 2 MiB of data\"\n+        );\n+    }\n+\n     #[test]\n     fn test_record_batch_recovers_from_poisoned_callback_lock() {\n         use super::{ProgressCallback, WriteProgressTracker};"
+  }
+ ],
+ "test_files": []
+}

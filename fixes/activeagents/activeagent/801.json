@@ -1,0 +1,33 @@
+{
+ "repo": "activeagents/activeagent",
+ "number": 801,
+ "url": "https://github.com/activeagents/activeagent/pull/801",
+ "title": "fix(actionagent): read OLLAMA_HOST and normalize URL in SandboxRunJob#execute_with_ollama",
+ "merged_at": "2026-12-25T22:41:57Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n \n ### Fixed\n \n+- `ActionAgent::SandboxRunJob#execute_with_ollama` now reads `OLLAMA_HOST` as a fallback to `OLLAMA_URL` and normalizes scheme-less hosts, trailing slashes, and `/v1` suffixes via `ActiveAgent::Providers::Ollama::Cloud`.\n - **Subclass `generate_with` and `embed_with` provider switches isolate options and credentials** (`activeagent`). When a subclass switches to a different provider class, parent `prompt_options` or `embed_options` are no longer carried over. When a subclass selects a same-class configured connection that defines its own endpoint or credential options, inherited connection options are dropped so parent inline credentials are not sent to the selected endpoint.\n - **Dashboard queries run on MySQL through Trilogy** (`actionagent`).\n   `AdapterAware` recognized MySQL only by an adapter name containing"
+  },
+  {
+   "filename": "actionagent/app/jobs/action_agent/sandbox_run_job.rb",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 2,
+   "patch": "@@ -203,10 +203,16 @@ def execute_with_openai(task)\n     end\n \n     def execute_with_ollama(task)\n-      ollama_url = Rails.application.credentials.dig(:ollama, :url) || ENV[\"OLLAMA_URL\"] || \"http://localhost:11434\"\n-\n       require \"net/http\"\n       require \"json\"\n+      require \"active_agent/providers/ollama/cloud\"\n+\n+      raw_url = Rails.application.credentials.dig(:ollama, :url).presence ||\n+                ENV[\"OLLAMA_URL\"].presence ||\n+                ENV[\"OLLAMA_HOST\"].presence ||\n+                \"http://localhost:11434\"\n+      normalized = ActiveAgent::Providers::Ollama::Cloud.normalize_host(raw_url) || \"http://localhost:11434\"\n+      ollama_url = ActiveAgent::Providers::Ollama::Cloud.api_origin(normalized)\n \n       uri = URI(\"#{ollama_url}/api/generate\")\n       http = Net::HTTP.new(uri.host, uri.port)"
+  },
+  {
+   "filename": "actionagent/test/sandbox_run_job_test.rb",
+   "status": "added",
+   "additions": 92,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,92 @@\n+# frozen_string_literal: true\n+\n+require \"test_helper\"\n+\n+class SandboxRunJobTest < ActiveSupport::TestCase\n+  Response = Struct.new(:body)\n+\n+  def with_env(overrides)\n+    previous = {}\n+    overrides.each do |key, value|\n+      previous[key] = ENV.key?(key) ? ENV[key] : :__missing__\n+      value.nil? ? ENV.delete(key) : ENV[key] = value\n+    end\n+    yield\n+  ensure\n+    previous.each do |key, value|\n+      value == :__missing__ ? ENV.delete(key) : ENV[key] = value\n+    end\n+  end\n+\n+  def capture_ollama_request(env:)\n+    captured = {}\n+    fake_http = Object.new\n+    fake_http.define_singleton_method(:use_ssl=) { |val| captured[:use_ssl] = val }\n+    fake_http.define_singleton_method(:read_timeout=) { |_val| nil }\n+    fake_http.define_singleton_method(:request) do |req|\n+      captured[:uri] = req.uri.to_s\n+      Response.new({ response: \"ok\", prompt_eval_count: 1, eval_count: 2 }.to_json)\n+    end\n+\n+    job = ActionAgent::SandboxRunJob.new\n+    result = nil\n+\n+    with_env(env) do\n+      Net::HTTP.stub(:new, ->(host, port) { captured[:host] = host; captured[:port] = port; fake_http }) do\n+        result = job.send(:execute_with_ollama, \"hello\")\n+      end\n+    end\n+\n+    [ captured, result ]\n+  end\n+\n+  test \"execute_with_ollama reads OLLAMA_HOST and normalizes scheme-less host\" do\n+    captured, result = capture_ollama_request(env: { \"OLLAMA_URL\" => nil, \"OLLAMA_HOST\" => \"ollama.internal:11434\" })\n+\n+    assert_equal \"http://ollama.internal:11434/api/generate\", captured[:uri]\n+    assert_equal \"ollama.internal\", captured[:host]\n+    assert_equal 11434, captured[:port]\n+    assert_equal false, captured[:use_ssl]\n+    assert_equal \"ok\", result[:content]\n+  end\n+\n+  test \"execute_with_ollama adds default port for scheme-less OLLAMA_HOST without port\" do\n+    captured, result = capture_ollama_request(env: { \"OLLAMA_URL\" => nil, \"OLLAMA_HOST\" => \"ollama.internal\" })\n+\n+    assert_equal \"http://ollama.internal:11434/api/generate\", captured[:uri]\n+    assert_equal \"ollama.internal\", captured[:host]\n+    assert_equal 11434, captured[:port]\n+    assert_equal \"ok\", result[:content]\n+  end\n+\n+  test \"execute_with_ollama strips trailing slash and /v1 suffix from OLLAMA_URL\" do\n+    captured, result = capture_ollama_request(env: { \"OLLAMA_URL\" => \"http://localhost:11434/v1/\", \"OLLAMA_HOST\" => nil })\n+\n+    assert_equal \"http://localhost:11434/api/generate\", captured[:uri]\n+    assert_equal \"localhost\", captured[:host]\n+    assert_equal 11434, captured[:port]\n+    assert_equal \"ok\", result[:content]\n+  end\n+\n+  test \"execute_with_ollama strips trailing slash from base URL\" do\n+    captured, result = capture_ollama_request(env: { \"OLLAMA_URL\" => \"http://localhost:11434/\", \"OLLAMA_HOST\" => nil })\n+\n+    assert_equal \"http://localhost:11434/api/generate\", captured[:uri]\n+    assert_equal \"ok\", result[:content]\n+  end\n+\n+  test \"execute_with_ollama prefers OLLAMA_URL over OLLAMA_HOST\" do\n+    captured, _result = capture_ollama_request(\n+      env: { \"OLLAMA_URL\" => \"http://custom:11434\", \"OLLAMA_HOST\" => \"ignored:11434\" }\n+    )\n+\n+    assert_equal \"http://custom:11434/api/generate\", captured[:uri]\n+  end\n+\n+  test \"execute_with_ollama defaults to http://localhost:11434 when unset\" do\n+    captured, result = capture_ollama_request(env: { \"OLLAMA_URL\" => nil, \"OLLAMA_HOST\" => nil })\n+\n+    assert_equal \"http://localhost:11434/api/generate\", captured[:uri]\n+    assert_equal \"ok\", result[:content]\n+  end\n+end"
+  }
+ ],
+ "test_files": [
+  "actionagent/test/sandbox_run_job_test.rb"
+ ]
+}
