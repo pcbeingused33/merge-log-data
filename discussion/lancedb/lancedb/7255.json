@@ -1,0 +1,71 @@
+{
+ "repo": "lancedb/lancedb",
+ "number": 7255,
+ "url": "https://github.com/lancedb/lancedb/pull/7255",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T05:09:36Z",
+   "body": "## Claude Code Review\n\nThis pull request is from a fork — automated review is disabled. A repository maintainer can comment `@claude review` to run a one-time review."
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T05:21:23Z",
+   "body": "❌ **Gate recommendation: request changes.**\n\nThe notebook failure is worth fixing, but the history fallback can silently package code that never executed. Please retain the existing inspectability error whenever a candidate’s behavior cannot be established from the live class. A conservative fallback preserves the Function snapshot contract while still allowing reliably matched definitions."
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T05:57:06Z",
+   "body": ""
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T06:01:45Z",
+   "body": ""
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T06:07:04Z",
+   "body": "⚠️ **Gate recommendation: approve with a non-blocking risk.**\n\nThe failed-cell history selection is fixed: the reported expression, base, decorator, annotation, field-order and default cases now recover the live definition or preserve the inspectability error. All 492 packaging tests pass, including 49 notebook cases. The conservative supported subset makes this a useful fix.\n\nOne pre-existing annotation-dependency gap deserves a tracked follow-up: rebinding `ClassVar` after defining a dataclass can silently change its constructor in the artifact. I reproduced a live result of `250` versus `[50]` through `dry_run` on both the base and this head, and the current notebook path is affected too. The ordinary marker-import case was fixed by [#7207](https://github.com/lancedb/lancedb/pull/7207); please track this remaining case separately. Keeping the marker binding unchanged produced `[250]` in the same test.\n\n<details><summary>Reproducer — save as a Python script</summary>\n\n```python\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom typing import ClassVar\n\nimport pyarrow as pa\nfrom lancedb import function\n\n\n@dataclass\nclass Settings:\n    factor: ClassVar[int] = 10\n    offset: int = 1\n\n\nClassVar = list\n\n\n@function\ndef scaled(value: int) -> int:\n    return value * Settings(value).offset * Settings.factor\n\n\nbatch = pa.record_batch(\n    [[5]], schema=pa.schema([pa.field(\"value\", pa.int64(), nullable=False)])\n)\nresult = scaled.dry_run(batch).values.to_pylist()\nprint(scaled(5), result)\nassert result == [scaled(5)]\n```\n\nExpected: `250 [250]`. Observed: `250 [50]` and an assertion failure.\n\n</details>\n\n**Documentation**\n\nPlease add the supported notebook-helper subset and its inspectability-error fallback to the [`function` docstring’s packaging section](https://github.com/lancedb/lancedb/blob/747793a8fc51b6d47457787cf6f31cf5f5cf5ed9/python/python/lancedb/functions.py#L5122). These limits currently appear only in the PR description.\n"
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T06:30:27Z",
+   "body": "⚠️ **Gate recommendation: approve with a non-blocking risk.**\n\nThe notebook helper-class limits and the `code=` module workaround are now documented, addressing the earlier documentation suggestion. This revision changes no executable code; the earlier 492 passing packaging tests remain applicable. The conservative history fallback continues to address the notebook registration failure.\n\nThe remaining non-blocking risk is the pre-existing annotation-dependency gap: rebinding `ClassVar` after defining a dataclass can change its constructor in the packaged artifact. The verified example returns `250` directly and `[50]` through `dry_run`, on the base revision as well as this implementation. Keeping the marker binding unchanged returns `[250]`. Please track this separately; [#7207](https://github.com/lancedb/lancedb/pull/7207) fixed ordinary marker imports but leaves this case.\n\n<details><summary>Reproducer — save as a Python script</summary>\n\n```python\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom typing import ClassVar\n\nimport pyarrow as pa\nfrom lancedb import function\n\n\n@dataclass\nclass Settings:\n    factor: ClassVar[int] = 10\n    offset: int = 1\n\n\nClassVar = list\n\n\n@function\ndef scaled(value: int) -> int:\n    return value * Settings(value).offset * Settings.factor\n\n\nbatch = pa.record_batch(\n    [[5]], schema=pa.schema([pa.field(\"value\", pa.int64(), nullable=False)])\n)\nresult = scaled.dry_run(batch).values.to_pylist()\nprint(scaled(5), result)\nassert result == [scaled(5)]\n```\n\nExpected: `250 [250]`. Observed: `250 [50]` and an assertion failure.\n\n</details>\n"
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-25T07:20:49Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "bot",
+   "path": "python/python/lancedb/functions.py",
+   "created_at": "2026-12-25T05:21:23Z",
+   "body": "The fallback can select an unexecuted definition and silently change the registered Function’s results. For example, after `class Settings: factor = 3`, a cell containing `1 / 0` followed by `class Settings: factor = 4 * 10` never redefines the class, but this matcher selects it: the live Function returns `15` for input `5`, while its uploaded artifact returns `200`. The literal-evaluation failure counts as agreement; changed bases, decorators, annotations, and added defaults can likewise pass without establishing equivalence.\n\nThis is the documented limitation producing successful, wrong outputs, and ordinary notebook calls still use the original object. Please reject ambiguous or unverifiable candidates instead of treating unchecked semantics as a match, and cover that boundary with a regression test.\n\n<details><summary>Reproducer using the existing notebook test helpers</summary>\n\n```python\ndef test_failed_edit_with_expression_preserves_live_class():\n    old = \"class Settings:\\n    factor = 3\"\n    new = \"1 / 0\\nclass Settings:\\n    factor = 4 * 10\"\n    result = run_notebook(\n        *notebook_function([old, new], \"Settings.factor\")\n    )\n    assert packaged_result(result, 5) == 15  # actual: 200\n```\n\nI also reproduced an unexecuted base-class change selecting a different inherited value, and an unexecuted default addition changing the generated constructor.\n\n</details>"
+  },
+  {
+   "role": "author",
+   "path": "python/python/lancedb/functions.py",
+   "created_at": "2026-12-25T05:57:06Z",
+   "body": "You're right: the match treated anything it couldn't evaluate as agreement. Fixed in 747793a8.\n\nA definition is now used only if everything it states matches the live class: base classes by identity, `@dataclass` arguments, annotations and their order, and values. Anything else on the live class must be something Python itself adds to that kind of class, so members left by `pydantic.dataclasses`, `attrs` or `functools.total_ordering` rule a plain definition out. What can't be checked counts as a difference, and if no definition is left, the existing inspectability error stays.\n\nYour reproducer now returns 15 and is in the regression tests. So are failed edits that change only a base, a decorator, an annotation, the field order or an added default, and classes that must be rejected because no cell matches them.\n\nThe cost is that some classes the previous commit accepted go back to the error on `main`: computed values such as `4 * 10`, `enum.auto()`, `field(default_factory=...)`, and Pydantic models. The PR description lists these limits.\n\nThis comment was drafted with Claude Code."
+  },
+  {
+   "role": "bot",
+   "path": "python/python/lancedb/functions.py",
+   "created_at": "2026-12-25T06:01:45Z",
+   "body": "Fixed in [747793a8](https://github.com/lancedb/lancedb/commit/747793a8fc51b6d47457787cf6f31cf5f5cf5ed9): I verified that the reported failed expression, base, decorator, annotation, field-order, and added-default edits now preserve the live definition or retain the existing inspectability error. All 49 notebook packaging tests pass.\n\n<!-- lance-gatekeeper-review-feedback:v2 agent=f0c2b6e35fa354177c53bf90cc45a3e1 root=PRRC_kwDOJDTTIs8AAAABLSu1iw head=747793a8fc51b6d47457787cf6f31cf5f5cf5ed9 action=addressed -->"
+  }
+ ],
+ "comments": []
+}

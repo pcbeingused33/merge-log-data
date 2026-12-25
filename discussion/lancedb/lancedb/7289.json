@@ -1,0 +1,41 @@
+{
+ "repo": "lancedb/lancedb",
+ "number": 7289,
+ "url": "https://github.com/lancedb/lancedb/pull/7289",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T11:32:27Z",
+   "body": "## Claude Code Review\n\nThis pull request is from a fork — automated review is disabled. A repository maintainer can comment `@claude review` to run a one-time review."
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T11:44:49Z",
+   "body": "❌ **Gate recommendation: request changes.**\n\nThe conservative guard addresses the base/RTE visibility mismatch, but the promised Embedded rejection also needs to cover namespace `UpdateTable` dispatch. Reuse the guard before that path forwards a write so both Embedded update routes reject an invisible change before committing.\n\n**Documentation:** Please mirror the new Embedded rejection and complete-row `mergeInsert()` guidance in the TypeScript [`Table.update()` docstrings](https://github.com/lancedb/lancedb/blob/9aaca963273c48e1b456100ce0ea85f6d44a97f3/nodejs/lancedb/table.ts#L714) and generated API reference. The guide should also describe the check as a snapshot check that requires coordination with concurrent RTE writers."
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-25T14:08:01Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "bot",
+   "path": "rust/lancedb/src/table/update.rs",
+   "created_at": "2026-12-25T11:44:49Z",
+   "body": "`UpdateTable` namespace pushdown still commits updates whose values stay hidden by RTE rows. The [Embedded dispatch](https://github.com/lancedb/lancedb/blob/9aaca963273c48e1b456100ce0ea85f6d44a97f3/rust/lancedb/src/table/native.rs#L1950) returns through [`namespace_update`](https://github.com/lancedb/lancedb/blob/9aaca963273c48e1b456100ce0ea85f6d44a97f3/rust/lancedb/src/table/namespace_pushdown.rs#L159) before reaching this guard. With a directory namespace, closed writers and a persisted unmerged SSTable, I observed `rows_updated=1` and version `3 → 4`, while an RTE read still returned `(2, 21)` after setting `v=99`.\n\nPlease invoke the same check on the dataset captured by `namespace_update` before its `update_table` request, and cover that route with a regression test. This leaves the exact silent-success case addressed by this PR reachable through a supported Embedded update path, even without concurrent or undurable writes.\n\n<details><summary>Reproducer</summary>\n\nAdd this test to the current module; it uses the helpers added by this PR. I ran it with `cargo test --quiet --features remote -p lancedb --lib table::update::tests::gate_ -- --nocapture`. The rejection assertion failed with `Ok(UpdateResult { rows_updated: 1, version: 4 })` and rows `[(1, 10), (2, 21), (3, 31)]`.\n\n```rust\n#[tokio::test]\nasync fn gate_namespace_update_must_reject_unmerged_rows() {\n    use std::collections::HashMap;\n    use crate::connection::NamespaceClientPushdownOperation;\n    let dir = tempfile::tempdir().unwrap();\n    let properties = HashMap::from([(\"root\".to_string(), dir.path().display().to_string())]);\n    let db = crate::connect_namespace(\"dir\", properties.clone())\n        .execute().await.unwrap();\n    let table = db.create_table(\"t\", rte_batch(&[1, 2], &[10, 20]))\n        .execute().await.unwrap();\n    table.set_unenforced_primary_key([\"id\"]).await.unwrap();\n    table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();\n    rte_upsert(&table, rte_batch(&[2, 3], &[21, 31])).await;\n    table.close_rte_writers().await.unwrap();\n    let pushed = crate::connect_namespace(\"dir\", properties)\n        .pushdown_operation(NamespaceClientPushdownOperation::UpdateTable)\n        .execute().await.unwrap()\n        .open_table(\"t\").execute().await.unwrap();\n    let before = pushed.version().await.unwrap();\n    let result = pushed.update().only_if(\"id = 2\").column(\"v\", \"99\").execute().await;\n    eprintln!(\"namespace update: {result:?}; version {before} -> {}; rows {:?}\",\n        pushed.version().await.unwrap(), id_values(&pushed).await);\n    assert!(result.is_err(), \"unmerged RTE rows must reject a namespace update\");\n    assert_eq!(pushed.version().await.unwrap(), before);\n}\n```\n\n</details>"
+  },
+  {
+   "role": "author",
+   "path": "rust/lancedb/src/table/update.rs",
+   "created_at": "2026-12-25T14:08:01Z",
+   "body": "`namespace_update` now runs the same check on the dataset it captures, right before the `update_table` request. The new regression test goes through `UpdateTable` pushdown on a directory namespace: the update works while nothing has been written through the RTE, and is rejected with rows and version unchanged with an open writer, after closing it (your case) and after reopening the table.\n\nThe three TypeScript `Table.update()` docstrings and the generated reference now describe the rejection and point to `mergeInsert`. The RTE guide says this is a snapshot check and that no other RTE writer should be active during an update, and the namespace guide lists the limit for `UpdateTable`.\n\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ],
+ "comments": []
+}

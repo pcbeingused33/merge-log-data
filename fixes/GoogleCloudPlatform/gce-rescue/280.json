@@ -1,0 +1,33 @@
+{
+ "repo": "GoogleCloudPlatform/gce-rescue",
+ "number": 280,
+ "url": "https://github.com/GoogleCloudPlatform/gce-rescue/pull/280",
+ "title": "fix(diagnose): do not read snap auto-import's --mount flag as a mount failure",
+ "merged_at": "2026-12-25T06:18:00Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n - `rescue` / `restore` / `repair`: `StartVMOperation` now re-issues `instances().start()` (up to 2 retries) when a VM transitions through a lingering `STOPPING` state to `TERMINATED` or remains `TERMINATED` across consecutive polls after a start request, and `StopVMOperation` now waits for `TERMINATED` when the VM is already in `STOPPING` state instead of failing (#243)\n - Windows: flush volume caches (`Write-VolumeCache`) on all mounted non-`C:` volumes after running `--fix-script` commands and before emitting `GCE-RESCUE-COMPLETE`, preventing cached NTFS writes on the target disk from being lost or leaving the volume dirty when the rescue VM is stopped (#244)\n - `diagnose`: live-validated Windows kernel bugcheck patterns (`windows_bugcheck.yaml`) on an EMS-enabled Windows Server 2022 VM (`0x7B INACCESSIBLE_BOOT_DEVICE` and `0xDEADDEAD`), added EMS `<BP>` XML `STOPCODE` / `<INSTANCE CLASSNAME=\"BLUESCREEN\">`, modern `!SAC>` crash banner (`Your (?:PC|device) ran into a problem...`), and port-1 `pvpanic.sys` stacktrace regexes so `windows_bugcheck_generic` catches modern GCE Windows Server BSODs that omit legacy `*** STOP: 0x000000XX` text (#270)\n+- `diagnose`: the routine `snap auto-import --mount=/dev/sdX` exit message that `systemd-udevd` logs on Ubuntu no longer counts as a failed mount (`fstab_mount_failed`), so `repair` does not go after a healthy fstab when the boot stalls for another reason (#276)\n \n ## [2.7.1] - 2026-11-23\n "
+  },
+  {
+   "filename": "gce_rescue_v2/core/diagnose_rules/fstab.yaml",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -62,7 +62,10 @@ patterns:\n       # systemd[1]: prefix. /sysroot stays carved out (initrd stage, owned\n       # by initramfs_sysroot_mount_failed).\n       - 'Failed to mount /(?!sysroot\\b)\\S+'\n-      - 'mount.*failed'\n+      # (?!=): a '--mount=/dev/sdX' flag is not a mount failure. On Ubuntu,\n+      # systemd-udevd routinely logs \"snap auto-import --mount=/dev/sda1'\n+      # failed with exit code 1\", on healthy boots too.\n+      - 'mount(?!=).*failed'\n       - 'systemd.*Failed to mount (?!/sysroot)'\n     fixes:\n       - \"Comment out or fix the problematic entry\""
+  },
+  {
+   "filename": "gce_rescue_v2/tests/test_diagnose.py",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 0,
+   "patch": "@@ -3260,6 +3260,38 @@ def test_live_opensuse_plain_failed_to_mount_detected(self):\n         # Root cause wins; the generic emergency catch-all stays demoted.\n         assert 'fstab_emergency_mode' not in names\n \n+    def test_snap_auto_import_flag_is_not_a_mount_failure(self):\n+        \"\"\"Ubuntu 22.04 with snapd: systemd-udevd logs a routine exit code 1\n+        for 'snap auto-import --mount=/dev/sda1'. On a boot stalled for\n+        another reason, the flag matched 'mount.*failed' and `repair` went\n+        after an fstab that is fine (#276).\"\"\"\n+        serial = (\n+            \"Jan 01 00:00:05 vm-1 systemd-udevd[439]: sda1: Process \"\n+            \"'/usr/bin/unshare -m /usr/bin/snap auto-import \"\n+            \"--mount=/dev/sda1' failed with exit code 1.\\n\"\n+            \"systemd[1]: Starting systemd-networkd-wait-online.service - \"\n+            \"Wait for Network to be Configured...\\n\"\n+        )\n+        data = _diagnose(serial)\n+        names = [e['name'] for e in data['boot_errors']]\n+        assert 'fstab_mount_failed' not in names\n+        assert data['diagnosis_status'] == 'healthy'\n+\n+    def test_snap_auto_import_flag_does_not_replace_a_real_failure(self):\n+        \"\"\"The last match wins, so the flag also hid an earlier real one.\"\"\"\n+        serial = (\n+            \"Jan 01 00:00:04 vm-1 mount[430]: mount failed for /opt\\n\"\n+            \"Jan 01 00:00:05 vm-1 systemd-udevd[439]: sda1: Process \"\n+            \"'/usr/bin/unshare -m /usr/bin/snap auto-import \"\n+            \"--mount=/dev/sda1' failed with exit code 1.\\n\"\n+        )\n+        data = _diagnose(serial)\n+        patterns = [\n+            e['detected_pattern'] for e in data['boot_errors']\n+            if e['name'] == 'fstab_mount_failed'\n+        ]\n+        assert patterns == ['mount[430]: mount failed']\n+\n \n # ---------------------------------------------------------------------------\n # TestDistroBroadeningRedTeamRegressions"
+  }
+ ],
+ "test_files": [
+  "gce_rescue_v2/tests/test_diagnose.py"
+ ]
+}

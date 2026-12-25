@@ -1,0 +1,26 @@
+{
+ "repo": "docker/cli",
+ "number": 7641,
+ "url": "https://github.com/docker/cli/pull/7641",
+ "title": "cli/compose/loader: replace healthcheck.test when merging files",
+ "merged_at": "2026-12-25T12:24:40Z",
+ "files": [
+  {
+   "filename": "cli/compose/loader/merge.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -65,6 +65,7 @@ func mergeServices(base, override []types.ServiceConfig) ([]types.ServiceConfig,\n \t\t\treflect.PointerTo(reflect.TypeFor[types.UlimitsConfig]()):        mergeUlimitsConfig,\n \t\t\treflect.TypeFor[[]types.ServiceVolumeConfig]():                   mergeSlice(toServiceVolumeConfigsMap, toServiceVolumeConfigsSlice),\n \t\t\treflect.TypeFor[types.ShellCommand]():                            mergeShellCommand,\n+\t\t\treflect.TypeFor[types.HealthCheckTest]():                         mergeShellCommand,\n \t\t\treflect.PointerTo(reflect.TypeFor[types.ServiceNetworkConfig]()): mergeServiceNetworkConfig,\n \t\t\treflect.PointerTo(reflect.TypeFor[uint64]()):                     mergeUint64,\n \t\t}}),"
+  },
+  {
+   "filename": "cli/compose/loader/merge_test.go",
+   "status": "modified",
+   "additions": 80,
+   "deletions": 0,
+   "patch": "@@ -1075,6 +1075,86 @@ func TestLoadMultipleServiceCommands(t *testing.T) {\n \t}, config)\n }\n \n+func TestLoadMultipleServiceHealthcheckTest(t *testing.T) {\n+\ttests := []struct {\n+\t\tname     string\n+\t\tbase     map[string]any\n+\t\toverride map[string]any\n+\t\texpected *types.HealthCheckConfig\n+\t}{\n+\t\t{\n+\t\t\tname:     \"shell form\",\n+\t\t\tbase:     map[string]any{\"test\": \"curl -f http://localhost/\", \"retries\": 3},\n+\t\t\toverride: map[string]any{\"test\": \"curl -f http://localhost/health\"},\n+\t\t\texpected: &types.HealthCheckConfig{\n+\t\t\t\tTest:    types.HealthCheckTest{\"CMD-SHELL\", \"curl -f http://localhost/health\"},\n+\t\t\t\tRetries: new(uint64(3)),\n+\t\t\t},\n+\t\t},\n+\t\t{\n+\t\t\tname:     \"exec form\",\n+\t\t\tbase:     map[string]any{\"test\": []any{\"CMD\", \"check\", \"--fast\"}},\n+\t\t\toverride: map[string]any{\"test\": []any{\"CMD\", \"check\"}},\n+\t\t\texpected: &types.HealthCheckConfig{\n+\t\t\t\tTest: types.HealthCheckTest{\"CMD\", \"check\"},\n+\t\t\t},\n+\t\t},\n+\t\t{\n+\t\t\tname:     \"none\",\n+\t\t\tbase:     map[string]any{\"test\": []any{\"CMD\", \"check\"}},\n+\t\t\toverride: map[string]any{\"test\": []any{\"NONE\"}},\n+\t\t\texpected: &types.HealthCheckConfig{\n+\t\t\t\tTest: types.HealthCheckTest{\"NONE\"},\n+\t\t\t},\n+\t\t},\n+\t\t{\n+\t\t\tname:     \"override without test\",\n+\t\t\tbase:     map[string]any{\"test\": []any{\"CMD\", \"check\"}, \"retries\": 3},\n+\t\t\toverride: map[string]any{\"retries\": 5},\n+\t\t\texpected: &types.HealthCheckConfig{\n+\t\t\t\tTest:    types.HealthCheckTest{\"CMD\", \"check\"},\n+\t\t\t\tRetries: new(uint64(5)),\n+\t\t\t},\n+\t\t},\n+\t\t{\n+\t\t\tname:     \"base without test\",\n+\t\t\tbase:     map[string]any{\"retries\": 3},\n+\t\t\toverride: map[string]any{\"test\": []any{\"CMD\", \"check\"}},\n+\t\t\texpected: &types.HealthCheckConfig{\n+\t\t\t\tTest:    types.HealthCheckTest{\"CMD\", \"check\"},\n+\t\t\t\tRetries: new(uint64(3)),\n+\t\t\t},\n+\t\t},\n+\t}\n+\tfor _, tc := range tests {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tconfigFile := func(filename string, healthcheck map[string]any) types.ConfigFile {\n+\t\t\t\treturn types.ConfigFile{\n+\t\t\t\t\tFilename: filename,\n+\t\t\t\t\tConfig: map[string]any{\n+\t\t\t\t\t\t\"version\": \"3.7\",\n+\t\t\t\t\t\t\"services\": map[string]any{\n+\t\t\t\t\t\t\t\"foo\": map[string]any{\n+\t\t\t\t\t\t\t\t\"image\":       \"baz\",\n+\t\t\t\t\t\t\t\t\"healthcheck\": healthcheck,\n+\t\t\t\t\t\t\t},\n+\t\t\t\t\t\t},\n+\t\t\t\t\t},\n+\t\t\t\t}\n+\t\t\t}\n+\t\t\tconfig, err := Load(types.ConfigDetails{\n+\t\t\t\tConfigFiles: []types.ConfigFile{\n+\t\t\t\t\tconfigFile(\"base.yml\", tc.base),\n+\t\t\t\t\tconfigFile(\"override.yml\", tc.override),\n+\t\t\t\t},\n+\t\t\t})\n+\t\t\tassert.NilError(t, err)\n+\t\t\tassert.Equal(t, len(config.Services), 1)\n+\t\t\tassert.DeepEqual(t, tc.expected, config.Services[0].HealthCheck)\n+\t\t})\n+\t}\n+}\n+\n func TestLoadMultipleServiceVolumes(t *testing.T) {\n \tbase := map[string]any{\n \t\t\"version\": \"3.7\","
+  }
+ ],
+ "test_files": [
+  "cli/compose/loader/merge_test.go"
+ ]
+}

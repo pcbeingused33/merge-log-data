@@ -1,0 +1,63 @@
+{
+ "repo": "shopware/shopware",
+ "number": 24612,
+ "url": "https://github.com/shopware/shopware/pull/24612",
+ "title": "fix: require plugin maintain privilege on store account and extension data routes",
+ "merged_at": "2026-12-25T11:48:28Z",
+ "files": [
+  {
+   "filename": "RELEASE_INFO-6.7.md",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -10,6 +10,11 @@ This restores Administration login when assets are hosted on a separate S3 or CD\n Rebuild custom Administration bundles to apply this fix.\n Rebuilt bundles receive new filenames to invalidate cached worker URL handling.\n \n+### Extension store Admin API routes require `system.plugin_maintain`\n+\n+The routes `/api/_action/store/login`, `/api/_action/store/updates`, `/api/_action/store/license-violations` and `/api/_action/store/plugin/search` now require the `system.plugin_maintain` privilege, like the other extension store routes.\n+Users and integrations without this privilege receive HTTP 403.\n+\n ### Authentication and form rate limits\n \n Login and recovery limits now group equivalent identifier spellings and respect sales channel binding for customer accounts."
+  },
+  {
+   "filename": "src/Administration/Resources/app/administration/src/app/service/license-violations.service.js",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -48,6 +48,10 @@ export default function createLicenseViolationsService(storeService) {\n             other: [],\n         });\n \n+        if (!Shopware.Service('acl').can('system.plugin_maintain')) {\n+            return emptyViolationsResponse;\n+        }\n+\n         if (hostname === '[::1]' || hostname === '127.0.0.1') {\n             return emptyViolationsResponse;\n         }"
+  },
+  {
+   "filename": "src/Administration/Resources/app/administration/src/app/service/license-violations.service.spec.ts",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -3,6 +3,27 @@ import createLicenseViolationsService from './license-violations.service';\n describe('app/service/license-violations.service', () => {\n     beforeEach(() => {\n         localStorage.clear();\n+        jest.spyOn(Shopware, 'Service').mockReturnValue({ can: () => true } as never);\n+    });\n+\n+    afterEach(() => {\n+        jest.restoreAllMocks();\n+    });\n+\n+    it('does not check licenses without the plugin maintain privilege', async () => {\n+        const can = jest.fn(() => false);\n+        jest.spyOn(Shopware, 'Service').mockReturnValue({ can } as never);\n+        const storeService = { getLicenseViolationList: jest.fn() };\n+        const service = createLicenseViolationsService(storeService);\n+        jest.spyOn(service, '_getLocationHostname').mockReturnValue('example.com');\n+\n+        await expect(service.checkForLicenseViolations()).resolves.toEqual({\n+            warnings: [],\n+            violations: [],\n+            other: [],\n+        });\n+        expect(can).toHaveBeenCalledWith('system.plugin_maintain');\n+        expect(storeService.getLicenseViolationList).not.toHaveBeenCalled();\n     });\n \n     it.each(["
+  },
+  {
+   "filename": "src/Administration/Resources/app/administration/src/core/service/plugin-updates-listener.service.spec.js",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 2,
+   "patch": "@@ -32,6 +32,24 @@ describe('src/core/service/plugin-update-listener.service.ts', () => {\n         jest.restoreAllMocks();\n     });\n \n+    // Runs first: listeners registered by earlier tests also react to `setCurrentUser`.\n+    it('should not check for updates without the plugin maintain privilege', async () => {\n+        const lastCheckDate = (currentTime - oneDay - 1).toString();\n+        localStorage.setItem(localStorageKey, lastCheckDate);\n+\n+        const serviceContainer = createServiceContainer(['plugin:update']);\n+        const getUpdateList = jest.spyOn(serviceContainer.storeService, 'getUpdateList');\n+\n+        addPluginUpdatesListener(null, serviceContainer);\n+        Shopware.Store.get('session').setCurrentUser({\n+            firstName: 'userFirstName',\n+        });\n+\n+        await flushPromises();\n+        expect(getUpdateList).not.toHaveBeenCalled();\n+        expect(localStorage.getItem(localStorageKey)).toBe(lastCheckDate);\n+    });\n+\n     it('should not update the key if the notification could not be shown', async () => {\n         const lastCheckDate = (currentTime - oneDay - 1).toString();\n         localStorage.setItem(localStorageKey, lastCheckDate);\n@@ -41,7 +59,7 @@ describe('src/core/service/plugin-update-listener.service.ts', () => {\n             return false;\n         });\n \n-        addPluginUpdatesListener(null, createServiceContainer(['plugin:update', 'app.all']));\n+        addPluginUpdatesListener(null, createServiceContainer(['system.plugin_maintain', 'plugin:update', 'app.all']));\n         Shopware.Store.get('session').setCurrentUser({\n             firstName: 'userFirstName',\n         });\n@@ -57,7 +75,7 @@ describe('src/core/service/plugin-update-listener.service.ts', () => {\n         // This is to simplify the retrieval of the notification\n         jest.spyOn(Shopware.Utils, 'createId').mockImplementation(() => 'jest');\n \n-        addPluginUpdatesListener(null, createServiceContainer(['plugin:update', 'app.all']));\n+        addPluginUpdatesListener(null, createServiceContainer(['system.plugin_maintain', 'plugin:update', 'app.all']));\n \n         Shopware.Store.get('session').setCurrentUser({\n             firstName: 'userFirstName',"
+  },
+  {
+   "filename": "src/Administration/Resources/app/administration/src/core/service/plugin-updates-listener.service.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -24,6 +24,10 @@ export default function addPluginUpdatesListener(loginService: LoginService, ser\n         const oneDay = 24 * 60 * 60 * 1000;\n \n         if (Number.isNaN(lastUpdate) || lastUpdate < Date.now() - oneDay) {\n+            if (!innerServiceContainer.acl.can('system.plugin_maintain')) {\n+                return;\n+            }\n+\n             void innerServiceContainer.storeService\n                 .getUpdateList()\n                 // @ts-expect-error"
+  },
+  {
+   "filename": "src/Core/Framework/Store/Api/StoreController.php",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 4,
+   "patch": "@@ -39,7 +39,12 @@ public function __construct(\n     ) {\n     }\n \n-    #[Route(path: '/api/_action/store/login', name: 'api.custom.store.login', methods: ['POST'])]\n+    #[Route(\n+        path: '/api/_action/store/login',\n+        name: 'api.custom.store.login',\n+        defaults: [PlatformRequest::ATTRIBUTE_ACL => ['system.plugin_maintain']],\n+        methods: ['POST']\n+    )]\n     public function login(Request $request, Context $context): JsonResponse\n     {\n         $shopwareId = $request->request->get('shopwareId');\n@@ -85,7 +90,12 @@ public function logout(Context $context): Response\n         return new Response();\n     }\n \n-    #[Route(path: '/api/_action/store/updates', name: 'api.custom.store.updates', methods: ['GET'])]\n+    #[Route(\n+        path: '/api/_action/store/updates',\n+        name: 'api.custom.store.updates',\n+        defaults: [PlatformRequest::ATTRIBUTE_ACL => ['system.plugin_maintain']],\n+        methods: ['GET']\n+    )]\n     public function getUpdateList(Context $context): JsonResponse\n     {\n         $extensions = $this->extensionDataProvider->getInstalledExtensions($context, false);\n@@ -102,7 +112,12 @@ public function getUpdateList(Context $context): JsonResponse\n         ]);\n     }\n \n-    #[Route(path: '/api/_action/store/license-violations', name: 'api.custom.store.license-violations', methods: ['POST'])]\n+    #[Route(\n+        path: '/api/_action/store/license-violations',\n+        name: 'api.custom.store.license-violations',\n+        defaults: [PlatformRequest::ATTRIBUTE_ACL => ['system.plugin_maintain']],\n+        methods: ['POST']\n+    )]\n     public function getLicenseViolations(Request $request, Context $context): JsonResponse\n     {\n         $extensions = $this->extensionDataProvider->getInstalledExtensions($context, false);\n@@ -130,7 +145,12 @@ public function getLicenseViolations(Request $request, Context $context): JsonRe\n         ]);\n     }\n \n-    #[Route(path: '/api/_action/store/plugin/search', name: 'api.action.store.plugin.search', methods: ['POST'])]\n+    #[Route(\n+        path: '/api/_action/store/plugin/search',\n+        name: 'api.action.store.plugin.search',\n+        defaults: [PlatformRequest::ATTRIBUTE_ACL => ['system.plugin_maintain']],\n+        methods: ['POST']\n+    )]\n     public function searchPlugins(Request $request, Context $context): Response\n     {\n         $extensions = $this->extensionDataProvider->getInstalledExtensions($context, false);"
+  },
+  {
+   "filename": "tests/integration/Core/Framework/Store/Api/StoreControllerTest.php",
+   "status": "modified",
+   "additions": 37,
+   "deletions": 0,
+   "patch": "@@ -4,6 +4,7 @@\n \n use GuzzleHttp\\Exception\\ClientException;\n use GuzzleHttp\\Psr7\\Response;\n+use PHPUnit\\Framework\\Attributes\\DataProvider;\n use PHPUnit\\Framework\\MockObject\\Stub;\n use PHPUnit\\Framework\\TestCase;\n use Shopware\\Core\\Framework\\Api\\Context\\AdminApiSource;\n@@ -17,19 +18,22 @@\n use Shopware\\Core\\Framework\\Store\\Services\\StoreClient;\n use Shopware\\Core\\Framework\\Store\\StoreException;\n use Shopware\\Core\\Framework\\Store\\Struct\\PluginDownloadDataStruct;\n+use Shopware\\Core\\Framework\\Test\\TestCaseBase\\AdminApiTestBehaviour;\n use Shopware\\Core\\Framework\\Test\\TestCaseBase\\IntegrationTestBehaviour;\n use Shopware\\Core\\Framework\\Test\\TestCaseBase\\KernelTestBehaviour;\n use Shopware\\Core\\Framework\\Uuid\\Uuid;\n use Shopware\\Core\\System\\User\\UserCollection;\n use Shopware\\Core\\System\\User\\UserEntity;\n use Symfony\\Component\\HttpFoundation\\Request;\n+use Symfony\\Component\\HttpFoundation\\Response as SymfonyResponse;\n \n /**\n  * @internal\n  */\n #[Package('checkout')]\n class StoreControllerTest extends TestCase\n {\n+    use AdminApiTestBehaviour;\n     use IntegrationTestBehaviour;\n     use KernelTestBehaviour;\n \n@@ -46,6 +50,39 @@ protected function setUp(): void\n         $this->userRepository = static::getContainer()->get('user.repository');\n     }\n \n+    #[DataProvider('protectedRouteProvider')]\n+    public function testRouteIsDeniedWithoutPluginMaintainPrivilege(string $method, string $url): void\n+    {\n+        $browser = $this->getBrowser();\n+        $this->authorizeBrowser($browser, [], []);\n+\n+        $browser->jsonRequest($method, $url);\n+\n+        static::assertSame(SymfonyResponse::HTTP_FORBIDDEN, $browser->getResponse()->getStatusCode());\n+        static::assertStringContainsString('system.plugin_maintain', (string) $browser->getResponse()->getContent());\n+    }\n+\n+    /**\n+     * @return iterable<string, array{string, string}>\n+     */\n+    public static function protectedRouteProvider(): iterable\n+    {\n+        yield 'login' => ['POST', '/api/_action/store/login'];\n+        yield 'updates' => ['GET', '/api/_action/store/updates'];\n+        yield 'license violations' => ['POST', '/api/_action/store/license-violations'];\n+        yield 'plugin search' => ['POST', '/api/_action/store/plugin/search'];\n+    }\n+\n+    public function testPluginSearchIsAllowedWithPluginMaintainPrivilege(): void\n+    {\n+        $browser = $this->getBrowser();\n+        $this->authorizeBrowser($browser, [], ['system.plugin_maintain']);\n+\n+        $browser->jsonRequest('POST', '/api/_action/store/plugin/search');\n+\n+        static::assertSame(SymfonyResponse::HTTP_OK, $browser->getResponse()->getStatusCode());\n+    }\n+\n     public function testCheckLoginWithoutStoreToken(): void\n     {\n         $adminUser = $this->userRepository->search(new Criteria(), $this->defaultContext)->getEntities()->first();"
+  }
+ ],
+ "test_files": [
+  "src/Administration/Resources/app/administration/src/app/service/license-violations.service.spec.ts",
+  "src/Administration/Resources/app/administration/src/core/service/plugin-updates-listener.service.spec.js",
+  "tests/integration/Core/Framework/Store/Api/StoreControllerTest.php"
+ ]
+}

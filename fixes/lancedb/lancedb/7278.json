@@ -1,0 +1,26 @@
+{
+ "repo": "lancedb/lancedb",
+ "number": 7278,
+ "url": "https://github.com/lancedb/lancedb/pull/7278",
+ "title": "fix(python): select nested fields of aliased columns whose name needs quoting",
+ "merged_at": "2026-12-25T08:39:46Z",
+ "files": [
+  {
+   "filename": "python/python/lancedb/permutation.py",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 4,
+   "patch": "@@ -1611,15 +1611,26 @@ def select_columns(self, columns: list[str] | dict[str, str]) -> \"Permutation\":\n                 else:\n                     if schema is None:\n                         schema = self.schema\n-                    value = self._field_path_sql(name, schema)\n+                        stored_names = self._stored_names()\n+                    value = self._field_path_sql(name, schema, stored_names)\n                 if value is None:\n                     raise ValueError(\n                         f\"Cannot select column `{name}` because it does not exist\"\n                     )\n             new_selection[name] = value\n         return self._with_selection(new_selection)\n \n-    def _field_path_sql(self, path: str, schema: pa.Schema) -> Optional[str]:\n+    def _stored_names(self) -> list[str]:\n+        \"\"\"The column names of the base table\"\"\"\n+\n+        async def do_output_schema():\n+            return await self.reader.output_schema(None)\n+\n+        return LOOP.run(do_output_schema()).names\n+\n+    def _field_path_sql(\n+        self, path: str, schema: pa.Schema, stored_names: list[str]\n+    ) -> Optional[str]:\n         \"\"\"\n         SQL that reads a field path such as ``meta.a`` from the current output, whose\n         schema is `schema`, or None if the output has no such field\n@@ -1649,8 +1660,12 @@ def quote(name: str) -> str:\n             return \"`\" + name.replace(\"`\", \"``\") + \"`\"\n \n         source = self.selection[column]\n-        # A column that maps to itself is a plain name, anything else is SQL\n-        source = quote(column) if source == column else f\"({source})\"\n+        # The reader takes the literal name of a stored column before trying SQL, so\n+        # `meta-data` is that column here too and not a subtraction\n+        if source.lower() in (name.lower() for name in stored_names):\n+            source = quote(source)\n+        else:\n+            source = f\"({source})\"\n         return \".\".join([source, *map(quote, fields)])\n \n     def __iter__(self) -> Iterator[dict[str, Any]]:"
+  },
+  {
+   "filename": "python/python/tests/test_permutation.py",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 0,
+   "patch": "@@ -1505,6 +1505,28 @@ def test_select_nested_columns_follows_current_output(struct_table):\n             source.select_columns([\"meta.a\"])\n \n \n+@pytest.mark.parametrize(\"stored\", [\"meta-data\", \"a b\", \"select\", \"tick`s\", \"Meta\"])\n+def test_select_nested_columns_of_aliased_stored_name(mem_db, stored):\n+    table = mem_db.create_table(\"t\", pa.table({stored: [{\"x\": 7}], \"id\": [1]}))\n+    perm = Permutation.identity(table)\n+\n+    quoted = \"`\" + stored.replace(\"`\", \"``\") + \"`\"\n+    for aliased in (\n+        perm.rename_column(stored, \"info\"),\n+        perm.rename_columns({stored: \"info\"}),\n+        perm.select_columns({\"info\": stored}),\n+        perm.select_columns({\"info\": stored.upper()}),\n+        perm.select_columns({\"info\": quoted}),\n+    ):\n+        assert aliased[0][\"info\"] == {\"x\": 7}\n+        assert aliased.select_columns([\"info.x\"])[0] == {\"info.x\": 7}\n+\n+\n+def test_select_nested_columns_of_expression_named_like_itself(struct_table):\n+    perm = Permutation.identity(struct_table).select_columns({\"meta.b\": \"meta.b\"})\n+    assert perm.select_columns([\"`meta.b`.c\"])[0] == {\"`meta.b`.c\": \"x\"}\n+\n+\n @pytest.mark.parametrize(\n     \"path\", [\"meta.missing\", \"missing.a\", \"id.a\", \"tags.a\", \"meta..a\", \"meta.\", \"\"]\n )"
+  }
+ ],
+ "test_files": [
+  "python/python/tests/test_permutation.py"
+ ]
+}

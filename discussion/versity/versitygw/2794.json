@@ -9,6 +9,12 @@
    "state": "COMMENTED",
    "submitted_at": "2026-12-21T21:47:27Z",
    "body": "Please cover this with the existing integration tests, not only a mock-server unit test. `tests/integration/group-tests.go` skips the whole `TestUploadPartCopy` group under `azureTests`, on the grounds that Azurite answers 500. That 500 was this bug: Azurite 3.37.0 implements Put Block From URL. Running the group with `--azure` against HTTPS Azurite (the CI setup), main passes 8/24, this PR 17/24, and 22/24 once the missing-source, expected-owner and conditional-header comments are fixed. Please:\n- remove the `if !ts.conf.azureTests` gate around `TestUploadPartCopy(ts)` in the full-flow list;\n- move `UploadPartCopy_conditional_reads` and `UploadPartCopy_conditional_reads_date_formats` out of the Azure-gated block;\n- keep only `UploadPartCopy_should_calculate_the_checksum` gated (Azure has no checksums);\n- give `UploadPartCopy_copy_source_encoded_version_id_separator` an Azure branch: the part ETag is the block id there, so compare the `ListParts` size (200) instead of the ETag.\nThe signed source URL is HTTPS-only (`spr=https`), so this works against HTTPS Azurite, which is what CI uses."
+  },
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-25T11:04:26Z",
+   "body": ""
   }
  ],
  "review_comments": [
@@ -77,6 +83,30 @@
    "path": "backend/azure/upload_part_copy_test.go",
    "created_at": "2026-12-21T21:46:29Z",
    "body": "`assert.Error` passes on any error, including a failed HEAD. Please assert the exact error, `s3err.GetInvalidArgExceedingRange(100)`. Also, the other tests in `backend/azure` use the standard `testing` package (`copy_test.go` already has `testSharedKeyAzure`). Consider putting this case in `copy_test.go` in that style rather than adding testify to the package. Drop the \"open ended range\" case (L43) as well, per the open-ended range comment."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/azure/copy.go",
+   "created_at": "2026-12-25T11:02:34Z",
+   "body": "`blobRangeReader` can use the request context after `UploadPartCopy` has returned. If Azure answers `StageBlock` before reading the whole body (a 403, for example), net/http's write goroutine can still call `Read` after `Close`. That finds `body == nil` and opens a new download with this context, which calls `Value` on the fasthttp `RequestCtx`. fasthttp may already be reusing it for another request, which is the problem `internal/novaluesclient` exists to prevent (#2309). The `cancel()` here stops the download, but not the `Value` call. With a stub server that answers early, it happened in 33 of 200 calls. `context.WithCancel(novaluesclient.WithoutValues(ctx))` brought it to 0. Please also add a test for it."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/azure/copy.go",
+   "created_at": "2026-12-25T11:03:01Z",
+   "body": "The fallback only runs when signing the source URL fails. If the URL is signed but Azure refuses to read it (403 `CannotVerifyCopySource`), the client gets a 500, while `CopyObject` falls back to download and re-upload in the same setup. Storage firewalls and private endpoints could cause this on real accounts. I reproduced it with Azurite over HTTP, which refuses the HTTPS-only SAS: `CopyObject_success` passes, `UploadPartCopy_success` and `UploadPartCopy_by_range_success` get 500. Please use `stagePartDownload` for the remaining `CannotVerifyCopySource` errors too, after the `isCopySourceChanged` check. With that change all three tests pass."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/azure/copy.go",
+   "created_at": "2026-12-25T11:03:36Z",
+   "body": "AWS checks the copy-source conditional headers before it checks the range against the source size. With a failing `x-amz-copy-source-if-match` and a range past the end, AWS answers 412 PreconditionFailed, and this answers 400 InvalidArgument. It matters when a client sends `if-match` to detect a source that changed during a multipart copy: if the new source is shorter, it gets a misleading 400. Please move the `EvaluateCopySourcePreconditions` block above `ParseCopySourceRange`. Posix has the same order and could be fixed here or in a follow-up."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/common.go",
+   "created_at": "2026-12-25T11:04:15Z",
+   "body": "Since this block is being reordered anyway: AWS checks the whole range syntax before the size. `bytes=200-150` on a 100-byte source gets \"must be of the form bytes=first-last\" on AWS, but \"Range specified is not valid for source object of size: 100\" here. Please move the `endOffset < startOffset` check above `startOffset >= size`."
   }
  ],
  "comments": [
@@ -89,6 +119,11 @@
    "role": "author",
    "created_at": "2026-12-21T23:14:38Z",
    "body": "Thanks for the detailed review. All the points are addressed in the new commit:\n\n- The source is looked up on every copy, before the range. The expected owner and `versionId` checks are in a helper shared with `CopyObject`; conditional headers, the size limit and empty sources are handled once the size is known. The limit is the lower of `copyObjectThreshold` and Azure's 4000 MiB block limit.\n- The copy is pinned with `SourceIfMatch` and retried up to 3 times, also when the source is deleted in between. When every attempt loses the race the answer is `SlowDown`. With your setup (2 writers, 4 copiers, 20 s) there were no 500s in about 3,600 copies, and 14 `SlowDown`. With deletes added, none in about 5,800, and 36 `SlowDown`.\n- If the source URL can't be signed, the range is streamed through the gateway without holding it in memory. Only unit tests cover this path.\n- `ParseCopySourceRange` rejects open-ended ranges, the clamp is gone, and `bytes=0-` / `bytes=90-` are in `UploadPartCopy_by_range_invalid_ranges`.\n- The group runs in the Azure full-flow with only the checksum calculation test gated, and the encoded version id test compares the `ListParts` size on Azure. `AccessControl_copy_source_version_id_explicit_deny` was gated for the same reason, so it is enabled too.\n- The unit tests moved to `copy_test.go` with the standard `testing` package and exact errors. The Azurite comments are removed and the description is updated.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-25T12:07:57Z",
+   "body": "Thanks, all four are in the new commit:\n\n- `stagePartDownload` uses `novaluesclient.WithoutValues(ctx)`. `TestStagePartDownloadLateRead` reads the body after the call has returned and fails if `Value` of the request context is called.\n- The remaining `CannotVerifyCopySource` errors go to `stagePartDownload`, after the `isCopySourceChanged` check. On HTTP Azurite, `CopyObject_success`, `UploadPartCopy_success` and `UploadPartCopy_by_range_success` pass.\n- The conditional headers are checked before the range, in posix too. `UploadPartCopy_conditional_reads_before_range` covers it on both backends.\n- `ParseCopySourceRange` checks the whole syntax before the size, with a new row in `UploadPartCopy_by_range_invalid_ranges`.\n\nThis comment was drafted with Claude Code.\n"
   }
  ]
 }

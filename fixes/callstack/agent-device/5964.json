@@ -1,0 +1,48 @@
+{
+ "repo": "callstack/agent-device",
+ "number": 5964,
+ "url": "https://github.com/callstack/agent-device/pull/5964",
+ "title": "fix(android): read the overridden display size for recorded touches",
+ "merged_at": "2026-12-25T07:02:12Z",
+ "files": [
+  {
+   "filename": "packages/platform-android/src/__tests__/input-actions.test.ts",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -2,6 +2,7 @@ import { afterEach, beforeEach, test, vi } from 'vitest';\n import assert from 'node:assert/strict';\n import {\n   backAndroid,\n+  getAndroidScreenSize,\n   homeAndroid,\n   longPressAndroid,\n   pressAndroid,\n@@ -453,6 +454,21 @@ test('pressAndroidHardwareButton presses each named key as its own one keyevent'\n   }\n });\n \n+test.each([\n+  { stdout: 'Physical size: 1440x3120\\n', size: { width: 1440, height: 3120 } },\n+  {\n+    stdout: 'Physical size: 1440x3120\\nOverride size: 1080x2340\\n',\n+    size: { width: 1080, height: 2340 },\n+  },\n+])('getAndroidScreenSize reads $size.width x $size.height', async ({ stdout, size }) => {\n+  await withFakeAdb(\n+    () => ({ stdout, stderr: '', exitCode: 0 }),\n+    async () => {\n+      assert.deepEqual(await getAndroidScreenSize(ANDROID_EMULATOR), size);\n+    },\n+  );\n+});\n+\n test('pressAndroidEnter presses the ENTER keyevent', async () => {\n   await withFakeAdb(\n     () => undefined,"
+  },
+  {
+   "filename": "packages/platform-android/src/app-parsers.ts",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -257,3 +257,13 @@ export function resolveAndroidProcessOwner(\n   );\n   return owners.size === 1 ? [...owners][0] : undefined;\n }\n+\n+/**\n+ * Reads `adb shell wm size`. With an override set it prints `Override size:` beside\n+ * `Physical size:`, and the override is the space input coordinates use, so it wins.\n+ */\n+export function parseAndroidWmSize(stdout: string): { width: number; height: number } | undefined {\n+  const match =\n+    /Override size:\\s*(\\d+)x(\\d+)/.exec(stdout) ?? /Physical size:\\s*(\\d+)x(\\d+)/.exec(stdout);\n+  return match ? { width: Number(match[1]), height: Number(match[2]) } : undefined;\n+}"
+  },
+  {
+   "filename": "packages/platform-android/src/input-actions.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -29,6 +29,7 @@ import type { Rect } from '@agent-device/kernel/snapshot';\n import { sleep } from '@agent-device/host-kit/retry';\n import { runAndroidShell } from './adb.ts';\n import { androidAdbResultError, discloseAdbInputDispatch } from './adb-failure.ts';\n+import { parseAndroidWmSize } from './app-parsers.ts';\n import { executeAndroidTouchPlan, readAndroidGestureViewportReading } from './touch-executor.ts';\n import type { AndroidHelperSessionOptions } from './snapshot-helper-types.ts';\n \n@@ -424,7 +425,7 @@ export async function getAndroidScreenSize(\n   device: DeviceInfo,\n ): Promise<{ width: number; height: number }> {\n   const result = await runAndroidShell(device, ['wm', 'size']);\n-  const match = result.stdout.match(/Physical size:\\s*(\\d+)x(\\d+)/);\n-  if (!match) throw new AppError('COMMAND_FAILED', 'Unable to read screen size');\n-  return { width: Number(match[1]), height: Number(match[2]) };\n+  const size = parseAndroidWmSize(result.stdout);\n+  if (!size) throw new AppError('COMMAND_FAILED', 'Unable to read screen size');\n+  return size;\n }"
+  },
+  {
+   "filename": "packages/platform-android/src/observation.test.ts",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 0,
+   "patch": "@@ -206,6 +206,20 @@ test('owns touch rounding and screen-size parsing behind raw host commands', asy\n   });\n });\n \n+test('reads the overridden display size, the space touch coordinates use', async () => {\n+  const observer = createAndroidObservationAdapter(\n+    hostFor(new Map([['shell wm size', 'Physical size: 1440x3120\\nOverride size: 1080x2340\\n']])),\n+  );\n+\n+  await expect(observer.readScreenSize(device)).resolves.toEqual({ width: 1080, height: 2340 });\n+});\n+\n+test('refuses a screen-size read that prints no size', async () => {\n+  const observer = createAndroidObservationAdapter(hostFor(new Map()));\n+\n+  await expect(observer.readScreenSize(device)).rejects.toMatchObject({ code: 'COMMAND_FAILED' });\n+});\n+\n test('a transient empty dump never demotes a variant that previously answered', async () => {\n   const calls: string[] = [];\n   let primaryReads = 0;"
+  },
+  {
+   "filename": "packages/platform-android/src/observation.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -24,6 +24,7 @@ import {\n   clearAndroidBlockingDialogObservation,\n   parseAndroidComponent,\n   parseAndroidProcessRecords,\n+  parseAndroidWmSize,\n   readAndroidBlockingDialogFocus,\n   resolveAndroidProcessOwner,\n } from './app-parsers.ts';\n@@ -115,9 +116,9 @@ export function createAndroidObservationAdapter(\n       const control = simulatorControl(device);\n       if (control) return (await readDisplay(control)).viewport;\n       const result = await host.runAdb(device, deviceShellArgv('adb', 'shell', ['wm', 'size']));\n-      const match = result.stdout.match(/Physical size:\\s*(\\d+)x(\\d+)/);\n-      if (!match) throw new AppError('COMMAND_FAILED', 'Unable to read screen size');\n-      return { width: Number(match[1]), height: Number(match[2]) };\n+      const size = parseAndroidWmSize(result.stdout);\n+      if (!size) throw new AppError('COMMAND_FAILED', 'Unable to read screen size');\n+      return size;\n     },\n     async isPermissionPackage(packageName) {\n       return PERMISSION_PACKAGES.has(packageName);"
+  }
+ ],
+ "test_files": [
+  "packages/platform-android/src/__tests__/input-actions.test.ts",
+  "packages/platform-android/src/observation.test.ts"
+ ]
+}
