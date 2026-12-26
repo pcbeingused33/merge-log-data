@@ -1,0 +1,55 @@
+{
+ "repo": "mnfst/llm-gateway",
+ "number": 3199,
+ "url": "https://github.com/mnfst/llm-gateway/pull/3199",
+ "title": "fix: keep Anthropic error type for mid-stream provider errors",
+ "merged_at": "2026-12-26T18:44:38Z",
+ "files": [
+  {
+   "filename": ".changeset/anthropic-stream-error-type.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+\"manifest\": patch\n+---\n+\n+Keep the status and error type of Anthropic streaming errors (such as `overloaded_error` or `rate_limit_error`) instead of reporting them as a generic 502 `api_error`"
+  },
+  {
+   "filename": "packages/backend/src/routing/proxy/__tests__/proxy.controller.spec.ts",
+   "status": "modified",
+   "additions": 56,
+   "deletions": 0,
+   "patch": "@@ -3492,6 +3492,62 @@ describe('ProxyController', () => {\n       expect(res.end).toHaveBeenCalled();\n     });\n \n+    it('should keep the Anthropic error type when a native messages stream reports overload', async () => {\n+      proxyService.proxyRequest.mockResolvedValue({\n+        forward: {\n+          response: new Response(\n+            new ReadableStream<Uint8Array>({\n+              start(controller) {\n+                const encoder = new TextEncoder();\n+                controller.enqueue(\n+                  encoder.encode(\n+                    'event: message_start\\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\\n\\n',\n+                  ),\n+                );\n+                controller.enqueue(\n+                  encoder.encode(\n+                    'event: error\\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\\n\\n',\n+                  ),\n+                );\n+                controller.close();\n+              },\n+            }),\n+            { status: 200, headers: { 'Content-Type': 'text/event-stream' } },\n+          ),\n+          isGoogle: false,\n+          isAnthropic: true,\n+          isChatGpt: false,\n+        },\n+        meta: {\n+          tier: 'standard',\n+          model: 'claude-sonnet-4',\n+          provider: 'Anthropic',\n+          confidence: 0.8,\n+        },\n+      });\n+\n+      (providerClient as Record<string, jest.Mock>).createAnthropicStreamTransformer = jest\n+        .fn()\n+        .mockReturnValue(jest.fn(() => null));\n+\n+      const req = mockRequest({\n+        model: 'claude-sonnet-4',\n+        max_tokens: 64,\n+        messages: [{ role: 'user', content: 'hi' }],\n+        stream: true,\n+      });\n+      const { res, written } = mockResponse();\n+\n+      await controller.messages(req as never, res as never);\n+\n+      const payload = written.join('');\n+      expect(payload).toContain('event: error');\n+      expect(payload).toContain('\"type\":\"overloaded_error\"');\n+      expect(payload).not.toContain('\"type\":\"api_error\"');\n+      expect(payload).toContain('Overloaded');\n+      expect(res.end).toHaveBeenCalled();\n+    });\n+\n     it('should not call res.end when headers sent and writableEnded is true', async () => {\n       proxyService.proxyRequest.mockResolvedValue({\n         forward: {"
+  },
+  {
+   "filename": "packages/backend/src/routing/proxy/__tests__/stream-protocol.spec.ts",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -90,6 +90,17 @@ describe('StreamProtocolObserver', () => {\n     ).toThrow(expect.objectContaining({ message: 'overloaded' }));\n   });\n \n+  it.each([\n+    ['overloaded_error', 529],\n+    ['rate_limit_error', 429],\n+    ['invalid_request_error', 400],\n+  ])('maps Anthropic %s stream errors to HTTP %i', (type, status) => {\n+    const observer = new StreamProtocolObserver('anthropic_messages');\n+    expect(() =>\n+      observer.observe(event({ type: 'error', error: { type, message: 'Overloaded' } }, 'error')),\n+    ).toThrow(expect.objectContaining({ reason: 'upstream_error', status, message: 'Overloaded' }));\n+  });\n+\n   it.each(['google_generate_content', 'google_code_assist'] as const)(\n     'treats clean EOF as terminal for %s without marking a provider outcome',\n     (protocol) => {"
+  },
+  {
+   "filename": "packages/backend/src/routing/proxy/anthropic-messages-adapter.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -800,7 +800,7 @@ function buildMessageStartEvent(state: StreamState, data: JsonRecord): string {\n   });\n }\n \n-const ANTHROPIC_ERROR_TYPE_BY_STATUS: Record<number, string> = {\n+export const ANTHROPIC_ERROR_TYPE_BY_STATUS: Record<number, string> = {\n   400: 'invalid_request_error',\n   401: 'authentication_error',\n   403: 'permission_error',"
+  },
+  {
+   "filename": "packages/backend/src/routing/proxy/proxy.controller.ts",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -61,6 +61,7 @@ import type {\n   StartProviderAttempt,\n } from './proxy-types';\n import { ResponsesSseError } from './chatgpt-adapter';\n+import { ANTHROPIC_ERROR_TYPE_BY_STATUS } from './anthropic-messages-adapter';\n import { redactInlineImageDataUrls } from './inline-image-redaction';\n import { scrubSecrets } from '../../common/utils/secret-scrub';\n import { openAiModelId, subscriptionOpenAiModelId } from './openai-model-id';\n@@ -871,7 +872,10 @@ export class ProxyController {\n       res.write(\n         `event: error\\ndata: ${JSON.stringify({\n           type: 'error',\n-          error: { type: 'api_error', message: streamError.message },\n+          error: {\n+            type: ANTHROPIC_ERROR_TYPE_BY_STATUS[streamError.status] ?? 'api_error',\n+            message: streamError.message,\n+          },\n         })}\\n\\n`,\n       );\n     } else if (apiMode === 'responses') {"
+  },
+  {
+   "filename": "packages/backend/src/routing/proxy/stream-protocol.ts",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 4,
+   "patch": "@@ -1,5 +1,6 @@\n import type { EventSourceMessage } from 'eventsource-parser';\n import { TRANSPORT_NETWORK_HTTP_STATUS, TRANSPORT_TIMEOUT_HTTP_STATUS } from 'manifest-shared';\n+import { ANTHROPIC_ERROR_TYPE_BY_STATUS } from './anthropic-messages-adapter';\n import type { ProviderWireFormat } from './proxy-types';\n \n export type StreamFailureReason =\n@@ -64,7 +65,13 @@ function nestedRecord(value: unknown): Record<string, unknown> | null {\n     : null;\n }\n \n-function providerError(event: ParsedEvent): StreamFailure {\n+// Anthropic stream `error` events carry a typed error (e.g. overloaded_error)\n+// but no HTTP status, so derive the status from the type.\n+const ANTHROPIC_STATUS_BY_ERROR_TYPE: Record<string, number> = Object.fromEntries(\n+  Object.entries(ANTHROPIC_ERROR_TYPE_BY_STATUS).map(([status, type]) => [type, Number(status)]),\n+);\n+\n+function providerError(event: ParsedEvent, protocol: ProviderWireFormat): StreamFailure {\n   const error = nestedRecord(event.data?.error);\n   const response = nestedRecord(event.data?.response);\n   const responseError = nestedRecord(response?.error);\n@@ -78,7 +85,16 @@ function providerError(event: ParsedEvent): StreamFailure {\n     (candidate): candidate is string =>\n       typeof candidate === 'string' && candidate.trim().length > 0,\n   );\n-  const statusCandidates = [error?.status, responseError?.status, event.data?.status];\n+  const anthropicStatus =\n+    protocol === 'anthropic_messages' && typeof error?.type === 'string'\n+      ? ANTHROPIC_STATUS_BY_ERROR_TYPE[error.type]\n+      : undefined;\n+  const statusCandidates = [\n+    error?.status,\n+    responseError?.status,\n+    event.data?.status,\n+    anthropicStatus,\n+  ];\n   const status = statusCandidates.find(\n     (candidate): candidate is number =>\n       typeof candidate === 'number' &&\n@@ -118,12 +134,12 @@ export class StreamProtocolObserver {\n \n     const parsed = parseEvent(event);\n     if (parsed.type === 'error' || parsed.data?.error) {\n-      throw providerError(parsed);\n+      throw providerError(parsed, this.protocol);\n     }\n \n     if (this.protocol === 'openai_responses') {\n       if (parsed.type === 'response.failed') {\n-        throw providerError(parsed);\n+        throw providerError(parsed, this.protocol);\n       }\n       if (parsed.type === 'response.completed' || parsed.type === 'response.incomplete') {\n         this.completed = true;"
+  }
+ ],
+ "test_files": [
+  "packages/backend/src/routing/proxy/__tests__/proxy.controller.spec.ts",
+  "packages/backend/src/routing/proxy/__tests__/stream-protocol.spec.ts"
+ ]
+}

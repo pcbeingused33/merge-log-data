@@ -1,0 +1,26 @@
+{
+ "repo": "symfony/symfony",
+ "number": 70236,
+ "url": "https://github.com/symfony/symfony/pull/70236",
+ "title": "[Mailer][Resend] Send the content ID of inline attachments",
+ "merged_at": "2026-12-26T14:31:46Z",
+ "files": [
+  {
+   "filename": "src/Symfony/Component/Mailer/Bridge/Resend/Tests/Transport/ResendApiTransportTest.php",
+   "status": "modified",
+   "additions": 66,
+   "deletions": 0,
+   "patch": "@@ -169,6 +169,72 @@ public function testSend()\n         $this->assertSame('foobar', $message->getMessageId());\n     }\n \n+    public function testInlineAttachmentWithContentId()\n+    {\n+        $payload = null;\n+        $client = new MockHttpClient(static function (string $method, string $url, array $options) use (&$payload): ResponseInterface {\n+            $payload = json_decode($options['body'], true);\n+\n+            return new JsonMockResponse(['id' => 'foobar'], [\n+                'http_code' => 200,\n+            ]);\n+        });\n+        $transport = new ResendApiTransport('ACCESS_KEY', $client);\n+\n+        $image = (new DataPart('image', 'logo.png', 'image/png'))->asInline();\n+        $mail = new Email();\n+        $mail->subject('Hello!')\n+            ->to('tony.stark@marvel.com')\n+            ->from('fabpot@symfony.com')\n+            ->html('<img src=\"cid:'.$image->getContentId().'\">')\n+            ->addPart($image)\n+            ->attach('attachment', 'invoice.txt', 'text/plain');\n+\n+        $transport->send($mail);\n+\n+        $this->assertSame([\n+            ['filename' => 'logo.png', 'content' => base64_encode('image'), 'content_id' => $image->getContentId()],\n+            ['filename' => 'invoice.txt', 'content' => base64_encode('attachment')],\n+        ], $payload['attachments']);\n+    }\n+\n+    #[DataProvider('provideInlineAttachmentNames')]\n+    public function testInlineAttachmentWithoutContentId(?string $name, string $expectedContentId)\n+    {\n+        $payload = null;\n+        $client = new MockHttpClient(static function (string $method, string $url, array $options) use (&$payload): ResponseInterface {\n+            $payload = json_decode($options['body'], true);\n+\n+            return new JsonMockResponse(['id' => 'foobar'], [\n+                'http_code' => 200,\n+            ]);\n+        });\n+        $transport = new ResendApiTransport('ACCESS_KEY', $client);\n+\n+        $mail = new Email();\n+        $mail->subject('Hello!')\n+            ->to('tony.stark@marvel.com')\n+            ->from('fabpot@symfony.com')\n+            ->html('<img src=\"cid:'.$name.'\">')\n+            ->embed('content', $name, 'image/png');\n+\n+        $transport->send($mail);\n+\n+        $this->assertMatchesRegularExpression($expectedContentId, $payload['attachments'][0]['content_id'] ?? '');\n+    }\n+\n+    public static function provideInlineAttachmentNames(): iterable\n+    {\n+        yield 'word' => ['logo', '/^logo$/D'];\n+        yield 'file name' => ['my-logo.min-2.png', '/^my-logo\\.min-2\\.png$/D'];\n+        yield 'name with an at sign' => ['logo@2x-dark.min-2.png', '/^logo@2x-dark\\.min-2\\.png$/D'];\n+        yield 'longest name' => [str_repeat('a', 127), '/^a{127}$/D'];\n+        yield 'name that is too long' => [str_repeat('a', 128), '/^[0-9a-f]{32}@symfony$/D'];\n+        yield 'no name' => [null, '/^[0-9a-f]{32}@symfony$/D'];\n+        yield 'name with a space' => ['my logo.png', '/^[0-9a-f]{32}@symfony$/D'];\n+        yield 'name with a trailing line feed' => [\"logo.png\\n\", '/^[0-9a-f]{32}@symfony$/D'];\n+    }\n+\n     public function testSendQuotesTheNamesOfAddresses()\n     {\n         $payload = null;"
+  },
+  {
+   "filename": "src/Symfony/Component/Mailer/Bridge/Resend/Transport/ResendApiTransport.php",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 2,
+   "patch": "@@ -128,10 +128,20 @@ private function prepareAttachments(Email $email): array\n     {\n         $attachments = [];\n         foreach ($email->getAttachments() as $attachment) {\n-            $attachments[] = [\n-                'filename' => $attachment->getPreparedHeaders()->getHeaderParameter('Content-Disposition', 'filename'),\n+            $headers = $attachment->getPreparedHeaders();\n+            $filename = $headers->getHeaderParameter('Content-Disposition', 'filename');\n+\n+            $att = [\n+                'filename' => $filename,\n                 'content' => str_replace(\"\\r\\n\", '', $attachment->bodyToString()),\n             ];\n+\n+            if ('inline' === $headers->getHeaderBody('Content-Disposition')) {\n+                // Resend requires content ids to be shorter than 128 characters\n+                $att['content_id'] = !$attachment->hasContentId() && preg_match('/^(?!.{128})[\\w-]+([.@][\\w-]+)*$/D', $filename) ? $filename : $attachment->getContentId();\n+            }\n+\n+            $attachments[] = $att;\n         }\n \n         return $attachments;"
+  }
+ ],
+ "test_files": [
+  "src/Symfony/Component/Mailer/Bridge/Resend/Tests/Transport/ResendApiTransportTest.php"
+ ]
+}

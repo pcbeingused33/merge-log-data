@@ -1,0 +1,41 @@
+{
+ "repo": "optiland/optiland",
+ "number": 1507,
+ "url": "https://github.com/optiland/optiland/pull/1507",
+ "title": "fix(interactions): match the paraxial slope of phase and grating mirrors to a plain mirror",
+ "merged_at": "2026-12-26T14:49:53Z",
+ "files": [
+  {
+   "filename": "optiland/interactions/diffractive_model.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -77,8 +77,8 @@ def interact_paraxial_rays(self, rays: ParaxialRays) -> ParaxialRays:\n         if self.is_reflective:\n             # reflect (derived from paraxial equations when n'=-n)\n             n = self.material_pre.n(rays.w)\n-            rays.u = -rays.u - 2 * n * rays.y / self.geometry.radius\n-            rays.u = rays.u + m * rays.w / d\n+            rays.u = -rays.u - 2 * rays.y / self.geometry.radius\n+            rays.u = rays.u + m * rays.w / (d * n)\n         else:\n             # surface power\n             n1 = self.material_pre.n(rays.w)"
+  },
+  {
+   "filename": "optiland/interactions/phase_interaction_model.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -167,9 +167,10 @@ def interact_paraxial_rays(self, rays: ParaxialRays) -> ParaxialRays:\n         geometry = self.parent_surface.geometry\n         R = getattr(geometry, \"paraxial_radius\", geometry.radius)\n         if self.is_reflective:\n+            # reflect (derived from paraxial equations when n'=-n)\n             n = n1\n             power = -2 * n / R  # Will be zero for Plane\n-            u_geom = rays.u - y * power / n\n+            u_geom = -rays.u + y * power / n\n             rays.u = u_geom + grad_deflection / n\n         else:\n             # The sign of grad_deflection is flipped to match the convention"
+  },
+  {
+   "filename": "tests/test_grating.py",
+   "status": "modified",
+   "additions": 48,
+   "deletions": 1,
+   "patch": "@@ -3,8 +3,9 @@\n import pytest\n \n import optiland.backend as be\n+from optiland.materials import IdealMaterial\n from optiland.optic import Optic\n-from optiland.rays import RealRays\n+from optiland.rays import ParaxialRays, RealRays\n \n from .utils import assert_allclose\n \n@@ -287,3 +288,49 @@ def trace_direction(surface_kwargs):\n         expected_m = m_in + order * lam / period\n         expected_n = -((1.0 - expected_m**2) ** 0.5)\n         assert_allclose(grating_dir, [0.0, expected_m, expected_n])\n+\n+\n+def _immersed_mirror_slope(n, radius, y, u, order=None):\n+    \"\"\"Paraxial slope after a mirror in index n, ruled if an order is given.\"\"\"\n+    grating = {}\n+    if order is not None:\n+        grating = {\n+            \"surface_type\": \"grating\",\n+            \"grating_order\": order,\n+            \"grating_period\": 5.0,\n+            \"groove_orientation_angle\": 0.0,\n+        }\n+    optic = Optic()\n+    optic.surfaces.add(index=0, z=-10.0, material=IdealMaterial(n=n))\n+    optic.surfaces.add(\n+        index=1, z=0.0, radius=radius, material=\"mirror\", is_stop=True, **grating\n+    )\n+    optic.surfaces.add(index=2, z=-50.0)\n+    rays = ParaxialRays(be.array([y]), be.array([u]), be.array([0.0]), 0.6)\n+    optic.surfaces[1].interaction_model.interact_paraxial_rays(rays)\n+    return rays.u\n+\n+\n+@pytest.mark.parametrize(\"n\", [1.0, 1.5])\n+@pytest.mark.parametrize(\"radius\", [be.inf, -100.0])\n+def test_paraxial_reflective_grating_order_zero_is_a_mirror(\n+    set_test_backend, radius, n\n+):\n+    grating = _immersed_mirror_slope(n, radius, y=2.0, u=0.05, order=0)\n+    mirror = _immersed_mirror_slope(n, radius, y=2.0, u=0.05)\n+    assert_allclose(grating, mirror, atol=1e-12)\n+\n+\n+@pytest.mark.parametrize(\"order\", [1, -1])\n+@pytest.mark.parametrize(\"radius\", [be.inf, -100.0])\n+def test_paraxial_reflective_grating_shift_scales_with_index(\n+    set_test_backend, radius, order\n+):\n+    \"\"\"The slope added by the grating is |m| * w / (d * n).\"\"\"\n+\n+    def shift(n):\n+        grating = _immersed_mirror_slope(n, radius, y=2.0, u=0.05, order=order)\n+        return grating - _immersed_mirror_slope(n, radius, y=2.0, u=0.05)\n+\n+    assert_allclose(be.abs(shift(1.0)), be.array([0.6 / 5.0]), atol=1e-12)\n+    assert_allclose(shift(1.5), shift(1.0) / 1.5, atol=1e-12)"
+  },
+  {
+   "filename": "tests/test_phase_interaction_model.py",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 1,
+   "patch": "@@ -8,7 +8,11 @@\n from optiland.coordinate_system import CoordinateSystem\n from optiland.geometries.even_asphere import EvenAsphere\n from optiland.geometries.plane import Plane\n+from optiland.geometries.standard import StandardGeometry\n from optiland.interactions.phase_interaction_model import PhaseInteractionModel\n+from optiland.interactions.refractive_reflective_model import (\n+    RefractiveReflectiveModel,\n+)\n from optiland.materials.abbe import AbbeMaterial\n from optiland.materials.ideal import IdealMaterial\n from optiland.phase.height_profile import HeightProfile\n@@ -216,7 +220,7 @@ def test_unit_conversion_mm_microns(mock_surface):\n \n \n @pytest.mark.parametrize(\n-    \"is_reflective, expected_u\", [(False, -0.01 / 1.5), (True, 0.04)]\n+    \"is_reflective, expected_u\", [(False, -0.01 / 1.5), (True, -0.04)]\n )\n def test_interact_paraxial_rays_uses_asphere_r2_power(\n     mock_surface, is_reflective, expected_u\n@@ -234,3 +238,25 @@ def test_interact_paraxial_rays_uses_asphere_r2_power(\n     interacted_rays = model.interact_paraxial_rays(rays)\n \n     assert_allclose(interacted_rays.u, be.array([expected_u]), atol=1e-12)\n+\n+\n+@pytest.mark.parametrize(\"n\", [1.0, 1.5])\n+@pytest.mark.parametrize(\"radius\", [be.inf, -100.0])\n+def test_zero_phase_mirror_matches_plain_mirror_paraxially(mock_surface, radius, n):\n+    \"\"\"Without a phase gradient, the reflected slope is that of a plain mirror.\"\"\"\n+    mock_surface.geometry = StandardGeometry(CoordinateSystem(), radius=radius)\n+    mock_surface.material_pre = IdealMaterial(n=n)\n+    phase_profile = RadialPhaseProfile(coefficients=[0.0])\n+\n+    def reflected_slope(model):\n+        rays = ParaxialRays(\n+            y=be.array([1.0]), u=be.array([0.1]), z=be.array([0.0]), wavelength=0.5\n+        )\n+        return model.interact_paraxial_rays(rays).u\n+\n+    phase_mirror = PhaseInteractionModel(mock_surface, phase_profile, True)\n+    plain_mirror = RefractiveReflectiveModel(mock_surface, is_reflective=True)\n+\n+    u_phase = reflected_slope(phase_mirror)\n+    assert_allclose(u_phase, reflected_slope(plain_mirror), atol=1e-12)\n+    assert_allclose(u_phase, be.array([-0.1 - 2 / radius]), atol=1e-12)"
+  }
+ ],
+ "test_files": [
+  "tests/test_grating.py",
+  "tests/test_phase_interaction_model.py"
+ ]
+}

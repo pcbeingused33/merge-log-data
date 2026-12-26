@@ -1,0 +1,40 @@
+{
+ "repo": "pixeltable/pixeltable",
+ "number": 2084,
+ "url": "https://github.com/pixeltable/pixeltable/pull/2084",
+ "title": "Honor an explicit file format, or infer it from the filename",
+ "merged_at": "2026-12-26T21:33:01Z",
+ "files": [
+  {
+   "filename": "pixeltable/agent_guides/tables.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -85,6 +85,7 @@ docs.delete(where=docs.id == 3)\n - `insert()` takes a list of dicts, one row as keyword arguments, a file path or URL, or a query.\n - To insert the rows of a `ResultSet` from `collect()`, pass `list(result_set)`.\n - For a file path or URL, `source_format=` is `'csv'`, `'excel'`, `'parquet'` or `'json'`.\n+- When `source_format=` is omitted or `None`, Pixeltable infers the format from the extension of the file name (the last component of a path or URL), after removing one trailing compression suffix (`.gz`, `.bz2`, `.xz`, `.zst`, or `.zip`). A directory name is not an extension.\n - For a file path or URL, `schema_overrides=` sets column types.\n - JSON imports recognize `.jsonl` from the filename, including when a URL has a query string or fragment.\n - `insert()` refuses a row with a key that is not a column name (`Unknown column name`); add the column first."
+  },
+  {
+   "filename": "pixeltable/catalog/insertable_table_proxy.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -296,6 +296,7 @@ def _insert_source(\n         return_rows: bool,\n     ) -> UpdateStatus:\n         \"\"\"Send a media-free file/directory/URL source to the daemon.\"\"\"\n+        from pixeltable.io.table_data_conduit import infer_source_format\n         from pixeltable.service.proxy_protocol import LocalFile, encode_dir_tree\n \n         local = parse_local_file_path(source)\n@@ -311,6 +312,9 @@ def _insert_source(\n                 )\n         else:\n             wire_source = LocalFile(str(local))\n+            if source_format is None:\n+                # the daemon's copy of the file keeps only the last extension of its name ('.gz' for 'data.csv.gz')\n+                source_format = infer_source_format(source)\n         return self._dispatch(\n             'insert_source',\n             {"
+  },
+  {
+   "filename": "pixeltable/io/table_data_conduit.py",
+   "status": "modified",
+   "additions": 42,
+   "deletions": 6,
+   "patch": "@@ -5,6 +5,8 @@\n import logging\n import os\n import sys\n+import urllib.parse\n+import urllib.request\n from dataclasses import dataclass, field, fields\n from pathlib import Path\n from typing import TYPE_CHECKING, Any, Iterable, Iterator, Literal, Sequence, cast\n@@ -43,6 +45,39 @@\n     from pixeltable.api import RowData, TableDataSource\n \n \n+def _source_name_suffix(source: str) -> str:\n+    \"\"\"Return the lowercase extension of the file name in source, a local path or URL.\n+\n+    Directory names, URL queries, and URL fragments are ignored. One trailing compression suffix (.gz, .bz2, .xz,\n+    .zst, .zip) is stripped first, so 'data.csv.gz' yields '.csv'.\n+    \"\"\"\n+    parsed = urllib.parse.urlparse(source)\n+    if len(parsed.scheme) > 1 and parsed.path:\n+        name_path = urllib.parse.unquote(urllib.request.url2pathname(parsed.path))\n+    else:\n+        name_path = source\n+    name = Path(name_path).name.lower()\n+    for compression in ('.gz', '.bz2', '.xz', '.zst', '.zip'):\n+        if name.endswith(compression):\n+            name = name[: -len(compression)]\n+            break\n+    return Path(name).suffix\n+\n+\n+def infer_source_format(source: str) -> Literal['csv', 'excel', 'parquet', 'json'] | None:\n+    \"\"\"Return the format implied by the file name in source, a local path or URL, or None if it implies none.\"\"\"\n+    suffix = _source_name_suffix(source)\n+    if suffix == '.csv':\n+        return 'csv'\n+    if suffix in ('.xls', '.xlsx', '.xlsm', '.xlsb'):\n+        return 'excel'\n+    if suffix in ('.json', '.jsonl'):\n+        return 'json'\n+    if suffix in ('.parquet', '.pq', '.parq'):\n+        return 'parquet'\n+    return None\n+\n+\n def _invalid_value_detail(e: TypeError, val: Any, col_type: ts.ColumnType) -> tuple[str, excs.GuideTopic | None]:\n     \"\"\"Return the detail of the error for val, which col_type refuses with e, and the guide that explains it.\"\"\"\n     msg = str(e)\n@@ -115,15 +150,16 @@ def create(\n             return PandasTableDataConduit.from_tds(tds)\n         if HFTableDataConduit.is_applicable(tds):\n             return HFTableDataConduit.from_tds(tds)\n-        if tds.source_format == 'csv' or (isinstance(tds.source, str) and '.csv' in tds.source.lower()):\n+        file_format = tds.source_format\n+        if file_format is None and isinstance(tds.source, str):\n+            file_format = infer_source_format(tds.source)\n+        if file_format == 'csv':\n             return CSVTableDataConduit.from_tds(tds)\n-        if tds.source_format == 'excel' or (isinstance(tds.source, str) and '.xls' in tds.source.lower()):\n+        if file_format == 'excel':\n             return ExcelTableDataConduit.from_tds(tds)\n-        if tds.source_format == 'json' or (isinstance(tds.source, str) and '.json' in tds.source.lower()):\n+        if file_format == 'json':\n             return JsonTableDataConduit.from_tds(tds)\n-        if tds.source_format == 'parquet' or (\n-            isinstance(tds.source, str) and any(s in tds.source.lower() for s in ['.parquet', '.pq', '.parq'])\n-        ):\n+        if file_format == 'parquet':\n             return ParquetTableDataConduit.from_tds(tds)\n         if tds.is_rowdata_structure(tds.source) or isinstance(tds.source, Iterator):\n             return RowDataTableDataConduit.from_tds(tds)"
+  },
+  {
+   "filename": "tests/io/test_import.py",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 0,
+   "patch": "@@ -1,3 +1,4 @@\n+import gzip\n import json\n from pathlib import Path\n \n@@ -134,6 +135,36 @@ def test_insert_json(self, db_root: DatabaseRoot, sample_file_server: SampleFile\n         t2.insert(jeopardy)\n         assert t2.count() == 20000\n \n+    @pytest.mark.parametrize('directory', ['import', 'import.csv'])\n+    def test_insert_json_with_explicit_format(self, db_root: DatabaseRoot, tmp_path: Path, directory: str) -> None:\n+        source_dir = tmp_path / directory\n+        source_dir.mkdir()\n+        source = source_dir / 'data.json'\n+        source.write_text('[{\"value\": 1}, {\"value\": 2}]', encoding='utf-8')\n+\n+        table = pxt.create_table(db_root.make_catalog_path('json_rows'), {'value': pxt.Int})\n+        table.insert(source, source_format='json')\n+        assert [row['value'] for row in table.order_by(table.value).collect()] == [1, 2]\n+\n+    @pytest.mark.parametrize('directory', ['import', 'import.csv'])\n+    def test_insert_json_inferred_from_filename(self, db_root: DatabaseRoot, tmp_path: Path, directory: str) -> None:\n+        source_dir = tmp_path / directory\n+        source_dir.mkdir()\n+        source = source_dir / 'data.json'\n+        source.write_text('[{\"value\": 1}, {\"value\": 2}]', encoding='utf-8')\n+\n+        table = pxt.create_table(db_root.make_catalog_path('json_inferred'), {'value': pxt.Int})\n+        table.insert(source)\n+        assert [row['value'] for row in table.order_by(table.value).collect()] == [1, 2]\n+\n+        # pandas.read_csv decompresses one trailing compression suffix; inference must still see .csv\n+        gz_path = source_dir / 'data.csv.gz'\n+        with gzip.open(gz_path, 'wt', encoding='utf-8') as fh:\n+            fh.write('value\\n1\\n2\\n')\n+        gz_table = pxt.create_table(db_root.make_catalog_path('csv_gz'), {'value': pxt.Int})\n+        gz_table.insert(gz_path)\n+        assert [row['value'] for row in gz_table.order_by(gz_table.value).collect()] == [1, 2]\n+\n     def test_insert_file_reader_options(self, db_root: DatabaseRoot, tmp_path: Path) -> None:\n         \"\"\"A file source's reader options (kwargs) and schema_overrides are honored, including for a table\n         with a media column.\"\"\""
+  }
+ ],
+ "test_files": [
+  "tests/io/test_import.py"
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "Tencent/WeKnora",
+ "number": 6744,
+ "url": "https://github.com/Tencent/WeKnora/pull/6744",
+ "title": "fix(feishu): keep wiki shortcut dedup when an unrelated listing fails",
+ "merged_at": "2026-12-26T17:07:01Z",
+ "files": [
+  {
+   "filename": "internal/datasource/connector/feishu/wiki/connector.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 5,
+   "patch": "@@ -315,24 +315,24 @@ func (o *wikiOps) spaceDirPrefix(ctx context.Context, client *core.Client, space\n func (o *wikiOps) List(ctx context.Context, client *core.Client, resourceID string) ([]core.WikiNode, error, error) {\n \tspaceID, nodeToken := parseWikiResourceID(resourceID)\n \tnodes, err := client.ListWikiNodesWithShortcuts(ctx, spaceID, nodeToken)\n+\tvar partial *core.PartialWikiNodeListError\n \tif err != nil {\n \t\tif nodeToken != \"\" && errors.Is(err, datasource.ErrResourceNotFound) {\n \t\t\tlogger.Warnf(ctx, \"[Feishu] selected wiki node %s has been deleted, skipping: %v\", resourceID, err)\n \t\t\treturn nil, &core.SelectedResourceDeletedError{Token: nodeToken, Cause: err}, nil\n \t\t}\n-\t\tvar partial *core.PartialWikiNodeListError\n \t\tif !errors.As(err, &partial) {\n \t\t\t// Total listing failure: nothing usable — abort the sync.\n \t\t\treturn nodes, nil, err\n \t\t}\n \t\t// Partial listing: nodes are still usable; the failed sub-trees are\n \t\t// surfaced via ListFailureItems, and the sync continues.\n \t}\n-\t// On a partial listing the original's descendants may be missing even\n-\t// when the original node itself is present. Keep the accessible shortcut.\n-\tif err == nil {\n-\t\tnodes = filterShortcutSubtrees(nodes)\n+\tvar failures []core.WikiNodeListFailure\n+\tif partial != nil {\n+\t\tfailures = partial.Failures\n \t}\n+\tnodes = filterShortcutSubtrees(nodes, failures...)\n \to.prepareDirPaths(nodes, o.spaceDirPrefix(ctx, client, spaceID))\n \tif err != nil {\n \t\treturn nodes, err, nil"
+  },
+  {
+   "filename": "internal/datasource/connector/feishu/wiki/paths.go",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 4,
+   "patch": "@@ -16,17 +16,25 @@ import (\n // the new folder through the existing update=delete+recreate path.\n \n // filterShortcutSubtrees drops only shortcuts whose original subtree is also\n-// in this complete listing. Never follow origins outside the selected scope:\n-// the shortcut can be the only accessible copy of a document.\n-func filterShortcutSubtrees(nodes []core.WikiNode) []core.WikiNode {\n+// completely listed. Never follow origins outside the selected scope: the\n+// shortcut can be the only accessible copy of a document. The same applies to\n+// an original with a listing failure at or below it, as its descendants may be\n+// missing; failures elsewhere in the tree do not affect the dedup.\n+func filterShortcutSubtrees(nodes []core.WikiNode, failures ...core.WikiNodeListFailure) []core.WikiNode {\n \tbyToken := make(map[string]core.WikiNode, len(nodes))\n \tfor _, n := range nodes {\n \t\tbyToken[n.NodeToken] = n\n \t}\n+\tincomplete := make(map[string]bool)\n+\tfor _, f := range failures {\n+\t\tfor token := f.Node.NodeToken; token != \"\" && !incomplete[token]; token = byToken[token].ParentNodeID {\n+\t\t\tincomplete[token] = true\n+\t\t}\n+\t}\n \tredundant := make(map[string]bool)\n \tfor _, n := range nodes {\n \t\torigin, ok := byToken[n.OriginNodeID]\n-\t\tif n.NodeType != \"shortcut\" || !ok || origin.NodeType == \"shortcut\" {\n+\t\tif n.NodeType != \"shortcut\" || !ok || origin.NodeType == \"shortcut\" || incomplete[origin.NodeToken] {\n \t\t\tcontinue\n \t\t}\n \t\tif n.OriginSpaceID != \"\" && origin.SpaceID != \"\" && n.OriginSpaceID != origin.SpaceID {"
+  },
+  {
+   "filename": "internal/datasource/connector/feishu/wiki/paths_regression_test.go",
+   "status": "modified",
+   "additions": 49,
+   "deletions": 0,
+   "patch": "@@ -145,3 +145,52 @@ func TestWikiPartialListingKeepsAccessibleShortcut(t *testing.T) {\n \trequire.Contains(t, fetched, \"shortcut\")\n \trequire.Contains(t, fetched, \"child\", \"a failed origin subtree must not suppress the accessible copy\")\n }\n+\n+func TestWikiUnrelatedListFailureKeepsShortcutDeduped(t *testing.T) {\n+\torigin := fileNode(\"origin\", \"origin.pdf\")\n+\tshortcut := fileNode(\"shortcut\", \"origin.pdf\", func(n *core.WikiNode) {\n+\t\tn.NodeType = \"shortcut\"\n+\t\tn.OriginNodeID = \"origin\"\n+\t})\n+\tother := fileNode(\"other\", \"other.pdf\", func(n *core.WikiNode) { n.HasChild = true })\n+\tserver, cfg := fakeFeishuHierarchy([]core.WikiNode{origin, shortcut, other}, nil, \"other\")\n+\tdefer server.Close()\n+\titems, _, err := NewConnector(core.RegionFeishu).FetchIncremental(\n+\t\tcontext.Background(), makeConfig(cfg, []string{\"space1\"}), nil)\n+\trequire.NoError(t, err)\n+\tvar fetched []string\n+\tfor _, item := range items {\n+\t\tif item.Metadata[\"error\"] == \"\" {\n+\t\t\tfetched = append(fetched, item.ExternalID)\n+\t\t}\n+\t}\n+\trequire.ElementsMatch(t, []string{\"origin\", \"other\"}, fetched)\n+}\n+\n+func TestWikiNestedListFailureUnderOriginKeepsShortcut(t *testing.T) {\n+\torigin := fileNode(\"origin\", \"origin.pdf\", func(n *core.WikiNode) { n.HasChild = true })\n+\tshortcut := fileNode(\"shortcut\", \"origin.pdf\", func(n *core.WikiNode) {\n+\t\tn.NodeType = \"shortcut\"\n+\t\tn.OriginNodeID = \"origin\"\n+\t\tn.HasChild = true\n+\t})\n+\tserver, cfg := fakeFeishuHierarchy([]core.WikiNode{origin, shortcut}, map[string][]core.WikiNode{\n+\t\t\"origin\": {fileNode(\"folder\", \"folder.pdf\", func(n *core.WikiNode) {\n+\t\t\tn.ParentNodeID = \"origin\"\n+\t\t\tn.HasChild = true\n+\t\t})},\n+\t\t\"shortcut\": {fileNode(\"copy\", \"copy.pdf\", func(n *core.WikiNode) { n.ParentNodeID = \"shortcut\" })},\n+\t}, \"folder\")\n+\tdefer server.Close()\n+\titems, _, err := NewConnector(core.RegionFeishu).FetchIncremental(\n+\t\tcontext.Background(), makeConfig(cfg, []string{\"space1\"}), nil)\n+\trequire.NoError(t, err)\n+\tvar fetched []string\n+\tfor _, item := range items {\n+\t\tif item.Metadata[\"error\"] == \"\" {\n+\t\t\tfetched = append(fetched, item.ExternalID)\n+\t\t}\n+\t}\n+\trequire.Contains(t, fetched, \"shortcut\")\n+\trequire.Contains(t, fetched, \"copy\", \"an incomplete origin subtree must not suppress the accessible copy\")\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/datasource/connector/feishu/wiki/paths_regression_test.go"
+ ]
+}

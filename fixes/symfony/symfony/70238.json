@@ -1,0 +1,26 @@
+{
+ "repo": "symfony/symfony",
+ "number": 70238,
+ "url": "https://github.com/symfony/symfony/pull/70238",
+ "title": "[Serializer] Fix decoding adjacent CDATA sections with libxml 2.14+",
+ "merged_at": "2026-12-26T14:33:44Z",
+ "files": [
+  {
+   "filename": "src/Symfony/Component/Serializer/Encoder/XmlEncoder.php",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 2,
+   "patch": "@@ -312,8 +312,15 @@ private function parseXmlValue(\\DOMNode $node, array $context = []): array|strin\n             return $node->nodeValue;\n         }\n \n-        if (1 === $node->childNodes->length && \\in_array($node->firstChild->nodeType, [\\XML_TEXT_NODE, \\XML_CDATA_SECTION_NODE], true)) {\n-            return $node->firstChild->nodeValue;\n+        if (\\in_array($node->firstChild->nodeType, [\\XML_TEXT_NODE, \\XML_CDATA_SECTION_NODE], true)) {\n+            $next = $node->firstChild->nextSibling;\n+            while ($next && $this->continuesCdataSection($next)) {\n+                $next = $next->nextSibling;\n+            }\n+\n+            if (!$next) {\n+                return $node->textContent;\n+            }\n         }\n \n         $value = [];\n@@ -323,6 +330,12 @@ private function parseXmlValue(\\DOMNode $node, array $context = []): array|strin\n                 continue;\n             }\n \n+            if ($this->continuesCdataSection($subnode)) {\n+                $value[$subnode->nodeName][array_key_last($value[$subnode->nodeName])] .= $subnode->nodeValue;\n+\n+                continue;\n+            }\n+\n             $val = $this->parseXml($subnode, $context);\n \n             if ('item' === $subnode->nodeName && isset($val['@key'])) {\n@@ -342,6 +355,15 @@ private function parseXmlValue(\\DOMNode $node, array $context = []): array|strin\n         return $value;\n     }\n \n+    /**\n+     * Checks if a CDATA section directly follows another one; libxml merged such sections before version 2.14.\n+     */\n+    private function continuesCdataSection(\\DOMNode $node): bool\n+    {\n+        return \\XML_CDATA_SECTION_NODE === $node->nodeType\n+            && \\XML_CDATA_SECTION_NODE === $node->previousSibling?->nodeType;\n+    }\n+\n     private function addXmlNamespaces(array $data, \\DOMNode $node, \\DOMDocument $document): array\n     {\n         if (\\extension_loaded('simplexml')) {"
+  },
+  {
+   "filename": "src/Symfony/Component/Serializer/Tests/Encoder/XmlEncoderTest.php",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -466,6 +466,27 @@ public function testDecodeCdataWrapping()\n         $this->assertEquals($expected, $this->encoder->decode($xml, 'xml'));\n     }\n \n+    public function testCdataSectionEndsAreKept()\n+    {\n+        $data = ['body' => 'if (a[b[0]]>1) {}', 'title' => ['@lang' => 'en', '#' => '<a>]]>]]>'], 'mixed' => ['#' => ']]>', 'b' => 'two']];\n+\n+        $xml = $this->encoder->encode($data, 'xml');\n+\n+        $this->assertSame('<?xml version=\"1.0\"?>'.\"\\n\".'<response><body><![CDATA[if (a[b[0]]]]><![CDATA[>1) {}]]></body><title lang=\"en\"><![CDATA[<a>]]]]><![CDATA[>]]]]><![CDATA[>]]></title><mixed><![CDATA[]]]]><![CDATA[>]]><b>two</b></mixed></response>'.\"\\n\", $xml);\n+        $this->assertSame(['body' => $data['body'], 'title' => $data['title'], 'mixed' => ['#cdata-section' => ']]>', 'b' => 'two']], $this->encoder->decode($xml, 'xml'));\n+        $this->assertSame(']]>', $this->encoder->decode($this->encoder->encode(']]>', 'xml'), 'xml'));\n+    }\n+\n+    public function testDecodeAdjacentCdataSections()\n+    {\n+        $xml = '<root><a><![CDATA[one]]> <![CDATA[two]]></a><b><![CDATA[one]]><c/><![CDATA[two]]><![CDATA[three]]></b></root>';\n+\n+        $this->assertSame([\n+            'a' => 'onetwo',\n+            'b' => ['#cdata-section' => ['one', 'twothree'], 'c' => ''],\n+        ], $this->encoder->decode($xml, 'xml'));\n+    }\n+\n     public function testCarriageReturnsAreKept()\n     {\n         $data = ['plain' => \"Paul\\r\\nMartha\", 'special' => \"Paul &\\r\\n<Martha>\\r\"];"
+  }
+ ],
+ "test_files": [
+  "src/Symfony/Component/Serializer/Tests/Encoder/XmlEncoderTest.php"
+ ]
+}

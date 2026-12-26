@@ -1,0 +1,26 @@
+{
+ "repo": "gptme/gptme-contrib",
+ "number": 3912,
+ "url": "https://github.com/gptme/gptme-contrib/pull/3912",
+ "title": "fix(sessions): avoid flagging plain status journals in smell score",
+ "merged_at": "2026-12-26T16:24:29Z",
+ "files": [
+  {
+   "filename": "packages/gptme-session-records/src/gptme_session_records/smell.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 2,
+   "patch": "@@ -139,7 +139,7 @@\n     (\n         \"parallelism\",\n         3,\n-        r\"\\bthe (?:answer|question|problem|point|issue) (?:isn(?:'t| not)|is not) .{1,40}?[,.] it(?:'s| is)\\b\",\n+        r\"\\bthe (?:answer|question|problem|point|issue) (?:isn(?:'t| not)|is not) [^.!?\\n]{1,40}?, it(?:'s| is)\\b\",\n         \"the answer isn't X, it's Y\",\n     ),\n     (\n@@ -183,6 +183,9 @@\n # density metric like em-dash abuse rather than a phrase pattern.\n _STACCATO_MAX_WORDS = 6  # a sentence this short or shorter is \"punchy\"\n _STACCATO_MIN_RUN = 3  # this many short sentences in a row = one staccato run\n+# A single three-sentence status signoff (\"Tests pass. CI is green. Merged the\n+# PR.\") in a short journal is not a recurring staccato cadence.\n+_STACCATO_MIN_RUNS = 2\n # Cadence needs a passage to be meaningful. On a short status note (\"Tests pass.\n # CI is green. Merged the PR.\") one three-sentence run is the whole text, so the\n # per-1000-words normalisation would saturate the score at the \"heavy LLM voice\"\n@@ -481,7 +484,7 @@ def detect_smells(text: str, *, em_dash_tolerance: float = 1.0) -> dict:\n     staccato_runs = (\n         _count_staccato_runs(text) if _prose_word_count(text) >= _STACCATO_MIN_PROSE_WORDS else 0\n     )\n-    if staccato_runs:\n+    if staccato_runs >= _STACCATO_MIN_RUNS:\n         weighted_total += staccato_runs * 2  # moderate-confidence tell\n         hits.append(\n             {"
+  },
+  {
+   "filename": "packages/gptme-sessions/tests/test_smell.py",
+   "status": "modified",
+   "additions": 44,
+   "deletions": 2,
+   "patch": "@@ -194,17 +194,59 @@ def test_short_status_note_is_not_staccato():\n \n \n def test_staccato_cadence_flagged_in_long_prose():\n-    \"\"\"A clipped passage inside a real journal still registers once.\"\"\"\n+    \"\"\"Recurring clipped passages inside a real journal still register.\"\"\"\n     text = (\n         \"The first paragraph explains the change in enough words to sound like \"\n         \"ordinary engineering prose about a cache fix. \"\n         * 6\n         + \"It had no preference for symmetry. No aesthetic prior. No instinct to \"\n         \"preserve harmony. \"\n+        + \"Then the middle paragraph returns to ordinary sentences of a normal length. \"\n+        + \"No fallback existed. No retry fired. No alert went out. \"\n         + \"Then the closing paragraph returns to ordinary sentences of a normal length.\"\n     )\n     report = detect_smells(text)\n-    assert report[\"by_category\"].get(\"staccato\") == 1\n+    assert report[\"by_category\"].get(\"staccato\") == 2\n+\n+\n+def test_lone_staccato_run_in_short_journal_is_not_flagged(tmp_path: Path):\n+    \"\"\"A single three-sentence status signoff in a short journal is not staccato.\"\"\"\n+    body = (\n+        \"We changed the loader so that it reads the config file once and \"\n+        \"caches the parsed result for later calls in the same process. \"\n+        * 5\n+        + \"Tests pass. CI is green. Merged the PR.\"\n+    )\n+    report = detect_smells(body)\n+    assert \"staccato\" not in report[\"by_category\"]\n+    assert report[\"weighted_score\"] == 0.0\n+    journal = tmp_path / \"status.md\"\n+    journal.write_text(body, encoding=\"utf-8\")\n+    assert compute_smell_score(journal) == 0.0\n+\n+\n+def test_negative_parallelism_does_not_cross_sentence_boundary(tmp_path: Path):\n+    \"\"\"Two plain status sentences must not match 'the answer isn't X, it's Y'.\"\"\"\n+    for plain in (\n+        \"The issue is not fixed yet. It is tracked in the follow-up.\",\n+        \"The issue isn't fixed yet. It's tracked in the follow-up.\",\n+    ):\n+        report = detect_smells(plain)\n+        assert \"parallelism\" not in report[\"by_category\"], plain\n+        assert report[\"weighted_score\"] == 0.0, plain\n+    journal = tmp_path / \"plain.md\"\n+    journal.write_text(\n+        \"The issue is not fixed yet. It is tracked in the follow-up.\",\n+        encoding=\"utf-8\",\n+    )\n+    assert compute_smell_score(journal) == 0.0\n+    # Comma-separated negative parallelism still fires.\n+    for smelly in (\n+        \"The answer isn't speed, it's clarity.\",\n+        \"The problem is not memory, it is latency.\",\n+    ):\n+        labels = {h[\"label\"] for h in detect_smells(smelly)[\"hits\"]}\n+        assert \"the answer isn't X, it's Y\" in labels, smelly\n \n \n def test_section_boundaries_reset_staccato_streak():"
+  }
+ ],
+ "test_files": [
+  "packages/gptme-sessions/tests/test_smell.py"
+ ]
+}

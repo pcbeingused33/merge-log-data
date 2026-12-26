@@ -1,0 +1,41 @@
+{
+ "repo": "MacPaw/portable-memory",
+ "number": 52,
+ "url": "https://github.com/MacPaw/portable-memory/pull/52",
+ "title": "fix(claude): keep files that share a name in different directories",
+ "merged_at": "2026-12-26T19:06:32Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -53,6 +53,10 @@ independent of the on-disk **format** version (`format` in the manifest).\n - **Importing a bundle whose manifest lacks required fields raised a bare `TypeError`**, which\n   `mem render` and `mem push` printed as a traceback. `BundleImporter` now raises a `ValueError`\n   that carries the same diagnosis, and the command exits 2 with the message.\n+- **`mem ingest --from claude` lost files that share a name.** The episode id was only the\n+  frontmatter `name` or the file name, so the `MEMORY.md` of two project directories became one\n+  episode in the bundle. `ClaudeAdapter` now uses the file path as the id of files that would\n+  share one (`app/memory/MEMORY`); every other id is unchanged.\n \n ### Specification\n "
+  },
+  {
+   "filename": "portable_memory/adapters/claude.py",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 0,
+   "patch": "@@ -19,6 +19,7 @@\n \n import os\n import uuid\n+from collections import Counter\n from datetime import datetime, timezone\n from typing import Any\n \n@@ -39,6 +40,7 @@ def parse_episodes(files: Any) -> list[PortableEpisode]:\n             ep = _map_file(path, content)\n             if ep is not None:\n                 episodes.append(ep)\n+        _separate_shared_ids(episodes)\n         return episodes\n \n \n@@ -115,6 +117,23 @@ def _map_file(path: str, content: str) -> PortableEpisode | None:\n     )\n \n \n+def _separate_shared_ids(episodes: list[PortableEpisode]) -> None:\n+    \"\"\"Use the file path as the id of files that would otherwise share one.\n+\n+    Every project directory has a ``MEMORY.md``, and a store keeps one episode per id. Repeats\n+    because a path can equal the id of another file (``a.md`` next to ``sub/a.md``).\n+    \"\"\"\n+    while True:\n+        counts = Counter(ep.id for ep in episodes)\n+        shared = [(ep, path_id) for ep in episodes\n+                  if counts[ep.id] > 1 and ep.source_id\n+                  and (path_id := ep.source_id.removesuffix(\".md\")) != ep.id]\n+        if not shared:\n+            return\n+        for ep, path_id in shared:\n+            ep.id = path_id\n+\n+\n def _split_frontmatter(content: str) -> tuple[dict[str, str], str]:\n     \"\"\"Parse a leading ``---`` YAML frontmatter block into a flat dict (nested keys as\n     ``parent.child``) + the remaining body. Returns ({}, content) when there is none."
+  },
+  {
+   "filename": "tests/test_adapters_openai_claude.py",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -113,6 +113,33 @@ def test_claude_accepts_tuples_and_dict():\n     assert len(from_dict) == 1 and from_dict[0].id == \"b\"\n \n \n+def test_claude_files_sharing_a_name_keep_distinct_ids():\n+    eps = ClaudeAdapter.parse_episodes([\n+        (\"app/memory/MEMORY.md\", \"# app index\"),\n+        (\"app/memory/testing.md\", \"---\\nname: testing\\n---\\nUse pytest.\\n\"),\n+        (\"site/memory/MEMORY.md\", \"# site index\"),\n+        (\"site/memory/tests.md\", \"---\\nname: testing\\n---\\nUse vitest.\\n\"),\n+        (\"site/memory/deploy.md\", \"Deploys on Friday.\"),\n+    ])\n+    assert {e.id: e.details for e in eps} == {\n+        \"app/memory/MEMORY\": \"# app index\",\n+        \"app/memory/testing\": \"Use pytest.\",\n+        \"site/memory/MEMORY\": \"# site index\",\n+        \"site/memory/tests\": \"Use vitest.\",\n+        \"deploy\": \"Deploys on Friday.\",  # no clash, id unchanged\n+    }\n+\n+\n+def test_claude_path_id_does_not_clash_with_another_file():\n+    # \"a\" and \"b\" share a name; the path id \"a\" is also the default id of \"sub/a.md\".\n+    eps = ClaudeAdapter.parse_episodes([\n+        (\"a.md\", \"---\\nname: testing\\n---\\none\\n\"),\n+        (\"b.md\", \"---\\nname: testing\\n---\\ntwo\\n\"),\n+        (\"sub/a.md\", \"three\"),\n+    ])\n+    assert {e.id: e.details for e in eps} == {\"a\": \"one\", \"b\": \"two\", \"sub/a\": \"three\"}\n+\n+\n def test_claude_no_frontmatter():\n     eps = ClaudeAdapter.parse_episodes([{\"path\": \"notes.md\", \"content\": \"Just a plain note.\"}])\n     assert eps[0].details == \"Just a plain note.\""
+  },
+  {
+   "filename": "tests/test_cli.py",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 0,
+   "patch": "@@ -68,6 +68,20 @@ def test_ingest_openai_and_claude_dir(tmp_path, capsys):\n     assert \"2 episodes\" in capsys.readouterr().out\n \n \n+def test_ingest_claude_dir_keeps_files_with_the_same_name(tmp_path, capsys):\n+    for project in (\"app\", \"site\"):\n+        mem = tmp_path / \"projects\" / project / \"memory\"\n+        mem.mkdir(parents=True)\n+        (mem / \"MEMORY.md\").write_text(f\"# {project} index\\n\", encoding=\"utf-8\")\n+    out = tmp_path / \"c.mem\"\n+    assert main([\"ingest\", \"--from\", \"claude\", str(tmp_path / \"projects\"), \"--out\", str(out)]) == 0\n+    assert \"2 episodes\" in capsys.readouterr().out\n+\n+    assert main([\"inspect\", str(out)]) == 0\n+    o = capsys.readouterr().out\n+    assert \"episode: 2\" in o and \"integrity:   OK\" in o\n+\n+\n def test_validate_detects_tampering(tmp_path, capsys):\n     out = tmp_path / \"t.mem\"\n     src = tmp_path / \"e.txt\""
+  }
+ ],
+ "test_files": [
+  "tests/test_adapters_openai_claude.py",
+  "tests/test_cli.py"
+ ]
+}
