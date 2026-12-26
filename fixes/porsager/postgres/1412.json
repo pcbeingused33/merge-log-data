@@ -1,0 +1,34 @@
+{
+ "repo": "porsager/postgres",
+ "number": 1412,
+ "url": "https://github.com/porsager/postgres/pull/1412",
+ "title": "fix: clear subscribe reconnect timer on sql.end()",
+ "merged_at": "2026-12-26T11:12:50Z",
+ "files": [
+  {
+   "filename": "src/subscribe.js",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 1,
+   "patch": "@@ -17,6 +17,8 @@ export default function Subscribe(postgres, options) {\n     , current = null\n     , ended = false\n     , retries = 0\n+    , timer = null\n+    , wake = null\n \n   const sql = subscribe.sql = postgres({\n     ...options,\n@@ -44,6 +46,7 @@ export default function Subscribe(postgres, options) {\n \n   sql.end = async() => {\n     ended = true\n+    timer && (timers.clearTimeout(timer), timer = null, wake())\n     current && await current.finish()\n     return end()\n   }\n@@ -81,8 +84,17 @@ export default function Subscribe(postgres, options) {\n   }\n \n   function restart() {\n+    if (timer)\n+      return\n+\n     const delay = Math.min(100 * 2 ** retries++, 10000)\n-    connection = new Promise(r => timers.setTimeout(r, retries === 1 ? 0 : delay)).then(() => ended || init()).then(\n+    connection = new Promise(r => {\n+      wake = r\n+      timer = timers.setTimeout(() => {\n+        timer = null\n+        r()\n+      }, retries === 1 ? 0 : delay)\n+    }).then(() => ended || init()).then(\n       x => {\n         retries = 0\n         ended || subscribers.forEach(event => event.forEach(({ onsubscribe }) => onsubscribe()))"
+  },
+  {
+   "filename": "tests/unit/index.js",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -1,6 +1,6 @@\n import { t } from '../test.js'\n \n-t.ready = Promise.all(['protocol', 'socket', 'types', 'build', 'errors', 'pool', 'options', 'cancel', 'lookup', 'params'].map(area =>\n+t.ready = Promise.all(['protocol', 'socket', 'types', 'build', 'errors', 'pool', 'options', 'cancel', 'lookup', 'params', 'subscribe'].map(area =>\n   import('./' + area + '.js').catch(error =>\n     t(area + ' loads', async() => { throw error })\n   )"
+  },
+  {
+   "filename": "tests/unit/subscribe.js",
+   "status": "added",
+   "additions": 83,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,83 @@\n+import { EventEmitter } from 'node:events'\n+import { t } from '../test.js'\n+import Subscribe from '../../src/subscribe.js'\n+import { Clock } from '../sim/net.js'\n+\n+t('sql.end() clears a pending subscribe reconnect timer', async() => {\n+  const { clock, server, subscribe } = setup()\n+  await subscribe('*', () => {}, () => {}, () => {})\n+  server.query = offline\n+  server.onclose()\n+  await clock.run(10)\n+  const before = clock.pending\n+  await subscribe.sql.end()\n+  return ['1,0', before + ',' + clock.pending]\n+})\n+\n+t('sql.end() settles a subscribe waiting for the reconnect', async() => {\n+  const { clock, server, subscribe } = setup()\n+  await subscribe('*', () => {}, () => {}, () => {})\n+  server.query = offline\n+  server.onclose()\n+  await clock.run(10)\n+  let settled = false\n+  subscribe('insert', () => {}).finally(() => settled = true)\n+  await new Promise(setImmediate)\n+  const before = settled\n+  await subscribe.sql.end()\n+  await new Promise(setImmediate)\n+  return ['false,true,0', before + ',' + settled + ',' + clock.pending]\n+})\n+\n+t('A subscribe waiting for the reconnect settles when the connection closes during the attempt', async() => {\n+  const { clock, server, subscribe } = setup()\n+  let settled = false\n+    , waiting = null\n+\n+  await subscribe('*', () => {}, () => {}, () => {\n+    waiting || (waiting = subscribe('insert', () => {}).finally(() => settled = true))\n+  })\n+  server.query = () => {\n+    server.query = online\n+    server.onclose()\n+    return offline()\n+  }\n+  server.onclose()\n+  await clock.run(1000)\n+  await subscribe.sql.end()\n+  return ['true,true,0', !!waiting + ',' + settled + ',' + clock.pending]\n+})\n+\n+function setup() {\n+  const clock = Clock()\n+      , server = { query: online, onclose: null }\n+\n+  const subscribe = Subscribe(options => {\n+    server.onclose = options.onclose\n+    return {\n+      unsafe: () => server.query(),\n+      end: async() => {},\n+      close: async() => {}\n+    }\n+  }, {\n+    publications: 'pub',\n+    timers: clock.timers\n+  })\n+\n+  return { clock, server, subscribe }\n+}\n+\n+function offline() {\n+  return Promise.reject(new Error('offline'))\n+}\n+\n+function online() {\n+  const query = Promise.resolve()\n+  query.watch = () => {}\n+  query.writable = async() => Object.assign(new EventEmitter(), {\n+    destroyed: true,\n+    writable: false,\n+    end: () => {}\n+  })\n+  return query\n+}"
+  }
+ ],
+ "test_files": [
+  "tests/unit/index.js",
+  "tests/unit/subscribe.js"
+ ]
+}

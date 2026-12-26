@@ -1,0 +1,47 @@
+{
+ "repo": "nextlevelbuilder/goclaw",
+ "number": 1862,
+ "url": "https://github.com/nextlevelbuilder/goclaw/pull/1862",
+ "title": "fix(agent): truncate user messages and log excerpts on UTF-8 rune boundaries",
+ "merged_at": "2026-12-26T07:16:42Z",
+ "files": [
+  {
+   "filename": "internal/agent/inject.go",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 5,
+   "patch": "@@ -52,8 +52,8 @@ func (l *Loop) processInjectedMessage(injected InjectedMessage, emitRun func(Age\n \tif maxChars <= 0 {\n \t\tmaxChars = config.DefaultMaxMessageChars\n \t}\n-\tif len(content) > maxChars {\n-\t\tcontent = content[:maxChars] + \"\\n[Message truncated]\"\n+\tif truncated, ok := truncateRunes(content, maxChars); ok {\n+\t\tcontent = truncated + \"\\n[Message truncated]\"\n \t}\n \n \t// Wrap with context hint so LLM knows this is a mid-run follow-up\n@@ -100,10 +100,33 @@ func (l *Loop) drainInjectChannel(ch <-chan InjectedMessage, emitRun func(AgentE\n \t}\n }\n \n+// truncateRunes truncates s to at most maxRunes Unicode runes without splitting\n+// multi-byte UTF-8 sequences. Returns the (possibly truncated) string and whether\n+// truncation occurred.\n+func truncateRunes(s string, maxRunes int) (string, bool) {\n+\tif maxRunes <= 0 {\n+\t\tif s == \"\" {\n+\t\t\treturn \"\", false\n+\t\t}\n+\t\treturn \"\", true\n+\t}\n+\tif len(s) <= maxRunes {\n+\t\treturn s, false\n+\t}\n+\tcount := 0\n+\tfor i := range s {\n+\t\tif count == maxRunes {\n+\t\t\treturn s[:i], true\n+\t\t}\n+\t\tcount++\n+\t}\n+\treturn s, false\n+}\n+\n // truncateForLog truncates a string for log/event payloads.\n func truncateForLog(s string, maxLen int) string {\n-\tif len(s) <= maxLen {\n-\t\treturn s\n+\tif truncated, ok := truncateRunes(s, maxLen); ok {\n+\t\treturn truncated + \"...\"\n \t}\n-\treturn s[:maxLen] + \"...\"\n+\treturn s\n }"
+  },
+  {
+   "filename": "internal/agent/inject_and_misc_test.go",
+   "status": "modified",
+   "additions": 88,
+   "deletions": 0,
+   "patch": "@@ -1,8 +1,10 @@\n package agent\n \n import (\n+\t\"context\"\n \t\"strings\"\n \t\"testing\"\n+\t\"unicode/utf8\"\n \n \t\"github.com/nextlevelbuilder/goclaw/internal/config\"\n )\n@@ -35,6 +37,30 @@ func TestTruncateForLog_TruncatesLongString(t *testing.T) {\n \t}\n }\n \n+func TestTruncateForLog_MultiByteUTF8(t *testing.T) {\n+\t// 5 CJK runes = 15 bytes; maxLen 5 should NOT truncate.\n+\texact := \"你好世界啊\"\n+\tif got := truncateForLog(exact, 5); got != exact {\n+\t\tt.Errorf(\"truncateForLog(%q, 5) = %q, want unchanged\", exact, got)\n+\t}\n+\n+\t// 10 CJK runes = 30 bytes; maxLen 4 must keep 4 valid runes + \"...\".\n+\tlong := \"你好世界啊你好世界啊\"\n+\tgot := truncateForLog(long, 4)\n+\tif !utf8.ValidString(got) {\n+\t\tt.Fatalf(\"truncateForLog produced invalid UTF-8: %q\", got)\n+\t}\n+\twant := \"你好世界...\"\n+\tif got != want {\n+\t\tt.Errorf(\"truncateForLog(%q, 4) = %q, want %q\", long, got, want)\n+\t}\n+\n+\t// Empty string stays empty.\n+\tif got := truncateForLog(\"\", 4); got != \"\" {\n+\t\tt.Errorf(\"truncateForLog(\\\"\\\", 4) = %q, want empty\", got)\n+\t}\n+}\n+\n // ─── processInjectedMessage ───────────────────────────────────────────────\n \n func TestProcessInjectedMessage_PlainMessage(t *testing.T) {\n@@ -72,6 +98,68 @@ func TestProcessInjectedMessage_TruncatesOversizedContent(t *testing.T) {\n \t}\n }\n \n+func TestProcessInjectedMessage_MultiByteUTF8Truncation(t *testing.T) {\n+\tl := &Loop{maxMessageChars: 5}\n+\n+\t// 5 CJK runes (15 bytes) fits within 5-character limit.\n+\texact := \"你好世界啊\"\n+\tres, ok := l.processInjectedMessage(InjectedMessage{Content: exact, UserID: \"u1\"}, nil)\n+\tif !ok {\n+\t\tt.Fatal(\"expected ok=true\")\n+\t}\n+\tif res.forSession.Content != exact {\n+\t\tt.Errorf(\"forSession.Content = %q, want unchanged %q\", res.forSession.Content, exact)\n+\t}\n+\n+\t// 8 emoji runes (32 bytes) exceeds limit of 5; must truncate cleanly on rune boundary.\n+\tlong := \"🚀🔥✨🎯💡🌟🎉✅\"\n+\tres, ok = l.processInjectedMessage(InjectedMessage{Content: long, UserID: \"u1\"}, nil)\n+\tif !ok {\n+\t\tt.Fatal(\"expected ok=true\")\n+\t}\n+\tif !utf8.ValidString(res.forSession.Content) {\n+\t\tt.Fatalf(\"forSession.Content contains invalid UTF-8: %q\", res.forSession.Content)\n+\t}\n+\twant := \"🚀🔥✨🎯💡\\n[Message truncated]\"\n+\tif res.forSession.Content != want {\n+\t\tt.Errorf(\"forSession.Content = %q, want %q\", res.forSession.Content, want)\n+\t}\n+}\n+\n+func TestInjectContext_MultiByteUTF8Truncation(t *testing.T) {\n+\tl := &Loop{maxMessageChars: 5}\n+\n+\t// Empty message stays empty.\n+\temptyReq := &RunRequest{Message: \"\"}\n+\tif _, err := l.injectContext(context.Background(), emptyReq); err != nil {\n+\t\tt.Fatalf(\"unexpected error: %v\", err)\n+\t}\n+\tif emptyReq.Message != \"\" {\n+\t\tt.Errorf(\"empty message changed to %q\", emptyReq.Message)\n+\t}\n+\n+\t// 5 CJK runes (15 bytes) fits within 5-character limit and must not be truncated.\n+\texactReq := &RunRequest{Message: \"你好世界啊\"}\n+\tif _, err := l.injectContext(context.Background(), exactReq); err != nil {\n+\t\tt.Fatalf(\"unexpected error: %v\", err)\n+\t}\n+\tif exactReq.Message != \"你好世界啊\" {\n+\t\tt.Errorf(\"exact-limit UTF-8 message was unexpectedly modified: %q\", exactReq.Message)\n+\t}\n+\n+\t// 8 CJK runes (24 bytes) must truncate to 5 valid runes and report 8 -> 5 characters.\n+\tlongReq := &RunRequest{Message: \"你好世界啊一二三\"}\n+\tif _, err := l.injectContext(context.Background(), longReq); err != nil {\n+\t\tt.Fatalf(\"unexpected error: %v\", err)\n+\t}\n+\tif !utf8.ValidString(longReq.Message) {\n+\t\tt.Fatalf(\"truncated req.Message contains invalid UTF-8: %q\", longReq.Message)\n+\t}\n+\tif !strings.HasPrefix(longReq.Message, \"你好世界啊\\n\\n[System: Message was truncated from 8 to 5 characters\") {\n+\t\tt.Errorf(\"unexpected truncated message: %q\", longReq.Message)\n+\t}\n+}\n+\n func TestProcessInjectedMessage_UsesDefaultMaxCharsWhenZero(t *testing.T) {\n \tl := &Loop{maxMessageChars: 0}\n \t// A short message should not be truncated even with 0 (uses default)."
+  },
+  {
+   "filename": "internal/agent/loop_context.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -7,6 +7,7 @@ import (\n \t\"log/slog\"\n \t\"os\"\n \t\"strings\"\n+\t\"unicode/utf8\"\n \n \t\"github.com/google/uuid\"\n \n@@ -421,9 +422,9 @@ func (l *Loop) injectContext(ctx context.Context, req *RunRequest) (contextSetup\n \tif maxChars <= 0 {\n \t\tmaxChars = config.DefaultMaxMessageChars\n \t}\n-\tif len(req.Message) > maxChars {\n-\t\toriginalLen := len(req.Message)\n-\t\treq.Message = req.Message[:maxChars] +\n+\tif truncated, ok := truncateRunes(req.Message, maxChars); ok {\n+\t\toriginalLen := utf8.RuneCountInString(req.Message)\n+\t\treq.Message = truncated +\n \t\t\tfmt.Sprintf(\"\\n\\n[System: Message was truncated from %d to %d characters due to size limit. \"+\n \t\t\t\t\"Please ask the user to send shorter messages or use the read_file tool for large content.]\",\n \t\t\t\toriginalLen, maxChars)"
+  },
+  {
+   "filename": "internal/agent/loop_pipeline_tool_callbacks.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 4,
+   "patch": "@@ -319,10 +319,7 @@ func (l *Loop) recordSkillUsageFromTool(ctx context.Context, req *RunRequest, tc\n \treason := \"\"\n \tif result != nil && result.IsError {\n \t\tstatus = store.SkillUsageStatusFailed\n-\t\treason = strings.TrimSpace(result.ForLLM)\n-\t\tif len(reason) > 500 {\n-\t\t\treason = reason[:500]\n-\t\t}\n+\t\treason, _ = truncateRunes(strings.TrimSpace(result.ForLLM), 500)\n \t}\n \tl.recordSkillUsage(ctx, req, name, tc.ID, \"use_skill\", status, reason, duration)\n }"
+  },
+  {
+   "filename": "internal/agent/loop_tools.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 4,
+   "patch": "@@ -52,10 +52,7 @@ func (l *Loop) processToolResult(\n \t}\n \n \tif result.IsError {\n-\t\terrMsg := result.ForLLM\n-\t\tif len(errMsg) > 200 {\n-\t\t\terrMsg = errMsg[:200] + \"...\"\n-\t\t}\n+\t\terrMsg := truncateForLog(result.ForLLM, 200)\n \t\tslog.Warn(\"tool error\", \"agent\", l.id, \"tool\", tc.Name, \"error\", errMsg)\n \t}\n "
+  }
+ ],
+ "test_files": [
+  "internal/agent/inject_and_misc_test.go"
+ ]
+}
