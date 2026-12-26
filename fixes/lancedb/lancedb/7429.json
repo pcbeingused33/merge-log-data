@@ -1,0 +1,26 @@
+{
+ "repo": "lancedb/lancedb",
+ "number": 7429,
+ "url": "https://github.com/lancedb/lancedb/pull/7429",
+ "title": "fix(python): reject URI schemes passed as pathlib.Path",
+ "merged_at": "2026-12-26T03:50:35Z",
+ "files": [
+  {
+   "filename": "python/python/lancedb/db.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -10,6 +10,7 @@\n from pathlib import Path\n from dataclasses import asdict\n import json\n+import re\n import sys\n import warnings\n from typing import (\n@@ -1966,6 +1967,9 @@ def describe_query(self, query_id: Union[UUID, str]) -> QueryDescription:\n         )\n \n \n+_URI_SCHEME_RE = re.compile(r\"^[A-Za-z][A-Za-z0-9+.-]+$\")\n+\n+\n def _normalize_local_uri(uri: URI) -> Tuple[URI, Optional[Path]]:\n     \"\"\"Normalize local filesystem paths and explicit ``file:`` URIs.\n \n@@ -1975,6 +1979,18 @@ def _normalize_local_uri(uri: URI) -> Tuple[URI, Optional[Path]]:\n     filesystem paths keep literal percent sequences.\n     \"\"\"\n     if isinstance(uri, Path):\n+        if (\n+            not uri.is_absolute()\n+            and not uri.drive\n+            and uri.parts\n+            and uri.parts[0].endswith(\":\")\n+            and _URI_SCHEME_RE.match(uri.parts[0][:-1])\n+        ):\n+            scheme = uri.parts[0][:-1]\n+            raise ValueError(\n+                f\"URI with scheme {scheme!r} cannot be passed as a Path ({uri!r}); \"\n+                \"pass it as a str instead.\"\n+            )\n         path = uri.expanduser().absolute()\n         return path, path\n "
+  },
+  {
+   "filename": "python/python/tests/test_db.py",
+   "status": "modified",
+   "additions": 44,
+   "deletions": 0,
+   "patch": "@@ -177,6 +177,50 @@ def test_normalize_local_uri_non_local_authority_platform_handling(monkeypatch):\n         _normalize_local_uri(\"file://server/tmp/db\")\n \n \n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\n+    \"raw_uri\",\n+    [\n+        \"gs://my-bucket/prefix\",\n+        \"s3://my-bucket/prefix\",\n+        \"db://my-db\",\n+        \"memory://\",\n+        \"file:///tmp/db\",\n+    ],\n+)\n+async def test_connect_rejects_uri_passed_as_path(tmp_path, monkeypatch, raw_uri):\n+    monkeypatch.chdir(tmp_path)\n+\n+    with pytest.raises(ValueError, match=\"pass it as a str\"):\n+        lancedb.connect(Path(raw_uri))\n+    with pytest.raises(ValueError, match=\"pass it as a str\"):\n+        await lancedb.connect_async(Path(raw_uri))\n+\n+    assert list(tmp_path.iterdir()) == []\n+\n+\n+@pytest.mark.parametrize(\n+    \"raw_path\",\n+    [\n+        Path(\"data/db\"),\n+        Path(\".\"),\n+        Path(\"a:b/c\"),\n+        Path(\"C:/data/db\"),\n+        Path(\"123:/foo\"),\n+    ],\n+)\n+def test_normalize_local_uri_allows_plain_paths_with_colons(\n+    tmp_path, monkeypatch, raw_path\n+):\n+    from lancedb.db import _normalize_local_uri\n+\n+    monkeypatch.chdir(tmp_path)\n+    normalized, local_dir = _normalize_local_uri(raw_path)\n+    expected = raw_path.expanduser().absolute()\n+    assert normalized == expected\n+    assert local_dir == expected\n+\n+\n def test_basic(tmp_path):\n     db = lancedb.connect(tmp_path)\n "
+  }
+ ],
+ "test_files": [
+  "python/python/tests/test_db.py"
+ ]
+}

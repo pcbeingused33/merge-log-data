@@ -1,0 +1,29 @@
+{
+ "repo": "lancedb/lancedb",
+ "number": 7432,
+ "url": "https://github.com/lancedb/lancedb/pull/7432",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-26T03:45:39Z",
+   "body": "## Claude Code Review\n\nThis pull request is from a fork — automated review is disabled. A repository maintainer can comment `@claude review` to run a one-time review."
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-26T03:51:10Z",
+   "body": "❌ **Gate recommendation: request changes.**\n\nObject serialization addresses the Node.js limitation, but accepting struct keys without checking the destination schema introduces silent data loss and field misassignment. Prepare object values against that schema recursively and reject unknown keys before committing. The analogous Python safeguard in [#6674](https://github.com/lancedb/lancedb/pull/6674) does not protect this Node.js path.\n\n**Documentation:** Please add an object update example to `Table.update` explaining that assigning a struct replaces it and omitted fields become null."
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "bot",
+   "path": "nodejs/lancedb/util.ts",
+   "created_at": "2026-12-26T03:51:10Z",
+   "body": "Unknown object keys can now commit under a different field name while `update` reports success. These keys come from the input, and [`updateIn`](https://github.com/lancedb/lancedb/blob/d8293a451682e73f031297f227d26f63bc46074d/nodejs/lancedb/table.ts#L2363-L2371) supplies a destination type only for extended dates. For a fixed-size or large list of `Struct<src, dst>`, `[{src: \"S\", label: \"L\"}]` is stored as `[{src: \"S\", dst: \"L\"}]`. Plain structs and ordinary lists instead drop `label` and null `dst`. The base serializer rejected these inputs.\n\nReject unknown keys against the destination schema before rendering, recursively through structs and every list container, or enforce this at the update planner. Cover rejection before a commit and preservation of the previous values/version; normal key reordering must remain valid.\n\n<details><summary>Reproducer</summary>\n\nThis regression case fails because the promise resolves with `{rowsUpdated: 1, version: 2}`. Reading the row returns `[{src: \"S\", dst: \"L\"}]`.\n\n```ts\nimport { connect } from \"../lancedb\";\nimport { Field, FixedSizeList, Schema, Struct, Utf8 } from \"apache-arrow\";\nimport * as tmp from \"tmp\";\n\ntest(\"rejects unknown struct fields before committing\", async () => {\n  const dir = tmp.dirSync({ unsafeCleanup: true });\n  try {\n    const db = await connect(dir.name);\n    const pair = new Struct([\n      new Field(\"src\", new Utf8(), true),\n      new Field(\"dst\", new Utf8(), true),\n    ]);\n    const schema = new Schema([\n      new Field(\"value\", new FixedSizeList(1, new Field(\"item\", pair, true)), true),\n    ]);\n    const table = await db.createTable(\"pairs\", [\n      { value: [{ src: \"oldS\", dst: \"oldD\" }] },\n    ], { schema });\n    const version = await table.version();\n    await expect(table.update({\n      values: { value: [{ src: \"S\", label: \"L\" }] },\n    })).rejects.toThrow();\n    expect(await table.version()).toBe(version);\n  } finally {\n    dir.removeCallback();\n  }\n});\n```\n\nReproduced with this head's TypeScript and the published `0.43.0-beta.16` native binary. The relevant destination-cast functions are identical in that binary's Lance version and the currently pinned Lance source. The same rejection check also fails for plain structs, `List`, and `LargeList`.\n</details>"
+  }
+ ],
+ "comments": []
+}

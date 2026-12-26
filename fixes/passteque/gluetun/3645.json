@@ -1,0 +1,26 @@
+{
+ "repo": "passteque/gluetun",
+ "number": 3645,
+ "url": "https://github.com/passteque/gluetun/pull/3645",
+ "title": "fix(socks5): keep connection open until both sides are done sending",
+ "merged_at": "2026-12-25T23:44:02Z",
+ "files": [
+  {
+   "filename": "internal/socks5/socks5.go",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 9,
+   "patch": "@@ -170,30 +170,50 @@ func (c *socksConn) handleConnectRequest(ctx context.Context,\n \t\treturn fmt.Errorf(\"writing successful %s response: %w\", request.command, err)\n \t}\n \n-\tconst capacity = 2 // if one goroutine fails, we don't want to leak the other one\n-\terrc := make(chan error, capacity)\n+\tconst copies = 2 // number of copy goroutines; if one fails, we don't want to leak the other one\n+\terrc := make(chan error, copies)\n \tgo func() {\n \t\t_, err := io.Copy(c.clientConn, destinationConn)\n \t\tif err != nil {\n \t\t\terr = fmt.Errorf(\"from backend to client: %w\", err)\n \t\t}\n+\t\tcloseWrite(c.clientConn)\n \t\terrc <- err\n \t}()\n \tgo func() {\n \t\t_, err := io.Copy(destinationConn, c.clientConn)\n \t\tif err != nil {\n \t\t\terr = fmt.Errorf(\"from client to backend: %w\", err)\n \t\t}\n+\t\tcloseWrite(destinationConn)\n \t\terrc <- err\n \t}()\n-\tselect {\n-\tcase err := <-errc:\n-\t\treturn err\n-\tcase <-ctx.Done():\n-\t\t_ = destinationConn.Close()\n-\t\t_ = c.clientConn.Close()\n-\t\treturn nil\n+\t// Wait for both directions, since a peer can be done sending and still be receiving.\n+\tfor range copies {\n+\t\tselect {\n+\t\tcase err := <-errc:\n+\t\t\tif err != nil {\n+\t\t\t\treturn err\n+\t\t\t}\n+\t\tcase <-ctx.Done():\n+\t\t\t_ = destinationConn.Close()\n+\t\t\t_ = c.clientConn.Close()\n+\t\t\treturn nil\n+\t\t}\n+\t}\n+\treturn nil\n+}\n+\n+// closeWrite tells the peer there is no more data to receive. It falls back\n+// to closing the whole connection when the transport does not support a\n+// half-close.\n+func closeWrite(connection net.Conn) {\n+\thalfCloser, ok := connection.(interface{ CloseWrite() error })\n+\tif !ok {\n+\t\t_ = connection.Close()\n+\t\treturn\n \t}\n+\t_ = halfCloser.CloseWrite()\n }\n \n func (c *socksConn) handleUDPAssociateRequest(ctx context.Context,"
+  },
+  {
+   "filename": "internal/socks5/socks5_test.go",
+   "status": "modified",
+   "additions": 66,
+   "deletions": 0,
+   "patch": "@@ -102,6 +102,72 @@ func TestServerProxy(t *testing.T) {\n \t}\n }\n \n+func Test_socksConn_handleConnectRequest(t *testing.T) {\n+\tt.Parallel()\n+\n+\ttestCases := map[string]struct {\n+\t\tclientDoneFirst bool\n+\t}{\n+\t\t\"client_done_sending_first\": {\n+\t\t\tclientDoneFirst: true,\n+\t\t},\n+\t\t\"backend_done_sending_first\": {},\n+\t}\n+\n+\tfor name, testCase := range testCases {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\n+\t\t\tbackendListener, err := (&net.ListenConfig{}).Listen(t.Context(), \"tcp\", \"127.0.0.1:0\")\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tserver := newServer(Settings{\n+\t\t\t\tAddress: \"127.0.0.1:0\",\n+\t\t\t\tLogger:  noopLogger{},\n+\t\t\t})\n+\t\t\t_, err = server.Start(t.Context())\n+\t\t\trequire.NoError(t, err)\n+\t\t\tt.Cleanup(func() {\n+\t\t\t\t_ = server.Stop()\n+\t\t\t\t_ = backendListener.Close()\n+\t\t\t})\n+\n+\t\t\tclientConn := dialSOCKS5(t, server.listeningAddress().String(),\n+\t\t\t\tbackendListener.Addr().String(), \"\", \"\")\n+\t\t\tdefer clientConn.Close()\n+\n+\t\t\tbackendConn, err := backendListener.Accept()\n+\t\t\trequire.NoError(t, err)\n+\t\t\tdefer backendConn.Close()\n+\n+\t\t\tfirstConn, lastConn := backendConn, clientConn\n+\t\t\tif testCase.clientDoneFirst {\n+\t\t\t\tfirstConn, lastConn = clientConn, backendConn\n+\t\t\t}\n+\n+\t\t\t_, err = firstConn.Write([]byte(\"sent first\"))\n+\t\t\trequire.NoError(t, err)\n+\t\t\tfirstTCPConn, ok := firstConn.(*net.TCPConn)\n+\t\t\trequire.True(t, ok)\n+\t\t\terr = firstTCPConn.CloseWrite()\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\treceived, err := io.ReadAll(lastConn)\n+\t\t\trequire.NoError(t, err)\n+\t\t\tassert.Equal(t, \"sent first\", string(received))\n+\n+\t\t\t_, err = lastConn.Write([]byte(\"sent last\"))\n+\t\t\trequire.NoError(t, err)\n+\t\t\terr = lastConn.Close()\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\treceived, err = io.ReadAll(firstConn)\n+\t\t\trequire.NoError(t, err)\n+\t\t\tassert.Equal(t, \"sent last\", string(received))\n+\t\t})\n+\t}\n+}\n+\n func TestServerProxyTCPAndUDPParallel(t *testing.T) {\n \tt.Parallel()\n \ttestCases := map[string]struct {"
+  }
+ ],
+ "test_files": [
+  "internal/socks5/socks5_test.go"
+ ]
+}

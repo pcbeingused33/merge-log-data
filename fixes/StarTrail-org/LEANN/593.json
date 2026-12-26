@@ -1,0 +1,55 @@
+{
+ "repo": "StarTrail-org/LEANN",
+ "number": 593,
+ "url": "https://github.com/StarTrail-org/LEANN/pull/593",
+ "title": "fix(search): keep the document template when recomputing passage embeddings",
+ "merged_at": "2026-12-26T05:00:39Z",
+ "files": [
+  {
+   "filename": "docs/changelog.d/2026-12-22-recompute-passage-template.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+## 2026-12-22: document prompt template on recomputed passages\n+\n+- `leann search` and `leann ask` with recompute embed passages with the document template the\n+  index was built with; the HNSW and DiskANN embedding servers no longer lose it. Queries still\n+  get only the query template."
+  },
+  {
+   "filename": "packages/leann-backend-diskann/leann_backend_diskann/diskann_embedding_server.py",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 2,
+   "patch": "@@ -41,6 +41,13 @@\n except json.JSONDecodeError:\n     logger.warning(\"Failed to parse LEANN_EMBEDDING_OPTIONS; ignoring provider options\")\n     PROVIDER_OPTIONS = {}\n+# Text requests carry a query with its template already applied; the document template in\n+# PROVIDER_OPTIONS is only for passages.\n+QUERY_PROVIDER_OPTIONS = {\n+    k: v\n+    for k, v in PROVIDER_OPTIONS.items()\n+    if k not in (\"build_prompt_template\", \"query_prompt_template\", \"prompt_template\")\n+}\n \n \n def create_diskann_embedding_server(\n@@ -211,7 +218,9 @@ def zmq_server_thread():\n                     texts,\n                     model_name,\n                     mode=embedding_mode,\n-                    provider_options=PROVIDER_OPTIONS,\n+                    provider_options=(\n+                        QUERY_PROVIDER_OPTIONS if is_text_request else PROVIDER_OPTIONS\n+                    ),\n                     is_query=is_text_request,\n                 )\n                 logger.info(\n@@ -333,7 +342,9 @@ def zmq_server_thread_with_shutdown(shutdown_event):\n                         texts,\n                         model_name,\n                         mode=embedding_mode,\n-                        provider_options=PROVIDER_OPTIONS,\n+                        provider_options=(\n+                            QUERY_PROVIDER_OPTIONS if is_text_request else PROVIDER_OPTIONS\n+                        ),\n                         is_query=is_text_request,\n                     )\n                     logger.info(f\"Computed embeddings shape: {embeddings.shape}\")"
+  },
+  {
+   "filename": "packages/leann-backend-hnsw/leann_backend_hnsw/hnsw_embedding_server.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 1,
+   "patch": "@@ -57,6 +57,13 @@\n except json.JSONDecodeError:\n     logger.warning(\"Failed to parse LEANN_EMBEDDING_OPTIONS; ignoring provider options\")\n     PROVIDER_OPTIONS = {}\n+# Text requests carry a query with its template already applied; the document template in\n+# PROVIDER_OPTIONS is only for passages.\n+QUERY_PROVIDER_OPTIONS = {\n+    k: v\n+    for k, v in PROVIDER_OPTIONS.items()\n+    if k not in (\"build_prompt_template\", \"query_prompt_template\", \"prompt_template\")\n+}\n \n # MiB of passage embeddings a server keeps; 0 keeps none. 128 MiB is 87,381 vectors of the\n # default all-MiniLM-L6-v2, a quarter of the ~540 MiB a daemon holds once that model is loaded.\n@@ -314,7 +321,7 @@ def _handle_text_embedding(request: list[str]) -> None:\n                 request,\n                 model_name,\n                 mode=embedding_mode,\n-                provider_options=PROVIDER_OPTIONS,\n+                provider_options=QUERY_PROVIDER_OPTIONS,\n                 is_query=True,\n             )\n             rep_socket.send(msgpack.packb(embeddings.tolist()))"
+  },
+  {
+   "filename": "packages/leann-core/src/leann/searcher_base.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 2,
+   "patch": "@@ -248,7 +248,11 @@ def _ensure_server_running(\n             or \"mips\"\n         )\n \n-        search_provider_options = self._search_provider_options()\n+        # The server embeds passages with the document template the index was built with,\n+        # and leaves it off the query text it is sent.\n+        server_provider_options = {\n+            k: v for k, v in self.embedding_options.items() if k != \"query_prompt_template\"\n+        }\n \n         server_started, actual_port = self.embedding_server_manager.start_server(\n             port=port if port is not None else 5557,\n@@ -259,7 +263,7 @@ def _ensure_server_running(\n             enable_warmup=kwargs.get(\"enable_warmup\", self.enable_warmup),\n             use_daemon=kwargs.get(\"use_daemon\", self.use_daemon),\n             daemon_ttl_seconds=kwargs.get(\"daemon_ttl_seconds\", self.daemon_ttl_seconds),\n-            provider_options=search_provider_options,\n+            provider_options=server_provider_options,\n         )\n         if not server_started:\n             # Raised rather than logged: the CLI points fd 2 at /dev/null during a search."
+  },
+  {
+   "filename": "tests/support/template_log_hnsw_server.py",
+   "status": "added",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,27 @@\n+\"\"\"Run the real HNSW embedding server over an embedder that logs the texts a provider receives.\n+\n+The stand-in prepends the document template the way the OpenAI and Ollama providers do, then\n+appends each resulting text to ``LEANN_TEST_EMBED_LOG`` as one JSON line.\n+\"\"\"\n+\n+import json\n+import os\n+import runpy\n+from typing import Any\n+from unittest.mock import patch\n+\n+import numpy as np\n+\n+\n+def compute_embeddings(texts: list[str], model_name: str, *args: Any, **kwargs: Any) -> np.ndarray:\n+    options = kwargs.get(\"provider_options\") or {}\n+    template = options.get(\"build_prompt_template\") or options.get(\"prompt_template\") or \"\"\n+    with open(os.environ[\"LEANN_TEST_EMBED_LOG\"], \"a\", encoding=\"utf-8\") as f:\n+        f.writelines(json.dumps(f\"{template}{text}\") + \"\\n\" for text in texts)\n+    return np.ones((len(texts), 4), dtype=np.float32)\n+\n+\n+patch(\"leann.embedding_compute.compute_embeddings\", compute_embeddings).start()\n+\n+if __name__ == \"__main__\":\n+    runpy.run_module(\"leann_backend_hnsw.hnsw_embedding_server\", run_name=\"__main__\")"
+  },
+  {
+   "filename": "tests/test_recompute_prompt_template.py",
+   "status": "added",
+   "additions": 61,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,61 @@\n+\"\"\"Passages recomputed at search time get the document template the index was built with.\"\"\"\n+\n+import json\n+import os\n+from pathlib import Path\n+\n+import numpy as np\n+import pytest\n+\n+pytest.importorskip(\"leann_backend_hnsw\")\n+\n+SUPPORT = str(Path(__file__).resolve().parent / \"support\")\n+\n+\n+@pytest.mark.parametrize(\n+    \"options, document_template, query_template\",\n+    [\n+        ({\"prompt_template\": \"doc: \"}, \"doc: \", \"doc: \"),\n+        ({\"build_prompt_template\": \"doc: \", \"query_prompt_template\": \"ask: \"}, \"doc: \", \"ask: \"),\n+        ({\"query_prompt_template\": \"ask: \"}, \"\", \"ask: \"),\n+    ],\n+)\n+def test_search_applies_each_template_once(\n+    tmp_path, monkeypatch, options, document_template, query_template\n+):\n+    from leann.api import LeannBuilder, LeannSearcher\n+    from leann.embedding_server_manager import EmbeddingServerManager\n+\n+    existing = os.environ.get(\"PYTHONPATH\", \"\")\n+    monkeypatch.setenv(\"PYTHONPATH\", SUPPORT + (os.pathsep + existing if existing else \"\"))\n+    log = tmp_path / \"embedded.log\"\n+    monkeypatch.setenv(\"LEANN_TEST_EMBED_LOG\", str(log))\n+\n+    builder = LeannBuilder(\n+        backend_name=\"hnsw\",\n+        embedding_model=\"template-log\",\n+        dimensions=4,\n+        is_recompute=True,\n+        is_compact=False,\n+        embedding_options=options,\n+    )\n+    builder.add_text(\"apple\")\n+    builder.add_text(\"banana\")\n+    index_path = tmp_path / \"index.leann\"\n+    builder.build_index_from_arrays(str(index_path), [\"0\", \"1\"], np.eye(2, 4, dtype=np.float32))\n+\n+    searcher = LeannSearcher(str(index_path), enable_warmup=False, use_daemon=False)\n+    monkeypatch.setattr(\n+        searcher.backend_impl,\n+        \"embedding_server_manager\",\n+        EmbeddingServerManager(\"template_log_hnsw_server\"),\n+    )\n+    try:\n+        searcher.search(\"fruit\", top_k=2)\n+    finally:\n+        searcher.cleanup()\n+\n+    embedded = [json.loads(line) for line in log.read_text(encoding=\"utf-8\").splitlines()]\n+    assert sorted(embedded) == sorted(\n+        [f\"{query_template}fruit\", f\"{document_template}apple\", f\"{document_template}banana\"]\n+    )"
+  }
+ ],
+ "test_files": [
+  "tests/support/template_log_hnsw_server.py",
+  "tests/test_recompute_prompt_template.py"
+ ]
+}
