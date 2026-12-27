@@ -1,0 +1,47 @@
+{
+ "repo": "ever-co/rec",
+ "number": 355,
+ "url": "https://github.com/ever-co/rec/pull/355",
+ "title": "fix(portal): hydrate in English, then show the reader's language",
+ "merged_at": "2026-12-27T13:34:42Z",
+ "files": [
+  {
+   "filename": "apps/portal/i18n/config.ts",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 1,
+   "patch": "@@ -18,10 +18,29 @@ import ruTranslation from './locales/ru.json';\n import zhTranslation from './locales/zh.json';\n import { languageDetection } from './constants';\n \n+let hydrated = false;\n+\n+/**\n+ * The server has no reader's language, so its HTML is English. The browser starts in English too:\n+ * in any other language hydration finds different text and React drops the server's HTML. Until\n+ * `showReaderLanguage()` runs, the saved choice is neither read nor overwritten.\n+ */\n+class ReaderLanguageDetector extends LanguageDetector {\n+  detect(...args: Parameters<LanguageDetector['detect']>) {\n+    return hydrated ? super.detect(...args) : 'en';\n+  }\n+\n+  cacheUserLanguage(\n+    ...args: Parameters<LanguageDetector['cacheUserLanguage']>\n+  ) {\n+    if (hydrated) super.cacheUserLanguage(...args);\n+  }\n+}\n+\n // Initialize i18next\n i18n\n   // Detect user language\n-  .use(LanguageDetector)\n+  .use(ReaderLanguageDetector)\n   // Pass the i18n instance to react-i18next\n   .use(initReactI18next)\n   // Initialize i18next\n@@ -75,4 +94,10 @@ i18n\n     },\n   });\n \n+/** Switches to the reader's language, once the page is hydrated. */\n+export function showReaderLanguage() {\n+  hydrated = true;\n+  return i18n.changeLanguage();\n+}\n+\n export default i18n;"
+  },
+  {
+   "filename": "apps/portal/i18n/direction.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -108,7 +108,7 @@ export const documentLanguageScript = String.raw`(function () {\n })();`;\n \n // useLayoutEffect warns during server rendering; there is no document to change there anyway.\n-const useIsomorphicLayoutEffect =\n+export const useIsomorphicLayoutEffect =\n   typeof window === 'undefined' ? useEffect : useLayoutEffect;\n \n /**"
+  },
+  {
+   "filename": "apps/portal/i18n/useReaderLanguage.ts",
+   "status": "added",
+   "additions": 19,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,19 @@\n+import { useState } from 'react';\n+import { showReaderLanguage } from './config';\n+import { useIsomorphicLayoutEffect } from './direction';\n+\n+/**\n+ * For the root of the app: hydrates in English, as the server rendered, then shows the reader's\n+ * language before the browser paints again.\n+ *\n+ * It takes a second pass because `useTranslation()` subscribes to language changes in an effect, and\n+ * React runs the pending effects of the whole tree before it renders again.\n+ */\n+export function useReaderLanguage() {\n+  const [hydrated, setHydrated] = useState(false);\n+\n+  useIsomorphicLayoutEffect(() => {\n+    if (hydrated) showReaderLanguage();\n+    else setHydrated(true);\n+  }, [hydrated]);\n+}"
+  },
+  {
+   "filename": "apps/portal/pages/_app.tsx",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -19,13 +19,15 @@ import { TooltipProvider } from 'components/ui/tooltip';\n import { ShellProvider } from 'components/shell/ShellContext';\n import DirectionProvider from 'components/shell/DirectionProvider';\n import TermsGate from 'components/shared/TermsGate';\n-import '../i18n/config';\n+import { useReaderLanguage } from '../i18n/useReaderLanguage';\n \n export type NextApplicationPage<P = any, IP = P> = NextPage<P, IP> & {\n   requireAuth?: boolean;\n };\n \n function CustomApp({ Component, pageProps }: AppProps) {\n+  useReaderLanguage();\n+\n   return (\n     <Provider store={store}>\n       <ThemeProvider>"
+  },
+  {
+   "filename": "apps/portal/specs/app-hydration-language.spec.tsx",
+   "status": "added",
+   "additions": 127,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,127 @@\n+import type { ComponentType, ReactNode } from 'react';\n+import type { Root } from 'react-dom/client';\n+import type { AppProps } from 'next/app';\n+import en from '../i18n/locales/en.json';\n+import es from '../i18n/locales/es.json';\n+import ar from '../i18n/locales/ar.json';\n+\n+// The server has no reader's language and renders English. The browser has to start there as well,\n+// or React drops the server's HTML, and only then show the reader's language.\n+\n+jest.mock('pages/_index', () => () => null);\n+jest.mock('components/shared/TermsGate', () => () => null);\n+jest.mock('components/shell/ShellContext', () => ({\n+  ShellProvider: ({ children }: { children: ReactNode }) => <>{children}</>,\n+}));\n+\n+const html = document.documentElement;\n+const text = () => document.querySelector('[data-testid=\"text\"]')?.textContent;\n+\n+/** The app as one page load sees it: its own copy of React, i18next and the portal's setup. */\n+const load = () => {\n+  jest.resetModules();\n+  const React = require('react');\n+  const { useTranslation } = require('react-i18next');\n+  const App: ComponentType<any> = require('pages/_app').default;\n+  const firstT: { current?: (key: string) => string } = {};\n+  // Memoised, so only its own subscription to i18next can re-render it.\n+  const Page = React.memo(function Page() {\n+    const { t } = useTranslation();\n+    firstT.current ??= t;\n+    return <p data-testid=\"text\">{t('common.language')}</p>;\n+  });\n+  const props = { Component: Page, pageProps: {} } as unknown as AppProps;\n+  return {\n+    act: React.act as (callback: () => Promise<void>) => Promise<void>,\n+    i18n: require('i18n/config').default,\n+    firstT,\n+    tree: <App {...props} />,\n+  };\n+};\n+\n+const reader = (navigatorLanguage: string, stored?: string) => {\n+  window.localStorage.clear();\n+  if (stored) window.localStorage.setItem('i18nextLng', stored);\n+  Object.defineProperty(window.navigator, 'languages', {\n+    value: [navigatorLanguage],\n+    configurable: true,\n+  });\n+};\n+\n+describe('the first render in the browser', () => {\n+  let container: HTMLDivElement;\n+  let root: Root | undefined;\n+  let app: ReturnType<typeof load>;\n+\n+  beforeEach(() => {\n+    (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;\n+    window.matchMedia ??= (() => ({\n+      matches: false,\n+      addListener: () => undefined,\n+      removeListener: () => undefined,\n+    })) as any;\n+    // In jsdom the server render warns about every layout effect.\n+    jest.spyOn(console, 'error').mockImplementation(() => undefined);\n+    reader('en-US');\n+    const server = load();\n+    container = document.createElement('div');\n+    container.innerHTML = require('react-dom/server').renderToString(\n+      server.tree,\n+    );\n+    document.body.appendChild(container);\n+  });\n+\n+  afterEach(async () => {\n+    await app.act(async () => root?.unmount());\n+    container.remove();\n+    jest.restoreAllMocks();\n+  });\n+\n+  const hydrate = async () => {\n+    const serverNode = document.querySelector('[data-testid=\"text\"]');\n+    expect(text()).toBe(en.common.language);\n+    app = load();\n+    const errors: string[] = [];\n+    await app.act(async () => {\n+      root = require('react-dom/client').hydrateRoot(container, app.tree, {\n+        onRecoverableError: (error: Error) => errors.push(error.message),\n+      });\n+    });\n+    expect(errors).toEqual([]);\n+    expect(document.querySelector('[data-testid=\"text\"]')).toBe(serverNode);\n+  };\n+\n+  it.each([\n+    ['the saved language', 'en-US', 'es', es, 'es ltr'],\n+    ['the language of the browser', 'es-ES', undefined, es, 'es ltr'],\n+    ['a right-to-left language', 'ar-EG', undefined, ar, 'ar rtl'],\n+    ['English', 'en-US', undefined, en, 'en ltr'],\n+    ['English for a language not shipped', 'ja-JP', undefined, en, 'en ltr'],\n+  ])(\n+    'keeps the server HTML, then shows %s',\n+    async (_, navigatorLanguage, stored, strings, page) => {\n+      reader(navigatorLanguage, stored);\n+      await hydrate();\n+\n+      expect(text()).toBe(strings.common.language);\n+      expect(`${html.lang} ${html.dir}`).toBe(page);\n+      expect(window.localStorage.getItem('i18nextLng')).toBe(\n+        stored ?? navigatorLanguage,\n+      );\n+      // A callback that kept the first render's `t` speaks the reader's language too.\n+      expect(app.firstT.current?.('common.language')).toBe(\n+        strings.common.language,\n+      );\n+    },\n+  );\n+\n+  it('still saves a language picked later', async () => {\n+    reader('es-ES');\n+    await hydrate();\n+    await app.act(async () => {\n+      await app.i18n.changeLanguage('ar');\n+    });\n+    expect(text()).toBe(ar.common.language);\n+    expect(window.localStorage.getItem('i18nextLng')).toBe('ar');\n+  });\n+});"
+  }
+ ],
+ "test_files": [
+  "apps/portal/specs/app-hydration-language.spec.tsx"
+ ]
+}

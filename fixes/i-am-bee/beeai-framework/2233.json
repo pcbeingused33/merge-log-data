@@ -1,0 +1,54 @@
+{
+ "repo": "i-am-bee/beeai-framework",
+ "number": 2233,
+ "url": "https://github.com/i-am-bee/beeai-framework/pull/2233",
+ "title": "fix(agents): keep the stored history when a TypeScript turn cannot be saved",
+ "merged_at": "2026-12-27T20:31:18Z",
+ "files": [
+  {
+   "filename": "typescript/src/agents/memoryRollback.test.ts",
+   "status": "added",
+   "additions": 109,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,109 @@\n+/**\n+ * Copyright 2026 © BeeAI a Series of LF Projects, LLC\n+ * SPDX-License-Identifier: Apache-2.0\n+ */\n+\n+import { RequirementAgent } from \"@/agents/requirement/agent.js\";\n+import { ToolCallingAgent } from \"@/agents/toolCalling/agent.js\";\n+import { ChatModel, ChatModelOutput } from \"@/backend/chat.js\";\n+import { AssistantMessage, Message, UserMessage } from \"@/backend/message.js\";\n+import { Emitter } from \"@/emitter/emitter.js\";\n+import { SummarizeMemory } from \"@/memory/summarizeMemory.js\";\n+import { TokenMemory } from \"@/memory/tokenMemory.js\";\n+import { DynamicTool, StringToolOutput } from \"@/tools/base.js\";\n+import { z } from \"zod\";\n+\n+class ScriptedModel extends ChatModel {\n+  modelId = \"scripted\";\n+  providerId = \"test\";\n+  emitter = Emitter.root.child({ namespace: [\"model\", \"memoryRollback\"], creator: this });\n+\n+  constructor(private readonly responses: AssistantMessage[]) {\n+    super();\n+  }\n+\n+  loadSnapshot(snapshot: ReturnType<typeof this.createSnapshot>) {\n+    Object.assign(this, snapshot);\n+  }\n+\n+  async _create() {\n+    const response = this.responses.shift();\n+    if (!response) {\n+      throw new Error(\"Unexpected model request\");\n+    }\n+    return new ChatModelOutput([response]);\n+  }\n+\n+  async *_createStream() {\n+    yield await this._create();\n+  }\n+}\n+\n+const call = (toolName: string, input: object) =>\n+  new AssistantMessage({ type: \"tool-call\", toolName, toolCallId: `call-${toolName}`, input });\n+\n+const fetchTool = new DynamicTool({\n+  name: \"fetch\",\n+  description: \"Fetch a page.\",\n+  inputSchema: z.object({}),\n+  handler: async () => new StringToolOutput(\"x\".repeat(5000)),\n+});\n+\n+const history = [new UserMessage(\"my name is Ann\"), new AssistantMessage(\"Hello Ann\")];\n+\n+describe.each([\n+  [\"RequirementAgent\", RequirementAgent] as const,\n+  [\"ToolCallingAgent\", ToolCallingAgent] as const,\n+])(\"%s when a turn cannot be saved\", (_, Agent) => {\n+  it(\"keeps the earlier history if a tool result does not fit\", async () => {\n+    const memory = new TokenMemory({ maxTokens: 200 });\n+    await memory.addMany(history);\n+    const llm = new ScriptedModel([call(\"fetch\", {}), call(\"final_answer\", { response: \"done\" })]);\n+\n+    const error = await new Agent({ llm, tools: [fetchTool], memory })\n+      .run({ prompt: \"summarize the page\" })\n+      .catch((e) => e);\n+\n+    expect(memory.messages).toEqual(history);\n+    expect(error.explain()).toMatch(/cannot fit/);\n+  });\n+\n+  it(\"keeps the earlier history if the tokenizer fails\", async () => {\n+    let available = true;\n+    const memory = new TokenMemory({\n+      syncThreshold: 0,\n+      handlers: {\n+        tokenize: async (messages: Message[]) => {\n+          if (!available) {\n+            throw new Error(\"tokenizer unavailable\");\n+          }\n+          return messages.length;\n+        },\n+      },\n+    });\n+    await memory.addMany(history);\n+    available = false;\n+    const llm = new ScriptedModel([call(\"final_answer\", { response: \"done\" })]);\n+\n+    const error = await new Agent({ llm, tools: [], memory })\n+      .run({ prompt: \"hello\" })\n+      .catch((e) => e);\n+\n+    expect(memory.messages).toEqual(history);\n+    expect(memory.tokensUsed).toBe(2);\n+    expect(error.explain()).toMatch(/tokenizer unavailable/);\n+  });\n+\n+  it(\"keeps the earlier summary if the summary request fails\", async () => {\n+    // the second summary request finds no response and fails\n+    const memory = new SummarizeMemory({\n+      llm: new ScriptedModel([new AssistantMessage(\"The user is Ann.\")]),\n+    });\n+    await memory.add(history[0]);\n+    const llm = new ScriptedModel([call(\"final_answer\", { response: \"done\" })]);\n+\n+    await expect(new Agent({ llm, tools: [], memory }).run({ prompt: \"hello\" })).rejects.toThrow();\n+\n+    expect(memory.messages.map((msg) => msg.text)).toEqual([\"The user is Ann.\"]);\n+  });\n+});"
+  },
+  {
+   "filename": "typescript/src/agents/requirement/agent.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 2,
+   "patch": "@@ -159,8 +159,7 @@ export class RequirementAgent extends BaseAgent<\n \n       // Update memory\n       if (this.input.saveIntermediateSteps) {\n-        this.memory.reset();\n-        await this.memory.addMany(finalState.memory.messages);\n+        await this.memory.replace(finalState.memory.messages);\n       } else {\n         await this.memory.addMany(newMessages);\n         // Keep the complete final exchange: parallel calls produce one tool message per result."
+  },
+  {
+   "filename": "typescript/src/agents/toolCalling/agent.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 2,
+   "patch": "@@ -224,8 +224,7 @@ export class ToolCallingAgent extends BaseAgent<\n     }\n \n     if (this.input.saveIntermediateSteps) {\n-      this.memory.reset();\n-      await this.memory.addMany(state.memory.messages.slice(1));\n+      await this.memory.replace(state.memory.messages.slice(1));\n     } else {\n       await this.memory.addMany(state.memory.messages.slice(-2));\n     }"
+  },
+  {
+   "filename": "typescript/src/memory/base.ts",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -34,6 +34,33 @@ export abstract class BaseMemory<TState = unknown> extends Serializable<TState>\n     }\n   }\n \n+  /** Replaces the stored history. If the new messages cannot be stored, puts the current ones back and rethrows. */\n+  async replace(messages: Iterable<Message> | AsyncIterable<Message>) {\n+    // The source can be a live view of this memory, so read it before the reset.\n+    const next: Message[] = [];\n+    for await (const msg of messages) {\n+      next.push(msg);\n+    }\n+\n+    const restore = this.checkpoint();\n+    this.reset();\n+    try {\n+      await this.addMany(next);\n+    } catch (error) {\n+      await restore();\n+      throw error;\n+    }\n+  }\n+\n+  /** Returns a function that puts the current history back. Override it if adding the messages again can fail. */\n+  protected checkpoint(): () => void | Promise<void> {\n+    const previous = [...this.messages];\n+    return async () => {\n+      this.reset();\n+      await this.addMany(previous);\n+    };\n+  }\n+\n   async deleteMany(messages: Iterable<Message> | AsyncIterable<Message>) {\n     // A live history iterator must finish selecting before deletions change its source.\n     const selected: Message[] = [];"
+  },
+  {
+   "filename": "typescript/src/memory/summarizeMemory.ts",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 0,
+   "patch": "@@ -125,6 +125,15 @@ New summary:\n     }\n   }\n \n+  protected override checkpoint() {\n+    // Adding the summary again would call the model, which may be what failed.\n+    const summary = this.summary;\n+    return () => {\n+      this.summary = summary;\n+      this.revision++;\n+    };\n+  }\n+\n   reset() {\n     this.generation = Symbol();\n     this.summary = \"\";"
+  },
+  {
+   "filename": "typescript/src/memory/tokenMemory.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -240,6 +240,12 @@ export class TokenMemory extends BaseMemory {\n     }\n   }\n \n+  protected override checkpoint() {\n+    // Adding the messages again would call the tokenizer, which may be what failed.\n+    const state = this.captureState();\n+    return () => this.restoreState(state);\n+  }\n+\n   private captureState(...pending: Message[]): TokenMemoryState {\n     const messages = [...this.messages];\n     return {"
+  }
+ ],
+ "test_files": [
+  "typescript/src/agents/memoryRollback.test.ts"
+ ]
+}

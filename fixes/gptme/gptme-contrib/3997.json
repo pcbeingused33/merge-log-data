@@ -1,0 +1,26 @@
+{
+ "repo": "gptme/gptme-contrib",
+ "number": 3997,
+ "url": "https://github.com/gptme/gptme-contrib/pull/3997",
+ "title": "fix(gptme-ace): handle corrupt or NULL source_insight_ids in MetricsDB.get_lessons",
+ "merged_at": "2026-12-27T16:54:56Z",
+ "files": [
+  {
+   "filename": "plugins/gptme-ace/src/gptme_ace/metrics.py",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 1,
+   "patch": "@@ -58,6 +58,19 @@ class LessonImpact:\n     last_used: datetime | None = None\n \n \n+def _parse_source_insight_ids(raw: Any) -> list[str]:\n+    \"\"\"Safely parse a JSON-encoded list of source insight IDs.\"\"\"\n+    if not isinstance(raw, str):\n+        return []\n+    try:\n+        parsed = json.loads(raw)\n+    except (TypeError, json.JSONDecodeError):\n+        return []\n+    if not isinstance(parsed, list):\n+        return []\n+    return [item for item in parsed if isinstance(item, str)]\n+\n+\n class MetricsDB:\n     \"\"\"Database for ACE curation metrics\"\"\"\n \n@@ -286,7 +299,7 @@ def get_lessons(\n                 LessonImpact(\n                     lesson_id=row[0],\n                     created_timestamp=datetime.fromisoformat(row[1]),\n-                    source_insight_ids=json.loads(row[2]),\n+                    source_insight_ids=_parse_source_insight_ids(row[2]),\n                     total_uses=row[3],\n                     helpful_count=row[4],\n                     harmful_count=row[5],"
+  },
+  {
+   "filename": "plugins/gptme-ace/tests/test_metrics.py",
+   "status": "modified",
+   "additions": 78,
+   "deletions": 0,
+   "patch": "@@ -105,6 +105,84 @@ def test_record_lesson_impact(self, temp_db):\n         assert lessons[0].helpful_count == 12\n         assert lessons[0].source_insight_ids == [\"insight-001\", \"insight-002\"]\n \n+    def test_get_lessons_handles_corrupt_and_null_source_insight_ids(self, temp_db):\n+        \"\"\"Test that corrupt, NULL, or non-list source_insight_ids do not abort get_lessons.\"\"\"\n+        import sqlite3\n+\n+        now = datetime.now()\n+        valid = LessonImpact(\n+            lesson_id=\"lesson-valid\",\n+            created_timestamp=now,\n+            source_insight_ids=[\"insight-001\"],\n+            total_uses=5,\n+            helpful_count=4,\n+            harmful_count=0,\n+            last_used=now,\n+        )\n+        temp_db.record_lesson_impact(valid)\n+\n+        with sqlite3.connect(temp_db.db_path) as conn:\n+            conn.executemany(\n+                \"\"\"\n+                INSERT INTO lesson_impact\n+                (lesson_id, created_timestamp, source_insight_ids, total_uses, helpful_count, harmful_count, last_used)\n+                VALUES (?, ?, ?, ?, ?, ?, ?)\n+                \"\"\",\n+                [\n+                    (\n+                        \"lesson-corrupt\",\n+                        (now - timedelta(minutes=1)).isoformat(),\n+                        '[\"insight-1\"',\n+                        1,\n+                        1,\n+                        0,\n+                        None,\n+                    ),\n+                    (\n+                        \"lesson-null\",\n+                        (now - timedelta(minutes=2)).isoformat(),\n+                        None,\n+                        2,\n+                        1,\n+                        0,\n+                        None,\n+                    ),\n+                    (\n+                        \"lesson-non-list\",\n+                        (now - timedelta(minutes=3)).isoformat(),\n+                        '{\"id\": \"insight-1\"}',\n+                        3,\n+                        2,\n+                        0,\n+                        None,\n+                    ),\n+                    (\n+                        \"lesson-mixed\",\n+                        (now - timedelta(minutes=4)).isoformat(),\n+                        '[\"insight-1\", null, 42, \"insight-2\"]',\n+                        4,\n+                        3,\n+                        0,\n+                        None,\n+                    ),\n+                ],\n+            )\n+\n+        lessons = {lesson.lesson_id: lesson for lesson in temp_db.get_lessons(limit=10)}\n+\n+        assert set(lessons) == {\n+            \"lesson-valid\",\n+            \"lesson-corrupt\",\n+            \"lesson-null\",\n+            \"lesson-non-list\",\n+            \"lesson-mixed\",\n+        }\n+        assert lessons[\"lesson-valid\"].source_insight_ids == [\"insight-001\"]\n+        assert lessons[\"lesson-corrupt\"].source_insight_ids == []\n+        assert lessons[\"lesson-null\"].source_insight_ids == []\n+        assert lessons[\"lesson-non-list\"].source_insight_ids == []\n+        assert lessons[\"lesson-mixed\"].source_insight_ids == [\"insight-1\", \"insight-2\"]\n+\n     def test_get_records_with_since_filter(self, temp_db):\n         \"\"\"Test filtering records by timestamp.\"\"\"\n         now = datetime.now()"
+  }
+ ],
+ "test_files": [
+  "plugins/gptme-ace/tests/test_metrics.py"
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "craftcms/cms",
+ "number": 22187,
+ "url": "https://github.com/craftcms/cms/pull/22187",
+ "title": "[6.x] Handle malformed percent-encoding in non-GET download Content-Disposition",
+ "merged_at": "2026-12-27T20:22:09Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -100,6 +100,7 @@\n - Fixed errors that could occur when posting invalid field settings or condition rules. ([#22166](https://github.com/craftcms/cms/pull/22166))\n - Fixed errors that could occur when requests contained malformed site tokens or `redirectParams` values. ([#22166](https://github.com/craftcms/cms/pull/22166))\n - Fixed a bug where Content Block fields could be empty on the front end when their owner was queried in multiple sites. ([#22090](https://github.com/craftcms/cms/pull/22090))\n+- Fixed an error that occurred when downloading a file whose name contained a `%` character. ([#22187](https://github.com/craftcms/cms/pull/22187))\n \n ## 6.0.0-beta.6 - 2026-12-22\n "
+  },
+  {
+   "filename": "packages/craftcms-ui/src/actions/index.test.ts",
+   "status": "modified",
+   "additions": 60,
+   "deletions": 0,
+   "patch": "@@ -1,4 +1,5 @@\n import {afterEach, describe, expect, it, vi} from 'vite-plus/test';\n+import {actionClient} from '@src/utilities/api/actionClient';\n import * as confirmDialog from '@src/utilities/confirm-dialog';\n import * as focusReturn from '@src/utilities/focus-return';\n import {runAction} from './index';\n@@ -196,3 +197,62 @@ describe('actions with a confirm question', () => {\n     expect(download).not.toHaveBeenCalled();\n   });\n });\n+\n+describe('non-GET download actions', () => {\n+  it('fall back to the raw filename when Content-Disposition has malformed percent-encoding', async () => {\n+    vi.spyOn(actionClient, 'request').mockResolvedValue({\n+      data: new Blob(['csv']),\n+      headers: {\n+        'content-disposition': 'attachment; filename=\"100%report.csv\"',\n+      },\n+    } as never);\n+    const createObjectURL = vi\n+      .spyOn(URL, 'createObjectURL')\n+      .mockReturnValue('blob:test');\n+    const revokeObjectURL = vi\n+      .spyOn(URL, 'revokeObjectURL')\n+      .mockImplementation(() => {});\n+    let downloadedName = '';\n+    const click = vi\n+      .spyOn(HTMLAnchorElement.prototype, 'click')\n+      .mockImplementation(function (this: HTMLAnchorElement) {\n+        downloadedName = this.download;\n+      });\n+\n+    await runAction({\n+      type: 'download',\n+      method: 'POST',\n+      url: '/actions/reports/export',\n+    });\n+\n+    expect(click).toHaveBeenCalledOnce();\n+    expect(downloadedName).toBe('100%report.csv');\n+    expect(createObjectURL).toHaveBeenCalledOnce();\n+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:test');\n+  });\n+\n+  it('decode valid percent-encoded filenames from Content-Disposition', async () => {\n+    vi.spyOn(actionClient, 'request').mockResolvedValue({\n+      data: new Blob(['pdf']),\n+      headers: {\n+        'content-disposition': \"attachment; filename*=UTF-8''hello%20world.pdf\",\n+      },\n+    } as never);\n+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:test');\n+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});\n+    let downloadedName = '';\n+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (\n+      this: HTMLAnchorElement\n+    ) {\n+      downloadedName = this.download;\n+    });\n+\n+    await runAction({\n+      type: 'download',\n+      method: 'POST',\n+      url: '/actions/reports/export',\n+    });\n+\n+    expect(downloadedName).toBe('hello world.pdf');\n+  });\n+});"
+  },
+  {
+   "filename": "packages/craftcms-ui/src/actions/index.ts",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 1,
+   "patch": "@@ -307,7 +307,7 @@ export async function runAction(\n         const match = /filename\\*?=(?:UTF-8'')?\"?([^\";]+)\"?/i.exec(disposition);\n         const filename =\n           action.filename ??\n-          (match?.[1] ? decodeURIComponent(match[1]) : 'download');\n+          (match?.[1] ? decodeFilename(match[1]) : 'download');\n \n         const objectUrl = URL.createObjectURL(response.data as Blob);\n         const link = document.createElement('a');\n@@ -334,6 +334,18 @@ export async function runAction(\n   }\n }\n \n+/**\n+ * Decodes a percent-encoded Content-Disposition filename, falling back to the\n+ * raw value if the header contains a literal `%` or malformed escape sequence.\n+ */\n+function decodeFilename(value: string): string {\n+  try {\n+    return decodeURIComponent(value);\n+  } catch {\n+    return value;\n+  }\n+}\n+\n /**\n  * Asks an action's `confirm` question in a dialog, resolving with whether it\n  * was confirmed."
+  }
+ ],
+ "test_files": [
+  "packages/craftcms-ui/src/actions/index.test.ts"
+ ]
+}

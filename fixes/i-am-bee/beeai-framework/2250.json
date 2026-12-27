@@ -1,0 +1,26 @@
+{
+ "repo": "i-am-bee/beeai-framework",
+ "number": 2250,
+ "url": "https://github.com/i-am-bee/beeai-framework/pull/2250",
+ "title": "fix(adapters): handle case-insensitive and parameterized Content-Type in vercelFetcher",
+ "merged_at": "2026-12-27T20:30:55Z",
+ "files": [
+  {
+   "filename": "typescript/src/adapters/vercel/backend/utils.test.ts",
+   "status": "modified",
+   "additions": 58,
+   "deletions": 1,
+   "patch": "@@ -3,7 +3,7 @@\n  * SPDX-License-Identifier: Apache-2.0\n  */\n \n-import { parseHeadersFromEnv } from \"./utils.js\";\n+import { parseHeadersFromEnv, vercelFetcher } from \"./utils.js\";\n \n describe(\"parseHeadersFromEnv\", () => {\n   afterEach(() => {\n@@ -22,3 +22,60 @@ describe(\"parseHeadersFromEnv\", () => {\n     expect(parseHeadersFromEnv(\"OPENAI_API_HEADERS\")).toEqual(expected);\n   });\n });\n+\n+describe(\"vercelFetcher\", () => {\n+  const encodedBody = () =>\n+    JSON.stringify({\n+      messages: [\n+        {\n+          role: \"user\",\n+          content: [\n+            { type: \"text\", text: \"#custom_role#developer#\" },\n+            { type: \"text\", text: \"Follow instructions\" },\n+          ],\n+        },\n+      ],\n+    });\n+\n+  it.each<[string, HeadersInit]>([\n+    [\"plain object with exact application/json\", { \"content-type\": \"application/json\" }],\n+    [\"plain object with charset parameter\", { \"Content-Type\": \"application/json; charset=utf-8\" }],\n+    [\n+      \"plain object with uppercase header name and value\",\n+      { \"CONTENT-TYPE\": \"Application/JSON; charset=UTF-8\" },\n+    ],\n+    [\"Headers instance\", new Headers({ \"Content-Type\": \"application/json; charset=utf-8\" })],\n+    [\"header tuple array\", [[\"Content-Type\", \"application/json; charset=utf-8\"]]],\n+  ])(\"unmasks custom messages for %s\", async (_label, headers) => {\n+    const mockFetch = vi.fn<typeof fetch>().mockResolvedValue(new Response(\"ok\"));\n+    const fetcher = vercelFetcher(mockFetch);\n+\n+    await fetcher(\"https://example.com/v1/chat/completions\", {\n+      method: \"POST\",\n+      headers,\n+      body: encodedBody(),\n+    });\n+\n+    expect(mockFetch).toHaveBeenCalledTimes(1);\n+    const [, passedOptions] = mockFetch.mock.calls[0];\n+    expect(JSON.parse(passedOptions?.body as string)).toEqual({\n+      messages: [{ role: \"developer\", content: \"Follow instructions\" }],\n+    });\n+  });\n+\n+  it(\"leaves non-JSON requests untouched\", async () => {\n+    const mockFetch = vi.fn<typeof fetch>().mockResolvedValue(new Response(\"ok\"));\n+    const fetcher = vercelFetcher(mockFetch);\n+    const rawBody = \"not json\";\n+\n+    await fetcher(\"https://example.com/upload\", {\n+      method: \"POST\",\n+      headers: { \"Content-Type\": \"text/plain; charset=utf-8\" },\n+      body: rawBody,\n+    });\n+\n+    expect(mockFetch).toHaveBeenCalledTimes(1);\n+    const [, passedOptions] = mockFetch.mock.calls[0];\n+    expect(passedOptions?.body).toBe(rawBody);\n+  });\n+});"
+  },
+  {
+   "filename": "typescript/src/adapters/vercel/backend/utils.ts",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 7,
+   "patch": "@@ -5,7 +5,6 @@\n \n import { CustomMessage, Role, UserMessage } from \"@/backend/message.js\";\n import { isPlainObject, isString, isTruthy } from \"remeda\";\n-import { getProp } from \"@/internals/helpers/object.js\";\n import { TextPart, LanguageModelUsage, ToolCallPart } from \"ai\";\n import { z } from \"zod\";\n import { parseEnv } from \"@/internals/env.js\";\n@@ -57,14 +56,21 @@ function unmaskCustomMessage(msg: Record<string, any>) {\n   }\n }\n \n+function isJsonContentType(headers?: HeadersInit): boolean {\n+  if (!headers) {\n+    return false;\n+  }\n+  const contentType = new Headers(headers).get(\"content-type\");\n+  if (!contentType) {\n+    return false;\n+  }\n+  const mediaType = contentType.split(\";\", 1)[0].trim().toLowerCase();\n+  return mediaType === \"application/json\" || mediaType.endsWith(\"+json\");\n+}\n+\n export function vercelFetcher(customFetch?: typeof fetch): typeof fetch {\n   return async (url, options) => {\n-    if (\n-      options &&\n-      isString(options.body) &&\n-      (getProp(options.headers, [\"content-type\"]) === \"application/json\" ||\n-        getProp(options.headers, [\"Content-Type\"]) === \"application/json\")\n-    ) {\n+    if (options && isString(options.body) && isJsonContentType(options.headers)) {\n       const body = JSON.parse(options.body);\n       if (isPlainObject(body) && Array.isArray(body.messages)) {\n         body.messages.forEach((msg) => {"
+  }
+ ],
+ "test_files": [
+  "typescript/src/adapters/vercel/backend/utils.test.ts"
+ ]
+}

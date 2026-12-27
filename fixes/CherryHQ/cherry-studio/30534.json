@@ -1,0 +1,26 @@
+{
+ "repo": "CherryHQ/cherry-studio",
+ "number": 30534,
+ "url": "https://github.com/CherryHQ/cherry-studio/pull/30534",
+ "title": "fix(local-model): preserve raw tool call arguments in llama-server executor",
+ "merged_at": "2026-12-27T16:12:15Z",
+ "files": [
+  {
+   "filename": "src/main/ai/localModel/engines/llamaServer/executor.ts",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 11,
+   "patch": "@@ -9,7 +9,7 @@ import type {\n   LanguageModelV3Prompt,\n   LanguageModelV3FinishReason\n } from '@ai-sdk/provider'\n-import { EventSourceParserStream } from '@ai-sdk/provider-utils'\n+import { EventSourceParserStream, generateId } from '@ai-sdk/provider-utils'\n import { Agent } from 'undici'\n \n import {\n@@ -18,15 +18,7 @@ import {\n   type LlmLoadPlan,\n   type LlmWorkerGenerateEvent\n } from '../../capabilities/llm/protocol'\n-import {\n-  generationOutput,\n-  samplingOverrides,\n-  thinking,\n-  toolCall,\n-  toolResultText,\n-  toolDefinition,\n-  messageText\n-} from '../sdk'\n+import { generationOutput, samplingOverrides, thinking, toolResultText, toolDefinition, messageText } from '../sdk'\n import { nativeSession } from '../session'\n import type { LlamaServerGenerationRequest } from './adapter'\n \n@@ -446,7 +438,12 @@ async function complete(\n         outputTokens + previousTokens,\n         [...calls.entries()]\n           .sort(([a], [b]) => a - b)\n-          .map(([, call]) => toolCall(call.name, JSON.parse(call.args || '{}'), call.id))\n+          .map(([, call]) => ({\n+            type: 'tool-call' as const,\n+            toolCallId: call.id ?? generateId(),\n+            toolName: call.name,\n+            input: call.args.trim() || '{}'\n+          }))\n       )\n     }\n     const chunk: ChatChunk = JSON.parse(data)"
+  },
+  {
+   "filename": "src/main/ai/localModel/runtime/utilityEntries/__tests__/multimodalServer.test.ts",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -493,4 +493,37 @@ describe('multimodalServer', () => {\n       { toolCallId: 'second-native', toolName: 'second', input: '{\"b\":2}' }\n     ])\n   })\n+\n+  it('preserves raw malformed tool call arguments and defaults empty arguments to {}', async () => {\n+    const child = makeChildProcess()\n+    spawnMock.mockReturnValueOnce(child)\n+    agentRequestMock.mockImplementation(async ({ path: reqPath }: { path: string }) => {\n+      if (reqPath === '/props') {\n+        return {\n+          statusCode: 200,\n+          body: { json: async () => ({ default_generation_settings: { n_ctx: 8192 } }), dump: async () => undefined }\n+        }\n+      }\n+      const sse = [\n+        'data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"bad-call\",\"function\":{\"name\":\"search\",\"arguments\":\"{\\\\\"query\\\\\": \\\\\"unterminated\"}}]}}]}',\n+        'data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"empty-call\",\"function\":{\"name\":\"ping\",\"arguments\":\"   \"}}]}}]}',\n+        'data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"good-call\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\\\"id\\\\\":42}\"}}]},\"finish_reason\":\"tool_calls\"}]}',\n+        'data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}',\n+        'data: [DONE]'\n+      ].join('\\n\\n')\n+      return { statusCode: 200, body: Readable.from([Buffer.from(`${sse}\\n\\n`)]) }\n+    })\n+\n+    const run = generateMultimodal(REQUEST, new AbortController().signal, vi.fn())\n+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(1))\n+    child.stderr.write('server is listening on http://127.0.0.1:22382\\n')\n+    const result = await run\n+\n+    expect(result.finishReason.unified).toBe('tool-calls')\n+    expect(result.content.filter((part) => part.type === 'tool-call')).toMatchObject([\n+      { toolCallId: 'bad-call', toolName: 'search', input: '{\"query\": \"unterminated' },\n+      { toolCallId: 'empty-call', toolName: 'ping', input: '{}' },\n+      { toolCallId: 'good-call', toolName: 'read', input: '{\"id\":42}' }\n+    ])\n+  })\n })"
+  }
+ ],
+ "test_files": [
+  "src/main/ai/localModel/runtime/utilityEntries/__tests__/multimodalServer.test.ts"
+ ]
+}

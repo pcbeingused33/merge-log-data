@@ -1,0 +1,48 @@
+{
+ "repo": "graphistry/pygraphistry",
+ "number": 3112,
+ "url": "https://github.com/graphistry/pygraphistry/pull/3112",
+ "title": "fix(gfql): preserve with_ errors in polars fused row-finish aggregate",
+ "merged_at": "2026-12-27T16:33:44Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -10,6 +10,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm\n \n ### Fixed\n \n+- **GFQL Polars fused grouped count `with_` validation** (#3111): adding `order_by` to a binding `rows()` + `with_` + `group_by` count query—such as `[rows(binding_ops=...), with_([(\"k\", \"r.s\"), (\"unused\", \"r.missing\")], extend=True), group_by([\"k\"], [(\"n\", \"count\")]), order_by([(\"k\", \"asc\")])]` or `with_([(\"k\", \"r.s\"), (\"k\", \"r.d\")], extend=True)`—no longer silently skips missing-property `GFQLSchemaError`/warnings or duplicate-alias `GFQLTypeError` checks.\n - **GFQL Cypher variable-length `ORDER BY` shadowing alias** (#3136): bounded unnamed variable-length queries such as `MATCH (x {id: 0})-[*1..2]->(y) RETURN y.id AS y ORDER BY y` now preserve one row per path on pandas and Polars (including `LazyFrame` inputs).\n - **SSO login prompts** (#2955): `graphistry.register(...)` with SSO prints the login address and login steps again, as 0.62.2 did. On `develop` they had moved to info-level logging, so a terminal or script showed no address at the default log level.\n - **GFQL `AND` under `OR`, `XOR` or `CASE`**: `WHERE a.id IN [1, 2] AND CASE WHEN a.g = 1 AND a.f = 0 THEN true ELSE false END` raised `GFQLValidationError`, and a `rows()` call given `pre_collect_predicates` beside a `where_rows` of the form `p OR q AND r` dropped rows on Polars. Both now keep operator precedence."
+  },
+  {
+   "filename": "graphistry/compute/gfql/lazy/engine/polars/row_finish_suffix.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -168,13 +168,17 @@ def parse_row_finish_suffix(calls: \"Sequence[ASTObject]\", index: int) -> RowFini\n         items = params.get(\"items\") or []\n         if not params.get(\"extend\") or not isinstance(items, list) or not items:\n             return _decline(\"with_ is not an extending alias list\")\n+        seen_aliases: Set[str] = set()\n         for item in items:\n             if not isinstance(item, (list, tuple)) or len(item) != 2:\n                 return _decline(\"with_ item is not an alias pair\")\n             alias, expr = item\n             ref = plain_column(expr)\n             if not isinstance(alias, str) or ref is None:\n                 return _decline(\"with_ aliases a non-column expression\")\n+            if alias in seen_aliases:\n+                return _decline(\"with_ reuses an output alias\")\n+            seen_aliases.add(alias)\n             aliases.append((alias, ref))\n         i += 1\n "
+  },
+  {
+   "filename": "graphistry/compute/gfql/lazy/engine/polars/row_pipeline.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 2,
+   "patch": "@@ -1545,9 +1545,14 @@ def _fused_row_finish_frame(\n     import polars as pl\n     from graphistry.compute.gfql.agg_types import polars_conform_agg_dtype\n \n-    aliases: Dict[str, str] = {alias: ref.text for alias, ref in fused.aliases}\n+    joined_names = set(joined_state.collect_schema().names())\n+    aliases: Dict[str, str] = {}\n+    for alias, ref in fused.aliases:\n+        if ref.text not in joined_names:\n+            return FusedRowFinishFrame(None, f\"with_ alias column {ref.text!r} is not a binding-rows column\")\n+        aliases[alias] = ref.text\n     source_col = aliases.get(fused.key.text, fused.key.text)\n-    if source_col not in set(joined_state.collect_schema().names()):\n+    if source_col not in joined_names:\n         return FusedRowFinishFrame(None, f\"group key {source_col!r} is not a binding-rows column\")\n     state = joined_state\n     for text in fused.filters:"
+  },
+  {
+   "filename": "graphistry/tests/compute/gfql/test_engine_polars_fused_row_finish_aggregate.py",
+   "status": "modified",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -321,6 +321,7 @@ def test_suffix_descriptor_accepts_the_covering_count_shape():\n     ({\"agg\": (\"total\", \"sum\", \"r1.ArrTime\")}, \"is not count\"),\n     ({\"second_agg\": True}, \"ops after the group_by are not a plain projection or final ORDER BY\"),\n     ({\"with_items\": ((\"month\", \"r1.Month + 1\"),)}, \"with_ aliases a non-column expression\"),\n+    ({\"with_items\": ((\"month\", \"r1.Month\"), (\"month\", \"r1.ArrTime\"))}, \"with_ reuses an output alias\"),\n     ({\"projection\": ((\"month\", \"month\"), (\"n\", \"n\"), (\"n\", \"n\"))}, \"projection reuses an output alias\"),\n     ({\"order\": ((\"month + 1\", \"asc\"),)}, \"order_by key is not a plain column\"),\n     ({\"order\": ((\"month\", \"down\"),)}, \"order_by item is not a plain column with a direction\"),\n@@ -599,3 +600,54 @@ def test_endpoints_only_count_fuses_only_with_a_key_column():\n     for query in (_ENDPOINTS_BY_END, _ENDPOINTS_TWO_HOP):\n         assert_fast_path(graph, query, SEAM, served=True, engine=\"polars\")\n     assert_fast_path(graph, _ENDPOINTS_CONSTANT_KEY, SEAM, served=False, engine=\"polars\")\n+\n+\n+def _with_extra_calls(extra, ordered=True):\n+    from graphistry.compute.ast import group_by, order_by, rows, with_\n+    calls = [\n+        rows(binding_ops=serialize_binding_ops([n(), e_forward(name=\"r\"), n()])),\n+        with_([(\"k\", \"r.s\"), extra], extend=True),\n+        group_by([\"k\"], [(\"n\", \"count\")]),\n+    ]\n+    return calls + [order_by([(\"k\", \"asc\")])] if ordered else calls\n+\n+\n+def _single_edge():\n+    return graphistry.edges(pl.DataFrame({\"s\": [1], \"d\": [2]}), \"s\", \"d\")\n+\n+\n+@pytest.mark.parametrize(\"ordered\", [True, False])\n+def test_with_alias_of_a_missing_property_raises_under_strict(ordered):\n+    from graphistry.compute.exceptions import GFQLSchemaError\n+    with pytest.raises(GFQLSchemaError):\n+        _single_edge().gfql(_with_extra_calls((\"unused\", \"r.missing\"), ordered), engine=\"polars\", strict=True)\n+\n+\n+@pytest.mark.parametrize(\"ordered\", [True, False])\n+def test_with_alias_of_a_missing_property_warns_by_default(ordered):\n+    with pytest.warns(UserWarning, match=r\"r\\.missing\"):\n+        out = _single_edge().gfql(_with_extra_calls((\"unused\", \"r.missing\"), ordered), engine=\"polars\")\n+    assert out._nodes.rows() == [(1, 1)]\n+\n+\n+@pytest.mark.parametrize(\"ordered\", [True, False])\n+def test_with_reusing_an_output_alias_raises(ordered):\n+    from graphistry.compute.exceptions import GFQLTypeError\n+    with pytest.raises(GFQLTypeError):\n+        _single_edge().gfql(_with_extra_calls((\"k\", \"r.d\"), ordered), engine=\"polars\", strict=True)\n+\n+\n+@pytest.mark.route_engaged(ROUTE)\n+def test_ordered_with_alias_route_selection():\n+    graph = _single_edge()\n+    valid = _with_extra_calls((\"other\", \"r.d\"))\n+    missing = _with_extra_calls((\"unused\", \"r.missing\"))\n+    assert_fast_path(graph, valid, SEAM, served=True, engine=\"polars\")\n+    with pytest.warns(UserWarning, match=r\"r\\.missing\"):\n+        assert_fast_path(graph, missing, SEAM, served=False, engine=\"polars\")\n+\n+\n+@pytest.mark.parametrize(\"ordered\", [True, False])\n+def test_valid_distinct_with_aliases_preserve_rows(ordered):\n+    query = _with_extra_calls((\"other\", \"r.d\"), ordered)\n+    assert _single_edge().gfql(query, engine=\"polars\", strict=True)._nodes.rows() == [(1, 1)]"
+  },
+  {
+   "filename": "graphistry/tests/compute/gfql/test_engine_polars_order_insensitive_binding_rows.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -334,6 +334,7 @@ def _order(*keys):\n     ((_with([\"month\", \"r1.Month\"], extend=False),), \"with_ is not an extending alias list\"),\n     ((_with([\"month\"]),), \"with_ item is not an alias pair\"),\n     ((_with([\"month\", \"r1.Month + 1\"]),), \"with_ aliases a non-column expression\"),\n+    ((_with([\"month\", \"r1.Month\"], [\"month\", \"r1.Year\"]),), \"with_ reuses an output alias\"),\n     ((_ORDER,), \"suffix does not reach a count-by-key group_by\"),\n     ((_group(keys=(\"month\", \"year\")),), \"group_by does not have exactly one key\"),\n     ((_group(keys=(\"month + 1\",)),), \"group_by key is not a plain column\"),"
+  }
+ ],
+ "test_files": [
+  "graphistry/tests/compute/gfql/test_engine_polars_fused_row_finish_aggregate.py",
+  "graphistry/tests/compute/gfql/test_engine_polars_order_insensitive_binding_rows.py"
+ ]
+}

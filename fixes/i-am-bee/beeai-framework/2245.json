@@ -1,0 +1,26 @@
+{
+ "repo": "i-am-bee/beeai-framework",
+ "number": 2245,
+ "url": "https://github.com/i-am-bee/beeai-framework/pull/2245",
+ "title": "fix(a2a): guard empty messages and content in ToolCallingAgentExecutor",
+ "merged_at": "2026-12-27T20:29:54Z",
+ "files": [
+  {
+   "filename": "python/beeai_framework/adapters/a2a/serve/executors/tool_calling_agent_executor.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 1,
+   "patch": "@@ -40,13 +40,20 @@ async def process_event(\n         ) -> None:\n             nonlocal last_msg\n             messages = data.state.memory.messages\n+            if not messages:\n+                return\n             if last_msg is None:\n                 last_msg = messages[-1]\n \n             cur_index = find_index(messages, lambda msg: msg is last_msg, fallback=-1, reverse_traversal=True)\n             for message in messages[cur_index + 1 :]:\n-                if (isinstance(message, ToolMessage) and message.content[0].tool_name == \"final_answer\") or (\n+                if (\n+                    isinstance(message, ToolMessage)\n+                    and message.content\n+                    and message.content[0].tool_name == \"final_answer\"\n+                ) or (\n                     isinstance(message, AssistantMessage)\n+                    and message.content\n                     and isinstance(message.content[0], MessageToolCallContent)\n                     and message.content[0].tool_name == \"final_answer\"\n                 ):"
+  },
+  {
+   "filename": "python/tests/adapters/a2a/test_execution.py",
+   "status": "modified",
+   "additions": 38,
+   "deletions": 2,
+   "patch": "@@ -18,8 +18,15 @@\n from beeai_framework.agents import AgentExecutionConfig\n from beeai_framework.agents.react import ReActAgent\n from beeai_framework.agents.requirement import RequirementAgent\n-from beeai_framework.agents.tool_calling import ToolCallingAgent\n-from beeai_framework.backend import AnyMessage, AssistantMessage, MessageTextContent, MessageToolCallContent\n+from beeai_framework.agents.tool_calling import ToolCallingAgent, ToolCallingAgentStartEvent\n+from beeai_framework.backend import (\n+    AnyMessage,\n+    AssistantMessage,\n+    MessageTextContent,\n+    MessageToolCallContent,\n+    ToolMessage,\n+    UserMessage,\n+)\n from beeai_framework.emitter import Emitter\n from beeai_framework.errors import AbortError\n from beeai_framework.memory import UnconstrainedMemory\n@@ -456,3 +463,32 @@ async def test_runnable_cancel_after_run_skips_the_reply() -> None:\n     assert [type(event) for event in queue.events] == [a2a_types.TaskStatusUpdateEvent]\n     memory = await executor._memory_manager.get(\"context-task\")\n     assert [message.text for message in memory.messages] == [\"Check Prague weather\"]\n+\n+\n+async def test_tool_calling_executor_handles_empty_messages_and_empty_content() -> None:\n+    import a2a.server.tasks as a2a_server_tasks\n+\n+    from beeai_framework.agents.tool_calling.types import ToolCallingAgentRunState\n+\n+    executor = make_executor(make_agent(ToolCallingAgent))\n+    queue = RecordingQueue()\n+    context = make_context()\n+    updater = a2a_server_tasks.TaskUpdater(queue, context.task_id, context.context_id)  # type: ignore[arg-type]\n+    emitter = Emitter.root().child(namespace=[\"test\", \"a2a\", \"executor\"])\n+    await executor._process_events(emitter, context, updater)\n+\n+    memory = UnconstrainedMemory()\n+    state = ToolCallingAgentRunState(memory=memory, iteration=1)\n+\n+    # Empty memory on first event should not raise IndexError\n+    await emitter.emit(\"start\", ToolCallingAgentStartEvent(state=state))\n+\n+    # Subsequent messages with empty content should not raise IndexError\n+    await memory.add(UserMessage(\"hello\"))\n+    await emitter.emit(\"start\", ToolCallingAgentStartEvent(state=state))\n+\n+    await memory.add(AssistantMessage([]))\n+    await memory.add(ToolMessage([]))\n+    await emitter.emit(\"success\", ToolCallingAgentStartEvent(state=state))\n+\n+    assert len(queue.events) == 2"
+  }
+ ],
+ "test_files": [
+  "python/tests/adapters/a2a/test_execution.py"
+ ]
+}

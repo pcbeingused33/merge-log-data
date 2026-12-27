@@ -1,0 +1,26 @@
+{
+ "repo": "gptme/gptme-contrib",
+ "number": 3977,
+ "url": "https://github.com/gptme/gptme-contrib/pull/3977",
+ "title": "fix(consortium): handle non-numeric or null confidence from arbiter JSON",
+ "merged_at": "2026-12-27T14:44:50Z",
+ "files": [
+  {
+   "filename": "plugins/gptme-consortium/src/gptme_consortium/tools/consortium.py",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 1,
+   "patch": "@@ -8,6 +8,7 @@\n from __future__ import annotations\n \n import json\n+import math\n import re\n import time\n from dataclasses import dataclass\n@@ -246,6 +247,17 @@ def _query_single_model(model: str, prompt: str) -> str:\n         raise Exception(f\"Failed to query {model}: {error_msg}\") from e\n \n \n+def _parse_confidence(raw: Any, default: float = 0.5) -> float:\n+    \"\"\"Parse confidence score from arbiter JSON, falling back to default on invalid values.\"\"\"\n+    if isinstance(raw, bool):\n+        return default\n+    try:\n+        value = float(raw)\n+    except (TypeError, ValueError, OverflowError):\n+        return default\n+    return value if math.isfinite(value) and 0.0 <= value <= 1.0 else default\n+\n+\n def _synthesize_consensus(\n     question: str,\n     responses: dict[str, str],\n@@ -337,7 +349,7 @@ def extract_json(text: str) -> dict[str, Any] | None:\n     if result:\n         return {\n             \"consensus\": result.get(\"consensus\", \"Unable to reach consensus\"),\n-            \"confidence\": float(result.get(\"confidence\", 0.5)),\n+            \"confidence\": _parse_confidence(result.get(\"confidence\", 0.5)),\n             \"reasoning\": result.get(\"reasoning\", \"No reasoning provided\"),\n         }\n     else:"
+  },
+  {
+   "filename": "plugins/gptme-consortium/tests/test_consortium.py",
+   "status": "modified",
+   "additions": 59,
+   "deletions": 0,
+   "patch": "@@ -229,6 +229,65 @@ def test_synthesis_missing_fields(self):\n             assert result[\"confidence\"] == 0.5  # Default\n             assert result[\"reasoning\"] == \"No reasoning provided\"  # Default\n \n+    @pytest.mark.parametrize(\n+        \"raw_confidence\",\n+        [\n+            \"null\",\n+            '\"high\"',\n+            '\"\"',\n+            \"true\",\n+            \"[]\",\n+            \"{}\",\n+            '\"nan\"',\n+            '\"inf\"',\n+            \"1\" + \"0\" * 400,\n+            \"-0.1\",\n+            \"-1\",\n+            \"1.1\",\n+            \"85\",\n+        ],\n+    )\n+    def test_synthesis_invalid_confidence_falls_back_to_default(self, raw_confidence):\n+        \"\"\"Test synthesis falls back to default confidence for null/non-numeric values.\"\"\"\n+        responses = {\"model1\": \"Response\"}\n+\n+        with patch(\n+            \"gptme_consortium.tools.consortium._query_single_model\"\n+        ) as mock_query:\n+            mock_query.return_value = (\n+                f'{{\"consensus\": \"Answer\", \"confidence\": {raw_confidence}, '\n+                f'\"reasoning\": \"Reason\"}}'\n+            )\n+\n+            result = _synthesize_consensus(\n+                question=\"Test\",\n+                responses=responses,\n+                arbiter=\"test-arbiter\",\n+                threshold=0.8,\n+            )\n+\n+            assert result[\"consensus\"] == \"Answer\"\n+            assert result[\"confidence\"] == 0.5\n+            assert result[\"reasoning\"] == \"Reason\"\n+\n+    def test_synthesis_zero_confidence_preserved(self):\n+        \"\"\"Test that explicit 0.0 confidence is preserved and not replaced by default.\"\"\"\n+        responses = {\"model1\": \"Response\"}\n+\n+        with patch(\n+            \"gptme_consortium.tools.consortium._query_single_model\"\n+        ) as mock_query:\n+            mock_query.return_value = '{\"consensus\": \"Answer\", \"confidence\": 0.0, \"reasoning\": \"No agreement\"}'\n+\n+            result = _synthesize_consensus(\n+                question=\"Test\",\n+                responses=responses,\n+                arbiter=\"test-arbiter\",\n+                threshold=0.8,\n+            )\n+\n+            assert result[\"confidence\"] == 0.0\n+\n \n class TestConsortiumResult:\n     \"\"\"Tests for ConsortiumResult dataclass.\"\"\""
+  }
+ ],
+ "test_files": [
+  "plugins/gptme-consortium/tests/test_consortium.py"
+ ]
+}

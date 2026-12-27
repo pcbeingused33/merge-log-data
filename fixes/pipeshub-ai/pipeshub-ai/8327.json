@@ -1,0 +1,26 @@
+{
+ "repo": "pipeshub-ai/pipeshub-ai",
+ "number": 8327,
+ "url": "https://github.com/pipeshub-ai/pipeshub-ai/pull/8327",
+ "title": "fix(bedrock): treat model_context_window_exceeded as truncated output",
+ "merged_at": "2026-12-27T19:16:27Z",
+ "files": [
+  {
+   "filename": "backend/python/harness_core/models/transports/bedrock_converse.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -59,6 +59,9 @@\n     \"end_turn\": StopReason.END_TURN,\n     \"tool_use\": StopReason.TOOL_USE,\n     \"max_tokens\": StopReason.MAX_TOKENS,\n+    # The response was cut off because the context window filled up; like\n+    # max_tokens, the output is incomplete and must not read as a clean end.\n+    \"model_context_window_exceeded\": StopReason.MAX_TOKENS,\n     \"stop_sequence\": StopReason.STOP_SEQUENCE,\n }\n # A refusal by the model's or the account's filter: retrying repeats it, another route may not."
+  },
+  {
+   "filename": "backend/python/tests/unit/harness_core/models/test_bedrock_converse.py",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -184,6 +184,35 @@ async def test_br4_an_exception_frame_mid_stream_fails_after_the_deltas_it_let_t\n     assert not any(isinstance(e, StreamCompleteEvent) for e in seen)\n \n \n+async def test_br_context_window_exceeded_is_truncated_not_a_clean_end(runtime: tuple[FakeBedrock, str]) -> None:\n+    fake, url = runtime\n+    fake.converse.append(ConverseReply(body=converse_body(stop=\"model_context_window_exceeded\", content=[{\"text\": \"partial\"}])))\n+    response = await _transport(url).complete([UserMessage(content=\"hi\")])\n+    assert response.message.text == \"partial\"\n+    assert response.stop_reason == StopReason.MAX_TOKENS\n+    assert response.message.truncated is True\n+\n+\n+async def test_br_context_window_exceeded_stream_is_truncated(runtime: tuple[FakeBedrock, str]) -> None:\n+    fake, url = runtime\n+    fake.converse.append(\n+        ConverseReply(\n+            events=(\n+                (\"contentBlockDelta\", {\"contentBlockIndex\": 0, \"delta\": {\"text\": \"partial\"}}),\n+                (\"contentBlockStop\", {\"contentBlockIndex\": 0}),\n+                (\"messageStop\", {\"stopReason\": \"model_context_window_exceeded\"}),\n+                (\"metadata\", {\"usage\": {\"inputTokens\": 20, \"outputTokens\": 9, \"cacheReadInputTokens\": 0}, \"metrics\": {\"latencyMs\": 1}}),\n+            )\n+        )\n+    )\n+    events = [e async for e in _transport(url).stream([UserMessage(content=\"hi\")])]\n+    final = events[-1]\n+    assert isinstance(final, StreamCompleteEvent)\n+    assert final.response.message.text == \"partial\"\n+    assert final.response.stop_reason == StopReason.MAX_TOKENS\n+    assert final.response.message.truncated is True\n+\n+\n @pytest.mark.parametrize(\"stop\", [\"content_filtered\", \"guardrail_intervened\"])\n async def test_br4_a_filtered_answer_is_a_content_filter_error(runtime: tuple[FakeBedrock, str], stop: str) -> None:\n     fake, url = runtime"
+  }
+ ],
+ "test_files": [
+  "backend/python/tests/unit/harness_core/models/test_bedrock_converse.py"
+ ]
+}

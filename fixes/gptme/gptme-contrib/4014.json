@@ -1,0 +1,26 @@
+{
+ "repo": "gptme/gptme-contrib",
+ "number": 4014,
+ "url": "https://github.com/gptme/gptme-contrib/pull/4014",
+ "title": "fix(gptodo): use path containment check in cleanup_merged_worktrees",
+ "merged_at": "2026-12-27T19:51:01Z",
+ "files": [
+  {
+   "filename": "packages/gptodo/src/gptodo/worktree.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 2,
+   "patch": "@@ -443,6 +443,7 @@ def cleanup_merged_worktrees(\n     worktrees_dir = get_worktrees_dir(workspace)\n     if not worktrees_dir.exists():\n         return 0\n+    worktrees_root = worktrees_dir.resolve()\n \n     merged_branches = _merged_branch_names(workspace, base_branch)\n     if merged_branches is None:\n@@ -453,11 +454,15 @@ def cleanup_merged_worktrees(\n     count = 0\n \n     for worktree in list_worktrees(workspace):\n-        path = Path(worktree.get(\"path\", \"\"))\n+        raw_path = worktree.get(\"path\", \"\")\n+        if not raw_path:\n+            continue\n+        path = Path(raw_path)\n         branch = worktree.get(\"branch\", \"\")\n \n         # Skip if not in our worktrees directory\n-        if not str(path).startswith(str(worktrees_dir)):\n+        resolved_path = path.resolve()\n+        if resolved_path == worktrees_root or not resolved_path.is_relative_to(worktrees_root):\n             continue\n \n         # Skip if no branch (detached HEAD)"
+  },
+  {
+   "filename": "packages/gptodo/tests/test_worktree_cleanup.py",
+   "status": "modified",
+   "additions": 34,
+   "deletions": 0,
+   "patch": "@@ -115,3 +115,37 @@ def test_recently_active_merged_worktree_is_preserved(tmp_path: Path) -> None:\n \n     assert cleanup_merged_worktrees(repo, base_branch=\"master\", idle_days=7) == 0\n     assert wt.exists()\n+\n+\n+def test_sibling_worktree_with_shared_prefix_is_preserved(tmp_path: Path) -> None:\n+    \"\"\"Worktrees in sibling directories like .worktrees-other/ must not be deleted.\"\"\"\n+    repo = _make_repo(tmp_path)\n+    sibling = repo / \".worktrees-other\" / \"stale\"\n+    sibling.parent.mkdir(parents=True, exist_ok=True)\n+    _git(repo, \"worktree\", \"add\", str(sibling), \"-b\", \"sibling-branch\", \"master\")\n+    _age_tracked_files(sibling, days=30)\n+\n+    assert cleanup_merged_worktrees(repo, base_branch=\"master\", idle_days=7) == 0\n+    assert sibling.exists()\n+    assert \"sibling-branch\" in _git(repo, \"branch\", \"--list\", \"sibling-branch\")\n+\n+\n+def test_symlinked_workspace_cleans_only_own_worktrees(tmp_path: Path) -> None:\n+    \"\"\"Resolving paths handles symlinked workspaces without touching sibling worktrees.\"\"\"\n+    repo = _make_repo(tmp_path)\n+    wt = _add_worktree(repo, \"stale\", \"feature\")\n+    _age_tracked_files(wt, days=30)\n+\n+    sibling = repo / \".worktrees-extra\" / \"other\"\n+    sibling.parent.mkdir(parents=True, exist_ok=True)\n+    _git(repo, \"worktree\", \"add\", str(sibling), \"-b\", \"other-branch\", \"master\")\n+    _age_tracked_files(sibling, days=30)\n+\n+    link = tmp_path / \"repo-link\"\n+    link.symlink_to(repo)\n+\n+    assert cleanup_merged_worktrees(link, base_branch=\"master\", idle_days=7) == 1\n+    assert not wt.exists()\n+    assert \"feature\" not in _git(repo, \"branch\", \"--list\", \"feature\")\n+    assert sibling.exists()\n+    assert \"other-branch\" in _git(repo, \"branch\", \"--list\", \"other-branch\")"
+  }
+ ],
+ "test_files": [
+  "packages/gptodo/tests/test_worktree_cleanup.py"
+ ]
+}

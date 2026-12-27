@@ -1,0 +1,56 @@
+{
+ "repo": "Twigpine/openclaude",
+ "number": 2778,
+ "url": "https://github.com/Twigpine/openclaude/pull/2778",
+ "title": "fix(gemini): count toolUsePromptTokenCount in input_tokens",
+ "merged_at": "2026-12-27T20:09:42Z",
+ "files": [
+  {
+   "filename": "src/services/api/geminiVertexClient.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 2,
+   "patch": "@@ -81,6 +81,7 @@ type GeminiVertexResponse = {\n   }\n   usageMetadata?: {\n     promptTokenCount?: number\n+    toolUsePromptTokenCount?: number\n     candidatesTokenCount?: number\n     totalTokenCount?: number\n     thoughtsTokenCount?: number\n@@ -830,10 +831,13 @@ export function createGeminiVertexClient(options: GeminiVertexClientOptions) {\n         stop_sequence: null,\n         usage: {\n           // promptTokenCount includes cached tokens; report them as cache\n-          // reads and keep input_tokens to the uncached remainder.\n+          // reads and keep input_tokens to the uncached remainder plus\n+          // built-in tool-use prompt tokens.\n           input_tokens: Math.max(\n             0,\n-            (json.usageMetadata?.promptTokenCount ?? 0) - cachedTokens,\n+            (json.usageMetadata?.promptTokenCount ?? 0) +\n+              (json.usageMetadata?.toolUsePromptTokenCount ?? 0) -\n+              cachedTokens,\n           ),\n           cache_read_input_tokens: cachedTokens,\n           output_tokens: (json.usageMetadata?.candidatesTokenCount ?? 0) +"
+  },
+  {
+   "filename": "src/services/api/openaiShim/geminiStreamConversion.ts",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -211,7 +211,9 @@ export async function* geminiSseToAnthropic(\n         if (parsed.usageMetadata && typeof parsed.usageMetadata === 'object') {\n           const metadata = parsed.usageMetadata as Record<string, number>\n           usage = buildAnthropicUsageFromRawUsage({\n-            input_tokens: metadata.promptTokenCount ?? 0,\n+            input_tokens:\n+              (metadata.promptTokenCount ?? 0) +\n+              (metadata.toolUsePromptTokenCount ?? 0),\n             output_tokens:\n               (metadata.candidatesTokenCount ?? 0) +\n               (metadata.thoughtsTokenCount ?? 0),"
+  },
+  {
+   "filename": "src/services/api/openaiShim/responseAdapters.ts",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -218,7 +218,9 @@ export function convertGeminiToAnthropicResponse(\n         : 'end_turn',\n     stop_sequence: null,\n     usage: buildAnthropicUsageFromRawUsage({\n-      input_tokens: usageMetadata?.promptTokenCount ?? 0,\n+      input_tokens:\n+        (usageMetadata?.promptTokenCount ?? 0) +\n+        (usageMetadata?.toolUsePromptTokenCount ?? 0),\n       output_tokens:\n         (usageMetadata?.candidatesTokenCount ?? 0) +\n         (usageMetadata?.thoughtsTokenCount ?? 0),"
+  },
+  {
+   "filename": "src/services/api/openaiShim/test/geminiStreamConversion.test.ts",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 0,
+   "patch": "@@ -223,6 +223,30 @@ test('reports Gemini cachedContentTokenCount as cache_read_input_tokens', async\n   })\n })\n \n+test('counts Gemini toolUsePromptTokenCount in input_tokens', async () => {\n+  const events = await collectEvents(responseFor({\n+    candidates: [{\n+      content: { parts: [{ text: 'hi' }] },\n+      finishReason: 'STOP',\n+    }],\n+    usageMetadata: {\n+      promptTokenCount: 100,\n+      toolUsePromptTokenCount: 25,\n+      cachedContentTokenCount: 80,\n+      candidatesTokenCount: 2,\n+    },\n+  }))\n+\n+  expect(events.at(-2)).toMatchObject({\n+    type: 'message_delta',\n+    usage: {\n+      input_tokens: 45,\n+      output_tokens: 2,\n+      cache_read_input_tokens: 80,\n+    },\n+  })\n+})\n+\n test.each(\n   ['SAFETY', 'RECITATION'].flatMap(reason =>\n     [true, false].map(withDone => [reason, withDone] as const),"
+  },
+  {
+   "filename": "src/services/api/openaiShim/test/responseAdapters.test.ts",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -240,3 +240,24 @@ test('maps Gemini cachedContentTokenCount to cache_read_input_tokens', () => {\n     cache_read_input_tokens: 80,\n   })\n })\n+\n+test('counts Gemini toolUsePromptTokenCount in input_tokens', () => {\n+  const message = convertGeminiToAnthropicResponse({\n+    candidates: [{\n+      content: { parts: [{ text: 'hi' }] },\n+      finishReason: 'STOP',\n+    }],\n+    usageMetadata: {\n+      promptTokenCount: 100,\n+      toolUsePromptTokenCount: 25,\n+      cachedContentTokenCount: 80,\n+      candidatesTokenCount: 2,\n+    },\n+  }, 'gemini-test')\n+\n+  expect(message.usage).toMatchObject({\n+    input_tokens: 45,\n+    output_tokens: 2,\n+    cache_read_input_tokens: 80,\n+  })\n+})"
+  },
+  {
+   "filename": "src/services/api/test/geminiVertexClient.test.ts",
+   "status": "modified",
+   "additions": 34,
+   "deletions": 0,
+   "patch": "@@ -719,6 +719,40 @@ test('Gemini Vertex client reports cachedContentTokenCount as cache_read_input_t\n   })\n })\n \n+test('Gemini Vertex counts toolUsePromptTokenCount in input_tokens', async () => {\n+  const client = createGeminiVertexClient({\n+    project: 'project-123',\n+    location: 'us-central1',\n+    model: 'gemini-3.5-flash',\n+    getAccessToken: async () => 'access-token-123',\n+    fetch: (async (_input, _init) =>\n+      new Response(\n+        JSON.stringify({\n+          candidates: [{ content: { parts: [{ text: 'hi' }] } }],\n+          usageMetadata: {\n+            promptTokenCount: 100,\n+            toolUsePromptTokenCount: 25,\n+            cachedContentTokenCount: 80,\n+            candidatesTokenCount: 2,\n+          },\n+        }),\n+        { headers: { 'Content-Type': 'application/json' } },\n+      )) as typeof fetch,\n+  })\n+\n+  const response = await client.messages.create({\n+    model: 'gemini-3.5-flash',\n+    max_tokens: 100,\n+    messages: [{ role: 'user', content: 'hi' }],\n+  })\n+\n+  expect(response.usage).toMatchObject({\n+    input_tokens: 45,\n+    output_tokens: 2,\n+    cache_read_input_tokens: 80,\n+  })\n+})\n+\n test('Gemini Vertex streaming publishes cache-aware usage on the terminal message_delta', async () => {\n   const client = createGeminiVertexClient({\n     project: 'project-123',"
+  }
+ ],
+ "test_files": [
+  "src/services/api/openaiShim/test/geminiStreamConversion.test.ts",
+  "src/services/api/openaiShim/test/responseAdapters.test.ts",
+  "src/services/api/test/geminiVertexClient.test.ts"
+ ]
+}

@@ -1,0 +1,71 @@
+{
+ "repo": "docker/docker-agent",
+ "number": 5386,
+ "url": "https://github.com/docker/docker-agent/pull/5386",
+ "title": "fix(toon): return error instead of panicking on invalid toolset toon regex",
+ "merged_at": "2026-12-27T15:10:52Z",
+ "files": [
+  {
+   "filename": "cmd/wasm/runtime.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -134,7 +134,7 @@ func (h host) newSession(ctx context.Context, opts sessionOptions) (*embeddedcha\n \t\t\t// ${...} in instructions only sees the session env. Where it is\n \t\t\t// JavaScript, goja has no I/O, so nothing reaches the host.\n \t\t\tteamloader.WithExpander(js.NewJsExpander),\n-\t\t\tteamloader.WithToon(toon.Wrap),\n+\t\t\tteamloader.WithToonE(toon.WrapE),\n \t\t\tteamloader.WithDeferredTools(deferred.New),\n \t\t\tteamloader.WithStrict(browserFeatures...),\n \t\t}, profileLoadOpts...),"
+  },
+  {
+   "filename": "pkg/teamloader/defaults/defaults.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -38,7 +38,7 @@ func LoaderOpts() []teamloader.Opt {\n \t\tteamloader.WithSourceResolver(resolveExternalAgent),\n \t\tteamloader.WithExpander(js.NewJsExpander),\n \t\tteamloader.WithCodeMode(codemode.Wrap),\n-\t\tteamloader.WithToon(toon.Wrap),\n+\t\tteamloader.WithToonE(toon.WrapE),\n \t\tteamloader.WithDeferredTools(deferred.New),\n \t}\n }"
+  },
+  {
+   "filename": "pkg/teamloader/deferred_integration_test.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -103,7 +103,7 @@ func TestDeferredToolsSurviveSlowSourceStart(t *testing.T) {\n \t\t\t}},\n \t\t}\n \t\trunConfig := config.RuntimeConfig{EnvProviderForTests: &noEnvProvider{}}\n-\t\ttoolSets, warnings, err := getToolsForAgent(t.Context(), a, \".\", &runConfig, \"test-config\", &loadOptions{toolsetRegistry: registry, toon: toon.Wrap, newDeferred: func() DeferredToolSet { return deferred.New() }}, js.NewJsExpander(runConfig.EnvProvider()))\n+\t\ttoolSets, warnings, err := getToolsForAgent(t.Context(), a, \".\", &runConfig, \"test-config\", &loadOptions{toolsetRegistry: registry, toon: toon.WrapE, newDeferred: func() DeferredToolSet { return deferred.New() }}, js.NewJsExpander(runConfig.EnvProvider()))\n \t\trequire.NoError(t, err)\n \t\trequire.Empty(t, warnings)\n \t\trequire.Len(t, toolSets, 2, \"source (with all tools hidden) + deferred aggregator\")\n@@ -195,7 +195,7 @@ func TestDeferredCatalogHonoursSourceFilters(t *testing.T) {\n \t\t}},\n \t}\n \trunConfig := config.RuntimeConfig{EnvProviderForTests: &noEnvProvider{}}\n-\ttoolSets, warnings, err := getToolsForAgent(t.Context(), a, \".\", &runConfig, \"test-config\", &loadOptions{toolsetRegistry: registry, toon: toon.Wrap, newDeferred: func() DeferredToolSet { return deferred.New() }}, js.NewJsExpander(runConfig.EnvProvider()))\n+\ttoolSets, warnings, err := getToolsForAgent(t.Context(), a, \".\", &runConfig, \"test-config\", &loadOptions{toolsetRegistry: registry, toon: toon.WrapE, newDeferred: func() DeferredToolSet { return deferred.New() }}, js.NewJsExpander(runConfig.EnvProvider()))\n \trequire.NoError(t, err)\n \trequire.Empty(t, warnings)\n "
+  },
+  {
+   "filename": "pkg/teamloader/strict_test.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -186,7 +186,7 @@ agents:\n \t\t\tstrictTestOpts(\n \t\t\t\tWithSourceResolver(resolver),\n \t\t\t\tWithExpander(js.NewJsExpander),\n-\t\t\t\tWithToon(toon.Wrap),\n+\t\t\t\tWithToonE(toon.WrapE),\n \t\t\t\tWithStrict(config.FeatureExternalAgents, config.FeatureToon),\n \t\t\t)...)\n \t\trequire.NoError(t, err)"
+  },
+  {
+   "filename": "pkg/teamloader/teamloader.go",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 2,
+   "patch": "@@ -53,7 +53,7 @@ type loadOptions struct {\n \tconfigVersions   config.VersionRegistrar\n \tnewExpander      func(environment.Provider) Expander\n \tcodeMode         func(...tools.ToolSet) tools.ToolSet\n-\ttoon             func(tools.ToolSet, string) tools.ToolSet\n+\ttoon             func(tools.ToolSet, string) (tools.ToolSet, error)\n \tnewDeferred      func() DeferredToolSet\n \tmodelOpts        []options.Opt\n \tstrict           bool\n@@ -164,6 +164,22 @@ func WithCodeMode(wrap func(toolSets ...tools.ToolSet) tools.ToolSet) Opt {\n // JSON output in the compact TOON format. Pass toon.Wrap from pkg/tools/toon.\n // Without it, configs using `toon` fail to load.\n func WithToon(wrap func(inner tools.ToolSet, spec string) tools.ToolSet) Opt {\n+\treturn func(opts *loadOptions) error {\n+\t\tif wrap == nil {\n+\t\t\topts.toon = nil\n+\t\t\treturn nil\n+\t\t}\n+\t\topts.toon = func(inner tools.ToolSet, spec string) (tools.ToolSet, error) {\n+\t\t\treturn wrap(inner, spec), nil\n+\t\t}\n+\t\treturn nil\n+\t}\n+}\n+\n+// WithToonE is like WithToon, but accepts a wrapper that returns an error\n+// (for example, toon.WrapE from pkg/tools/toon) so invalid toon specs fail\n+// config loading instead of panicking.\n+func WithToonE(wrap func(inner tools.ToolSet, spec string) (tools.ToolSet, error)) Opt {\n \treturn func(opts *loadOptions) error {\n \t\topts.toon = wrap\n \t\treturn nil\n@@ -1198,7 +1214,7 @@ func (o *loadOptions) withToon(inner tools.ToolSet, spec string) (tools.ToolSet,\n \tif o.toon == nil {\n \t\treturn nil, errors.New(\"toolset toon needs teamloader.WithToon (e.g. toon.Wrap from pkg/tools/toon)\")\n \t}\n-\treturn o.toon(inner, spec), nil\n+\treturn o.toon(inner, spec)\n }\n \n // filterSkillsByName returns the subset of skills whose Name matches one of"
+  },
+  {
+   "filename": "pkg/teamloader/teamloader_test.go",
+   "status": "modified",
+   "additions": 49,
+   "deletions": 1,
+   "patch": "@@ -49,7 +49,7 @@ func withTestProviderRegistry(opts ...Opt) []Opt {\n \t\tWithToolsetRegistry(testToolsetRegistry()),\n \t\tWithExpander(js.NewJsExpander),\n \t\tWithCodeMode(codemode.Wrap),\n-\t\tWithToon(toon.Wrap),\n+\t\tWithToonE(toon.WrapE),\n \t\tWithDeferredTools(deferred.New),\n \t}, opts...)\n }\n@@ -2206,3 +2206,51 @@ func TestLoadExplicitEncryptedConfigWins(t *testing.T) {\n \trequire.NoError(t, err)\n \tassert.Equal(t, \"FROM-FLAG\", result.EncryptedConfig)\n }\n+\n+func TestLoadInvalidToonRegexReturnsError(t *testing.T) {\n+\tt.Setenv(\"OPENAI_API_KEY\", \"dummy\")\n+\n+\tdata := []byte(`agents:\n+  root:\n+    model: openai/gpt-4o\n+    instruction: test\n+    toolsets:\n+      - type: shell\n+        toon: \"*\"\n+`)\n+\tsrc := encConfigSource{name: \"agent.yaml\", data: data}\n+\n+\t_, err := Load(t.Context(), src, &config.RuntimeConfig{}, withTestProviderRegistry()...)\n+\trequire.Error(t, err)\n+\tassert.ErrorContains(t, err, \"invalid toon regex\")\n+}\n+\n+func TestWithToonPreservesSingleResultWrapper(t *testing.T) {\n+\tt.Setenv(\"OPENAI_API_KEY\", \"dummy\")\n+\n+\tvar calledSpec string\n+\tcustomWrap := func(inner tools.ToolSet, spec string) tools.ToolSet {\n+\t\tcalledSpec = spec\n+\t\treturn inner\n+\t}\n+\n+\tdata := []byte(`agents:\n+  root:\n+    model: openai/gpt-4o\n+    instruction: test\n+    toolsets:\n+      - type: shell\n+        toon: \"shell.*\"\n+`)\n+\tsrc := encConfigSource{name: \"agent.yaml\", data: data}\n+\n+\topts := append(withTestProviderRegistry(), WithToon(customWrap))\n+\t_, err := Load(t.Context(), src, &config.RuntimeConfig{}, opts...)\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, \"shell.*\", calledSpec)\n+\n+\toptsNil := append(withTestProviderRegistry(), WithToon(nil))\n+\t_, err = Load(t.Context(), src, &config.RuntimeConfig{}, optsNil...)\n+\trequire.Error(t, err)\n+\tassert.ErrorContains(t, err, \"teamloader.WithToon\")\n+}"
+  },
+  {
+   "filename": "pkg/tools/toon/toon.go",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 4,
+   "patch": "@@ -7,6 +7,7 @@ package toon\n import (\n \t\"context\"\n \t\"encoding/json\"\n+\t\"fmt\"\n \t\"regexp\"\n \t\"slices\"\n \t\"strings\"\n@@ -80,19 +81,36 @@ func (f *toonTools) Unwrap() tools.ToolSet {\n }\n \n // Wrap TOON-encodes the JSON output of the tools whose name matches one of\n-// the comma-separated regular expressions in spec.\n+// the comma-separated regular expressions in spec. It panics if any regular\n+// expression in spec is invalid; use WrapE to handle errors instead.\n func Wrap(inner tools.ToolSet, spec string) tools.ToolSet {\n+\twrapped, err := WrapE(inner, spec)\n+\tif err != nil {\n+\t\tpanic(err)\n+\t}\n+\treturn wrapped\n+}\n+\n+// WrapE TOON-encodes the JSON output of the tools whose name matches one of\n+// the comma-separated regular expressions in spec, returning an error if any\n+// regular expression is invalid.\n+func WrapE(inner tools.ToolSet, spec string) (tools.ToolSet, error) {\n \tif spec == \"\" {\n-\t\treturn inner\n+\t\treturn inner, nil\n \t}\n \n \tvar toolRegexps []*regexp.Regexp\n \n \tfor toolName := range strings.SplitSeq(spec, \",\") {\n-\t\ttoolRegexps = append(toolRegexps, regexp.MustCompile(strings.TrimSpace(toolName)))\n+\t\tpattern := strings.TrimSpace(toolName)\n+\t\tre, err := regexp.Compile(pattern)\n+\t\tif err != nil {\n+\t\t\treturn nil, fmt.Errorf(\"invalid toon regex %q: %w\", pattern, err)\n+\t\t}\n+\t\ttoolRegexps = append(toolRegexps, re)\n \t}\n \treturn &toonTools{\n \t\tToolSet:     inner,\n \t\ttoolRegexps: toolRegexps,\n-\t}\n+\t}, nil\n }"
+  },
+  {
+   "filename": "pkg/tools/toon/toon_test.go",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -106,6 +106,22 @@ func TestToonDoesNotMutateInnerSlice(t *testing.T) {\n \tassert.Equal(t, 4, calls)\n }\n \n+func TestWrapEInvalidRegex(t *testing.T) {\n+\tt.Parallel()\n+\n+\tinner := &mockToolSet{}\n+\n+\tfor _, spec := range []string{\"*\", \"valid_tool, [unclosed\"} {\n+\t\twrapped, err := WrapE(inner, spec)\n+\t\trequire.ErrorContains(t, err, \"invalid toon regex\")\n+\t\tassert.Nil(t, wrapped)\n+\t}\n+\n+\twrapped, err := WrapE(inner, \"\")\n+\trequire.NoError(t, err)\n+\tassert.Same(t, inner, wrapped)\n+}\n+\n type mockToolSet struct {\n \ttools.ToolSet\n "
+  }
+ ],
+ "test_files": [
+  "pkg/teamloader/deferred_integration_test.go",
+  "pkg/teamloader/strict_test.go",
+  "pkg/teamloader/teamloader_test.go",
+  "pkg/tools/toon/toon_test.go"
+ ]
+}

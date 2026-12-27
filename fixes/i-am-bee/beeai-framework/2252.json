@@ -1,0 +1,41 @@
+{
+ "repo": "i-am-bee/beeai-framework",
+ "number": 2252,
+ "url": "https://github.com/i-am-bee/beeai-framework/pull/2252",
+ "title": "fix(adapters): guard tool-call JSON parsing in LangChain and watsonx Orchestrate",
+ "merged_at": "2026-12-27T20:29:24Z",
+ "files": [
+  {
+   "filename": "python/beeai_framework/adapters/langchain/backend/_utils.py",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 1,
+   "patch": "@@ -24,6 +24,7 @@\n     UserMessage,\n )\n from beeai_framework.backend.message import MessageFileContent, MessageImageContentImageUrl\n+from beeai_framework.backend.utils import parse_broken_json\n from beeai_framework.tools import AnyTool\n from beeai_framework.utils.lists import cast_list, remove_falsy\n from beeai_framework.utils.strings import to_json\n@@ -152,6 +153,16 @@ def to_lc_message_content(\n         return None\n \n \n+def _parse_tool_call_args(raw_args: str) -> dict[str, Any]:\n+    if not raw_args or not raw_args.strip():\n+        return {}\n+    try:\n+        parsed = json.loads(raw_args)\n+    except (json.JSONDecodeError, TypeError):\n+        parsed = parse_broken_json(raw_args, fallback={})\n+    return parsed if isinstance(parsed, dict) else {}\n+\n+\n def to_lc_messages(messages: list[AnyMessage]) -> list[LCBaseMessage]:\n     output_messages: list[LCBaseMessage] = []\n     for message in messages:\n@@ -168,7 +179,8 @@ def to_lc_messages(messages: list[AnyMessage]) -> list[LCBaseMessage]:\n                     content,\n                     id=message.id,\n                     tool_calls=[\n-                        LCToolCall(name=t.tool_name, args=json.loads(t.args), id=t.id) for t in message.get_tool_calls()\n+                        LCToolCall(name=t.tool_name, args=_parse_tool_call_args(t.args), id=t.id)\n+                        for t in message.get_tool_calls()\n                     ],\n                 )\n             )"
+  },
+  {
+   "filename": "python/beeai_framework/adapters/watsonx_orchestrate/_utils.py",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 1,
+   "patch": "@@ -19,12 +19,23 @@\n     MessageToolResultContent,\n     UserMessage,\n )\n+from beeai_framework.backend.utils import parse_broken_json\n from beeai_framework.logger import Logger\n from beeai_framework.utils.lists import cast_list\n \n logger = Logger(__name__)\n \n \n+def _parse_tool_call_args(raw_args: str) -> dict[str, Any]:\n+    if not raw_args or not raw_args.strip():\n+        return {}\n+    try:\n+        parsed = json.loads(raw_args)\n+    except (json.JSONDecodeError, TypeError):\n+        parsed = parse_broken_json(raw_args, fallback={})\n+    return parsed if isinstance(parsed, dict) else {}\n+\n+\n def beeai_message_to_watsonx_orchestrate_message(message: AnyMessage) -> list[watsonx_orchestrate_api.ChatMessage]:\n     messages: list[watsonx_orchestrate_api.ChatMessage] = []\n     match message:\n@@ -42,7 +53,7 @@ def beeai_message_to_watsonx_orchestrate_message(message: AnyMessage) -> list[wa\n                             watsonx_orchestrate_api.ChatToolCall(\n                                 id=t.id,\n                                 function=watsonx_orchestrate_api.ChatToolFunctionDefinition(\n-                                    name=t.tool_name, arguments=json.loads(t.args)\n+                                    name=t.tool_name, arguments=_parse_tool_call_args(t.args)\n                                 ),\n                                 type=t.type,\n                             )"
+  },
+  {
+   "filename": "python/tests/adapters/langchain/test_utils.py",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 1,
+   "patch": "@@ -2,14 +2,20 @@\n # SPDX-License-Identifier: Apache-2.0\n \n import pytest\n+from langchain_core.messages import AIMessage\n \n from beeai_framework.adapters.langchain.backend._utils import (\n     to_beeai_message_content,\n     to_beeai_messages,\n     to_lc_message_content,\n     to_lc_messages,\n )\n-from beeai_framework.backend.message import MessageImageContent, UserMessage\n+from beeai_framework.backend.message import (\n+    AssistantMessage,\n+    MessageImageContent,\n+    MessageToolCallContent,\n+    UserMessage,\n+)\n \n \n @pytest.mark.unit\n@@ -65,3 +71,27 @@ def test_image_message_round_trip(url: str) -> None:\n \n     assert isinstance(result[0].content[0], MessageImageContent)\n     assert result[0].content[0].image_url[\"url\"] == url\n+\n+\n+@pytest.mark.unit\n+@pytest.mark.parametrize(\n+    (\"raw_args\", \"expected_args\"),\n+    [\n+        ('{\"city\": \"Prague\"}', {\"city\": \"Prague\"}),\n+        (\"\", {}),\n+        (\"{invalid json\", {}),\n+        ('{\"city\": \"Prague\"', {\"city\": \"Prague\"}),\n+        (\"null\", {}),\n+        (\"[1, 2]\", {}),\n+    ],\n+)\n+def test_to_lc_messages_handles_malformed_tool_call_args(raw_args: str, expected_args: dict[str, str]) -> None:\n+    message = AssistantMessage(\n+        MessageToolCallContent(id=\"call_1\", tool_name=\"get_weather\", args=raw_args),\n+    )\n+\n+    result = to_lc_messages([message])\n+\n+    assert len(result) == 1\n+    assert isinstance(result[0], AIMessage)\n+    assert result[0].tool_calls == [{\"name\": \"get_weather\", \"args\": expected_args, \"id\": \"call_1\", \"type\": \"tool_call\"}]"
+  },
+  {
+   "filename": "python/tests/adapters/watsonx_orchestrate/test_utils.py",
+   "status": "added",
+   "additions": 35,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,35 @@\n+# Copyright 2025 © BeeAI a Series of LF Projects, LLC\n+# SPDX-License-Identifier: Apache-2.0\n+\n+import pytest\n+\n+from beeai_framework.adapters.watsonx_orchestrate._utils import beeai_message_to_watsonx_orchestrate_message\n+from beeai_framework.backend.message import AssistantMessage, MessageToolCallContent\n+\n+\n+@pytest.mark.unit\n+@pytest.mark.parametrize(\n+    (\"raw_args\", \"expected_args\"),\n+    [\n+        ('{\"city\": \"Prague\"}', {\"city\": \"Prague\"}),\n+        (\"\", {}),\n+        (\"{invalid json\", {}),\n+        ('{\"city\": \"Prague\"', {\"city\": \"Prague\"}),\n+        (\"null\", {}),\n+        (\"[1, 2]\", {}),\n+    ],\n+)\n+def test_beeai_message_to_watsonx_orchestrate_handles_malformed_tool_call_args(\n+    raw_args: str, expected_args: dict[str, str]\n+) -> None:\n+    message = AssistantMessage(\n+        MessageToolCallContent(id=\"call_1\", tool_name=\"get_weather\", args=raw_args),\n+    )\n+\n+    result = beeai_message_to_watsonx_orchestrate_message(message)\n+\n+    assert len(result) == 1\n+    assert result[0].tool_calls is not None\n+    assert len(result[0].tool_calls) == 1\n+    assert result[0].tool_calls[0].function.name == \"get_weather\"\n+    assert result[0].tool_calls[0].function.arguments == expected_args"
+  }
+ ],
+ "test_files": [
+  "python/tests/adapters/langchain/test_utils.py",
+  "python/tests/adapters/watsonx_orchestrate/test_utils.py"
+ ]
+}

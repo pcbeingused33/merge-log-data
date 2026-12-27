@@ -1,0 +1,33 @@
+{
+ "repo": "i-am-bee/beeai-framework",
+ "number": 2234,
+ "url": "https://github.com/i-am-bee/beeai-framework/pull/2234",
+ "title": "fix(agents): reset iterationErrorCounter on each RequirementAgent iteration",
+ "merged_at": "2026-12-27T20:31:11Z",
+ "files": [
+  {
+   "filename": "typescript/src/agents/requirement/agent.test.ts",
+   "status": "modified",
+   "additions": 71,
+   "deletions": 0,
+   "patch": "@@ -523,3 +523,74 @@ describe(\"RequirementAgent requirements after a text reply that is not a final a\n     }\n   });\n });\n+\n+describe(\"RequirementAgent iterationErrorCounter reset\", () => {\n+  class FailingTool extends Tool {\n+    name = \"flaky\";\n+    description = \"Always fails\";\n+    emitter = Emitter.root.child<ToolEvents>({ namespace: [\"tool\", \"flaky\"], creator: this });\n+    inputSchema() {\n+      return z.object({ step: z.number() });\n+    }\n+    async _run(): Promise<StringToolOutput> {\n+      throw new Error(\"boom\");\n+    }\n+  }\n+\n+  it(\"resets maxRetriesPerStep on each iteration while still enforcing totalMaxRetries\", async () => {\n+    const tool = new FailingTool();\n+    const call = (toolName: string, id: string, input: object) =>\n+      new ChatModelOutput([\n+        new AssistantMessage([{ type: \"tool-call\", toolName, toolCallId: id, input }]),\n+      ]);\n+    const model = new ScriptedModel();\n+    vi.spyOn(model, \"_create\")\n+      .mockResolvedValueOnce(call(\"flaky\", \"call_1\", { step: 1 }))\n+      .mockResolvedValueOnce(call(\"flaky\", \"call_2\", { step: 2 }))\n+      .mockResolvedValueOnce(call(\"flaky\", \"call_3\", { step: 3 }))\n+      .mockResolvedValueOnce(call(\"final_answer\", \"call_4\", { response: \"recovered\" }));\n+\n+    const agent = new RequirementAgent({\n+      llm: model,\n+      tools: [tool],\n+      execution: { maxRetriesPerStep: 1, totalMaxRetries: 3 },\n+    });\n+    try {\n+      const output = await agent.run({ prompt: \"try flaky tool\" });\n+      expect(output.result.text).toBe(\"recovered\");\n+      expect(output.state.steps.filter((s) => s.error).length).toBe(3);\n+    } finally {\n+      agent.destroy();\n+      model.destroy();\n+      tool.emitter.destroy();\n+    }\n+  });\n+\n+  it(\"still enforces totalMaxRetries across iterations\", async () => {\n+    const tool = new FailingTool();\n+    const call = (toolName: string, id: string, input: object) =>\n+      new ChatModelOutput([\n+        new AssistantMessage([{ type: \"tool-call\", toolName, toolCallId: id, input }]),\n+      ]);\n+    const model = new ScriptedModel();\n+    vi.spyOn(model, \"_create\")\n+      .mockResolvedValueOnce(call(\"flaky\", \"call_1\", { step: 1 }))\n+      .mockResolvedValueOnce(call(\"flaky\", \"call_2\", { step: 2 }))\n+      .mockResolvedValueOnce(call(\"flaky\", \"call_3\", { step: 3 }));\n+\n+    const agent = new RequirementAgent({\n+      llm: model,\n+      tools: [tool],\n+      execution: { maxRetriesPerStep: 1, totalMaxRetries: 2 },\n+    });\n+    try {\n+      await expect(agent.run({ prompt: \"try flaky tool\" })).rejects.toThrow(\n+        \"Maximal amount of global retries (2) has been reached.\",\n+      );\n+    } finally {\n+      agent.destroy();\n+      model.destroy();\n+      tool.emitter.destroy();\n+    }\n+  });\n+});"
+  },
+  {
+   "filename": "typescript/src/agents/requirement/runner.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -247,6 +247,7 @@ export class RequirementAgentRunner {\n \n       const request = await this.createRequest();\n       await this.ctx.emitter.emit(\"start\", { state: this.state, request });\n+      this.iterationErrorCounter.reset();\n       const response = await this.runIteration(request);\n       await this.ctx.emitter.emit(\"success\", { state: this.state, response });\n     }"
+  },
+  {
+   "filename": "typescript/src/internals/helpers/counter.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -21,6 +21,12 @@ export class RetryCounter extends Serializable {\n     this.remaining = maxRetries;\n   }\n \n+  reset(): void {\n+    this.remaining = this.maxRetries;\n+    this.lastError = undefined;\n+    this.finalError = undefined;\n+  }\n+\n   use(error?: Error) {\n     if (this.finalError) {\n       throw this.finalError;"
+  }
+ ],
+ "test_files": [
+  "typescript/src/agents/requirement/agent.test.ts"
+ ]
+}

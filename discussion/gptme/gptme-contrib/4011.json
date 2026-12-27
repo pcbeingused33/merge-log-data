@@ -1,0 +1,27 @@
+{
+ "repo": "gptme/gptme-contrib",
+ "number": 4011,
+ "url": "https://github.com/gptme/gptme-contrib/pull/4011",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "member",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-27T18:26:44Z",
+   "body": "Thanks, the crash is real, and a one-line message is much better than a traceback. One thing has to change first: with this version a broken `agents.yaml` looks like success.\n\nI ran both versions with `peer1: [x` in the file:\n\n| Command | master | this PR |\n|---|---|---|\n| `broadcast Hi b` | traceback, exit 1 | \"No other agents in registry.\", exit 0 |\n| `pull --json` | traceback, exit 1 | `\"new_count\": 0, \"failed_agents\": []`, exit 0 |\n\nA script that polls for mail would read that as \"no new mail\", and a broadcast that reached nobody would count as sent. The same happens to `broadcast` when the only peer is listed without settings (`peer1:`): master reports a failed delivery and exits 1, here the peer is dropped and it exits 0.\n\nWhat I'd like instead:\n\n1. **The file is there but can't be read or isn't a mapping:** stop with a clear message and exit 1. A missing file stays as it is.\n2. **An entry that isn't a mapping:** keep the name with empty settings (with your warning, except for an empty `peer1:`). Then `send` and `broadcast` report the failed delivery, and `pull` no longer crashes on it.\n\nSkipping non-text and blank names with a warning is fine.\n\nThis does both on top of your commit:\n\n```diff\n@@ -265,15 +265,13 @@ def _load_agents(*, warn_missing: bool = True) -> dict[str, dict[str, str]]:\n             )\n         return {}\n     except (OSError, yaml.YAMLError, ValueError) as exc:\n-        click.echo(f\"Warning: invalid agent registry at {config_path}: {exc}\", err=True)\n-        return {}\n+        raise click.ClickException(f\"invalid agent registry at {config_path}: {exc}\") from exc\n     if raw is None:\n         return {}\n     if not isinstance(raw, dict):\n-        click.echo(\n-            f\"Warning: invalid agent registry at {config_path}: expected a YAML mapping.\", err=True\n+        raise click.ClickException(\n+            f\"invalid agent registry at {config_path}: expected a YAML mapping.\"\n         )\n-        return {}\n     # Normalise keys to lowercase so lookups (which use ``to.lower()``) match\n     # registries that use mixed-case agent names like ``Bob``.\n     agents: dict[str, dict[str, str]] = {}\n@@ -281,10 +279,10 @@ def _load_agents(*, warn_missing: bool = True) -> dict[str, dict[str, str]]:\n         if not isinstance(k, str) or not k.strip():\n             click.echo(f\"Warning: ignoring invalid agent key {k!r} in {config_path}.\", err=True)\n             continue\n-        if not isinstance(v, dict):\n-            click.echo(f\"Warning: ignoring non-mapping agent {k!r} in {config_path}.\", err=True)\n-            continue\n-        agents[k.strip().lower()] = v\n+        if v is not None and not isinstance(v, dict):\n+            click.echo(f\"Warning: agent {k!r} in {config_path} is not a mapping.\", err=True)\n+            v = None\n+        agents[k.strip().lower()] = v or {}\n     return agents\n \n \n```\n\nWith it, the other gptmail agent tests still pass. What fails are the tests in `test_agent_registry_yaml.py` that expect an empty result for a broken file or a dropped entry. Please change those to expect exit 1 and the message, and add one that `broadcast` and `pull --json` exit 1 on a broken file.\n"
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "bot",
+   "created_at": "2026-12-27T18:26:30Z",
+   "body": "## [Codecov](https://app.codecov.io/gh/gptme/gptme-contrib/pull/4011?dropdown=coverage&src=pr&el=h1&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=gptme) Report\n:white_check_mark: All modified and coverable lines are covered by tests.\n\n:loudspeaker: Thoughts on this report? [Let us know!](https://github.com/codecov/feedback/issues/255)"
+  },
+  {
+   "role": "member",
+   "created_at": "2026-12-27T19:00:37Z",
+   "body": "Integration is red at d0489dbb on one test this PR does not touch: `tests/test_chat_bots.py::test_telegram_album_is_one_message_with_all_its_photos` (1 failed, 6,442 passed, run 52150324530). The gptmail tests and every other check pass.\n\nThis is a fleet-wide break since gptme/gptme#7506: chat-bot tests install gptme from master, and master's new picture claim check makes `mock/echo` answer the album twice. gptme/gptme-contrib#4009 is the repair. Nothing to change in `_load_agents` for this CI failure.\n\nThe review above still stands (a broken `agents.yaml` should exit 1). After that change, rebase onto master once #4009 has merged so Integration can go green.\n"
+  }
+ ]
+}

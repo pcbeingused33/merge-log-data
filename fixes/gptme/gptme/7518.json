@@ -1,0 +1,26 @@
+{
+ "repo": "gptme/gptme",
+ "number": 7518,
+ "url": "https://github.com/gptme/gptme/pull/7518",
+ "title": "fix(server): fall back to default on invalid GPTME_A2A_BLOCKING_TIMEOUT",
+ "merged_at": "2026-12-27T19:06:24Z",
+ "files": [
+  {
+   "filename": "gptme/server/a2a_api.py",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 1,
+   "patch": "@@ -2,6 +2,7 @@\n \n import json\n import logging\n+import math\n import os\n import sqlite3\n import threading\n@@ -54,6 +55,7 @@\n \n A2A_TASK_NOT_FOUND = -32001\n A2A_CONTENT_TYPE_NOT_SUPPORTED = -32005\n+DEFAULT_A2A_BLOCKING_TIMEOUT = 120.0\n \n # Sentinel file written to a task's logdir when its blocking run fails. It lets\n # GetTask report TASK_STATE_FAILED even after the in-memory session is GC'd\n@@ -552,6 +554,29 @@ def _start_task(task_id: str, session: ConversationSession) -> int:\n     return initial_event_count\n \n \n+def _blocking_timeout() -> float:\n+    raw = os.environ.get(\"GPTME_A2A_BLOCKING_TIMEOUT\")\n+    if raw is None:\n+        return DEFAULT_A2A_BLOCKING_TIMEOUT\n+    try:\n+        value = float(raw)\n+    except ValueError:\n+        logger.warning(\n+            \"Invalid GPTME_A2A_BLOCKING_TIMEOUT=%r, falling back to %.0fs\",\n+            raw,\n+            DEFAULT_A2A_BLOCKING_TIMEOUT,\n+        )\n+        return DEFAULT_A2A_BLOCKING_TIMEOUT\n+    if math.isnan(value) or value < 0:\n+        logger.warning(\n+            \"Invalid GPTME_A2A_BLOCKING_TIMEOUT=%r, falling back to %.0fs\",\n+            raw,\n+            DEFAULT_A2A_BLOCKING_TIMEOUT,\n+        )\n+        return DEFAULT_A2A_BLOCKING_TIMEOUT\n+    return value\n+\n+\n def _run_task_blocking(\n     task_id: str,\n     session: ConversationSession,\n@@ -560,7 +585,7 @@ def _run_task_blocking(\n ) -> None:\n     if initial_event_count is None:\n         initial_event_count = _start_task(task_id, session)\n-    timeout = float(os.environ.get(\"GPTME_A2A_BLOCKING_TIMEOUT\", \"120\"))\n+    timeout = _blocking_timeout()\n     deadline = time.monotonic() + timeout\n     event_index = initial_event_count\n "
+  },
+  {
+   "filename": "tests/test_server_a2a_blocking_timeout.py",
+   "status": "added",
+   "additions": 63,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,63 @@\n+\"\"\"A2A blocking timeout parsing must fall back to default on invalid values.\"\"\"\n+\n+import pytest\n+\n+flask = pytest.importorskip(\n+    \"flask\", reason=\"flask not installed, install server extras (-E server)\"\n+)\n+\n+\n+def _send_message_request(text: str, request_id: int = 1) -> dict:\n+    return {\n+        \"jsonrpc\": \"2.0\",\n+        \"id\": request_id,\n+        \"method\": \"SendMessage\",\n+        \"params\": {\n+            \"message\": {\n+                \"role\": \"ROLE_USER\",\n+                \"parts\": [{\"text\": text}],\n+                \"messageId\": f\"client-message-{request_id}\",\n+            }\n+        },\n+    }\n+\n+\n+@pytest.mark.parametrize(\"raw_timeout\", [\"\", \"abc\", \"120s\", \"nan\", \"-5\"])\n+def test_a2a_invalid_blocking_timeout_falls_back_to_default(\n+    client, monkeypatch, tmp_path, raw_timeout\n+):\n+    \"\"\"Invalid GPTME_A2A_BLOCKING_TIMEOUT values must fall back to the default.\"\"\"\n+    import gptme.server.a2a_api as a2a_api_module\n+    from gptme.message import Message\n+\n+    monkeypatch.setenv(\"GPTME_LOGS_HOME\", str(tmp_path))\n+    monkeypatch.setenv(\"GPTME_A2A_BLOCKING_TIMEOUT\", raw_timeout)\n+\n+    def fake_start_step_thread(\n+        conversation_id,\n+        session,\n+        model,\n+        workspace,\n+        branch=\"main\",\n+        auto_confirm=False,\n+        stream=True,\n+        new_user_turn=False,\n+    ):\n+        session.generating = False\n+\n+    monkeypatch.setattr(\n+        a2a_api_module, \"get_prompt\", lambda **kw: [Message(\"system\", \"test\")]\n+    )\n+    monkeypatch.setattr(\n+        a2a_api_module, \"_resolve_model\", lambda chat_config: \"openai/gpt-4o-mini\"\n+    )\n+    monkeypatch.setattr(a2a_api_module, \"_start_step_thread\", fake_start_step_thread)\n+\n+    response = client.post(\"/api/a2a\", json=_send_message_request(\"idle\"))\n+\n+    assert response.status_code == 200\n+    assert \"error\" not in response.get_json()\n+    assert (\n+        a2a_api_module._blocking_timeout()\n+        == a2a_api_module.DEFAULT_A2A_BLOCKING_TIMEOUT\n+    )"
+  }
+ ],
+ "test_files": [
+  "tests/test_server_a2a_blocking_timeout.py"
+ ]
+}

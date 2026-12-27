@@ -1,0 +1,34 @@
+{
+ "repo": "cachix/devenv",
+ "number": 3477,
+ "url": "https://github.com/cachix/devenv/pull/3477",
+ "title": "fix(containers): quote args array in copyScript",
+ "merged_at": "2026-12-27T17:57:19Z",
+ "files": [
+  {
+   "filename": "src/modules/containers.nix",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -204,7 +204,7 @@ let\n     echo \"Copying container $container to $dest\"\n     echo\n \n-    ${nix2container.skopeo-nix2container}/bin/skopeo --insecure-policy copy \"nix:$container\" \"$dest\" ''${args[@]}\n+    ${nix2container.skopeo-nix2container}/bin/skopeo --insecure-policy copy \"nix:$container\" \"$dest\" \"''${args[@]}\"\n   '';\n   containerOptions = types.submodule ({ name, config, ... }: {\n     options = {"
+  },
+  {
+   "filename": "tests/container-copy-args/.test-config.yml",
+   "status": "added",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,4 @@\n+# Evaluates mkCopyScript with a stubbed skopeo binary. No devenv shell.\n+use_shell: false\n+use_tmp_dir: false\n+git_init: false"
+  },
+  {
+   "filename": "tests/container-copy-args/.test.sh",
+   "status": "added",
+   "additions": 170,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,170 @@\n+#!/usr/bin/env bash\n+# Regression test for container copyScript argument quoting (issue #3474).\n+set -euo pipefail\n+\n+here=$(cd \"$(dirname \"$0\")\" && pwd)\n+root=$(cd \"$here/../..\" && pwd)\n+work=$(mktemp -d)\n+trap 'rm -rf \"$work\"' EXIT\n+\n+mkdir -p \"$work/skopeo-pkg/bin\"\n+cat > \"$work/skopeo-pkg/bin/skopeo\" <<'EOF'\n+#!/usr/bin/env bash\n+printf '%s\\0' \"$@\" > \"$SKOPEO_ARGS_FILE\"\n+EOF\n+chmod +x \"$work/skopeo-pkg/bin/skopeo\"\n+\n+eval_copy_script() {\n+  local default_copy_args=$1\n+  nix-instantiate --eval --strict --raw --expr \"\n+    let\n+      mod = import ${root}/src/modules/containers.nix {\n+        self = ${root};\n+        pkgs = {\n+          stdenv.system = \\\"x86_64-linux\\\";\n+          bashInteractive = \\\"/usr\\\";\n+          envsubst = \\\"/usr\\\";\n+          jq = \\\"/usr\\\";\n+          docker-client = \\\"/usr\\\";\n+          writeScript = _: s: s;\n+          writeShellScript = _: s: s;\n+        };\n+        lib = {\n+          types = {\n+            submodule = f: f;\n+            attrsOf = x: x;\n+            nullOr = x: x;\n+            str = null;\n+            package = null;\n+            either = _: _: null;\n+            path = null;\n+            listOf = _: null;\n+            oneOf = _: null;\n+            anything = null;\n+            bool = null;\n+          };\n+          mkOption = x: x;\n+          mkIf = _: x: x;\n+          mkDefault = x: x;\n+          mkOverride = _: x: x;\n+          mkForce = x: x;\n+          mkMerge = x: x;\n+          literalExpression = x: x;\n+          optionalAttrs = _: x: x;\n+          mapAttrsToList = _: _: [];\n+          mapAttrs = f: builtins.mapAttrs f;\n+          modules.defaultOverridePriority = 100;\n+        };\n+        config = {\n+          name = \\\"p\\\";\n+          shell = \\\"/bin/sh\\\";\n+          env = {};\n+          container.isBuilding = false;\n+          devenv.tmpdir = \\\"/tmp\\\";\n+          procfileScript = \\\"/bin/true\\\";\n+          containers = {};\n+          lib.getInputs = _: {\n+            nix2container.packages.x86_64-linux = {\n+              skopeo-nix2container = \\\"${work}/skopeo-pkg\\\";\n+              nix2container = {\n+                buildImage = _: null;\n+                buildLayer = _: null;\n+              };\n+            };\n+            mk-shell-bin.lib.mkShellBin = _: {\n+              envScript = \\\"/dev/null\\\";\n+            };\n+          };\n+        };\n+      };\n+    in\n+      (mod.options.containers.type {\n+        name = \\\"app\\\";\n+        config = {\n+          name = \\\"app\\\";\n+          version = \\\"latest\\\";\n+          registry = \\\"docker://r/\\\";\n+          defaultCopyArgs = ${default_copy_args};\n+        };\n+      }).options.copyScript.default\n+  \"\n+}\n+\n+format_args() {\n+  local out=\"[\"\n+  local first=1\n+  local arg\n+  for arg in \"$@\"; do\n+    if [[ $first -eq 0 ]]; then\n+      out+=\", \"\n+    fi\n+    out+=\"'$arg'\"\n+    first=0\n+  done\n+  out+=\"]\"\n+  printf '%s' \"$out\"\n+}\n+\n+failures=0\n+\n+run_case() {\n+  local name=$1\n+  local default_copy_args=$2\n+  local expected_count=$3\n+  shift 3\n+  local expected=(\"${@:1:$expected_count}\")\n+  shift \"$expected_count\"\n+  local cli_args=(\"$@\")\n+\n+  local script\n+  script=$(eval_copy_script \"$default_copy_args\")\n+\n+  export SKOPEO_ARGS_FILE=\"$work/args-${name}.bin\"\n+  rm -f \"$SKOPEO_ARGS_FILE\"\n+  bash -s -- /tmp/spec false \"${cli_args[@]}\" <<< \"$script\" >/dev/null\n+\n+  local actual=()\n+  if [[ -f \"$SKOPEO_ARGS_FILE\" ]]; then\n+    while IFS= read -r -d '' arg; do\n+      actual+=(\"$arg\")\n+    done < \"$SKOPEO_ARGS_FILE\"\n+  fi\n+\n+  local match=1\n+  if [[ ${#actual[@]} -ne ${#expected[@]} ]]; then\n+    match=0\n+  else\n+    local i\n+    for ((i = 0; i < ${#expected[@]}; i++)); do\n+      if [[ \"${actual[$i]}\" != \"${expected[$i]}\" ]]; then\n+        match=0\n+        break\n+      fi\n+    done\n+  fi\n+\n+  if [[ $match -eq 1 ]]; then\n+    echo \"PASS ${name}: $(format_args \"${actual[@]}\")\"\n+  else\n+    echo \"FAIL ${name}: expected $(format_args \"${expected[@]}\"), got $(format_args \"${actual[@]}\")\"\n+    failures=$((failures + 1))\n+  fi\n+}\n+\n+run_case \"defaultCopyArgs-space\" \\\n+  '[ \"--dest-creds\" \"x:\\\"$(echo FlyV1 tok)\\\"\" ]' \\\n+  6 \\\n+  \"--insecure-policy\" \"copy\" \"nix:/tmp/spec\" \"docker://r/app:latest\" \"--dest-creds\" \"x:FlyV1 tok\"\n+\n+run_case \"cli-copy-args-space\" \\\n+  '[]' \\\n+  6 \\\n+  \"--insecure-policy\" \"copy\" \"nix:/tmp/spec\" \"docker://r/app:latest\" \"--dest-creds\" \"x:FlyV1 tok\" \\\n+  \"--dest-creds\" \"x:FlyV1 tok\"\n+\n+run_case \"empty-args\" \\\n+  '[]' \\\n+  4 \\\n+  \"--insecure-policy\" \"copy\" \"nix:/tmp/spec\" \"docker://r/app:latest\"\n+\n+exit \"$failures\""
+  }
+ ],
+ "test_files": [
+  "tests/container-copy-args/.test-config.yml",
+  "tests/container-copy-args/.test.sh"
+ ]
+}

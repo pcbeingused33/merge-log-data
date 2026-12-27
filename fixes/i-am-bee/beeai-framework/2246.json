@@ -1,0 +1,26 @@
+{
+ "repo": "i-am-bee/beeai-framework",
+ "number": 2246,
+ "url": "https://github.com/i-am-bee/beeai-framework/pull/2246",
+ "title": "fix(tools): parse YAML OpenAPI schemas with non-standard Content-Type in from_url",
+ "merged_at": "2026-12-27T20:29:47Z",
+ "files": [
+  {
+   "filename": "python/beeai_framework/tools/openapi.py",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 3,
+   "patch": "@@ -456,13 +456,21 @@ async def from_url(cls, open_api_url: str, *, api_url: str | None = None) -> lis\n             response = await client.get(open_api_url)\n             response.raise_for_status()\n \n-            content_type = response.headers.get(\"Content-Type\", \"\")\n-            if \"yaml\" in content_type:\n+            content_type = response.headers.get(\"Content-Type\", \"\").lower()\n+            if \"yaml\" in content_type or \"yml\" in content_type:\n                 import yaml\n \n                 content = yaml.safe_load(response.text)\n             else:\n-                content = response.json()\n+                try:\n+                    content = response.json()\n+                except ValueError:\n+                    import yaml\n+\n+                    parsed = yaml.safe_load(response.text)\n+                    if not isinstance(parsed, dict):\n+                        raise\n+                    content = parsed\n \n             return cls.from_schema(content, api_url=api_url)\n "
+  },
+  {
+   "filename": "python/tests/tools/test_openapi.py",
+   "status": "modified",
+   "additions": 46,
+   "deletions": 0,
+   "patch": "@@ -61,6 +61,52 @@ async def fake_get(self: httpx.AsyncClient, url: str, *args: object, **kwargs: o\n     assert tools[0].url == \"https://example.invalid\"\n \n \n+@pytest.mark.unit\n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\n+    \"content_type\",\n+    [\n+        \"application/YAML; charset=utf-8\",\n+        \"text/x-yml\",\n+        \"text/plain; charset=utf-8\",\n+        \"application/octet-stream\",\n+        \"\",\n+    ],\n+)\n+async def test_from_url_parses_yaml_with_non_standard_content_type(\n+    monkeypatch: pytest.MonkeyPatch, content_type: str\n+) -> None:\n+    headers = {\"Content-Type\": content_type} if content_type else {}\n+\n+    async def fake_get(self: httpx.AsyncClient, url: str, *args: object, **kwargs: object) -> httpx.Response:\n+        return httpx.Response(200, text=YAML_SPEC, headers=headers, request=httpx.Request(\"GET\", url))\n+\n+    monkeypatch.setattr(httpx.AsyncClient, \"get\", fake_get)\n+\n+    tools = await OpenAPITool.from_url(\"https://example.invalid/openapi.yaml\")\n+\n+    assert len(tools) == 1\n+    assert tools[0].name == \"ping\"\n+    assert tools[0].url == \"https://example.invalid\"\n+\n+\n+@pytest.mark.unit\n+@pytest.mark.asyncio\n+async def test_from_url_invalid_non_mapping_body_raises(monkeypatch: pytest.MonkeyPatch) -> None:\n+    async def fake_get(self: httpx.AsyncClient, url: str, *args: object, **kwargs: object) -> httpx.Response:\n+        return httpx.Response(\n+            200,\n+            text=\"not an openapi document\",\n+            headers={\"Content-Type\": \"text/plain\"},\n+            request=httpx.Request(\"GET\", url),\n+        )\n+\n+    monkeypatch.setattr(httpx.AsyncClient, \"get\", fake_get)\n+\n+    with pytest.raises(ValueError):\n+        await OpenAPITool.from_url(\"https://example.invalid/openapi\")\n+\n+\n @pytest.mark.unit\n @pytest.mark.asyncio\n async def test_unset_optional_query_parameters_are_omitted(monkeypatch: pytest.MonkeyPatch) -> None:"
+  }
+ ],
+ "test_files": [
+  "python/tests/tools/test_openapi.py"
+ ]
+}

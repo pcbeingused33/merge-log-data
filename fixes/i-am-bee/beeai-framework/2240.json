@@ -1,0 +1,26 @@
+{
+ "repo": "i-am-bee/beeai-framework",
+ "number": 2240,
+ "url": "https://github.com/i-am-bee/beeai-framework/pull/2240",
+ "title": "fix(agents): forward execution.maxRetriesPerStep to llm.create in ToolCallingAgent",
+ "merged_at": "2026-12-27T20:31:03Z",
+ "files": [
+  {
+   "filename": "typescript/src/agents/toolCalling/agent.test.ts",
+   "status": "modified",
+   "additions": 103,
+   "deletions": 0,
+   "patch": "@@ -154,4 +154,107 @@ describe(\"ToolCallingAgent retry limits\", () => {\n       tool.emitter.destroy();\n     }\n   });\n+\n+  it(\"retries failed LLM calls according to execution.maxRetriesPerStep\", async () => {\n+    class TransientErrorModel extends ChatModel {\n+      modelId = \"scripted\";\n+      providerId = \"test\";\n+      emitter = Emitter.root.child({\n+        namespace: [\"model\", \"scriptedTransientError\"],\n+        creator: this,\n+      });\n+      calls = 0;\n+      constructor(private readonly failuresBeforeSuccess: number) {\n+        super();\n+      }\n+      loadSnapshot(snapshot: ReturnType<typeof this.createSnapshot>) {\n+        Object.assign(this, snapshot);\n+      }\n+      async _create(_input: ChatModelInput, _ctx: GetRunContext<typeof this>) {\n+        this.calls++;\n+        if (this.calls <= this.failuresBeforeSuccess) {\n+          throw new Error(`transient failure ${this.calls}`);\n+        }\n+        return new ChatModelOutput([\n+          new AssistantMessage([\n+            {\n+              type: \"tool-call\",\n+              toolName: \"final_answer\",\n+              toolCallId: `call-${this.calls}`,\n+              input: { response: \"recovered\" },\n+            },\n+          ]),\n+        ]);\n+      }\n+      async *_createStream(input: ChatModelInput, ctx: GetRunContext<typeof this>) {\n+        yield await this._create(input, ctx);\n+      }\n+    }\n+\n+    const model = new TransientErrorModel(2);\n+    const agent = new ToolCallingAgent({\n+      llm: model,\n+      tools: [],\n+      memory: new UnconstrainedMemory(),\n+      execution: { maxRetriesPerStep: 2 },\n+    });\n+    try {\n+      const result = await agent.run({ prompt: \"hello\" });\n+      expect(result.result.text).toBe(\"recovered\");\n+      expect(model.calls).toBe(3);\n+    } finally {\n+      agent.destroy();\n+      model.destroy();\n+    }\n+  });\n+\n+  it(\"respects per-run execution.maxRetriesPerStep override\", async () => {\n+    class TransientErrorModel extends ChatModel {\n+      modelId = \"scripted\";\n+      providerId = \"test\";\n+      emitter = Emitter.root.child({\n+        namespace: [\"model\", \"scriptedTransientErrorOverride\"],\n+        creator: this,\n+      });\n+      calls = 0;\n+      loadSnapshot(snapshot: ReturnType<typeof this.createSnapshot>) {\n+        Object.assign(this, snapshot);\n+      }\n+      async _create(_input: ChatModelInput, _ctx: GetRunContext<typeof this>) {\n+        this.calls++;\n+        if (this.calls === 1) {\n+          throw new Error(\"transient failure 1\");\n+        }\n+        return new ChatModelOutput([\n+          new AssistantMessage([\n+            {\n+              type: \"tool-call\",\n+              toolName: \"final_answer\",\n+              toolCallId: `call-${this.calls}`,\n+              input: { response: \"recovered\" },\n+            },\n+          ]),\n+        ]);\n+      }\n+      async *_createStream(input: ChatModelInput, ctx: GetRunContext<typeof this>) {\n+        yield await this._create(input, ctx);\n+      }\n+    }\n+\n+    const model = new TransientErrorModel();\n+    const agent = new ToolCallingAgent({\n+      llm: model,\n+      tools: [],\n+      memory: new UnconstrainedMemory(),\n+      execution: { maxRetriesPerStep: 0 },\n+    });\n+    try {\n+      const result = await agent.run({ prompt: \"hello\" }, { execution: { maxRetriesPerStep: 1 } });\n+      expect(result.result.text).toBe(\"recovered\");\n+      expect(model.calls).toBe(2);\n+    } finally {\n+      agent.destroy();\n+      model.destroy();\n+    }\n+  });\n });"
+  },
+  {
+   "filename": "typescript/src/agents/toolCalling/agent.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -161,6 +161,7 @@ export class ToolCallingAgent extends BaseAgent<\n         tools,\n         toolChoice: forceFinalAnswer ? finalAnswerTool : tools.length > 1 ? \"required\" : tools[0],\n         stream: false,\n+        maxRetries: execution.maxRetriesPerStep,\n       });\n       await state.memory.addMany(response.messages);\n "
+  }
+ ],
+ "test_files": [
+  "typescript/src/agents/toolCalling/agent.test.ts"
+ ]
+}

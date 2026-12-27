@@ -1,0 +1,40 @@
+{
+ "repo": "1Password/shell-plugins",
+ "number": 751,
+ "url": "https://github.com/1Password/shell-plugins/pull/751",
+ "title": "fix(scaleway): import credentials from named profiles",
+ "merged_at": "2026-12-27T20:59:36Z",
+ "files": [
+  {
+   "filename": "plugins/scaleway/access_key.go",
+   "status": "modified",
+   "additions": 61,
+   "deletions": 18,
+   "patch": "@@ -2,6 +2,7 @@ package scaleway\n \n import (\n \t\"context\"\n+\t\"sort\"\n \n \t\"github.com/1Password/shell-plugins/sdk\"\n \t\"github.com/1Password/shell-plugins/sdk/importer\"\n@@ -120,28 +121,70 @@ func TryScalewayConfigFile() sdk.Importer {\n \t\t\treturn\n \t\t}\n \n-\t\tif config.AccessKey == \"\" || config.SecretKey == \"\" {\n-\t\t\treturn\n+\t\taddScalewayCandidate(out, config, \"\")\n+\n+\t\tnames := make([]string, 0, len(config.Profiles))\n+\t\tfor name := range config.Profiles {\n+\t\t\tnames = append(names, name)\n \t\t}\n+\t\tsort.Strings(names)\n \n-\t\tout.AddCandidate(sdk.ImportCandidate{\n-\t\t\tFields: map[sdk.FieldName]string{\n-\t\t\t\tfieldname.AccessKeyID:     config.AccessKey,\n-\t\t\t\tfieldname.SecretAccessKey: config.SecretKey,\n-\t\t\t\tfieldname.DefaultRegion:   config.DefaultRegion,\n-\t\t\t\tfieldname.DefaultZone:     config.DefaultZone,\n-\t\t\t\tfieldname.ProjectID:       config.ProjectID,\n-\t\t\t\tfieldname.OrgID:           config.OrganizationID,\n-\t\t\t},\n-\t\t})\n+\t\tfor _, name := range names {\n+\t\t\tprofile := config.Profiles[name]\n+\t\t\t// A profile without keys of its own only reuses the default ones\n+\t\t\tif profile.AccessKey == \"\" && profile.SecretKey == \"\" {\n+\t\t\t\tcontinue\n+\t\t\t}\n+\t\t\taddScalewayCandidate(out, profile.withDefaults(config), importer.SanitizeNameHint(name))\n+\t\t}\n+\t})\n+}\n+\n+func addScalewayCandidate(out *sdk.ImportAttempt, config Config, nameHint string) {\n+\tif config.AccessKey == \"\" || config.SecretKey == \"\" {\n+\t\treturn\n+\t}\n+\n+\tout.AddCandidate(sdk.ImportCandidate{\n+\t\tNameHint: nameHint,\n+\t\tFields: map[sdk.FieldName]string{\n+\t\t\tfieldname.AccessKeyID:     config.AccessKey,\n+\t\t\tfieldname.SecretAccessKey: config.SecretKey,\n+\t\t\tfieldname.DefaultRegion:   config.DefaultRegion,\n+\t\t\tfieldname.DefaultZone:     config.DefaultZone,\n+\t\t\tfieldname.ProjectID:       config.ProjectID,\n+\t\t\tfieldname.OrgID:           config.OrganizationID,\n+\t\t},\n \t})\n }\n \n+// withDefaults fills the settings a named profile leaves out with the top-level\n+// ones, the same way the Scaleway CLI resolves a profile.\n+func (c Config) withDefaults(defaults Config) Config {\n+\tfor _, setting := range []struct {\n+\t\tvalue    *string\n+\t\tfallback string\n+\t}{\n+\t\t{&c.AccessKey, defaults.AccessKey},\n+\t\t{&c.SecretKey, defaults.SecretKey},\n+\t\t{&c.DefaultRegion, defaults.DefaultRegion},\n+\t\t{&c.DefaultZone, defaults.DefaultZone},\n+\t\t{&c.ProjectID, defaults.ProjectID},\n+\t\t{&c.OrganizationID, defaults.OrganizationID},\n+\t} {\n+\t\tif *setting.value == \"\" {\n+\t\t\t*setting.value = setting.fallback\n+\t\t}\n+\t}\n+\treturn c\n+}\n+\n type Config struct {\n-\tAccessKey      string `yaml:\"access_key\"`\n-\tSecretKey      string `yaml:\"secret_key\"`\n-\tDefaultRegion  string `yaml:\"default_region,omitempty\"`\n-\tDefaultZone    string `yaml:\"default_zone,omitempty\"`\n-\tProjectID      string `yaml:\"default_project_id,omitempty\"`\n-\tOrganizationID string `yaml:\"default_organization_id,omitempty\"`\n+\tAccessKey      string            `yaml:\"access_key\"`\n+\tSecretKey      string            `yaml:\"secret_key\"`\n+\tDefaultRegion  string            `yaml:\"default_region,omitempty\"`\n+\tDefaultZone    string            `yaml:\"default_zone,omitempty\"`\n+\tProjectID      string            `yaml:\"default_project_id,omitempty\"`\n+\tOrganizationID string            `yaml:\"default_organization_id,omitempty\"`\n+\tProfiles       map[string]Config `yaml:\"profiles,omitempty\"`\n }"
+  },
+  {
+   "filename": "plugins/scaleway/access_key_test.go",
+   "status": "modified",
+   "additions": 46,
+   "deletions": 0,
+   "patch": "@@ -74,5 +74,51 @@ func TestAccessKeyImporter(t *testing.T) {\n \t\t\t\t},\n \t\t\t},\n \t\t},\n+\t\t\"config file with named profiles\": {\n+\t\t\tFiles: map[string]string{\n+\t\t\t\t\"~/.config/scw/config.yaml\": plugintest.LoadFixture(t, \"config-profiles\"),\n+\t\t\t},\n+\t\t\tExpectedCandidates: []sdk.ImportCandidate{\n+\t\t\t\t{\n+\t\t\t\t\tFields: map[sdk.FieldName]string{\n+\t\t\t\t\t\tfieldname.AccessKeyID:     \"SCWDEFAULTACCESSKEY0\",\n+\t\t\t\t\t\tfieldname.SecretAccessKey: \"c3a22663-2770-4428-8166-c214643cd70b\",\n+\t\t\t\t\t\tfieldname.DefaultRegion:   \"fr-par\",\n+\t\t\t\t\t\tfieldname.ProjectID:       \"01696acf-7a78-4d94-a129-5e135d0377cc\",\n+\t\t\t\t\t\tfieldname.DefaultZone:     \"\",\n+\t\t\t\t\t\tfieldname.OrgID:           \"\",\n+\t\t\t\t\t},\n+\t\t\t\t},\n+\t\t\t\t{\n+\t\t\t\t\tNameHint: \"work\",\n+\t\t\t\t\tFields: map[sdk.FieldName]string{\n+\t\t\t\t\t\tfieldname.AccessKeyID:     \"SCWWORKACCESSKEY0000\",\n+\t\t\t\t\t\tfieldname.SecretAccessKey: \"f3a22663-2770-4428-8166-c214643cd70e\",\n+\t\t\t\t\t\tfieldname.DefaultRegion:   \"nl-ams\",\n+\t\t\t\t\t\tfieldname.ProjectID:       \"01696acf-7a78-4d94-a129-5e135d0377cc\",\n+\t\t\t\t\t\tfieldname.DefaultZone:     \"\",\n+\t\t\t\t\t\tfieldname.OrgID:           \"\",\n+\t\t\t\t\t},\n+\t\t\t\t},\n+\t\t\t},\n+\t\t},\n+\t\t\"config file with named profiles only\": {\n+\t\t\tFiles: map[string]string{\n+\t\t\t\t\"~/.config/scw/config.yaml\": plugintest.LoadFixture(t, \"config-profiles-only\"),\n+\t\t\t},\n+\t\t\tExpectedCandidates: []sdk.ImportCandidate{\n+\t\t\t\t{\n+\t\t\t\t\tNameHint: \"work\",\n+\t\t\t\t\tFields: map[sdk.FieldName]string{\n+\t\t\t\t\t\tfieldname.AccessKeyID:     \"SCWWORKACCESSKEY0000\",\n+\t\t\t\t\t\tfieldname.SecretAccessKey: \"f3a22663-2770-4428-8166-c214643cd70e\",\n+\t\t\t\t\t\tfieldname.OrgID:           \"14800390-5df1-4a90-b38e-9b461bdcd108\",\n+\t\t\t\t\t\tfieldname.DefaultRegion:   \"\",\n+\t\t\t\t\t\tfieldname.DefaultZone:     \"\",\n+\t\t\t\t\t\tfieldname.ProjectID:       \"\",\n+\t\t\t\t\t},\n+\t\t\t\t},\n+\t\t\t},\n+\t\t},\n \t})\n }"
+  },
+  {
+   "filename": "plugins/scaleway/test-fixtures/config-profiles",
+   "status": "added",
+   "additions": 12,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,12 @@\n+access_key: SCWDEFAULTACCESSKEY0\n+secret_key: c3a22663-2770-4428-8166-c214643cd70b\n+default_project_id: 01696acf-7a78-4d94-a129-5e135d0377cc\n+default_region: fr-par\n+active_profile: work\n+profiles:\n+  work:\n+    access_key: SCWWORKACCESSKEY0000\n+    secret_key: f3a22663-2770-4428-8166-c214643cd70e\n+    default_region: nl-ams\n+  staging:\n+    default_project_id: d3a22663-2770-4428-8166-c214643cd70c"
+  },
+  {
+   "filename": "plugins/scaleway/test-fixtures/config-profiles-only",
+   "status": "added",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,7 @@\n+profiles:\n+  work:\n+    access_key: SCWWORKACCESSKEY0000\n+    secret_key: f3a22663-2770-4428-8166-c214643cd70e\n+    default_organization_id: 14800390-5df1-4a90-b38e-9b461bdcd108\n+  incomplete:\n+    access_key: SCWINCOMPLETEKEY0000"
+  }
+ ],
+ "test_files": [
+  "plugins/scaleway/access_key_test.go"
+ ]
+}
