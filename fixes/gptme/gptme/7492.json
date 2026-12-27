@@ -1,0 +1,33 @@
+{
+ "repo": "gptme/gptme",
+ "number": 7492,
+ "url": "https://github.com/gptme/gptme/pull/7492",
+ "title": "fix(mcp): handle null transport in registry package metadata",
+ "merged_at": "2026-12-27T13:04:38Z",
+ "files": [
+  {
+   "filename": "gptme/mcp/connectors.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -277,7 +277,12 @@ def fill_default(match: re.Match[str]) -> str:\n \n def _plan_package(info: MCPServerInfo, name: str) -> ConnectorPlan:\n     package = select_package(info.raw.get(\"packages\") or [{}])\n-    transport = package.get(\"transport\", {}).get(\"type\", \"stdio\")\n+    transport_info = package.get(\"transport\")\n+    transport = (\n+        transport_info.get(\"type\", \"stdio\")\n+        if isinstance(transport_info, dict)\n+        else \"stdio\"\n+    )\n     if transport != \"stdio\":\n         raise ConnectorError(\n             f\"{info.name}: package transport {transport!r} unsupported\""
+  },
+  {
+   "filename": "gptme/mcp/registry.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -247,7 +247,12 @@ def select_package(packages: list[dict[str, Any]]) -> dict[str, Any]:\n     The first stdio one of a type gptme can run, so that a container image\n     listed before an npm package doesn't hide it; else the first stdio one.\n     \"\"\"\n-    stdio = [p for p in packages if p.get(\"transport\", {}).get(\"type\") == \"stdio\"]\n+    stdio = [\n+        p\n+        for p in packages\n+        if isinstance(p.get(\"transport\"), dict)\n+        and p[\"transport\"].get(\"type\") == \"stdio\"\n+    ]\n     runnable = [p for p in stdio if p.get(\"registryType\") in (\"npm\", \"pypi\")]\n     return (runnable or stdio or packages)[0]\n "
+  },
+  {
+   "filename": "tests/test_mcp_registry_null_transport.py",
+   "status": "added",
+   "additions": 64,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,64 @@\n+\"\"\"Regression tests for MCP registry packages with null transport fields.\"\"\"\n+\n+from gptme.mcp.connectors import plan_from_registry\n+from gptme.mcp.registry import MCPServerInfo, select_package\n+\n+\n+def test_select_package_handles_null_transport():\n+    \"\"\"select_package should not crash when a package has transport: None.\"\"\"\n+    null_transport_pkg = {\n+        \"registryType\": \"oci\",\n+        \"identifier\": \"ghcr.io/example/server:1.0.0\",\n+        \"transport\": None,\n+    }\n+    stdio_npm_pkg = {\n+        \"registryType\": \"npm\",\n+        \"identifier\": \"@example/server\",\n+        \"version\": \"1.0.0\",\n+        \"transport\": {\"type\": \"stdio\"},\n+    }\n+\n+    assert select_package([null_transport_pkg, stdio_npm_pkg]) is stdio_npm_pkg\n+    assert select_package([null_transport_pkg]) is null_transport_pkg\n+\n+\n+def test_why_not_runnable_handles_null_transport():\n+    \"\"\"MCPServerInfo.why_not_runnable should not crash when transport is None.\"\"\"\n+    info = MCPServerInfo(\n+        name=\"example/server\",\n+        description=\"Example server\",\n+        raw={\n+            \"packages\": [\n+                {\n+                    \"registryType\": \"oci\",\n+                    \"identifier\": \"ghcr.io/example/server:1.0.0\",\n+                    \"transport\": None,\n+                }\n+            ]\n+        },\n+    )\n+\n+    reason = info.why_not_runnable()\n+    assert \"no npm/pypi package\" in reason\n+\n+\n+def test_plan_from_registry_handles_null_transport():\n+    \"\"\"plan_from_registry should default to stdio when package transport is None.\"\"\"\n+    pkg = {\n+        \"registryType\": \"npm\",\n+        \"identifier\": \"@example/server\",\n+        \"version\": \"1.0.0\",\n+        \"transport\": None,\n+    }\n+    info = MCPServerInfo(\n+        name=\"example/server\",\n+        description=\"Example server\",\n+        command=\"npx\",\n+        args=[\"-y\", \"@example/server@1.0.0\"],\n+        raw={\"packages\": [pkg]},\n+    )\n+\n+    plan = plan_from_registry(info, \"example\", ask=lambda _prompt: \"\")\n+    assert plan.name == \"example\"\n+    assert plan.command == \"npx\"\n+    assert \"@example/server@1.0.0\" in plan.args"
+  }
+ ],
+ "test_files": [
+  "tests/test_mcp_registry_null_transport.py"
+ ]
+}

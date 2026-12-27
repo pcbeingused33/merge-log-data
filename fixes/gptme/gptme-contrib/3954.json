@@ -1,0 +1,26 @@
+{
+ "repo": "gptme/gptme-contrib",
+ "number": 3954,
+ "url": "https://github.com/gptme/gptme-contrib/pull/3954",
+ "title": "fix(warpgrep): handle invalid regex pattern in LocalProvider.analyse",
+ "merged_at": "2026-12-27T11:46:01Z",
+ "files": [
+  {
+   "filename": "plugins/gptme-warpgrep/src/gptme_warp_grep/tools/warp_grep.py",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 1,
+   "patch": "@@ -320,6 +320,11 @@ def format_analyse_tree(entries: list[dict]) -> str:\n     lines = []\n     for entry in entries:\n         indent = \"  \" * entry.get(\"depth\", 0)\n+        if entry[\"type\"] == \"error\":\n+            error_msg = entry.get(\"error\")\n+            suffix = f\": {error_msg}\" if error_msg else \"\"\n+            lines.append(f\"{indent}- [E] {entry['name']}{suffix}\")\n+            continue\n         marker = \"[D]\" if entry[\"type\"] == \"dir\" else \"[F]\"\n         lines.append(f\"{indent}- {marker} {entry['name']}\")\n     return \"\\n\".join(lines)\n@@ -466,7 +471,20 @@ def analyse(\n             return [{\"name\": path, \"path\": path, \"type\": \"error\", \"depth\": 0}]\n \n         entries: list[dict] = []\n-        pattern_re = re.compile(pattern) if pattern else None\n+        pattern_re: re.Pattern | None = None\n+        if pattern:\n+            try:\n+                pattern_re = re.compile(pattern)\n+            except re.error as e:\n+                return [\n+                    {\n+                        \"name\": path,\n+                        \"path\": path,\n+                        \"type\": \"error\",\n+                        \"depth\": 0,\n+                        \"error\": f\"Invalid regex pattern: {e}\",\n+                    }\n+                ]\n \n         # For git repos, use git ls-files to only show tracked files\n         if self._is_git_repo:"
+  },
+  {
+   "filename": "plugins/gptme-warpgrep/tests/test_warp_grep.py",
+   "status": "modified",
+   "additions": 47,
+   "deletions": 0,
+   "patch": "@@ -1,11 +1,14 @@\n \"\"\"Tests for warp-grep plugin.\"\"\"\n \n+from unittest.mock import patch\n+\n from gptme_warp_grep.tools.warp_grep import (\n     LocalProvider,\n     format_analyse_tree,\n     format_tool_result,\n     format_turn_message,\n     parse_tool_calls,\n+    warp_grep_search,\n )\n \n \n@@ -114,6 +117,19 @@ def test_format_analyse_tree(self):\n         assert \"  - [F] main.py\" in result\n         assert \"  - [D] utils\" in result\n \n+    def test_format_analyse_tree_error(self):\n+        entries = [\n+            {\n+                \"name\": \".\",\n+                \"path\": \".\",\n+                \"type\": \"error\",\n+                \"depth\": 0,\n+                \"error\": \"Invalid regex pattern: unterminated character set at position 0\",\n+            }\n+        ]\n+        result = format_analyse_tree(entries)\n+        assert \"Invalid regex pattern\" in result\n+\n \n class TestLocalProvider:\n     \"\"\"Tests for LocalProvider.\"\"\"\n@@ -168,6 +184,37 @@ def test_analyse_directory(self, tmp_path):\n         assert \"tests\" in names\n         assert \"README.md\" in names\n \n+    def test_analyse_invalid_regex_pattern(self, tmp_path):\n+        (tmp_path / \"main.py\").write_text(\"# main\")\n+        provider = LocalProvider(tmp_path)\n+        entries = provider.analyse(\".\", pattern=\"[unclosed\")\n+        assert len(entries) == 1\n+        assert entries[0][\"type\"] == \"error\"\n+        assert \"invalid regex\" in entries[0][\"error\"].lower()\n+\n+    def test_search_loop_handles_invalid_analyse_regex(self, tmp_path):\n+        (tmp_path / \"app.py\").write_text(\"def hello():\\n    return 1\\n\")\n+        responses = [\n+            '<tool_call>analyse . \"[unclosed\"</tool_call>',\n+            \"<tool_call>finish app.py:1-2</tool_call>\",\n+        ]\n+        seen_messages: list[list[dict]] = []\n+\n+        def fake_call_morph_api(messages, api_key):\n+            seen_messages.append(list(messages))\n+            return responses.pop(0)\n+\n+        with patch(\n+            \"gptme_warp_grep.tools.warp_grep._call_morph_api\",\n+            side_effect=fake_call_morph_api,\n+        ):\n+            results = warp_grep_search(\"find hello\", repo_root=tmp_path, api_key=\"test\")\n+\n+        assert len(results) == 1\n+        assert results[0].path == \"app.py\"\n+        assert len(seen_messages) == 2\n+        assert \"invalid regex\" in seen_messages[1][-1][\"content\"].lower()\n+\n \n class TestSecurityPathTraversal:\n     \"\"\"Test security: path traversal prevention.\"\"\""
+  }
+ ],
+ "test_files": [
+  "plugins/gptme-warpgrep/tests/test_warp_grep.py"
+ ]
+}

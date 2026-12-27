@@ -1,0 +1,97 @@
+{
+ "repo": "EstrellaXD/Auto_Bangumi",
+ "number": 1169,
+ "url": "https://github.com/EstrellaXD/Auto_Bangumi/pull/1169",
+ "title": "fix(parser): stop sending temperature to OpenAI reasoning models and replace retired gpt-5-mini default",
+ "merged_at": "2026-12-27T10:11:13Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -1,9 +1,13 @@\n # [4.0.2] - 未发布\n \n - **修复（重命名）**：删除下载任务与文件后重新下载同一种子，文件不再改名，并以原始文件名进入媒体库。现在会核对下载器里的文件，原文件名再次出现时重新重命名，并重新通知硬链接等插件（#1158）\n+- **变更（LLM 默认模型）**：OpenAI 默认模型由 `gpt-5-mini` 改为 `gpt-6.1-terra`，前者已于 2026-12-11 下线（#1169）。**已保存的设置不会自动修改**：模型填的是 `gpt-5-mini` 时，请在设置页改成新模型\n+- **修复（LLM 解析）**：OpenAI 推理模型（`gpt-5*`、`gpt-6*`、`o1`、`o3`、`o4`）不接受 `temperature=0`，请求被拒绝，LLM 解析一直没有结果。现在对这些模型不再发送该参数（#1169）\n - **变更（Mikan 解析）**：适配蜜柑新版界面。番剧标题改为读取页面内嵌的结构化数据，海报地址改为通过 Public API v1 获取；没有结构化数据时仍按旧版页面解析\n - **修复（Mikan 解析）**：使用 `mikanime.tv` 的订阅取不到海报。该域名会跳转到主站，现在跳转后改用主站域名请求页面与海报\n - **修复（插件）**：插件在弹窗中使用 Shadow DOM 时，输入框会丢失焦点（#1163）\n+- **修复（界面）**：下载器里种子很多时，WebUI 在 Safari 与 iOS 上卡死。种子列表现在只下发用到的字段，`GET /api/v1/downloader/torrents` 与 SSE 不再返回 `magnet_uri` 等字段（#1167）\n+- **修复（RSS）**：手动添加 RSS 时，预览改用设置中的排除词，不再固定排除 `01-06` 这类合集；只有合集的订阅也能识别番剧（#1168）\n - **修复（文件名解析）**：`S01E01.2025`、`S01E01.1080p` 这类用点号分隔的文件名，年份或分辨率不再被当成小数集数，标题首尾也不再多出点号（#1155，#1172）\n - **修复（文件名解析）**：`Season 2 第26話` 不再被识别为第 2 集，“第N話”优先于文件名里的其它数字（#1156）\n "
+  },
+  {
+   "filename": "backend/src/ab_sdk/llm.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -84,7 +84,7 @@ class LLMProviderAdapter(ABC):\n     def __init__(self, ctx: AdapterContext) -> None:\n         self.ctx = ctx\n         # 模型留空时回退到本提供商的默认型号（预设/插件各有自己的默认，\n-        # 不会误用 openai 的 gpt-5-mini）。\n+        # 不会误用 openai 的默认型号）。\n         self.model = ctx.model or self.info.default_model\n \n     @abstractmethod"
+  },
+  {
+   "filename": "backend/src/module/models/config.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -266,7 +266,7 @@ class LLM(BaseModel):\n     # 开放为任意注册表 id：内置三家 + base_url 预设 + 已安装插件\n     provider: str = Field(default=\"openai\", min_length=1, description=\"LLM provider id\")\n     api_key: str = Field(default=\"\", description=\"LLM api key\")\n-    model: str = Field(default=\"gpt-5-mini\", description=\"LLM model name\")\n+    model: str = Field(default=\"gpt-6.1-terra\", description=\"LLM model name\")\n     base_url: str = Field(\n         default=\"\",\n         description=("
+  },
+  {
+   "filename": "backend/src/module/parser/analyser/llm.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -44,7 +44,7 @@ def __init__(\n         self,\n         api_key: str,\n         provider: str = \"openai\",\n-        model: str = \"gpt-5-mini\",\n+        model: str = \"gpt-6.1-terra\",\n         base_url: str = \"\",\n         timeout: float = 20.0,\n     ) -> None:"
+  },
+  {
+   "filename": "backend/src/module/parser/analyser/providers/builtin.py",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 4,
+   "patch": "@@ -17,6 +17,16 @@\n \n logger = logging.getLogger(__name__)\n \n+# OpenAI 推理模型只接受默认 temperature，传 0 会被 API 以 400 拒绝。\n+_REASONING_MODEL_PREFIXES = (\"gpt-5\", \"gpt-6\", \"o1\", \"o3\", \"o4\")\n+\n+\n+def _sampling_kwargs(model: str) -> dict:\n+    \"\"\"temperature 置 0 让结果更稳定可复现；推理模型不传。\"\"\"\n+    if model.startswith(_REASONING_MODEL_PREFIXES):\n+        return {}\n+    return {\"temperature\": 0}\n+\n \n class OpenAIAdapter(LLMProviderAdapter):\n     \"\"\"任意 OpenAI 兼容端点（官方 API、DeepSeek、Ollama、OneAPI 等）。\"\"\"\n@@ -27,7 +37,7 @@ class OpenAIAdapter(LLMProviderAdapter):\n         auth_kind=\"api_key\",\n         builtin=True,\n         needs_base_url=True,\n-        default_model=\"gpt-5-mini\",\n+        default_model=\"gpt-6.1-terra\",\n     )\n \n     def __init__(self, ctx: AdapterContext) -> None:\n@@ -61,8 +71,7 @@ async def _parse_structured(self, raw: str) -> dict | None:\n                     {\"role\": \"user\", \"content\": raw},\n                 ],\n                 response_format=Episode,\n-                # temperature 置 0，让结果更稳定可复现\n-                temperature=0,\n+                **_sampling_kwargs(self.model),\n             )\n             parsed = resp.choices[0].message.parsed\n         except openai_sdk.OpenAIError as e:\n@@ -89,7 +98,7 @@ async def _parse_json_object(self, raw: str) -> dict | None:\n                     {\"role\": \"user\", \"content\": raw},\n                 ],\n                 response_format={\"type\": \"json_object\"},\n-                temperature=0,\n+                **_sampling_kwargs(self.model),\n             )\n             content = resp.choices[0].message.content\n         except openai_sdk.OpenAIError as e:"
+  },
+  {
+   "filename": "backend/src/test/test_llm_parser.py",
+   "status": "modified",
+   "additions": 36,
+   "deletions": 1,
+   "patch": "@@ -12,7 +12,7 @@\n from google.genai import errors as genai_errors\n \n from module.conf import settings\n-from module.models.config import Proxy\n+from module.models.config import LLM, Proxy\n from module.parser.analyser import llm as llm_module\n from module.parser.analyser.llm import (\n     DEFAULT_PROMPT,\n@@ -128,6 +128,41 @@ async def test_parse_empty_parsed_content_returns_none(self):\n         parser._openai_client.chat.completions.parse = AsyncMock(return_value=stub_resp)\n         assert await parser.parse(RAW_TITLE) is None\n \n+    @pytest.mark.parametrize(\n+        (\"model\", \"expects_temperature\"),\n+        [\n+            (None, False),\n+            (\"gpt-5-mini\", False),\n+            (\"gpt-6.1-terra\", False),\n+            (\"o4-mini\", False),\n+            (\"gpt-4o-mini\", True),\n+            (\"deepseek-chat\", True),\n+        ],\n+    )\n+    async def test_parse_omits_temperature_for_reasoning_models(\n+        self, model, expects_temperature\n+    ):\n+        \"\"\"推理模型只接受默认 temperature，传 0 会被 API 以 400 拒绝。\"\"\"\n+        parser = self._make_parser(**({\"model\": model} if model else {}))\n+        stub_resp = SimpleNamespace(\n+            choices=[\n+                SimpleNamespace(message=SimpleNamespace(parsed=Episode(**EPISODE_DICT)))\n+            ]\n+        )\n+        mock_parse = AsyncMock(return_value=stub_resp)\n+        parser._openai_client.chat.completions.parse = mock_parse\n+\n+        assert await parser.parse(RAW_TITLE) == EPISODE_DICT\n+        kwargs = mock_parse.call_args.kwargs\n+        if expects_temperature:\n+            assert kwargs[\"temperature\"] == 0\n+        else:\n+            assert \"temperature\" not in kwargs\n+\n+    def test_default_model_is_not_retired(self):\n+        assert LLMParser(api_key=\"sk-test\").model == \"gpt-6.1-terra\"\n+        assert LLM().model == \"gpt-6.1-terra\"\n+\n \n class TestAnthropicProvider:\n     def _make_parser(self) -> LLMParser:"
+  },
+  {
+   "filename": "backend/src/test/test_llm_providers_presets.py",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 1,
+   "patch": "@@ -4,6 +4,8 @@\n from types import SimpleNamespace\n from unittest.mock import AsyncMock\n \n+import pytest\n+\n from module.api.config import _restore_masked, _sanitize_dict\n from module.models.config import LLM, LLMProviderOverride\n from module.parser.analyser.llm import LLMParser\n@@ -86,6 +88,22 @@ async def test_deepseek_uses_json_object_mode(self):\n         # schema 字段清单进入系统提示词\n         assert \"title_en\" in kwargs[\"messages\"][0][\"content\"]\n \n+    @pytest.mark.parametrize(\n+        (\"model\", \"expects_temperature\"),\n+        [(\"deepseek-chat\", True), (\"gpt-5-mini\", False)],\n+    )\n+    async def test_json_object_mode_temperature(self, model, expects_temperature):\n+        parser = LLMParser(api_key=\"sk-test\", provider=\"deepseek\", model=model)\n+        mock_create = AsyncMock(return_value=self._completion(json.dumps(EPISODE_DICT)))\n+        parser._openai_client.chat.completions.create = mock_create\n+\n+        assert await parser.parse(\"[G] Test - 05 [1080p]\") == EPISODE_DICT\n+        kwargs = mock_create.call_args.kwargs\n+        if expects_temperature:\n+            assert kwargs[\"temperature\"] == 0\n+        else:\n+            assert \"temperature\" not in kwargs\n+\n     async def test_json_object_mode_invalid_json_returns_none(self):\n         parser = LLMParser(api_key=\"sk-test\", provider=\"minimax\", model=\"m\")\n         parser._openai_client.chat.completions.create = AsyncMock(\n@@ -134,7 +152,7 @@ def test_effective_falls_back_to_flat_fields(self):\n \n     def test_effective_blank_override_fields_stay_blank(self):\n         \"\"\"有覆盖项时不跨提供商回退到扁平 openai 字段：空模型保持空，\n-        由适配器回退到本提供商默认（避免把 gpt-5-mini 发给 Kimi）。\"\"\"\n+        由适配器回退到本提供商默认（避免把 openai 的默认型号发给 Kimi）。\"\"\"\n         conf = LLM(\n             provider=\"kimi\",\n             api_key=\"flat-key\","
+  },
+  {
+   "filename": "docs/config/llm.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -40,7 +40,7 @@ LLM 调用会使用应用的 [代理设置](/config/proxy)。\n | `enable` | 启用 LLM 解析 | 布尔值 | 启用 LLM 解析 | `false` |\n | `provider` | provider ID | 字符串 | 服务商 | `openai` |\n | `api_key` | 内置 OpenAI provider 的 API Key | 字符串 | API 密钥 | `\"\"` |\n-| `model` | 模型名称 | 字符串 | 模型 | `gpt-5-mini` |\n+| `model` | 模型名称 | 字符串 | 模型 | `gpt-6.1-terra` |\n | `base_url` | OpenAI 兼容端点 | 字符串 | API 地址 | `\"\"` |\n | `mode` | `fallback` 或 `primary` | 字符串 | 解析模式 | `fallback` |\n | `timeout` | 请求超时 | 数字（秒） | 高级设置 | `20` |"
+  },
+  {
+   "filename": "docs/en/config/llm.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -30,7 +30,7 @@ Section: `llm`\n | `enable` | Enable LLM parsing | boolean | Enable LLM Parsing | `false` |\n | `provider` | Provider ID | string | Provider | `openai` |\n | `api_key` | API key for built-in OpenAI provider | string | API Key | `\"\"` |\n-| `model` | Model name | string | Model | `gpt-5-mini` |\n+| `model` | Model name | string | Model | `gpt-6.1-terra` |\n | `base_url` | OpenAI-compatible endpoint | string | Base URL | `\"\"` |\n | `mode` | `fallback` or `primary` | string | Parse Mode | `fallback` |\n | `timeout` | Request timeout | number seconds | Advanced Settings | `20` |"
+  },
+  {
+   "filename": "docs/ja/config/llm.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -28,7 +28,7 @@ LLMパーサーは、正規表現解析が失敗した場合やより高品質\n | `enable` | LLM解析を有効化 | 真偽値 | LLM解析を有効化 | `false` |\n | `provider` | provider ID | 文字列 | provider | `openai` |\n | `api_key` | 内蔵OpenAI providerのAPI Key | 文字列 | API Key | `\"\"` |\n-| `model` | モデル名 | 文字列 | モデル | `gpt-5-mini` |\n+| `model` | モデル名 | 文字列 | モデル | `gpt-6.1-terra` |\n | `base_url` | OpenAI互換エンドポイント | 文字列 | API URL | `\"\"` |\n | `mode` | `fallback` または `primary` | 文字列 | 解析モード | `fallback` |\n | `timeout` | リクエストタイムアウト | 数値（秒） | 詳細設定 | `20` |"
+  },
+  {
+   "filename": "webui/src/components/setting/config-llm.vue",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -141,7 +141,7 @@ const modeItems = computed<SelectItem[]>(() => [\n ]);\n \n const modelPlaceholder = computed(\n-  () => selected.value?.default_model || 'gpt-5-mini'\n+  () => selected.value?.default_model || 'gpt-6.1-terra'\n );\n const baseUrlPlaceholder = computed(\n   () => selected.value?.preset_base_url || 'https://api.openai.com/v1'"
+  },
+  {
+   "filename": "webui/types/config.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -236,7 +236,7 @@ export const initConfig: Config = {\n     enable: false,\n     provider: 'openai',\n     api_key: '',\n-    model: 'gpt-5-mini',\n+    model: 'gpt-6.1-terra',\n     base_url: '',\n     mode: 'fallback',\n     // 与 backend/src/module/models/config.py 的 LLM 默认值保持一致"
+  }
+ ],
+ "test_files": [
+  "backend/src/test/test_llm_parser.py",
+  "backend/src/test/test_llm_providers_presets.py"
+ ]
+}

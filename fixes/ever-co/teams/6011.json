@@ -1,0 +1,40 @@
+{
+ "repo": "ever-co/teams",
+ "number": 6011,
+ "url": "https://github.com/ever-co/teams/pull/6011",
+ "title": "fix(web): group a task's timesheet by the local day of each activity",
+ "merged_at": "2026-12-27T11:18:23Z",
+ "files": [
+  {
+   "filename": "apps/web/core/lib/helpers/array-data-west-of-utc.test.ts",
+   "status": "added",
+   "additions": 59,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,59 @@\n+/**\n+ * @jest-environment <rootDir>/test/environments/jsdom-west-of-utc.ts\n+ *\n+ * groupByTime — the Timesheet section of a task lists its activities under the day they were recorded.\n+ *\n+ * Regression: the day came from `new Date('2026-12-23')`, which is UTC midnight, so west of UTC every activity was\n+ * listed one day early. A UTC host (CI) hides it: the environment runs this file in New York (UTC-5 in December).\n+ */\n+import { activitySchema, type TActivity } from '@/core/types/schemas';\n+import { groupByTime } from './array-data';\n+\n+// Gauzy writes `date` and `time` in UTC; `recordedAt` is the same moment\n+const activity = (id: string, date: string, time: string, recordedAt?: Date | null): TActivity =>\n+\t({ id, title: 'App', description: null, date, time, recordedAt }) as TActivity;\n+\n+const recorded = (id: string, date: string, time: string) => activity(id, date, time, new Date(`${date}T${time}Z`));\n+\n+const daysOf = (data: TActivity[]) =>\n+\tgroupByTime(data).map((group) => ({ date: group.date, ids: group.items.map((item) => item.id) }));\n+\n+describe('groupByTime west of UTC', () => {\n+\tit('lists an activity of midday under its own day', () => {\n+\t\texpect(daysOf([recorded('midday', '2026-12-23', '17:00:00')])).toEqual([\n+\t\t\t{ date: 'Wed Dec 23 2026', ids: ['midday'] }\n+\t\t]);\n+\t});\n+\n+\tit('keeps the evening with the rest of the local day once UTC is already on the next one', () => {\n+\t\tconst midday = recorded('midday', '2026-12-23', '17:00:00');\n+\t\tconst evening = recorded('evening', '2026-12-24', '01:00:00');\n+\n+\t\texpect(daysOf([midday, evening])).toEqual([{ date: 'Wed Dec 23 2026', ids: ['midday', 'evening'] }]);\n+\t});\n+\n+\tit('reads the date and time columns as UTC when a row has no recordedAt', () => {\n+\t\tconst midday = activity('midday', '2026-12-23', '17:00:00');\n+\t\tconst evening = activity('evening', '2026-12-24', '01:00:00');\n+\n+\t\texpect(daysOf([midday, evening])).toEqual([{ date: 'Wed Dec 23 2026', ids: ['midday', 'evening'] }]);\n+\t});\n+\n+\tit('reads the date and time columns as UTC when Gauzy answers a null recordedAt', () => {\n+\t\tconst recordedAt = activitySchema.shape.recordedAt.parse(null);\n+\n+\t\texpect(daysOf([activity('older', '2026-12-23', '17:00:00', recordedAt)])).toEqual([\n+\t\t\t{ date: 'Wed Dec 23 2026', ids: ['older'] }\n+\t\t]);\n+\t});\n+\n+\tit('puts the latest day first', () => {\n+\t\tconst first = recorded('first', '2026-12-22', '17:00:00');\n+\t\tconst last = recorded('last', '2026-12-24', '17:00:00');\n+\n+\t\texpect(daysOf([first, last])).toEqual([\n+\t\t\t{ date: 'Thu Dec 24 2026', ids: ['last'] },\n+\t\t\t{ date: 'Tue Dec 22 2026', ids: ['first'] }\n+\t\t]);\n+\t});\n+});"
+  },
+  {
+   "filename": "apps/web/core/lib/helpers/array-data.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -1,5 +1,6 @@\n import { pad } from './number';\n import { TActivity, TDailyActivity, TTimeSlot } from '@/core/types/schemas';\n+import { startOfEntry } from '@/core/lib/utils/dashboards/app-activity';\n export function groupDataByHour(data: TTimeSlot[]) {\n \tconst groupedData: { startedAt: string; stoppedAt: string; items: TTimeSlot[] }[] = [];\n \n@@ -58,7 +59,9 @@ export function groupByTime(data: TActivity[]) {\n \tconst groupedData: { date: string; items: TActivity[] }[] = [];\n \n \tdata.forEach((item) => {\n-\t\tconst date = new Date(item.date).toDateString();\n+\t\t// `date` alone is a UTC day: `new Date()` reads it as UTC midnight, which is the day before west of UTC\n+\t\tconst start = startOfEntry(item) ?? new Date(item.date);\n+\t\tconst date = start.toDateString();\n \n \t\tconst dateDataIndex = groupedData.findIndex((el) => el.date == date);\n "
+  },
+  {
+   "filename": "apps/web/core/lib/utils/dashboards/app-activity.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -88,7 +88,7 @@ function validDateOf(value: Date | string | null | undefined): Date | null {\n }\n \n /** Gauzy fills `recordedAt`; older rows only carry the date and time columns, written in UTC. */\n-function startOfEntry(entry: TActivityEntry): Date | null {\n+export function startOfEntry(entry: TActivityEntry): Date | null {\n \tconst recorded = validDateOf(entry.recordedAt);\n \tif (recorded) {\n \t\treturn recorded;"
+  },
+  {
+   "filename": "apps/web/core/types/schemas/activities/activity.schema.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -79,7 +79,8 @@ export const activitySchema = basePerTenantAndOrganizationEntitySchema\n \t\ttype: z.string().optional(),\n \t\tsource: z.string().optional(),\n \t\tactivityTimestamp: z.string().optional(),\n-\t\trecordedAt: z.coerce.date().optional()\n+\t\t// null on rows older than the column; without nullish, coerce reads null as 1970\n+\t\trecordedAt: z.coerce.date().nullish()\n \t});\n \n // Grouped row of GET /timesheet/activity/daily (per date, time, title and employee), with no id or description."
+  }
+ ],
+ "test_files": [
+  "apps/web/core/lib/helpers/array-data-west-of-utc.test.ts"
+ ]
+}
