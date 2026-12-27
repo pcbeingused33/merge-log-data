@@ -1,0 +1,33 @@
+{
+ "repo": "fim-ai/fim-one",
+ "number": 130,
+ "url": "https://github.com/fim-ai/fim-one/pull/130",
+ "title": "fix(tool): omit Bcc header when sending email via sendmail",
+ "merged_at": "2026-12-27T00:52:11Z",
+ "files": [
+  {
+   "filename": "docs/changelog.mdx",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -246,6 +246,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions corresp\n \n ### Fixed\n \n+- **Bcc addresses on a sent email are hidden from the other recipients.** `email_send` wrote the Bcc list into the message headers, so To and Cc recipients could see it. Bcc recipients still receive the mail; the addresses are now passed only to the mail server.\n - **Actions the connector builder imports from an OpenAPI document send the values of the call.** A body field was sent as the text `<name>`, or was missing when the document refers to its schema with `$ref`. Imported actions that write or delete now ask for confirmation, as they do when imported from the Connectors page, and both imports read the request body of Swagger 2.0 documents. Actions imported before need to be imported again.\n - **Publishing to a department never falls back to the whole organization.** While the departments are loading, or when they cannot be loaded, the publish and copy dialogs say so and cannot be confirmed; before, the choice was missing and the resource was shared with everyone.\n - **An agent's Save button says what is wrong in the Simple view.** With an approval or notification channel missing it did nothing; it now opens the Advanced view at the field."
+  },
+  {
+   "filename": "src/fim_one/core/tool/builtin/email_send.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 2,
+   "patch": "@@ -262,8 +262,7 @@ def _send(\n         msg[\"Subject\"] = subject\n         if cc:\n             msg[\"Cc\"] = cc\n-        if bcc:\n-            msg[\"Bcc\"] = bcc\n+        # Bcc goes in the SMTP envelope only: sendmail() transmits headers verbatim.\n         msg.attach(MIMEText(body, \"html\" if is_html else \"plain\", \"utf-8\"))\n \n         recipients = [a.strip() for a in to.split(\",\")]"
+  },
+  {
+   "filename": "tests/test_email_send.py",
+   "status": "modified",
+   "additions": 58,
+   "deletions": 0,
+   "patch": "@@ -192,3 +192,61 @@ async def test_a_subject_of_only_line_breaks_is_missing(self) -> None:\n         with patch.dict(os.environ, _SMTP):\n             result = await EmailSendTool().run(to=\"a@allowed.com\", subject=\"\\r\\n \\n\", body=\"b\")\n         assert result == \"[Error] 'subject' is required.\"\n+\n+\n+class TestBcc:\n+    async def test_bcc_recipients_are_in_envelope_only(self) -> None:\n+        \"\"\"Bcc recipients receive the mail without being exposed in headers.\"\"\"\n+        import email as email_lib\n+\n+        server = MagicMock()\n+        with (\n+            patch.dict(os.environ, _SMTP),\n+            patch(\"fim_one.core.tool.builtin.email_send.smtplib.SMTP_SSL\") as secure,\n+        ):\n+            secure.return_value.__enter__ = MagicMock(return_value=server)\n+            secure.return_value.__exit__ = MagicMock(return_value=False)\n+            result = await EmailSendTool().run(\n+                to=\"a@allowed.com\",\n+                cc=\"c@allowed.com\",\n+                bcc=\"hidden@allowed.com, secret@allowed.com\",\n+                subject=\"Update\",\n+                body=\"hello\",\n+            )\n+        assert result == \"Email sent to a@allowed.com, cc: c@allowed.com.\"\n+        assert server.sendmail.call_args.args[1] == [\n+            \"a@allowed.com\",\n+            \"c@allowed.com\",\n+            \"hidden@allowed.com\",\n+            \"secret@allowed.com\",\n+        ]\n+        raw_message = server.sendmail.call_args.args[2]\n+        message = email_lib.message_from_string(raw_message)\n+        assert message[\"To\"] == \"a@allowed.com\"\n+        assert message[\"Cc\"] == \"c@allowed.com\"\n+        assert message[\"Bcc\"] is None\n+        assert \"hidden@allowed.com\" not in raw_message\n+        assert \"secret@allowed.com\" not in raw_message\n+\n+    @pytest.mark.parametrize(\"bcc\", [\"\", None])\n+    async def test_empty_or_none_bcc_sends_normally(self, bcc: Any) -> None:\n+        import email as email_lib\n+\n+        server = MagicMock()\n+        with (\n+            patch.dict(os.environ, _SMTP),\n+            patch(\"fim_one.core.tool.builtin.email_send.smtplib.SMTP_SSL\") as secure,\n+        ):\n+            secure.return_value.__enter__ = MagicMock(return_value=server)\n+            secure.return_value.__exit__ = MagicMock(return_value=False)\n+            result = await EmailSendTool().run(\n+                to=\"a@allowed.com\",\n+                cc=\"c@allowed.com\",\n+                bcc=bcc,\n+                subject=\"Update\",\n+                body=\"hello\",\n+            )\n+        assert result == \"Email sent to a@allowed.com, cc: c@allowed.com.\"\n+        assert server.sendmail.call_args.args[1] == [\"a@allowed.com\", \"c@allowed.com\"]\n+        message = email_lib.message_from_string(server.sendmail.call_args.args[2])\n+        assert message[\"Bcc\"] is None"
+  }
+ ],
+ "test_files": [
+  "tests/test_email_send.py"
+ ]
+}

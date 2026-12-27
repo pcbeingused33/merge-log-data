@@ -1,0 +1,33 @@
+{
+ "repo": "EvolvingLMMs-Lab/lmms-eval",
+ "number": 1966,
+ "url": "https://github.com/EvolvingLMMs-Lab/lmms-eval/pull/1966",
+ "title": "fix(llm_judge): send reasoning-model parameters from the Azure judge providers",
+ "merged_at": "2026-12-26T22:04:15Z",
+ "files": [
+  {
+   "filename": "lmms_eval/llm_judge/providers/async_azure_openai.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 3,
+   "patch": "@@ -10,7 +10,7 @@\n \n from ..base import AsyncServerInterface\n from ..protocol import Request, Response, ServerConfig\n-from .openai import OpenAIProvider\n+from .openai import OpenAIProvider, build_sampling_kwargs\n \n \n class AsyncAzureOpenAIProvider(AsyncServerInterface):\n@@ -51,8 +51,7 @@ async def evaluate_async(self, request: Request) -> Response:\n         payload = {\n             \"model\": config.model_name,\n             \"messages\": messages,\n-            \"temperature\": config.temperature,\n-            \"max_tokens\": config.max_tokens,\n+            **build_sampling_kwargs(config),\n         }\n \n         if config.top_p is not None:"
+  },
+  {
+   "filename": "lmms_eval/llm_judge/providers/azure_openai.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 3,
+   "patch": "@@ -9,7 +9,7 @@\n from lmms_eval.models.model_utils.usage_metrics import log_usage\n \n from ..protocol import Request, Response, ServerConfig\n-from .openai import OpenAIProvider  # Import OpenAIJudge for shared methods\n+from .openai import OpenAIProvider, build_sampling_kwargs  # Import OpenAIJudge for shared methods\n \n \n class AzureOpenAIProvider(OpenAIProvider):\n@@ -50,8 +50,7 @@ def evaluate(self, request: Request) -> Response:\n         payload = {\n             \"model\": config.model_name,\n             \"messages\": messages,\n-            \"temperature\": config.temperature,\n-            \"max_tokens\": config.max_tokens,\n+            **build_sampling_kwargs(config),\n         }\n \n         if config.top_p is not None:"
+  },
+  {
+   "filename": "test/eval/test_azure_judge_reasoning_models.py",
+   "status": "added",
+   "additions": 63,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,63 @@\n+\"\"\"The Azure judge providers must send reasoning-model parameters, like the OpenAI ones.\"\"\"\n+\n+import asyncio\n+from types import SimpleNamespace\n+\n+import pytest\n+\n+from lmms_eval.llm_judge.protocol import Request, ServerConfig\n+from lmms_eval.llm_judge.providers.async_azure_openai import AsyncAzureOpenAIProvider\n+from lmms_eval.llm_judge.providers.azure_openai import AzureOpenAIProvider\n+\n+CASES = [\n+    (\"gpt-5-mini\", {\"max_completion_tokens\": 64}),\n+    (\"o3-mini\", {\"max_completion_tokens\": 64}),\n+    (\"gpt-4o\", {\"max_tokens\": 64, \"temperature\": 0.0}),\n+]\n+\n+\n+def _fake_client(sent, is_async):\n+    reply = SimpleNamespace(model=\"judge\", usage=None, choices=[SimpleNamespace(message=SimpleNamespace(content=\"yes\"))])\n+\n+    def create(**payload):\n+        sent.update(payload)\n+        return reply\n+\n+    async def create_async(**payload):\n+        return create(**payload)\n+\n+    return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_async if is_async else create)))\n+\n+\n+def _sampling_kwargs(payload):\n+    return {key: payload[key] for key in (\"max_tokens\", \"max_completion_tokens\", \"temperature\") if key in payload}\n+\n+\n+@pytest.fixture(autouse=True)\n+def azure_credentials(monkeypatch):\n+    monkeypatch.setenv(\"AZURE_API_KEY\", \"test-key\")\n+    monkeypatch.setenv(\"AZURE_ENDPOINT\", \"https://example.openai.azure.com\")\n+    # The sync provider inherits OpenAIProvider.__init__, which builds an OpenAI client too.\n+    monkeypatch.setenv(\"OPENAI_API_KEY\", \"test-key\")\n+\n+\n+@pytest.mark.parametrize(\"model_name, expected\", CASES)\n+def test_azure_judge_sampling_kwargs(model_name, expected):\n+    sent = {}\n+    provider = AzureOpenAIProvider(ServerConfig(model_name=model_name, max_tokens=64, temperature=0.0))\n+    provider.client, provider.use_client = _fake_client(sent, is_async=False), True\n+\n+    provider.evaluate(Request(messages=[{\"role\": \"user\", \"content\": \"hi\"}]))\n+\n+    assert _sampling_kwargs(sent) == expected\n+\n+\n+@pytest.mark.parametrize(\"model_name, expected\", CASES)\n+def test_async_azure_judge_sampling_kwargs(model_name, expected):\n+    sent = {}\n+    provider = AsyncAzureOpenAIProvider(ServerConfig(model_name=model_name, max_tokens=64, temperature=0.0))\n+    provider.async_client, provider.use_async_client = _fake_client(sent, is_async=True), True\n+\n+    asyncio.run(provider.evaluate_async(Request(messages=[{\"role\": \"user\", \"content\": \"hi\"}])))\n+\n+    assert _sampling_kwargs(sent) == expected"
+  }
+ ],
+ "test_files": [
+  "test/eval/test_azure_judge_reasoning_models.py"
+ ]
+}

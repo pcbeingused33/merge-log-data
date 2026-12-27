@@ -1,0 +1,24 @@
+{
+ "repo": "gptme/gptme-agent-template",
+ "number": 178,
+ "url": "https://github.com/gptme/gptme-agent-template/pull/178",
+ "title": "fix(memory): skip added-then-deleted paths in commit-memory",
+ "merged_at": "2026-12-27T00:57:50Z",
+ "files": [
+  {
+   "filename": "scripts/commit-memory.sh",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -86,6 +86,12 @@ while IFS= read -r -d '' entry; do\n         commit_paths+=(\"$path\")\n         continue\n     fi\n+    # AD: staged add, then deleted on disk, never in HEAD. Skip it. git add\n+    # would drop the index entry and fail the pathspec; git rm --cached would\n+    # change the shared index without holding commit.lock.\n+    if [[ \"$code\" == \"AD\" ]]; then\n+        continue\n+    fi\n     add_files+=(\"$path\")\n     commit_paths+=(\"$path\")\n     # R or C in the index column means the next NUL token is the source path."
+  },
+  {
+   "filename": "scripts/test-commit-memory.sh",
+   "status": "modified",
+   "additions": 57,
+   "deletions": 0,
+   "patch": "@@ -5,6 +5,7 @@\n #   1. Helper-unavailable route (fallback plain commit, no git-safe-commit)\n #   2. Helper-present route (git-safe-commit stub present)\n #   3. Staged rename where source tail matches a memory file (was exit 128 / silent corruption)\n+#   4. Added-then-deleted (AD) path must not block later memory commits\n set -euo pipefail\n \n SCRIPT_DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n@@ -212,12 +213,68 @@ test_custom_dir_space_collision() {\n     rm -rf \"$repo\"\n }\n \n+# Test 7: AD (added to the index, then deleted from disk) plus a real new file.\n+# Before the fix: the sweep git-adds the missing path, the commit pathspec fails,\n+# and a git-safe-commit that restores the index repeats the failure forever.\n+# The stub restores the index on failure so a passing test cannot be the\n+# fallback's \"fail once, then recover\" path. The sweep must commit real.md,\n+# leave a.md as AD, and make the next sweep a no-op.\n+test_added_then_deleted_does_not_block() {\n+    local repo before_count after_count\n+    repo=\"$(mktemp -d)\"\n+    setup_repo \"$repo\"\n+    cat >\"$repo/scripts/git-safe-commit\" <<'STUB'\n+#!/usr/bin/env bash\n+set -euo pipefail\n+files=(); msg=\"\"\n+while [[ $# -gt 0 ]]; do\n+    case \"$1\" in\n+        -m) msg=\"$2\"; shift 2 ;;\n+        --) shift; files+=(\"$@\"); break ;;\n+        *) files+=(\"$1\"); shift ;;\n+    esac\n+done\n+index_backup=\"$(mktemp)\"\n+cp \"$(git rev-parse --git-path index)\" \"$index_backup\"\n+set +e\n+git add -- \"${files[@]}\"\n+add_rc=$?\n+commit_rc=$add_rc\n+if [[ $add_rc -eq 0 ]]; then\n+    ALLOW_GIT_IDENTITY=1 git commit -m \"$msg\" -- \"${files[@]}\"\n+    commit_rc=$?\n+fi\n+set -e\n+if [[ $commit_rc -ne 0 ]]; then\n+    cp \"$index_backup\" \"$(git rev-parse --git-path index)\"\n+    rm -f \"$index_backup\"\n+    exit \"$commit_rc\"\n+fi\n+rm -f \"$index_backup\"\n+STUB\n+    chmod +x \"$repo/scripts/git-safe-commit\"\n+    echo \"x\" >\"$repo/memory/a.md\"\n+    git -C \"$repo\" add memory/a.md\n+    rm \"$repo/memory/a.md\"\n+    echo \"keep\" >\"$repo/memory/real.md\"\n+    (cd \"$repo\" && ALLOW_GIT_IDENTITY=1 MEMORY_DIR=memory bash scripts/commit-memory.sh) || return 1\n+    git -C \"$repo\" show HEAD -- memory/real.md | grep -q \"keep\" || { echo \"  real.md not in HEAD\"; return 1; }\n+    status=$(git -C \"$repo\" status --porcelain -- memory/a.md)\n+    [[ \"$status\" == \"AD memory/a.md\" ]] || { echo \"  memory/a.md is '$status', want AD\"; return 1; }\n+    before_count=$(git -C \"$repo\" rev-list --count HEAD)\n+    (cd \"$repo\" && ALLOW_GIT_IDENTITY=1 MEMORY_DIR=memory bash scripts/commit-memory.sh) || return 1\n+    after_count=$(git -C \"$repo\" rev-list --count HEAD)\n+    [ \"$before_count\" -eq \"$after_count\" ] || { echo \"  second sweep created an extra commit\"; return 1; }\n+    rm -rf \"$repo\"\n+}\n+\n run_test \"helper-unavailable fallback\" test_no_helper\n run_test \"helper-present route\" test_with_helper\n run_test \"staged rename with outside-memory source-tail collision\" test_staged_rename_outside_source\n run_test \"in-memory rename: both sides committed, second sweep is no-op\" test_in_memory_rename\n run_test \"standalone staged deletion: committed by sweep, second sweep is no-op\" test_staged_deletion\n run_test \"custom MEMORY_DIR with space: rename source must not collide with unrelated file\" test_custom_dir_space_collision\n+run_test \"added-then-deleted (AD) does not block later memory commits\" test_added_then_deleted_does_not_block\n \n echo \"\"\n echo \"Results: $PASS passed, $FAIL failed\""
+  }
+ ],
+ "test_files": []
+}

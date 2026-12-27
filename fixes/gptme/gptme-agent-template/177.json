@@ -1,0 +1,26 @@
+{
+ "repo": "gptme/gptme-agent-template",
+ "number": 177,
+ "url": "https://github.com/gptme/gptme-agent-template/pull/177",
+ "title": "fix(agent-msg): dispatch messages with non-ASCII sender or subject",
+ "merged_at": "2026-12-27T00:57:46Z",
+ "files": [
+  {
+   "filename": "scripts/runs/agent-msg/agent-msg-run.sh",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 2,
+   "patch": "@@ -83,12 +83,20 @@ if { [ -n \"$EXPECTED\" ] || [ \"${#PENDING_RAW[@]}\" -gt 0 ]; } && [ \"${#PENDING_RA\n fi\n # Rows that pass are also name-checked: the generated shape, and a file in the\n # inbox. Anything else would reach path joins, counters and the prompt unchecked.\n+# gptmail keeps Unicode letters in the sender and subject, and [A-Za-z] misses\n+# them depending on the locale, so exclude what a name cannot contain instead:\n+# whitespace, control characters and punctuation other than - and _. The locale\n+# is pinned because under C the bytes of invisible characters pass these classes.\n+is_message_name() {\n+    local LC_ALL=C.UTF-8\n+    [[ \"$1\" =~ ^[0-9]{8}-[0-9]{6}-[0-9]{6}-([^[:space:][:cntrl:][:punct:]]|[-_])+\\.md$ ]]\n+}\n PENDING=()\n for p in \"${PENDING_RAW[@]}\"; do\n-    if [[ \"$p\" =~ ^[0-9]{8}-[0-9]{6}-[0-9]{6}-[A-Za-z0-9_-]+\\.md$ ]] && [ -f \"$WORKSPACE/messages/inbox/$p\" ]; then\n+    if is_message_name \"$p\" && [ -f \"$WORKSPACE/messages/inbox/$p\" ]; then\n         PENDING+=(\"$p\")\n     else\n-        log \"ignoring pending row with an invalid or missing message file name\"\n+        log \"ignoring pending row with an invalid or missing message file name: $(printf '%q' \"$p\")\"\n     fi\n done\n "
+  },
+  {
+   "filename": "tests/test_agent_msg_run.py",
+   "status": "modified",
+   "additions": 41,
+   "deletions": 0,
+   "patch": "@@ -15,6 +15,8 @@\n from datetime import datetime, timezone\n from pathlib import Path\n \n+import pytest\n+\n SCRIPT = (\n     Path(__file__).resolve().parents[1]\n     / \"scripts\"\n@@ -103,6 +105,26 @@ def test_nothing_pending_starts_no_session(tmp_path: Path) -> None:\n     assert _launch_count(w) == 0\n \n \n+@pytest.mark.parametrize(\"locale\", [\"C\", \"C.UTF-8\"])\n+@pytest.mark.parametrize(\n+    \"name\",\n+    [\n+        \"20261117-120000-000001-erik-Återkoppling-på-PR.md\",\n+        \"20261117-120000-000001-erik-会议时间.md\",\n+        \"20261117-120000-000001-Jürgen-Grüße.md\",\n+    ],\n+)\n+def test_non_ascii_message_name_is_dispatched(\n+    tmp_path: Path, name: str, locale: str\n+) -> None:\n+    # gptmail builds names with str.isalnum(), which keeps Unicode letters.\n+    w = _workspace(tmp_path, [name])\n+    w[\"env\"][\"LC_ALL\"] = locale\n+    r = _run(w)\n+    assert r.returncode == 0, r.stderr\n+    assert _launch_count(w) == 1, r.stdout\n+\n+\n def test_pending_message_launches_one_session_with_timestamps(tmp_path: Path) -> None:\n     w = _workspace(tmp_path, [MSG])\n     before = int(time.time())\n@@ -541,6 +563,25 @@ def test_forged_row_naming_a_real_inbox_file_is_refused(tmp_path: Path) -> None:\n     assert not (tmp_path / \"state\" / \"attempts\" / suppressed).exists()\n \n \n+@pytest.mark.parametrize(\"locale\", [\"C\", \"C.UTF-8\"])\n+@pytest.mark.parametrize(\n+    \"name\",\n+    [\n+        \"20261117-120000-000007-erik-$(id).md\",\n+        \"20261117-120000-000007-erik-a;b.md\",\n+        \"20261117-120000-000007-erik-a\\u202eb.md\",\n+    ],\n+)\n+def test_real_inbox_file_with_unsafe_characters_is_refused(\n+    tmp_path: Path, name: str, locale: str\n+) -> None:\n+    w = _workspace(tmp_path, [name])\n+    w[\"env\"][\"LC_ALL\"] = locale\n+    r = _run(w)\n+    assert r.returncode == 0, r.stderr\n+    assert _launch_count(w) == 0, r.stdout\n+\n+\n def test_pending_name_without_an_inbox_file_is_not_dispatched(tmp_path: Path) -> None:\n     ghost = \"20261117-120000-000009-erik-Ghost.md\"\n     w = _workspace(tmp_path, [MSG])"
+  }
+ ],
+ "test_files": [
+  "tests/test_agent_msg_run.py"
+ ]
+}

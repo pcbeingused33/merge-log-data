@@ -1,0 +1,20 @@
+{
+ "repo": "graphistry/pygraphistry",
+ "number": 3141,
+ "url": "https://github.com/graphistry/pygraphistry/pull/3141",
+ "state": "open",
+ "reviews": [],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "contributor",
+   "created_at": "2026-12-26T23:32:52Z",
+   "body": "Thanks for the named-range fix. CI on `87624b9d` is red in a few nearby cases.\n\n- [Polars](https://github.com/graphistry/pygraphistry/actions/runs/52021259490/job/160850265289) and [route manifest](https://github.com/graphistry/pygraphistry/actions/runs/52021259490/job/160848964363) show two index tests getting `[101, 101, 102]` where they expect `[101, 102]`. The unbounded alias and multihop deferral tests also fail, and `test_variable_length_first_step_never_takes_the_restriction` raises `NotImplementedError`.\n- [Core Python](https://github.com/graphistry/pygraphistry/actions/runs/52021259490/job/160850265190) reports that `test_direct_rows_binding_ops_rejects_named_multihop_edge_alias` no longer raises.\n\nCould you check each case, especially the direct binding API and unbounded ranges, and explain any intentional changes to expected results?\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-27T00:27:57Z",
+   "body": "Thanks for flagging those CI failures, @lmeyerov! Here is a breakdown of each case and what changed in the follow-up commits:\n\n1. **Direct binding API & unbounded multihop deferral (`test_direct_rows_binding_ops_rejects_named_multihop_edge_alias`, `test_run_calls_polars_binding_ops_unbounded_multihop_defers`, `test_polars_unbounded_varlen_declines_undirected_and_aliased`)**:\n   - The previous commit relaxed the named-multihop check inside `row/pipeline.py` and `lazy/engine/polars/row_pipeline.py`, which broke the direct `rows(binding_ops=...)` and `binding_rows_polars(...)` contract that named multihop edges must be rejected/declined.\n   - Reverted both `row_pipeline` files back to `develop` so direct binding callers and unbounded aliased multihop ops keep their explicit rejection/decline behavior.\n   - Instead, Cypher lowering (`strip_unreferenced_multihop_edge_aliases` in `graphistry/compute/gfql/cypher/edge_property_columns.py`, called via `binding_rows`) strips `name` from serialized multihop `ASTEdge` ops **only** when the alias is not referenced in residual `WHERE`, pattern-predicate pre-filters, `UNWIND`, `WITH`, `RETURN`, or `ORDER BY` clauses (i.e. unused or already pushed into `edge_match`).\n\n2. **`test_variable_length_first_step_never_takes_the_restriction`**:\n   - In `MATCH (a)-[r1*1..2]->(c) WHERE a.id = 1 AND r1.year = 2020 RETURN c.id AS c ORDER BY c`, `r1.year = 2020` is pushed into `edge_match`, leaving `r1` unreferenced in row-level clauses. With `r1` stripped during Cypher lowering (and removed from `attach_prop_columns`), Polars executes the multihop binding-row path natively without raising `NotImplementedError` and without engaging `_seed_first_restrict`.\n\n3. **Polars index tests (`test_auto_engine_gfql_serves_polars_index_1767_cliff` and `test_inversion_auto_index_auto_gfql_serves_polars_index` in `test_index.py`) — intentional expected-value update**:\n   - Both tests run `MATCH (source {public:100})-[:A]->(destination) RETURN destination.public AS destination ORDER BY destination` (no `DISTINCT`) on a fixture with **two parallel `:A` edges** `1 -> 2` (`public=101`) and one `:A` edge `1 -> 3` (`public=102`).\n   - Under openCypher bag semantics, the result is `[101, 101, 102]`. Previously it returned `[101, 102]` only because `AS destination ORDER BY destination` shadowed the `MATCH` node alias and caused `_projection_reads_node_properties` to fall off the binding-row path into the deduplicated node table. Both assertions are updated to `[101, 101, 102]`.\n\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

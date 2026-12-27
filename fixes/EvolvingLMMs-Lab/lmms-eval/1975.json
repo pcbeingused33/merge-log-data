@@ -1,0 +1,26 @@
+{
+ "repo": "EvolvingLMMs-Lab/lmms-eval",
+ "number": 1975,
+ "url": "https://github.com/EvolvingLMMs-Lab/lmms-eval/pull/1975",
+ "title": "fix(tui): handle non-UTF-8 log files in /logs/runs endpoints",
+ "merged_at": "2026-12-26T22:04:27Z",
+ "files": [
+  {
+   "filename": "lmms_eval/tui/server.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 4,
+   "patch": "@@ -723,7 +723,7 @@ async def list_log_runs(logs_path: str = Query(\"./logs/\")) -> list[LogRunSummary\n         try:\n             with resolved_file.open(\"r\", encoding=\"utf-8\") as f:\n                 result_data = json.load(f)\n-        except (OSError, json.JSONDecodeError):\n+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):\n             continue\n \n         if not isinstance(result_data, dict):\n@@ -790,7 +790,7 @@ async def get_log_run_results(\n             result_data = json.load(f)\n     except OSError as exc:\n         raise HTTPException(status_code=404, detail=\"Run results not found\") from exc\n-    except json.JSONDecodeError as exc:\n+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:\n         raise HTTPException(status_code=500, detail=\"Run results JSON is invalid\") from exc\n \n     if not isinstance(result_data, dict):\n@@ -829,9 +829,12 @@ async def get_log_run_samples(\n     total = 0\n \n     try:\n-        with samples_path.open(\"r\", encoding=\"utf-8\") as f:\n+        with samples_path.open(\"rb\") as f:\n             for raw_line in f:\n-                line = raw_line.strip()\n+                try:\n+                    line = raw_line.decode(\"utf-8\").strip()\n+                except UnicodeDecodeError:\n+                    continue\n                 if not line:\n                     continue\n                 try:"
+  },
+  {
+   "filename": "test/tui/test_server.py",
+   "status": "modified",
+   "additions": 44,
+   "deletions": 0,
+   "patch": "@@ -203,3 +203,47 @@ async def consume() -> list[str]:\n         \"start_new_session\": True,\n         \"cwd\": server.get_repo_root() or None,\n     }\n+\n+\n+def test_list_log_runs_skips_non_utf8_results_file(tmp_path):\n+    bad_file = tmp_path / \"20260101_000000_results.json\"\n+    bad_file.write_bytes(b\"\\xff\\xfeinvalid utf-8\")\n+\n+    good_file = tmp_path / \"20260102_000000_results.json\"\n+    good_file.write_text(\n+        '{\"model_name\": \"demo\", \"date\": \"20260102_000000\", \"results\": {\"mme\": {\"acc\": 0.5}}}',\n+        encoding=\"utf-8\",\n+    )\n+\n+    response = _request(\"GET\", f\"/logs/runs?logs_path={tmp_path}\")\n+\n+    assert response.status_code == 200\n+    data = response.json()\n+    assert len(data) == 1\n+    assert data[0][\"model_name\"] == \"demo\"\n+    assert data[0][\"tasks\"] == [\"mme\"]\n+\n+\n+def test_get_log_run_results_handles_non_utf8_file(tmp_path):\n+    bad_file = tmp_path / \"20260101_000000_results.json\"\n+    bad_file.write_bytes(b\"\\xff\\xfeinvalid utf-8\")\n+\n+    response = _request(\"GET\", f\"/logs/runs/20260101_000000_results.json/results?logs_path={tmp_path}\")\n+\n+    assert response.status_code == 500\n+    assert response.json() == {\"detail\": \"Run results JSON is invalid\"}\n+\n+\n+def test_get_log_run_samples_skips_non_utf8_lines(tmp_path):\n+    results_file = tmp_path / \"20260101_000000_results.json\"\n+    results_file.write_text('{\"results\": {\"mme\": {}}}', encoding=\"utf-8\")\n+\n+    samples_file = tmp_path / \"20260101_000000_samples_mme.jsonl\"\n+    samples_file.write_bytes(b'{\"doc_id\": 0}\\n\\xff\\xfeinvalid utf-8\\n{\"doc_id\": 1}\\n')\n+\n+    response = _request(\"GET\", f\"/logs/runs/20260101_000000_results.json/samples/mme?logs_path={tmp_path}\")\n+\n+    assert response.status_code == 200\n+    data = response.json()\n+    assert data[\"total\"] == 2\n+    assert data[\"samples\"] == [{\"doc_id\": 0}, {\"doc_id\": 1}]"
+  }
+ ],
+ "test_files": [
+  "test/tui/test_server.py"
+ ]
+}

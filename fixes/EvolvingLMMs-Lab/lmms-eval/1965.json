@@ -1,0 +1,26 @@
+{
+ "repo": "EvolvingLMMs-Lab/lmms-eval",
+ "number": 1965,
+ "url": "https://github.com/EvolvingLMMs-Lab/lmms-eval/pull/1965",
+ "title": "fix(llm_judge): extract text blocks from Bedrock Converse responses",
+ "merged_at": "2026-12-26T22:04:11Z",
+ "files": [
+  {
+   "filename": "lmms_eval/llm_judge/providers/bedrock.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 2,
+   "patch": "@@ -100,11 +100,14 @@ def evaluate(self, request: Request) -> Response:\n                     inferenceConfig=inference_config,\n                 )\n \n-                content = response[\"output\"][\"message\"][\"content\"][0][\"text\"]\n+                output_blocks = response[\"output\"][\"message\"][\"content\"]\n+                content = \"\".join(block[\"text\"] for block in output_blocks if isinstance(block, dict) and isinstance(block.get(\"text\"), str)).strip()\n+                if not content:\n+                    raise ValueError(\"Bedrock returned no text content in response\")\n                 usage = response.get(\"usage\", {})\n \n                 return Response(\n-                    content=content.strip(),\n+                    content=content,\n                     model_used=config.model_name,\n                     usage={\n                         \"prompt_tokens\": usage.get(\"inputTokens\", 0),"
+  },
+  {
+   "filename": "test/eval/test_bedrock_judge_provider.py",
+   "status": "added",
+   "additions": 59,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,59 @@\n+import pytest\n+\n+from lmms_eval.llm_judge.protocol import Request, ServerConfig\n+from lmms_eval.llm_judge.providers.bedrock import BedrockProvider\n+\n+\n+class FakeBedrockClient:\n+    def __init__(self, content_blocks, usage=None):\n+        self._content_blocks = content_blocks\n+        self._usage = usage if usage is not None else {\"inputTokens\": 10, \"outputTokens\": 5}\n+\n+    def converse(self, **kwargs):\n+        return {\n+            \"output\": {\"message\": {\"role\": \"assistant\", \"content\": self._content_blocks}},\n+            \"usage\": self._usage,\n+        }\n+\n+\n+def _make_provider(content_blocks):\n+    config = ServerConfig(model_name=\"us.anthropic.claude-3-7-sonnet-20250219-v1:0\", num_retries=1)\n+    provider = BedrockProvider(config=config)\n+    provider._client = FakeBedrockClient(content_blocks)\n+    return provider\n+\n+\n+def test_evaluate_extracts_single_text_block():\n+    provider = _make_provider([{\"text\": \"  1  \"}])\n+    resp = provider.evaluate(Request(messages=[{\"role\": \"user\", \"content\": \"grade this\"}]))\n+    assert resp.content == \"1\"\n+    assert resp.usage == {\"prompt_tokens\": 10, \"completion_tokens\": 5}\n+\n+\n+def test_evaluate_skips_leading_reasoning_content_block():\n+    provider = _make_provider(\n+        [\n+            {\"reasoningContent\": {\"reasoningText\": {\"text\": \"Let me think...\"}}},\n+            {\"text\": \" 1\\n\"},\n+        ]\n+    )\n+    resp = provider.evaluate(Request(messages=[{\"role\": \"user\", \"content\": \"grade this\"}]))\n+    assert resp.content == \"1\"\n+\n+\n+def test_evaluate_joins_multiple_text_blocks():\n+    provider = _make_provider(\n+        [\n+            {\"reasoningContent\": {\"reasoningText\": {\"text\": \"step 1\"}}},\n+            {\"text\": \"Score: \"},\n+            {\"text\": \"1\"},\n+        ]\n+    )\n+    resp = provider.evaluate(Request(messages=[{\"role\": \"user\", \"content\": \"grade this\"}]))\n+    assert resp.content == \"Score: 1\"\n+\n+\n+def test_evaluate_raises_when_no_text_blocks():\n+    provider = _make_provider([{\"reasoningContent\": {\"reasoningText\": {\"text\": \"only reasoning\"}}}])\n+    with pytest.raises(ValueError, match=\"no text content\"):\n+        provider.evaluate(Request(messages=[{\"role\": \"user\", \"content\": \"grade this\"}]))"
+  }
+ ],
+ "test_files": [
+  "test/eval/test_bedrock_judge_provider.py"
+ ]
+}

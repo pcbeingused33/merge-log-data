@@ -1,0 +1,26 @@
+{
+ "repo": "gptme/gptme-contrib",
+ "number": 3533,
+ "url": "https://github.com/gptme/gptme-contrib/pull/3533",
+ "title": "fix(gptme-dashboard): bucket /api/activity sessions by local date",
+ "merged_at": "2026-12-27T03:55:22Z",
+ "files": [
+  {
+   "filename": "packages/gptme-dashboard/src/gptme_dashboard/server.py",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 4,
+   "patch": "@@ -21,7 +21,7 @@\n import urllib.request\n from collections import defaultdict\n from concurrent.futures import ThreadPoolExecutor, as_completed\n-from datetime import date, timedelta\n+from datetime import date, datetime, timedelta, timezone\n from pathlib import Path\n from typing import Any\n \n@@ -1756,9 +1756,15 @@ def api_activity() -> Any:\n                 for r in records:\n                     ts = r.timestamp if hasattr(r, \"timestamp\") else r.get(\"timestamp\", \"\")\n                     if ts:\n-                        ts_str = str(ts)[:10]  # handles both str and datetime objects\n-                        if date_pat.match(ts_str):\n-                            daily[ts_str] += 1\n+                        # Timestamps are UTC but the grid below is in local\n+                        # dates, so convert before taking the date.\n+                        try:\n+                            parsed = datetime.fromisoformat(str(ts).replace(\"Z\", \"+00:00\"))\n+                            if parsed.tzinfo is None:\n+                                parsed = parsed.replace(tzinfo=timezone.utc)\n+                            daily[parsed.astimezone().strftime(\"%Y-%m-%d\")] += 1\n+                        except (ValueError, OverflowError):\n+                            continue\n             elif (\n                 not store_dir.exists()\n                 or not _store_importable"
+  },
+  {
+   "filename": "packages/gptme-dashboard/tests/test_activity_local_date.py",
+   "status": "added",
+   "additions": 50,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,50 @@\n+\"\"\"Local-date bucketing tests for /api/activity.\"\"\"\n+\n+import time\n+from datetime import date, datetime, timezone\n+from pathlib import Path\n+\n+import pytest\n+\n+pytest.importorskip(\"flask\", reason=\"Flask required for dashboard server tests\")\n+\n+from gptme_dashboard.server import create_app  # noqa: E402\n+\n+\n+@pytest.mark.skipif(not hasattr(time, \"tzset\"), reason=\"needs time.tzset()\")\n+@pytest.mark.parametrize(\"naive\", [False, True], ids=[\"offset\", \"naive\"])\n+@pytest.mark.parametrize(\n+    \"tz,local_time\",\n+    [\n+        (\"Etc/GMT+12\", \"23:00\"),  # UTC date is one day ahead of local\n+        (\"Etc/GMT-14\", \"00:30\"),  # UTC date is one day behind local\n+    ],\n+)\n+def test_api_activity_buckets_utc_timestamps_by_local_date(\n+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tz: str, local_time: str, naive: bool\n+):\n+    \"\"\"Test /api/activity converts UTC record timestamps to the local date grid.\"\"\"\n+    pytest.importorskip(\"gptme_sessions\")\n+    from gptme_sessions.record import SessionRecord\n+    from gptme_sessions.store import SessionStore\n+\n+    monkeypatch.setenv(\"TZ\", tz)\n+    time.tzset()\n+    try:\n+        today = date.today()\n+        local = datetime.fromisoformat(f\"{today.isoformat()}T{local_time}:00\")\n+        utc = local.astimezone(timezone.utc)\n+        assert utc.date() != today\n+        SessionStore(sessions_dir=tmp_path / \"state\" / \"sessions\").append(\n+            SessionRecord(timestamp=(utc.replace(tzinfo=None) if naive else utc).isoformat())\n+        )\n+\n+        app = create_app(tmp_path, site_dir=tmp_path / \"site\")\n+        resp = app.test_client().get(\"/api/activity?days=7\")\n+        assert resp.status_code == 200\n+        counts = {e[\"date\"]: e[\"count\"] for e in resp.get_json()[\"days\"]}\n+        assert counts[today.isoformat()] == 1\n+        assert sum(counts.values()) == 1\n+    finally:\n+        monkeypatch.undo()\n+        time.tzset()"
+  }
+ ],
+ "test_files": [
+  "packages/gptme-dashboard/tests/test_activity_local_date.py"
+ ]
+}

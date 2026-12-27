@@ -1,0 +1,26 @@
+{
+ "repo": "gptme/gptme",
+ "number": 7432,
+ "url": "https://github.com/gptme/gptme/pull/7432",
+ "title": "fix(onboard): do not treat configured model as provider credentials",
+ "merged_at": "2026-12-27T05:10:08Z",
+ "files": [
+  {
+   "filename": "gptme/cli/onboard.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 9,
+   "patch": "@@ -62,7 +62,7 @@ def _detect_providers() -> dict[str, tuple[bool, str | None]]:\n     Detect which providers have API keys configured (in env or config file).\n \n     Checks environment variables first, then falls back to the config file\n-    for API keys stored in the ``[env]`` section or a model set in ``[chat]``.\n+    for API keys stored in the ``[env]`` section and configured servers.\n \n     Returns:\n         Dict mapping provider name to (has_key, key_preview)\n@@ -101,7 +101,7 @@ def _detect_providers() -> dict[str, tuple[bool, str | None]]:\n             \"OAuth credential check failed: %s — run `gptme auth` to re-authenticate\", e\n         )\n \n-    # Also check config file for API keys and configured model\n+    # Also check config file for API keys and configured servers\n     try:\n         from ..config import get_config\n \n@@ -122,13 +122,6 @@ def _detect_providers() -> dict[str, tuple[bool, str | None]]:\n         # Servers that are ready by their address: local and [[providers]]\n         for server in get_configured_servers():\n             results.setdefault(server, (True, \"(config)\"))\n-\n-        # Check if a model is already configured (implies provider is available)\n-        model = (config.chat.model if config.chat else None) or config.get_env(\"MODEL\")\n-        if model and \"/\" in model:\n-            provider_name = model.split(\"/\")[0]\n-            if provider_name in results and not results[provider_name][0]:\n-                results[provider_name] = (True, f\"(model: {model})\")\n     except Exception:\n         pass  # Config not available yet — env var detection is sufficient\n "
+  },
+  {
+   "filename": "tests/test_onboard.py",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 7,
+   "patch": "@@ -80,14 +80,15 @@ def test_detect_with_config_keys(self):\n                 assert preview is not None\n                 assert \"(config)\" in preview\n \n-    def test_detect_with_config_model(self):\n-        \"\"\"Test detection finds provider from configured model.\"\"\"\n-        env_vars = [\"OPENAI_API_KEY\"]\n+    @patch(\"gptme.llm.list_available_providers\", return_value=[])\n+    def test_detect_ignores_model_without_credentials(self, _mock_providers):\n+        \"\"\"Setting chat.model or MODEL without credentials does not configure a provider.\"\"\"\n+        env_vars = [\"OPENAI_API_KEY\", \"ANTHROPIC_API_KEY\"]\n         with patch.dict(os.environ, dict.fromkeys(env_vars, \"\"), clear=False):\n             for k in env_vars:\n                 os.environ.pop(k, None)\n \n-            # Mock config with a model set but no API key\n+            # Mock config with chat.model set but no API key\n             mock_config = _mock_empty_config()\n             mock_config.get_env.return_value = None\n             mock_chat = MagicMock()\n@@ -96,9 +97,21 @@ def test_detect_with_config_model(self):\n             with patch(\"gptme.config.get_config\", return_value=mock_config):\n                 providers = _detect_providers()\n                 has_key, preview = providers.get(\"openai\", (False, None))\n-                assert has_key, \"OpenAI should be detected from config model\"\n-                assert preview is not None\n-                assert \"model:\" in preview\n+                assert not has_key, (\n+                    \"OpenAI should not be detected from chat.model alone\"\n+                )\n+                assert preview is None\n+\n+            # Mock config with MODEL env var set but no API key\n+            mock_config = _mock_empty_config()\n+            mock_config.get_env.side_effect = lambda key: (\n+                \"anthropic/claude-sonnet-4-6\" if key == \"MODEL\" else None\n+            )\n+            with patch(\"gptme.config.get_config\", return_value=mock_config):\n+                providers = _detect_providers()\n+                has_key, preview = providers.get(\"anthropic\", (False, None))\n+                assert not has_key, \"Anthropic should not be detected from MODEL alone\"\n+                assert preview is None\n \n     @patch(\n         \"gptme.llm.list_available_providers\","
+  }
+ ],
+ "test_files": [
+  "tests/test_onboard.py"
+ ]
+}

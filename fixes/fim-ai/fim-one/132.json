@@ -1,0 +1,33 @@
+{
+ "repo": "fim-ai/fim-one",
+ "number": 132,
+ "url": "https://github.com/fim-ai/fim-one/pull/132",
+ "title": "fix(database): serialize non-JSON items inside PostgreSQL array rows",
+ "merged_at": "2026-12-27T02:46:51Z",
+ "files": [
+  {
+   "filename": "docs/changelog.mdx",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -246,6 +246,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions corresp\n \n ### Fixed\n \n+- **PostgreSQL queries that return array values no longer fail when an item is not JSON.** Array columns and `array_agg` results convert UUIDs, decimals, dates and similar items the same way as other cells, so the query result can be returned.\n - **Outgoing email keeps a valid From address when the sender name is not ASCII or contains a comma.** Login codes, the email channel and `email_send` now format the display name separately from the address, so a name such as `飞目科技` or `Acme, Inc.` no longer breaks delivery.\n - **Bcc addresses on a sent email are hidden from the other recipients.** `email_send` wrote the Bcc list into the message headers, so To and Cc recipients could see it. Bcc recipients still receive the mail; the addresses are now passed only to the mail server.\n - **Actions the connector builder imports from an OpenAPI document send the values of the call.** A body field was sent as the text `<name>`, or was missing when the document refers to its schema with `$ref`. Imported actions that write or delete now ask for confirmation, as they do when imported from the Connectors page, and both imports read the request body of Swagger 2.0 documents. Actions imported before need to be imported again."
+  },
+  {
+   "filename": "src/fim_one/core/tool/connector/database/drivers/postgresql.py",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 24,
+   "patch": "@@ -329,30 +329,26 @@ def _fit_parameter(kind: str, value: Any) -> Any:\n \n def _serialize_rows(rows: list[list[Any]]) -> list[list[Any]]:\n     \"\"\"Convert non-JSON-serializable types to strings.\"\"\"\n+    return [[_serialize_value(val) for val in row] for row in rows]\n+\n+\n+def _serialize_value(val: Any) -> Any:\n     from datetime import time, timedelta\n     from uuid import UUID\n \n-    result: list[list[Any]] = []\n-    for row in rows:\n-        new_row: list[Any] = []\n-        for val in row:\n-            if val is None:\n-                new_row.append(None)\n-            elif isinstance(val, (str, int, float, bool)):\n-                new_row.append(val)\n-            elif isinstance(val, decimal.Decimal):\n-                new_row.append(float(val))\n-            elif isinstance(val, (datetime, date, time)):\n-                new_row.append(val.isoformat())\n-            elif isinstance(val, timedelta):\n-                new_row.append(str(val))\n-            elif isinstance(val, UUID):\n-                new_row.append(str(val))\n-            elif isinstance(val, bytes):\n-                new_row.append(f\"<binary {len(val)} bytes>\")\n-            elif isinstance(val, (list, dict)):\n-                new_row.append(val)\n-            else:\n-                new_row.append(str(val))\n-        result.append(new_row)\n-    return result\n+    if val is None or isinstance(val, (str, int, float, bool)):\n+        return val\n+    if isinstance(val, decimal.Decimal):\n+        return float(val)\n+    if isinstance(val, (datetime, date, time)):\n+        return val.isoformat()\n+    if isinstance(val, (timedelta, UUID)):\n+        return str(val)\n+    if isinstance(val, bytes):\n+        return f\"<binary {len(val)} bytes>\"\n+    if isinstance(val, (list, tuple)):\n+        # An array column or array_agg(): its items have the column's type.\n+        return [_serialize_value(item) for item in val]\n+    if isinstance(val, dict):\n+        return val\n+    return str(val)"
+  },
+  {
+   "filename": "tests/test_database_connector/test_postgresql_serialize_rows.py",
+   "status": "added",
+   "additions": 36,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,36 @@\n+\"\"\"PostgreSQL row serialization for array columns and ``array_agg()``.\"\"\"\n+\n+from __future__ import annotations\n+\n+import json\n+from datetime import date, datetime, time, timedelta\n+from decimal import Decimal\n+from uuid import UUID\n+\n+import pytest\n+\n+from fim_one.core.tool.connector.database.drivers.postgresql import _serialize_rows\n+\n+_ID = UUID(\"7b0d7f0e-1c2f-4f6a-9f0e-0a1b2c3d4e5f\")\n+\n+\n+@pytest.mark.parametrize(\n+    (\"value\", \"expected\"),\n+    [\n+        ([_ID], [str(_ID)]),\n+        ([Decimal(\"1.5\"), None], [1.5, None]),\n+        ([date(2026, 1, 2)], [\"2026-01-02\"]),\n+        ([datetime(2026, 1, 2, 3, 4, 5)], [\"2026-01-02T03:04:05\"]),\n+        ([time(3, 4, 5)], [\"03:04:05\"]),\n+        ([timedelta(seconds=5)], [\"0:00:05\"]),\n+        ([b\"abc\"], [\"<binary 3 bytes>\"]),\n+        ([[Decimal(\"1\"), Decimal(\"2\")]], [[1.0, 2.0]]),\n+        ([(1.0, 2.0)], [[1.0, 2.0]]),\n+        ([], []),\n+        ([1, \"a\", True, None], [1, \"a\", True, None]),\n+        ({\"k\": \"v\"}, {\"k\": \"v\"}),\n+        (None, None),\n+    ],\n+)\n+def test_serialize_rows_handles_arrays_for_json(value: object, expected: object) -> None:\n+    assert json.loads(json.dumps(_serialize_rows([[value]]))) == [[expected]]"
+  }
+ ],
+ "test_files": [
+  "tests/test_database_connector/test_postgresql_serialize_rows.py"
+ ]
+}
