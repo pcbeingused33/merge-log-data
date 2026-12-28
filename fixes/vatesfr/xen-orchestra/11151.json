@@ -1,0 +1,40 @@
+{
+ "repo": "vatesfr/xen-orchestra",
+ "number": 11151,
+ "url": "https://github.com/vatesfr/xen-orchestra/pull/11151",
+ "title": "fix(xo-server-usage-report): list added and removed users",
+ "merged_at": "2026-12-28T13:23:04Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.unreleased.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -36,6 +36,7 @@\n - [XO6/User/Group] The users and groups cards of the side panel no longer show \"0\" and \"No users attached\" or \"No group attached\" while they load (PR [#11125](https://github.com/vatesfr/xen-orchestra/pull/11125))\n - [XO6/Tables] Tables and task lists with thousands of rows no longer freeze or crash the browser when all their rows are shown (PR [#11132](https://github.com/vatesfr/xen-orchestra/pull/11132))\n - [Backups/Reports] Fix the backup reports not sent by XMPP when the `transport-email` plugin is not enabled, and not sent to Slack and Icinga 2 when XMPP recipients are configured but the `transport-xmpp` plugin is not enabled (PR [#11150](https://github.com/vatesfr/xen-orchestra/pull/11150))\n+- [Usage report] The users added and removed since the previous report are now listed, instead of always showing \"No added users!\" and \"No removed users!\" (PR [#11151](https://github.com/vatesfr/xen-orchestra/pull/11151))\n \n ### Packages to release\n \n@@ -68,6 +69,7 @@\n - xen-api patch\n - xo-server minor\n - xo-server-backup-reports patch\n+- xo-server-usage-report patch\n - xo-web minor\n \n <!--packages-end-->"
+  },
+  {
+   "filename": "packages/xo-server-usage-report/package.json",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -52,7 +52,8 @@\n     \"dev\": \"cross-env NODE_ENV=development babel --watch --source-maps --out-dir=dist/ src/\",\n     \"prebuild\": \"yarn run clean\",\n     \"predev\": \"yarn run prebuild\",\n-    \"prepublishOnly\": \"yarn run build\"\n+    \"prepublishOnly\": \"yarn run build\",\n+    \"test\": \"cd dist && node --test\"\n   },\n   \"private\": true\n }"
+  },
+  {
+   "filename": "packages/xo-server-usage-report/src/index.js",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -8,6 +8,7 @@ import { minify } from 'html-minifier'\n import humanFormat from 'human-format'\n import {\n   concat,\n+  difference,\n   differenceBy,\n   filter,\n   find,\n@@ -621,7 +622,10 @@ async function computeEvolution({ storedStatsPath, ...newStats }) {\n     const vmsResourcesEvolution = getDiff(oldStatsVms.allVms, newStatsVms.allVms)\n     const hostsResourcesEvolution = getDiff(oldStatsHosts.allHosts, newStatsHosts.allHosts)\n \n-    const usersEvolution = getDiff(oldStats.users, newStats.users)\n+    const usersEvolution = {\n+      added: difference(newStats.usersEmail, oldStats.usersEmail),\n+      removed: difference(oldStats.usersEmail, newStats.usersEmail),\n+    }\n \n     const newAllResourcesStats = newStats.allResources\n     const oldAllResourcesStats = oldStats.allResources"
+  },
+  {
+   "filename": "packages/xo-server-usage-report/src/index.test.js",
+   "status": "added",
+   "additions": 66,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,66 @@\n+import assert from 'node:assert/strict'\n+import { after, before, describe, it } from 'node:test'\n+import { mkdtemp, rm } from 'node:fs/promises'\n+import { join } from 'node:path'\n+import { retry } from 'promise-toolbox'\n+import { tmpdir } from 'node:os'\n+\n+import createPlugin from './index.js'\n+\n+// the content of the cells of a table of the report, whose optional closing tags are removed by the minifier\n+function getCells(html, caption) {\n+  const [, table] = html.split(`<caption>${caption}`)\n+  return Array.from(table.split('</table>')[0].matchAll(/<td>([^<]*)/g), ([, cell]) => cell)\n+}\n+\n+describe('usage report', () => {\n+  let dir, plugin, report, users\n+\n+  // sends a report for these users and returns its HTML\n+  async function sendReport(emails) {\n+    users = emails.map(email => ({ email }))\n+    await plugin.test()\n+    return report\n+  }\n+\n+  before(async () => {\n+    dir = await mkdtemp(join(tmpdir(), 'xo-server-usage-report-'))\n+    plugin = createPlugin({\n+      getDataDir: async () => dir,\n+      xo: {\n+        addApiMethod() {},\n+        getAllUsers: async () => users,\n+        getObjects: () => ({}),\n+        sendEmail: async ({ attachments }) => {\n+          report = attachments[0].content\n+        },\n+      },\n+    })\n+    plugin.configure({ emails: ['admin@admin.net'], periodicity: 'daily' }, { loaded: false })\n+    await plugin.load()\n+\n+    // the template is loaded in the background when the plugin is imported\n+    await retry(() => sendReport([]), { delay: 100, tries: 50, when: TypeError })\n+  })\n+\n+  after(async () => {\n+    plugin.unload()\n+    await rm(dir, { recursive: true })\n+  })\n+\n+  it('lists the users added and removed since the previous report', async () => {\n+    await sendReport(['alice@example.org', 'bob@example.org'])\n+    const html = await sendReport(['alice@example.org', 'carol@example.org'])\n+\n+    assert.deepEqual(getCells(html, 'Added Users'), ['carol@example.org'])\n+    assert.deepEqual(getCells(html, 'Removed Users'), ['bob@example.org'])\n+  })\n+\n+  it('lists no users when they have not changed', async () => {\n+    await sendReport(['alice@example.org', 'bob@example.org'])\n+    const html = await sendReport(['bob@example.org', 'alice@example.org'])\n+\n+    assert.deepEqual(getCells(html, 'Added Users'), ['No added users!'])\n+    assert.deepEqual(getCells(html, 'Removed Users'), ['No removed users!'])\n+  })\n+})"
+  }
+ ],
+ "test_files": [
+  "packages/xo-server-usage-report/src/index.test.js"
+ ]
+}

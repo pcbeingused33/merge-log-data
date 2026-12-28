@@ -1,0 +1,41 @@
+{
+ "repo": "symfony/symfony",
+ "number": 70651,
+ "url": "https://github.com/symfony/symfony/pull/70651",
+ "title": "[Notifier][Matrix] Fix sending the first direct message of an account",
+ "merged_at": "2026-12-28T18:16:44Z",
+ "files": [
+  {
+   "filename": "src/Symfony/Component/Notifier/Bridge/LineNotify/LineNotifyTransport.php",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -18,6 +18,7 @@\n use Symfony\\Component\\Notifier\\Message\\SentMessage;\n use Symfony\\Component\\Notifier\\Transport\\AbstractTransport;\n use Symfony\\Contracts\\EventDispatcher\\EventDispatcherInterface;\n+use Symfony\\Contracts\\HttpClient\\Exception\\TransportExceptionInterface;\n use Symfony\\Contracts\\HttpClient\\HttpClientInterface;\n \n /**\n@@ -51,7 +52,7 @@ protected function doSend(MessageInterface $message): SentMessage\n \n         try {\n             $statusCode = $response->getStatusCode();\n-        } catch (TransportException $e) {\n+        } catch (TransportExceptionInterface $e) {\n             throw new TransportException('Could not reach the remote Line server.', $response, 0, $e);\n         }\n "
+  },
+  {
+   "filename": "src/Symfony/Component/Notifier/Bridge/LineNotify/Tests/LineNotifyTransportTest.php",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -58,4 +58,14 @@ public function testSendWithErrorResponseThrows()\n \n         $transport->send(new ChatMessage('testMessage'));\n     }\n+\n+    public function testSendWhenTheServerCannotBeReached()\n+    {\n+        $transport = self::createTransport(new MockHttpClient(new MockResponse('', ['error' => 'Connection refused'])));\n+\n+        $this->expectException(TransportException::class);\n+        $this->expectExceptionMessage('Could not reach the remote Line server.');\n+\n+        $transport->send(new ChatMessage('testMessage'));\n+    }\n }"
+  },
+  {
+   "filename": "src/Symfony/Component/Notifier/Bridge/Matrix/MatrixTransport.php",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 2,
+   "patch": "@@ -21,6 +21,7 @@\n use Symfony\\Component\\Notifier\\Transport\\AbstractTransport;\n use Symfony\\Component\\Uid\\Uuid;\n use Symfony\\Contracts\\EventDispatcher\\EventDispatcherInterface;\n+use Symfony\\Contracts\\HttpClient\\Exception\\TransportExceptionInterface;\n use Symfony\\Contracts\\HttpClient\\HttpClientInterface;\n use Symfony\\Contracts\\HttpClient\\ResponseInterface;\n \n@@ -81,7 +82,7 @@ protected function doSend(MessageInterface $message): SentMessage\n         };\n \n         $options['body'] = $message->getSubject();\n-        if ('org.matrix.custom.html' === $options['format']) {\n+        if ('org.matrix.custom.html' === ($options['format'] ?? null)) {\n             $options['formatted_body'] = $message->getSubject();\n             $options['body'] = strip_tags($message->getSubject());\n         }\n@@ -141,6 +142,11 @@ private function getAccountData(string $userId, string $type): ?array\n     {\n         $response = $this->request('GET', \\sprintf('/_matrix/client/v3/user/%s/account_data/%s', urlencode($userId), $type));\n \n+        // the server returns a 404 until data of this type is stored for the user\n+        if (404 === $response->getStatusCode()) {\n+            return [];\n+        }\n+\n         return $response->toArray();\n     }\n \n@@ -165,7 +171,7 @@ private function request(string $method, string $uri, ?array $options = []): Res\n \n         try {\n             $statusCode = $response->getStatusCode();\n-        } catch (TransportException $e) {\n+        } catch (TransportExceptionInterface $e) {\n             throw new TransportException('Could not reach the Matrix server.', $response, 0, $e);\n         }\n "
+  },
+  {
+   "filename": "src/Symfony/Component/Notifier/Bridge/Matrix/Tests/MatrixTransportTest.php",
+   "status": "modified",
+   "additions": 51,
+   "deletions": 0,
+   "patch": "@@ -14,9 +14,11 @@\n use PHPUnit\\Framework\\Attributes\\DataProvider;\n use Symfony\\Component\\HttpClient\\MockHttpClient;\n use Symfony\\Component\\HttpClient\\Response\\JsonMockResponse;\n+use Symfony\\Component\\HttpClient\\Response\\MockResponse;\n use Symfony\\Component\\Notifier\\Bridge\\Matrix\\MatrixOptions;\n use Symfony\\Component\\Notifier\\Bridge\\Matrix\\MatrixTransport;\n use Symfony\\Component\\Notifier\\Exception\\LogicException;\n+use Symfony\\Component\\Notifier\\Exception\\TransportException;\n use Symfony\\Component\\Notifier\\Message\\ChatMessage;\n use Symfony\\Component\\Notifier\\Message\\SmsMessage;\n use Symfony\\Component\\Notifier\\Test\\TransportTestCase;\n@@ -83,4 +85,53 @@ public static function provideRoomIds(): iterable\n         yield ['!room:example.org/state/m.room.power_levels#', 'http://host.test/_matrix/client/v3/rooms/%21room%3Aexample.org%2Fstate%2Fm.room.power_levels%23/send/m.room.message/'];\n         yield ['!room:example.org/redact/$event:example.org/1?', 'http://host.test/_matrix/client/v3/rooms/%21room%3Aexample.org%2Fredact%2F%24event%3Aexample.org%2F1%3F/send/m.room.message/'];\n     }\n+\n+    public function testSendCreatesTheFirstDirectMessageRoom()\n+    {\n+        $requests = [];\n+        $client = new MockHttpClient(static function (string $method, string $url, array $options) use (&$requests) {\n+            $path = parse_url($url, \\PHP_URL_PATH);\n+            $requests[] = [$method, $path, $options['body'] ?? ''];\n+\n+            return match (true) {\n+                str_ends_with($path, '/account/whoami') => new JsonMockResponse(['user_id' => '@bot:example.org']),\n+                'GET' === $method => new JsonMockResponse(['errcode' => 'M_NOT_FOUND', 'error' => 'Account data not found.'], ['http_code' => 404]),\n+                str_ends_with($path, '/createRoom') => new JsonMockResponse(['room_id' => '!new:example.org']),\n+                str_ends_with($path, '/account_data/m.direct') => new JsonMockResponse([]),\n+                default => new JsonMockResponse(['event_id' => '$143273582443PhrSn:example.org']),\n+            };\n+        });\n+        $transport = self::createTransport($client)->setHost('host.test');\n+\n+        $sentMessage = $transport->send(new ChatMessage('Hello!', new MatrixOptions(['recipient_id' => '@user:example.org', 'format' => 'org.matrix.custom.html'])));\n+\n+        $this->assertSame('$143273582443PhrSn:example.org', $sentMessage->getMessageId());\n+        $this->assertContains(['PUT', '/_matrix/client/v3/user/%40bot%3Aexample.org/account_data/m.direct', '{\"@user:example.org\":[\"!new:example.org\"]}'], $requests);\n+        $this->assertStringStartsWith('/_matrix/client/v3/rooms/%21new%3Aexample.org/send/m.room.message/', end($requests)[1]);\n+    }\n+\n+    public function testSendWithoutFormat()\n+    {\n+        $body = null;\n+        $client = new MockHttpClient(static function (string $method, string $url, array $options) use (&$body) {\n+            $body = $options['body'];\n+\n+            return new JsonMockResponse(['event_id' => '$143273582443PhrSn:example.org']);\n+        });\n+        $transport = self::createTransport($client)->setHost('host.test');\n+\n+        $transport->send(new ChatMessage('Hello!', new MatrixOptions(['recipient_id' => '!room:example.org'])));\n+\n+        $this->assertSame('{\"recipient_id\":\"!room:example.org\",\"msgtype\":\"m.text\",\"body\":\"Hello!\"}', $body);\n+    }\n+\n+    public function testSendWhenTheServerCannotBeReached()\n+    {\n+        $transport = self::createTransport(new MockHttpClient(new MockResponse('', ['error' => 'Connection refused'])))->setHost('host.test');\n+\n+        $this->expectException(TransportException::class);\n+        $this->expectExceptionMessage('Could not reach the Matrix server.');\n+\n+        $transport->send(new ChatMessage('Hello!', new MatrixOptions(['recipient_id' => '!room:example.org'])));\n+    }\n }"
+  }
+ ],
+ "test_files": [
+  "src/Symfony/Component/Notifier/Bridge/LineNotify/Tests/LineNotifyTransportTest.php",
+  "src/Symfony/Component/Notifier/Bridge/Matrix/Tests/MatrixTransportTest.php"
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "LottieFiles/dotlottie-android",
+ "number": 160,
+ "url": "https://github.com/LottieFiles/dotlottie-android/pull/160",
+ "title": "fix: retain state machine event listeners registered before drawable creation",
+ "merged_at": "2026-12-28T15:15:29Z",
+ "files": [
+  {
+   "filename": "dotlottie/src/main/java/com/lottiefiles/dotlottie/core/drawable/DotLottieDrawable.kt",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -49,13 +49,13 @@ class DotLottieDrawable(\n     private val dotLottieEventListener: MutableList<DotLottieEventListener>,\n     private var config: Config,\n     private val threads: UInt? = null,\n-    private val assetResolver: AssetResolver? = null\n+    private val assetResolver: AssetResolver? = null,\n+    private val stateMachineListeners: MutableList<StateMachineEventListener> = mutableListOf()\n ) : Drawable(), Animatable {\n \n     private var bitmapBuffer: Bitmap? = null\n     private var dlPlayer: DotLottiePlayer? = null\n     private val drawPaint = Paint()\n-    private var stateMachineListeners: MutableList<StateMachineEventListener> = mutableListOf()\n     private var stateMachineGestureListeners: MutableList<String> = mutableListOf()\n     private var stateMachineIsActive = false\n "
+  },
+  {
+   "filename": "dotlottie/src/main/java/com/lottiefiles/dotlottie/core/widget/DotLottieAnimation.kt",
+   "status": "modified",
+   "additions": 35,
+   "deletions": 4,
+   "patch": "@@ -78,6 +78,7 @@ class DotLottieAnimation @JvmOverloads constructor(\n     private var layoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null\n \n     private val mDotLottieEventListener = mutableListOf<DotLottieEventListener>()\n+    private val mStateMachineEventListeners = StateMachineEventListenerRegistry()\n \n     private lateinit var attributes: DotLottieAttributes\n \n@@ -465,7 +466,8 @@ class DotLottieAnimation @JvmOverloads constructor(\n                         loopCount = config.loopCount\n                     ),\n                     threads = config.threads,\n-                    assetResolver = config.assetResolver\n+                    assetResolver = config.assetResolver,\n+                    stateMachineListeners = mStateMachineEventListeners.snapshot()\n                 )\n \n                 mLottieDrawable?.callback = this@DotLottieAnimation\n@@ -523,7 +525,8 @@ class DotLottieAnimation @JvmOverloads constructor(\n                             animationId = attributes.animationId ?: \"\",\n                             loopCount = attributes.loopCount\n                         ),\n-                        threads = attributes.threads\n+                        threads = attributes.threads,\n+                        stateMachineListeners = mStateMachineEventListeners.snapshot()\n                     )\n                     mLottieDrawable?.callback = this@DotLottieAnimation\n \n@@ -704,11 +707,15 @@ class DotLottieAnimation @JvmOverloads constructor(\n     }\n \n     fun addStateMachineEventListener(listener: StateMachineEventListener) {\n-        mLottieDrawable?.stateMachineAddEventListener(listener)\n+        mStateMachineEventListeners.add(listener) {\n+            mLottieDrawable?.stateMachineAddEventListener(it)\n+        }\n     }\n \n     fun removeStateMachineEventListener(listener: StateMachineEventListener) {\n-        mLottieDrawable?.stateMachineRemoveEventListener(listener)\n+        mStateMachineEventListeners.remove(listener) {\n+            mLottieDrawable?.stateMachineRemoveEventListener(it)\n+        }\n     }\n \n     fun stateMachineSetNumericInput(key: String, value: Float): Boolean {\n@@ -783,3 +790,27 @@ class DotLottieAnimation @JvmOverloads constructor(\n         const val INFINITE_LOOP = Int.MAX_VALUE\n     }\n }\n+\n+internal class StateMachineEventListenerRegistry {\n+    private val listeners = mutableListOf<StateMachineEventListener>()\n+\n+    fun add(\n+        listener: StateMachineEventListener,\n+        onAttach: ((StateMachineEventListener) -> Unit)? = null,\n+    ) {\n+        if (!listeners.contains(listener)) {\n+            listeners.add(listener)\n+            onAttach?.invoke(listener)\n+        }\n+    }\n+\n+    fun remove(\n+        listener: StateMachineEventListener,\n+        onDetach: ((StateMachineEventListener) -> Unit)? = null,\n+    ) {\n+        listeners.remove(listener)\n+        onDetach?.invoke(listener)\n+    }\n+\n+    fun snapshot(): MutableList<StateMachineEventListener> = listeners.toMutableList()\n+}"
+  },
+  {
+   "filename": "dotlottie/src/test/java/com/lottiefiles/dotlottie/core/widget/StateMachineEventListenerRegistryTest.kt",
+   "status": "added",
+   "additions": 47,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,47 @@\n+package com.lottiefiles.dotlottie.core.widget\n+\n+import com.lottiefiles.dotlottie.core.util.StateMachineEventListener\n+import org.junit.Assert.assertEquals\n+import org.junit.Assert.assertTrue\n+import org.junit.Test\n+\n+class StateMachineEventListenerRegistryTest {\n+\n+    @Test\n+    fun retainsListenersRegisteredBeforeDrawableExists() {\n+        val registry = StateMachineEventListenerRegistry()\n+        val listener = object : StateMachineEventListener {}\n+\n+        // Registered before any drawable exists (onAttach is null / drawable not yet created)\n+        registry.add(listener)\n+\n+        val snapshot = registry.snapshot()\n+        assertEquals(listOf(listener), snapshot)\n+    }\n+\n+    @Test\n+    fun forwardsImmediatelyWhenDrawableExistsAndAvoidsDuplicates() {\n+        val registry = StateMachineEventListenerRegistry()\n+        val listener = object : StateMachineEventListener {}\n+        val attached = mutableListOf<StateMachineEventListener>()\n+\n+        registry.add(listener) { attached.add(it) }\n+        registry.add(listener) { attached.add(it) }\n+\n+        assertEquals(listOf(listener), attached)\n+        assertEquals(listOf(listener), registry.snapshot())\n+    }\n+\n+    @Test\n+    fun removesListenerBeforeAndAfterDrawableExists() {\n+        val registry = StateMachineEventListenerRegistry()\n+        val listener = object : StateMachineEventListener {}\n+        val detached = mutableListOf<StateMachineEventListener>()\n+\n+        registry.add(listener)\n+        registry.remove(listener) { detached.add(it) }\n+\n+        assertEquals(listOf(listener), detached)\n+        assertTrue(registry.snapshot().isEmpty())\n+    }\n+}"
+  }
+ ],
+ "test_files": [
+  "dotlottie/src/test/java/com/lottiefiles/dotlottie/core/widget/StateMachineEventListenerRegistryTest.kt"
+ ]
+}

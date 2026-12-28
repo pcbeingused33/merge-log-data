@@ -1,0 +1,26 @@
+{
+ "repo": "fim-ai/fim-one",
+ "number": 136,
+ "url": "https://github.com/fim-ai/fim-one/pull/136",
+ "title": "fix(model): handle empty or missing choices in OpenAICompatibleLLM.chat()",
+ "merged_at": "2026-12-28T19:33:19Z",
+ "files": [
+  {
+   "filename": "src/fim_one/core/model/openai_compatible.py",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 10,
+   "patch": "@@ -862,7 +862,26 @@ async def _chat_impl(\n             self._report_cancelled_call(report_usage, messages, tools)\n             raise\n \n-        choice = response.choices[0]\n+        usage: dict[str, int] = {}\n+        response_usage = getattr(response, \"usage\", None)\n+        if response_usage is not None:\n+            usage = {\n+                \"prompt_tokens\": response_usage.prompt_tokens,\n+                \"completion_tokens\": response_usage.completion_tokens,\n+                \"total_tokens\": response_usage.total_tokens,\n+            }\n+            _merge_cache_usage(usage, response_usage)\n+\n+        choices = getattr(response, \"choices\", None)\n+        if not choices:\n+            # Nothing to return, but a count the provider sent is still billed.\n+            if usage.get(\"total_tokens\"):\n+                report_usage(self._model, usage)\n+                if self._rate_limiter is not None:\n+                    await self._rate_limiter.report_usage(usage[\"total_tokens\"])\n+            raise RuntimeError(f\"Model {self._model} returned empty or missing choices\")\n+\n+        choice = choices[0]\n         assistant_msg = self._parse_choice_message(choice)\n \n         # Same truncation guard as the streaming and Responses paths: a\n@@ -873,15 +892,6 @@ async def _chat_impl(\n             assistant_msg, finish_reason\n         )\n \n-        usage: dict[str, int] = {}\n-        if response.usage is not None:\n-            usage = {\n-                \"prompt_tokens\": response.usage.prompt_tokens,\n-                \"completion_tokens\": response.usage.completion_tokens,\n-                \"total_tokens\": response.usage.total_tokens,\n-            }\n-            _merge_cache_usage(usage, response.usage)\n-\n         result = LLMResult(\n             message=assistant_msg,\n             usage=usage,"
+  },
+  {
+   "filename": "tests/test_openai_empty_choices.py",
+   "status": "added",
+   "additions": 63,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,63 @@\n+\"\"\"Tests for handling empty or missing choices in OpenAICompatibleLLM.chat().\"\"\"\n+\n+from __future__ import annotations\n+\n+from types import SimpleNamespace\n+from unittest.mock import AsyncMock, patch\n+\n+import pytest\n+\n+from fim_one.core.model.openai_compatible import OpenAICompatibleLLM\n+from fim_one.core.model.types import ChatMessage\n+from fim_one.core.model.usage import UsageMeter, current_meter\n+\n+\n+def _make_llm() -> OpenAICompatibleLLM:\n+    return OpenAICompatibleLLM(\n+        model=\"gpt-4o-mini\",\n+        api_key=\"test-key\",\n+        base_url=\"https://api.example.com/v1\",\n+    )\n+\n+\n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\n+    \"response\",\n+    [\n+        SimpleNamespace(choices=[], usage=None),\n+        SimpleNamespace(choices=None, usage=None),\n+        SimpleNamespace(usage=None),\n+        SimpleNamespace(),\n+    ],\n+    ids=[\"empty\", \"none\", \"missing\", \"no-fields\"],\n+)\n+async def test_chat_rejects_invalid_choices(response: SimpleNamespace) -> None:\n+    llm = _make_llm()\n+    with (\n+        patch.object(llm, \"_dispatch_acompletion\", return_value=response),\n+        pytest.raises(RuntimeError, match=r\"gpt-4o-mini.*empty or missing choices\"),\n+    ):\n+        await llm.chat([ChatMessage(role=\"user\", content=\"hello\")])\n+\n+\n+@pytest.mark.asyncio\n+async def test_chat_meters_the_usage_sent_without_choices() -> None:\n+    llm = _make_llm()\n+    limiter = AsyncMock()\n+    llm._rate_limiter = limiter\n+    usage = SimpleNamespace(prompt_tokens=10, completion_tokens=0, total_tokens=10)\n+    response = SimpleNamespace(choices=[], usage=usage)\n+    meter = UsageMeter()\n+    token = current_meter.set(meter)\n+    try:\n+        with (\n+            patch.object(llm, \"_dispatch_acompletion\", return_value=response),\n+            pytest.raises(RuntimeError, match=r\"gpt-4o-mini.*empty or missing choices\"),\n+        ):\n+            await llm.chat([ChatMessage(role=\"user\", content=\"hello\")])\n+    finally:\n+        current_meter.reset(token)\n+\n+    [entry] = meter.drain()\n+    assert (entry.model, entry.total_tokens, entry.calls) == (\"gpt-4o-mini\", 10, 1)\n+    limiter.report_usage.assert_awaited_once_with(10)"
+  }
+ ],
+ "test_files": [
+  "tests/test_openai_empty_choices.py"
+ ]
+}

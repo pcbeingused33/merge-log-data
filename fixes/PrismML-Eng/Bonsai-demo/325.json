@@ -1,0 +1,26 @@
+{
+ "repo": "PrismML-Eng/Bonsai-demo",
+ "number": 325,
+ "url": "https://github.com/PrismML-Eng/Bonsai-demo/pull/325",
+ "title": "fix(openwebui): keep plain text that starts with a tag in web_fetch",
+ "merged_at": "2026-12-28T11:22:33Z",
+ "files": [
+  {
+   "filename": "scripts/openwebui/tool_web_fetch.py",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 1,
+   "patch": "@@ -343,7 +343,15 @@ def fetch_url(self, url: str, __chat_id__: str = \"\") -> str:\n                 decoded = raw.decode(\"utf-8\", errors=\"replace\")\n \n             media_type = ctype.split(\";\", 1)[0].strip().lower()\n-            looks_html = \"html\" in media_type or decoded.lstrip().startswith((\"<\", \"<!\"))\n+            # Raw READMEs and source files are served as text/plain and often start\n+            # with a tag. The HTML parser would drop their line breaks and\n+            # <placeholders>, so only a whole HTML document overrides a text type.\n+            # XML types still use the parser, which condenses RSS and Atom feeds.\n+            head = decoded.lstrip()[:14].lower()\n+            plain_text = media_type.startswith(\"text/\") and not media_type.endswith(\"xml\")\n+            looks_html = \"html\" in media_type or head.startswith(\n+                (\"<!doctype html\", \"<html\") if plain_text else \"<\"\n+            )\n             supported_text = (\n                 not media_type\n                 or media_type.startswith(\"text/\")"
+  },
+  {
+   "filename": "tests/test_tool_web_fetch.py",
+   "status": "modified",
+   "additions": 44,
+   "deletions": 0,
+   "patch": "@@ -130,6 +130,50 @@ def test_binary_content_is_rejected_without_consuming_quota(self):\n         self.assertIn(\"unsupported content type application/pdf\", result)\n         self.assertNotIn(\"chat-1\", web_fetch._fetch_counts)\n \n+    def test_plain_text_starting_with_a_tag_keeps_lines_and_placeholders(self):\n+        source = (\n+            '<p align=\"center\"><img src=\"logo.png\"></p>\\n\\n# Demo\\n\\n```sh\\n'\n+            \"cd demo\\nexport KEY=<your-key>\\n```\\n\" + \"More about the demo. \" * 12\n+        )\n+\n+        result = self._fetch_with_response(_Response(source, \"text/plain; charset=utf-8\"))\n+\n+        self.assertIn(\"cd demo\\nexport KEY=<your-key>\\n\", result)\n+\n+    def test_xml_source_served_as_plain_text_keeps_its_tags(self):\n+        permissions = \"\".join(\n+            f'    <uses-permission android:name=\"android.permission.P{i}\" />\\n'\n+            for i in range(6)\n+        )\n+        source = f'<?xml version=\"1.0\"?>\\n<manifest>\\n{permissions}</manifest>\\n'\n+\n+        result = self._fetch_with_response(_Response(source, \"text/plain; charset=utf-8\"))\n+\n+        self.assertIn('<uses-permission android:name=\"android.permission.P3\" />', result)\n+\n+    def test_html_document_served_as_plain_text_is_still_parsed(self):\n+        body = \"Readable words. \" * 20\n+        source = f\"<!DOCTYPE html><html><body><p>{body}</p></body></html>\"\n+\n+        result = self._fetch_with_response(_Response(source, \"text/plain\"))\n+\n+        self.assertIn(\"Readable content:\\nReadable words.\", result)\n+\n+    def test_feeds_with_a_text_xml_type_are_still_condensed(self):\n+        items = \"\".join(\n+            f\"<item><title>Entry number {i} of the feed</title></item>\" for i in range(20)\n+        )\n+        source = f'<?xml version=\"1.0\"?><rss><channel>{items}</channel></rss>'\n+\n+        for content_type in (\"text/xml\", \"text/rss+xml\"):\n+            with self.subTest(content_type=content_type):\n+                result = self._fetch_with_response(\n+                    _Response(source, content_type), chat_id=content_type\n+                )\n+\n+                self.assertIn(\"Entry number 19 of the feed\", result)\n+                self.assertNotIn(\"<item>\", result)\n+\n \n if __name__ == \"__main__\":\n     unittest.main()"
+  }
+ ],
+ "test_files": [
+  "tests/test_tool_web_fetch.py"
+ ]
+}

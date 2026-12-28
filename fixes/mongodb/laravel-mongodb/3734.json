@@ -1,0 +1,42 @@
+{
+ "repo": "mongodb/laravel-mongodb",
+ "number": 3734,
+ "url": "https://github.com/mongodb/laravel-mongodb/pull/3734",
+ "title": "fix: eager load morphedByMany relations for all the models",
+ "merged_at": "2026-12-28T15:15:06Z",
+ "files": [
+  {
+   "filename": "src/Relations/MorphToMany.php",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 6,
+   "patch": "@@ -63,13 +63,22 @@ public function addConstraints()\n     public function addEagerConstraints(array $models)\n     {\n         // To load relation's data, we act normally on MorphToMany relation,\n-        // But on MorphedByMany relation, we collect related ids from pivot column\n-        // and add to a whereIn condition\n+        // But on MorphedByMany relation, we collect related ids from the pivot column\n+        // of all the models and add to a whereIn condition. SQL models have no pivot\n+        // column, their keys are stored in the related documents.\n         if ($this->getInverse()) {\n-            $ids = $this->getKeys($models, $this->table);\n-            $ids = $this->extractIds($ids[0] ?? []);\n-            QueryBuilder::assertKeyIsNotOperator($ids);\n-            $this->query->whereIn($this->relatedKey, $ids);\n+            if (\\MongoDB\\Laravel\\Eloquent\\Model::isDocumentModel($this->parent)) {\n+                $ids = $this->extractIds(Arr::flatten($this->getKeys($models, $this->table), 1));\n+\n+                QueryBuilder::assertKeyIsNotOperator($ids);\n+                $this->query->whereIn($this->relatedKey, $ids);\n+            } else {\n+                // A null key would match the documents without the foreign key field.\n+                $ids = Arr::whereNotNull($this->getKeys($models, $this->parentKey));\n+\n+                QueryBuilder::assertKeyIsNotOperator($ids);\n+                $this->query->whereIn($this->foreignPivotKey, $ids);\n+            }\n         } else {\n             parent::addEagerConstraints($models);\n "
+  },
+  {
+   "filename": "tests/Eloquent/WithAggregateTest.php",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -225,6 +225,19 @@ public function testWithCountMorphToMany(): void\n         self::assertSame(1, $label->clients_count);\n     }\n \n+    public function testWithCountMorphedByManyOnSeveralModels(): void\n+    {\n+        Label::create(['name' => 'blue']);\n+        Label::create(['name' => 'green'])->users()->create(['name' => 'Alice']);\n+        $label = Label::create(['name' => 'red']);\n+        $label->users()->create(['name' => 'Bob']);\n+        $label->users()->create(['name' => 'Carol']);\n+\n+        $labels = Label::withCount('users')->orderBy('name')->get();\n+\n+        self::assertSame([0, 1, 2], $labels->pluck('users_count')->all());\n+    }\n+\n     public function testWithAggregateEmbedsMany(): void\n     {\n         $user = User::create(['name' => 'Alice']);"
+  },
+  {
+   "filename": "tests/HybridRelationsTest.php",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 0,
+   "patch": "@@ -599,4 +599,35 @@ public function testHybridMorphToManyMongoModelToSqlModel()\n         $check = SqlUser::query()->find($user->id);\n         $this->assertEquals(1, $check->experiences->count());\n     }\n+\n+    public function testHybridMorphedByManyEagerLoadingSqlModels(): void\n+    {\n+        $user1 = SqlUser::query()->create(['name' => 'John Doe']);\n+        $user2 = SqlUser::query()->create(['name' => 'Maria Doe']);\n+        SqlUser::query()->create(['name' => 'Jane Doe']);\n+\n+        $experience1 = Experience::query()->create(['title' => 'DB expert']);\n+        $experience2 = Experience::query()->create(['title' => 'MongoDB']);\n+\n+        $user1->experiences()->attach($experience1);\n+        $user2->experiences()->attach($experience1);\n+        $user2->experiences()->attach($experience2);\n+\n+        $users = SqlUser::query()->with('experiences')->orderBy('id')->get();\n+\n+        $this->assertSame([\n+            'John Doe' => ['DB expert'],\n+            'Maria Doe' => ['DB expert', 'MongoDB'],\n+            'Jane Doe' => [],\n+        ], $users->keyBy('name')->map(fn (SqlUser $user) => $user->experiences->pluck('title')->sort()->values()->all())->all());\n+    }\n+\n+    public function testHybridMorphedByManyEagerLoadingUnsavedSqlModel(): void\n+    {\n+        Experience::query()->create(['title' => 'DB expert']);\n+\n+        $user = new SqlUser(['name' => 'John Doe']);\n+\n+        $this->assertCount(0, $user->load('experiences')->experiences);\n+    }\n }"
+  },
+  {
+   "filename": "tests/RelationsTest.php",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -1248,6 +1248,33 @@ public function testMorphedByManyLoadAndRefreshing(): void\n         $this->assertEquals(3, $check->clients->count());\n     }\n \n+    public function testMorphedByManyEagerLoadingSeveralModels(): void\n+    {\n+        $user1 = User::query()->create(['name' => 'Abel Tesfaye']);\n+        $user2 = User::query()->create(['name' => 'Austin Richard Post']);\n+\n+        Label::query()->create(['name' => 'label 1']);\n+        $label2 = Label::query()->create(['name' => 'label 2']);\n+        $label3 = Label::query()->create(['name' => 'label 3']);\n+\n+        $label2->users()->attach($user1);\n+        $label3->users()->attach($user1);\n+        $label3->users()->attach($user2);\n+\n+        $expected = [\n+            'label 1' => [],\n+            'label 2' => ['Abel Tesfaye'],\n+            'label 3' => ['Abel Tesfaye', 'Austin Richard Post'],\n+        ];\n+        $userNames = fn (Label $label) => $label->users->pluck('name')->sort()->values()->all();\n+\n+        $labels = Label::query()->with('users')->orderBy('name')->get();\n+        $this->assertSame($expected, $labels->keyBy('name')->map($userNames)->all());\n+\n+        $labels = Label::query()->orderByDesc('name')->get()->load('users');\n+        $this->assertEquals($expected, $labels->keyBy('name')->map($userNames)->all());\n+    }\n+\n     public function testMorphedByManyHasQuery(): void\n     {\n         $user = User::query()->create(['name' => 'Austin Richard Post']);"
+  }
+ ],
+ "test_files": [
+  "tests/Eloquent/WithAggregateTest.php",
+  "tests/HybridRelationsTest.php",
+  "tests/RelationsTest.php"
+ ]
+}

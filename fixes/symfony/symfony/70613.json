@@ -1,0 +1,49 @@
+{
+ "repo": "symfony/symfony",
+ "number": 70613,
+ "url": "https://github.com/symfony/symfony/pull/70613",
+ "title": "[Mailer][Postmark] Handle manual suppressions without a message ID",
+ "merged_at": "2026-12-28T14:03:12Z",
+ "files": [
+  {
+   "filename": "src/Symfony/Component/Mailer/Bridge/Postmark/RemoteEvent/PostmarkPayloadConverter.php",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -21,6 +21,10 @@ final class PostmarkPayloadConverter implements PayloadConverterInterface\n {\n     public function convert(array $payload): AbstractMailerEvent\n     {\n+        if ('SubscriptionChange' === $payload['RecordType'] && false === ($payload['SuppressSending'] ?? true)) {\n+            throw new ParseException('Unsupported subscription reactivation.');\n+        }\n+\n         if (\\in_array($payload['RecordType'], ['Delivery', 'Bounce'], true)) {\n             $name = match ($payload['RecordType']) {\n                 'Delivery' => MailerDeliveryEvent::DELIVERED,\n@@ -36,7 +40,7 @@ public function convert(array $payload): AbstractMailerEvent\n                 'SpamComplaint' => MailerEngagementEvent::SPAM,\n                 default => throw new ParseException(\\sprintf('Unsupported event \"%s\".', $payload['RecordType'])),\n             };\n-            $event = new MailerEngagementEvent($name, $payload['MessageID'], $payload);\n+            $event = new MailerEngagementEvent($name, $payload['MessageID'] ?? '', $payload);\n         }\n         $payloadDate = match ($payload['RecordType']) {\n             'Delivery' => $payload['DeliveredAt'],"
+  },
+  {
+   "filename": "src/Symfony/Component/Mailer/Bridge/Postmark/Tests/Webhook/Fixtures/subscription_change_manual_suppression.json",
+   "status": "added",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,13 @@\n+{\n+    \"RecordType\": \"SubscriptionChange\",\n+    \"MessageID\": null,\n+    \"ServerID\": 23,\n+    \"MessageStream\": \"outbound\",\n+    \"ChangedAt\": \"2022-09-02T14:32:30Z\",\n+    \"Recipient\": \"john@example.com\",\n+    \"Origin\": \"Customer\",\n+    \"SuppressSending\": true,\n+    \"SuppressionReason\": \"ManualSuppression\",\n+    \"Tag\": null,\n+    \"Metadata\": {}\n+}"
+  },
+  {
+   "filename": "src/Symfony/Component/Mailer/Bridge/Postmark/Tests/Webhook/Fixtures/subscription_change_manual_suppression.php",
+   "status": "added",
+   "additions": 9,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,9 @@\n+<?php\n+\n+use Symfony\\Component\\RemoteEvent\\Event\\Mailer\\MailerEngagementEvent;\n+\n+$wh = new MailerEngagementEvent(MailerEngagementEvent::UNSUBSCRIBE, '', json_decode(file_get_contents(str_replace('.php', '.json', __FILE__)), true));\n+$wh->setRecipientEmail('john@example.com');\n+$wh->setDate(\\DateTimeImmutable::createFromFormat(\\DateTimeInterface::ATOM, '2022-09-02T14:32:30Z'));\n+\n+return $wh;"
+  },
+  {
+   "filename": "src/Symfony/Component/Mailer/Bridge/Postmark/Tests/Webhook/PostmarkRequestParserTest.php",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 0,
+   "patch": "@@ -97,4 +97,26 @@ public function testRejectWrongSecret()\n         $this->expectExceptionMessage('Invalid credentials.');\n         $parser->parse($request, 'symfony:top-secret');\n     }\n+\n+    public function testRejectsReactivation()\n+    {\n+        $payload = json_decode(file_get_contents(__DIR__.'/Fixtures/subscription_change_manual_suppression.json'), true);\n+        $payload['SuppressSending'] = false;\n+        $payload['SuppressionReason'] = null;\n+        $payload['Metadata'] = new \\stdClass();\n+\n+        $this->expectException(RejectWebhookException::class);\n+        $this->expectExceptionMessage('Unsupported subscription reactivation.');\n+        $this->createRequestParser()->parse($this->createRequest(json_encode($payload)), $this->getSecret());\n+    }\n+\n+    public function testRejectsDeliveryWithoutMessageId()\n+    {\n+        $payload = json_decode(file_get_contents(__DIR__.'/Fixtures/delivery.json'), true);\n+        $payload['MessageID'] = null;\n+\n+        $this->expectException(RejectWebhookException::class);\n+        $this->expectExceptionMessage('Payload is malformed.');\n+        $this->createRequestParser()->parse($this->createRequest(json_encode($payload)), $this->getSecret());\n+    }\n }"
+  },
+  {
+   "filename": "src/Symfony/Component/Mailer/Bridge/Postmark/Webhook/PostmarkRequestParser.php",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -52,7 +52,7 @@ protected function doParse(Request $request, #[\\SensitiveParameter] string $secr\n         $payload = $request->toArray();\n         if (\n             !isset($payload['RecordType'])\n-            || !isset($payload['MessageID'])\n+            || ('SubscriptionChange' !== $payload['RecordType'] && !isset($payload['MessageID']))\n             || !(isset($payload['Recipient']) || isset($payload['Email']))\n         ) {\n             throw new RejectWebhookException(406, 'Payload is malformed.');"
+  }
+ ],
+ "test_files": [
+  "src/Symfony/Component/Mailer/Bridge/Postmark/Tests/Webhook/Fixtures/subscription_change_manual_suppression.json",
+  "src/Symfony/Component/Mailer/Bridge/Postmark/Tests/Webhook/Fixtures/subscription_change_manual_suppression.php",
+  "src/Symfony/Component/Mailer/Bridge/Postmark/Tests/Webhook/PostmarkRequestParserTest.php"
+ ]
+}

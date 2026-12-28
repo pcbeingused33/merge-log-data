@@ -1,0 +1,26 @@
+{
+ "repo": "rhesis-ai/rhesis",
+ "number": 3674,
+ "url": "https://github.com/rhesis-ai/rhesis/pull/3674",
+ "title": "fix(sdk): guard against empty inner generations in LangChain callback",
+ "merged_at": "2026-12-28T15:17:52Z",
+ "files": [
+  {
+   "filename": "sdk/src/rhesis/sdk/telemetry/integrations/langchain/llm_processing.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -127,6 +127,9 @@ def _process_generations(\n     token_source: str | None,\n ) -> tuple[int, int, int, str | None]:\n     \"\"\"Process generations to extract completion content and tokens.\"\"\"\n+    if not generations or not generations[0]:\n+        return input_tokens, output_tokens, total_tokens, token_source\n+\n     gen = generations[0][0]\n \n     # Extract completion content\n@@ -370,7 +373,7 @@ def _set_token_attributes(\n         # Log available keys for debugging\n         if hasattr(response, \"llm_output\") and response.llm_output:\n             logger.debug(f\"   llm_output keys: {list(response.llm_output.keys())}\")\n-        if hasattr(response, \"generations\") and response.generations:\n+        if hasattr(response, \"generations\") and response.generations and response.generations[0]:\n             gen = response.generations[0][0]\n             if hasattr(gen, \"message\"):\n                 msg = gen.message"
+  },
+  {
+   "filename": "tests/sdk/telemetry/integrations/test_langchain_tokens.py",
+   "status": "modified",
+   "additions": 50,
+   "deletions": 0,
+   "patch": "@@ -478,3 +478,53 @@ def test_anthropic_writes_split_by_ttl_are_read_from_usage_metadata(self, provid\n \n         assert tokens_on(span) == (50, 20, 5070)\n         assert cache_tokens_on(span) == (1000, 4000)\n+\n+\n+class TestEmptyGenerations:\n+    \"\"\"Empty inner generation lists (e.g. ``generations=[[]]``) must not raise IndexError.\"\"\"\n+\n+    def test_extract_and_set_tokens_handles_empty_inner_generations(self):\n+        span = RecordingSpan()\n+\n+        extract_and_set_tokens(span, result(generations=[[]]))\n+\n+        assert tokens_on(span) == (None, None, None)\n+\n+    def test_extract_and_set_tokens_keeps_llm_output_tokens_with_empty_inner_generations(self):\n+        span = RecordingSpan()\n+\n+        extract_and_set_tokens(\n+            span,\n+            result(\n+                llm_output={\n+                    \"token_usage\": {\n+                        \"prompt_tokens\": 10,\n+                        \"completion_tokens\": 20,\n+                        \"total_tokens\": 30,\n+                    }\n+                },\n+                generations=[[]],\n+            ),\n+        )\n+\n+        assert tokens_on(span) == (10, 20, 30)\n+\n+    def test_on_llm_end_handles_empty_inner_generations(self):\n+        exporter = InMemorySpanExporter()\n+        tracer_provider = TracerProvider()\n+        tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))\n+\n+        callback = create_langchain_callback()\n+        callback.tracer = tracer_provider.get_tracer(\"test\")\n+\n+        run_id = \"run-empty-gen\"\n+        callback.on_llm_start(\n+            {\"_type\": \"llm\", \"name\": \"test-model\"},\n+            [\"hello\"],\n+            run_id=run_id,\n+        )\n+        callback.on_llm_end(result(generations=[[]]), run_id=run_id)\n+\n+        spans = exporter.get_finished_spans()\n+        assert len(spans) == 1\n+        assert spans[0].name == \"ai.llm.invoke\""
+  }
+ ],
+ "test_files": [
+  "tests/sdk/telemetry/integrations/test_langchain_tokens.py"
+ ]
+}

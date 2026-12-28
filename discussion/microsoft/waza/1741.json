@@ -9,6 +9,54 @@
    "state": "COMMENTED",
    "submitted_at": "2026-12-27T19:23:33Z",
    "body": "<!-- ccr-overview-v2 -->\n\n### 🟡 Changes recommended\n\nUnresolved glob-path regressions leave native capture/replay inconsistent with execution, cause runner admission tests to fail, and bypass empty-base path normalization.\n\n<details open>\n<summary><strong>3 open issues</strong></summary>\n\n- <picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://github.githubassets.com/static/images/icons/copilot-code-review/high-v2-dark.svg\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://github.githubassets.com/static/images/icons/copilot-code-review/high-v2-light.svg\"><img src=\"https://github.githubassets.com/static/images/icons/copilot-code-review/high-v2-light.png\" alt=\"High severity\" width=\"62\" height=\"18\" align=\"texttop\"></picture> [Apply literal-base semantics to native capture and replay](https://github.com/microsoft/waza/pull/1741#discussion_r5068053768) · New\n- <picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://github.githubassets.com/static/images/icons/copilot-code-review/high-v2-dark.svg\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://github.githubassets.com/static/images/icons/copilot-code-review/high-v2-light.svg\"><img src=\"https://github.githubassets.com/static/images/icons/copilot-code-review/high-v2-light.png\" alt=\"High severity\" width=\"62\" height=\"18\" align=\"texttop\"></picture> [Update native-loader controls to use literal suite directories](https://github.com/microsoft/waza/pull/1741#discussion_r5068053801) · New\n- <picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://github.githubassets.com/static/images/icons/copilot-code-review/medium-v2-dark.svg\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://github.githubassets.com/static/images/icons/copilot-code-review/medium-v2-light.svg\"><img src=\"https://github.githubassets.com/static/images/icons/copilot-code-review/medium-v2-light.png\" alt=\"Medium severity\" width=\"62\" height=\"18\" align=\"texttop\"></picture> [Preserve filepath.Join normalization for empty base paths](https://github.com/microsoft/waza/pull/1741#discussion_r5068053814) · New\n</details>\n\n<details>\n<summary><strong>What changed in this PR</strong></summary>\n\nFixes task discovery in workspaces whose directory names contain glob metacharacters, treating the base directory literally while keeping task patterns active.\n\n**Changes:**\n- Adds a shared literal-base glob helper and routes task discovery through it.\n- Adds regression coverage across execution, preflight, validation, readiness, and suggestions.\n- Updates the complexity baseline after simplifying task loading.\n\n| File | Description |\r\n| ---- | ----------- |\r\n| `internal/​validation/​schema.go` | Uses literal-base task discovery. |\r\n| `internal/​validation/​schema_test.go` | Tests validation in bracketed directories. |\r\n| `internal/​suggest/​suggest.go` | Updates collision scanning. |\r\n| `internal/​suggest/​suggest_apply_test.go` | Tests collisions in bracketed directories. |\r\n| `internal/​preflight/​inspect.go` | Updates discovery while preserving path tracking. |\r\n| `internal/​preflight/​inspect_test.go` | Tests discovery and malformed patterns. |\r\n| `internal/​orchestration/​task_selection.go` | Reuses spec task resolution. |\r\n| `internal/​orchestration/​task_selection_test.go` | Tests execution and offline discovery. |\r\n| `internal/​models/​spec.go` | Delegates globbing to the shared helper. |\r\n| `internal/​models/​glob.go` | Implements literal-base glob expansion. |\r\n| `internal/​models/​glob_test.go` | Tests metacharacters and path semantics. |\r\n| `cmd/​waza/​cmd_run_suggest.go` | Reuses spec task discovery. |\r\n| `cmd/​waza/​cmd_run_suggest_test.go` | Tests suggestion task loading. |\r\n| `cmd/​waza/​cmd_check.go` | Updates readiness task counting. |\r\n| `cmd/​waza/​cmd_check_test.go` | Tests readiness counts and output. |\r\n| `.github/​complexity-baseline.json` | Records reduced loader complexity. |\n</details>\n\n<sub>Review effort: Balanced (adaptive)</sub>"
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-28T12:27:36Z",
+   "body": "Thanks. Treating the eval directory literally is the right fix, and run, grade, check, suggest, preflight, validation and the web/JSON-RPC discovery now agree. A few paths still use the old semantics, and CI is red because of one of them.\n\n**1. HIGH: native snapshot capture and replay still glob the joined path.** `internal/nativesnapshot/snapshot.go:407-413` and `internal/nativesnapshot/projection_reconstruction.go:408` call `fs.Glob` on `<evalDir>/<pattern>`. For an eval in `suite[1]/`, capture and replay still select from `suite1/`, while execution now selects from `suite[1]/`. Please move the literal-base expansion into a helper that works on an `fs.FS` and use it in both places. Then add a snapshot test where both `suite[1]` and `suite1` exist. Retained snapshots captured under the old behavior still need to replay as they did.\n\n**2. HIGH: failing test, plus runner compatibility still rejects literal bases.** `TestRunnerAdapterCompleteTaskPathCompiledProcess/eval_directory_glob` fails on ubuntu and windows at this head, and `eval_directory_escape` also fails on ubuntu (`cmd/waza/cmd_runner_adapt_admission_test.go:120`, run 52157306940). Those controls still expect selection from `suite1`, so please update them to assert literal-base selection. Keep the task-pattern escape and adapter-rejection checks.\n\nRelatedly, `internal/runnercompat/adapter.go:157-171` rejects glob metacharacters anywhere in the resolved path. Please restrict that check to the `tasks` entry and allow metacharacters in the eval's parent directory.\n\n**3. MEDIUM: empty base skips path normalization** (`internal/models/glob.go:20-22`). On `main`, `filepath.Join(\"\", \"missing/../tasks/*.yaml\")` cleans the pattern to `tasks/*.yaml`. The new fast path returns `filepath.Glob(pattern)` directly, so the pattern needs `missing/` to exist and returns nothing. Please anchor an empty base at `.` and use the normal path, and add that case to the empty-base test.\n\n**4. Docs.** `docs/RUNNER_COMPATIBILITY_MIGRATION.md:18` says native path selection is unchanged, which this PR makes untrue. Please also add one sentence to the eval YAML `tasks` reference (README, `site/src/content/docs/reference/eval-yaml.mdx`, `docs/GUIDE.md`): the eval directory is treated literally, and glob syntax applies only within the `tasks` patterns. You can skip CHANGELOG; we compile it at release closeout.\n\nThe `loadSelectedTestCases` complexity drop from 18 to 17 in `.github/complexity-baseline.json` is a valid shrink, so keep it.\n\nIndependent review: mai-code-2 (Copilot parity checklist). I've replied on the three Copilot threads. All three are real and stay open until the fixes land.\r\n"
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-28T12:27:38Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-28T12:27:39Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-28T12:27:41Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-28T20:03:38Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-28T20:03:40Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-28T20:03:42Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-28T20:03:44Z",
+   "body": "Re-reviewed at bea2155d (independent review: mai-code-2, Copilot parity checklist), against the four items from the 9787383e review.\n\n1. Snapshot capture and replay: fixed. `models.GlobFS` gives capture the literal eval-directory base (`internal/nativesnapshot/snapshot.go:412`). Replay's matcher uses the same base. Historical joined-pattern tapes still replay, and `g2_discovery_test.go:77` exercises both tape forms. `capture_associations_test.go:114` covers `suite[1]` beside `suite1`.\n2. Runner compatibility: fixed. `ValidateLiteralTaskPath` checks only the eval-relative task path (`internal/runnercompat/adapter.go:161`). Task-pattern rejection is preserved, and the admission controls assert literal selection with a decoy.\n3. Empty base: fixed. Relative patterns are anchored at `.`, rooted patterns stay rooted, and the `missing/../tasks/*.yaml` case is tested.\n4. Docs: fixed in the migration guide, README, docs/GUIDE.md and the site eval-yaml guide.\n\nThe complexity baseline decrease for `loadSelectedTestCases` (18 to 17) is a real shrink. Local run on this head: `go test -count=1 ./internal/models/ ./internal/nativesnapshot/ ./internal/runnercompat/ ./internal/orchestration/ ./internal/preflight/ ./internal/suggest/ ./internal/validation/` passes, and CI is green. I resolved the three Copilot threads. No open findings.\r\n"
   }
  ],
  "review_comments": [
@@ -29,7 +77,49 @@
    "path": "internal/models/glob.go",
    "created_at": "2026-12-27T19:23:32Z",
    "body": "With an empty basePath, this bypasses the normalization previously performed by filepath.Join(basePath, pattern). For example, if tasks/a.yaml exists but missing/ does not, pattern \"missing/../tasks/*.yaml\" previously finds the task; this branch returns no matches. Preserve the Join normalization here and add this case to the empty-base regression test."
+  },
+  {
+   "role": "member",
+   "path": "internal/models/spec.go",
+   "created_at": "2026-12-28T12:27:38Z",
+   "body": "Confirmed real at 9787383e: nativesnapshot/snapshot.go:407-413 and projection_reconstruction.go:408 still fs.Glob the joined eval path, so capture/replay can pick suite1 while execution picks suite[1]. Item 1 in the review."
+  },
+  {
+   "role": "member",
+   "path": "internal/models/glob.go",
+   "created_at": "2026-12-28T12:27:39Z",
+   "body": "Confirmed real at 9787383e: with basePath \"\" the fast path skips filepath.Join cleaning, so missing/../tasks/*.yaml no longer matches. Item 3 in the review."
+  },
+  {
+   "role": "member",
+   "path": "internal/orchestration/task_selection.go",
+   "created_at": "2026-12-28T12:27:41Z",
+   "body": "Confirmed real at 9787383e: CI failed TestRunnerAdapterCompleteTaskPathCompiledProcess eval_directory_glob (ubuntu, windows) and eval_directory_escape (ubuntu) at cmd_runner_adapt_admission_test.go:120. Item 2 in the review."
+  },
+  {
+   "role": "member",
+   "path": "internal/models/spec.go",
+   "created_at": "2026-12-28T20:03:38Z",
+   "body": "Fixed at bea2155d: capture uses models.GlobFS with the eval directory as literal base (snapshot.go:412), replay's matcher gets the same base (projection_reconstruction.go), and capture_associations_test.go:114 covers suite[1] beside suite1. g2_discovery_test.go:77 replays both joined-pattern and literal-base query tapes."
+  },
+  {
+   "role": "member",
+   "path": "internal/orchestration/task_selection.go",
+   "created_at": "2026-12-28T20:03:40Z",
+   "body": "Fixed at bea2155d: the admission controls now assert literal-directory selection with a suite1 decoy (cmd_runner_adapt_admission_test.go:75), and the task-entry escape is still rejected. CI green on this head."
+  },
+  {
+   "role": "member",
+   "path": "internal/models/glob.go",
+   "created_at": "2026-12-28T20:03:42Z",
+   "body": "Fixed at bea2155d: relative patterns with an empty base anchor at `.` and rooted patterns stay rooted (glob.go:24-27); glob_test.go:68 covers missing/../tasks/*.yaml."
   }
  ],
- "comments": []
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-28T15:02:31Z",
+   "body": "All four points are addressed in the latest commit.\n\n1. **Snapshots.** `models.GlobFS` expands a pattern below a literal base inside an `fs.FS`; capture and `GlobFromBase` both use it. Replay does not call `fs.Glob`: it re-runs the recorded queries through its own bounded matcher, so I gave that matcher the same literal base instead. Snapshots recorded with the old joined pattern still replay: their first discovery query is an ancestor of the eval directory, which a literal capture never queries. The new tests capture and replay with both `suite[1]` and `suite1` present, and replay discovery recorded in both forms.\n2. **Runner compatibility.** The two eval-directory controls now assert that the literal directory is selected while a `suite1` decoy exists, and that the adapter accepts it. The task-pattern escape is still rejected. `ValidateLiteralTaskPath` checks only the eval-relative path, so its message now says \"eval-relative task path\".\n3. **Empty base.** It is anchored at `.`, with your `missing/../tasks/*.yaml` case added. A rooted pattern with an empty base stays rooted, as `filepath.Join(\"\", pattern)` did on `main`.\n4. **Docs.** Updated the migration guide, README, `docs/GUIDE.md` and `site/src/content/docs/guides/eval-yaml.mdx` (I found no `reference/eval-yaml.mdx`).\n\nThe PR is now over the 400-line limit because of the snapshot and compatibility changes and their tests, so I added a `size:large` line and updated the description.\n\nNative Windows tests were not run locally.\n\nAuthor models for this commit: Claude Opus 5.6, Gemini.\n"
+  }
+ ]
 }

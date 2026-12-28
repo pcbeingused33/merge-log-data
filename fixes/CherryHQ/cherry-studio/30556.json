@@ -1,0 +1,63 @@
+{
+ "repo": "CherryHQ/cherry-studio",
+ "number": 30556,
+ "url": "https://github.com/CherryHQ/cherry-studio/pull/30556",
+ "title": "fix(knowledge): tolerate malformed JSON in knowledge_item data column",
+ "merged_at": "2026-12-28T19:37:18Z",
+ "files": [
+  {
+   "filename": "src/main/data/db/schemas/knowledge.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -13,6 +13,7 @@ import {\n import {\n   createUpdateTimestamps,\n   orderKeyColumns,\n+  safeJsonText,\n   scopedOrderKeyIndex,\n   uuidPrimaryKey,\n   uuidPrimaryKeyOrdered\n@@ -97,7 +98,7 @@ export const knowledgeItemTable = sqliteTable(\n \n     type: text().$type<KnowledgeItemType>().notNull(),\n \n-    data: text({ mode: 'json' }).$type<KnowledgeItemData>().notNull(),\n+    data: safeJsonText<KnowledgeItemData>().notNull(),\n \n     status: text().$type<KnowledgeItemStatus>().notNull(),\n     error: text(),"
+  },
+  {
+   "filename": "src/main/data/db/sqliteFunctions.ts",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 3,
+   "patch": "@@ -39,7 +39,13 @@ export function registerSqliteFunctions(sqlite: Database.Database): void {\n     const base = format(url, { unicode: true, search: false, fragment: false })\n     return decodeUrlText(base + url.search.replaceAll('+', ' ') + url.hash).toLowerCase()\n   })\n-  sqlite.function('knowledge_item_name', { deterministic: true }, (type: string, data: string) =>\n-    getKnowledgeItemDisplayTitle({ type, data: JSON.parse(data) } as KnowledgeItemTitleSource).toLowerCase()\n-  )\n+  sqlite.function('knowledge_item_name', { deterministic: true }, (type: string, data: string) => {\n+    try {\n+      const parsed: unknown = JSON.parse(data)\n+      if (!parsed || typeof parsed !== 'object') return ''\n+      return getKnowledgeItemDisplayTitle({ type, data: parsed } as KnowledgeItemTitleSource).toLowerCase()\n+    } catch {\n+      return ''\n+    }\n+  })\n }"
+  },
+  {
+   "filename": "src/main/data/services/KnowledgeBaseService.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -119,6 +119,7 @@ function buildSearchPredicate(search: string | undefined, includeItemSources = f\n     WHERE ${sourceItemTable.baseId} = ${knowledgeBaseTable.id}\n       AND ${sourceItemTable.groupId} IS NULL\n       AND ${sourceItemTable.status} = 'completed'\n+      AND json_valid(${sourceItemTable.data})\n       AND (\n         json_extract(${sourceItemTable.data}, '$.source') LIKE ${pattern} ESCAPE '\\\\'\n         OR json_extract(${sourceItemTable.data}, '$.url') LIKE ${pattern} ESCAPE '\\\\'"
+  },
+  {
+   "filename": "src/main/data/services/KnowledgeItemService.ts",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 3,
+   "patch": "@@ -42,7 +42,7 @@ const KNOWLEDGE_ITEM_IN_FLIGHT_STATUSES = [\n \n type KnowledgeItemRow = typeof knowledgeItemTable.$inferSelect\n type KnowledgeItemRowLike = Omit<KnowledgeItemRow, 'data'> & {\n-  data: KnowledgeItemData | string\n+  data: KnowledgeItemData | string | null\n }\n \n type FailedKnowledgeItemStatusUpdate = {\n@@ -120,6 +120,20 @@ function rowToKnowledgeItem(row: KnowledgeItemRowLike): KnowledgeItem {\n   })\n }\n \n+function tryRowToKnowledgeItem(row: KnowledgeItemRowLike): KnowledgeItem | null {\n+  try {\n+    return rowToKnowledgeItem(row)\n+  } catch (error) {\n+    logger.warn('Skipping knowledge item row with unparseable or invalid data', {\n+      id: row.id,\n+      baseId: row.baseId,\n+      type: row.type,\n+      error: error instanceof Error ? error.message : String(error)\n+    })\n+    return null\n+  }\n+}\n+\n function encodeKnowledgeItemListCursor(cursor: KnowledgeItemListCursor | SortedKnowledgeItemCursor): string {\n   return Buffer.from(JSON.stringify(cursor)).toString('base64url')\n }\n@@ -178,7 +192,11 @@ export class KnowledgeItemService {\n     const { limit, type, groupId, sortBy } = query\n     const sortOrder = query.sortOrder ?? (sortBy === 'updatedAt' ? 'desc' : 'asc')\n \n-    const filterConditions: SQL[] = [eq(knowledgeItemTable.baseId, baseId), ne(knowledgeItemTable.status, 'deleting')]\n+    const filterConditions: SQL[] = [\n+      eq(knowledgeItemTable.baseId, baseId),\n+      ne(knowledgeItemTable.status, 'deleting'),\n+      sql`CASE WHEN json_valid(${knowledgeItemTable.data}) THEN json_type(${knowledgeItemTable.data}) = 'object' ELSE 0 END`\n+    ]\n \n     if (type !== undefined) {\n       filterConditions.push(eq(knowledgeItemTable.type, type))\n@@ -243,7 +261,10 @@ export class KnowledgeItemService {\n     const pageRows = rows.slice(0, limit)\n \n     return {\n-      items: pageRows.map((row) => rowToKnowledgeItem(row.item)),\n+      items: pageRows.flatMap((row) => {\n+        const item = tryRowToKnowledgeItem(row.item)\n+        return item ? [item] : []\n+      }),\n       total: count,\n       nextCursor:\n         rows.length > limit"
+  },
+  {
+   "filename": "src/main/data/services/__tests__/KnowledgeBaseService.test.ts",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -1300,4 +1300,32 @@ describe('KnowledgeBaseService', () => {\n       )\n     })\n   })\n+\n+  describe('malformed knowledge_item data in search', () => {\n+    it('skips corrupt source_item JSON when searching with includeItemSourcesInSearch', async () => {\n+      await seedKnowledgeBase({ id: KNOWLEDGE_BASE_ID, name: 'Alpha Base', status: 'completed' })\n+      await seedKnowledgeBase({ id: SECOND_KNOWLEDGE_BASE_ID, name: 'Beta Base', status: 'completed' })\n+\n+      dbh.sqlite\n+        .prepare(\n+          `INSERT INTO knowledge_item (id, base_id, type, status, data, created_at, updated_at)\n+           VALUES (?, ?, 'note', 'completed', '{broken', 1000, 1000)`\n+        )\n+        .run('0198f3f2-7d60-7abc-8def-123456789001', KNOWLEDGE_BASE_ID)\n+\n+      dbh.sqlite\n+        .prepare(\n+          `INSERT INTO knowledge_item (id, base_id, type, status, data, created_at, updated_at)\n+           VALUES (?, ?, 'note', 'completed', ?, 1000, 1000)`\n+        )\n+        .run(\n+          '0198f3f2-7d60-7abc-8def-123456789002',\n+          SECOND_KNOWLEDGE_BASE_ID,\n+          JSON.stringify({ source: 'needle-doc', content: 'hello' })\n+        )\n+\n+      const result = service.listForDiscovery({ limit: 10, query: 'needle-doc' })\n+      expect(result.items.map((item) => item.id)).toEqual([SECOND_KNOWLEDGE_BASE_ID])\n+    })\n+  })\n })"
+  },
+  {
+   "filename": "src/main/data/services/__tests__/KnowledgeItemService.test.ts",
+   "status": "modified",
+   "additions": 58,
+   "deletions": 0,
+   "patch": "@@ -1866,4 +1866,62 @@ describe('KnowledgeItemService', () => {\n       await expect(getItemRow(DIR_ROOT_ID)).resolves.toMatchObject({ status: 'completed', error: null })\n     })\n   })\n+\n+  describe('malformed JSON data resilience', () => {\n+    function corruptItemData(id: string, rawData: string) {\n+      dbh.sqlite.prepare('UPDATE knowledge_item SET data = ? WHERE id = ?').run(rawData, id)\n+    }\n+\n+    it('list skips rows with malformed JSON data and returns healthy items with accurate total', async () => {\n+      await seedItem({ id: ITEM_1_ID, data: { source: 'healthy', content: 'ok' } })\n+      await seedItem({ id: ITEM_2_ID, data: { source: 'broken', content: 'bad' } })\n+      corruptItemData(ITEM_2_ID, '{truncated')\n+\n+      const result = service.list(KNOWLEDGE_BASE_ID, { limit: 1 })\n+\n+      expect(result.items.map((item) => item.id)).toEqual([ITEM_1_ID])\n+      expect(result.total).toBe(1)\n+      expect(result.nextCursor).toBeUndefined()\n+    })\n+\n+    it('list sorted by name tolerates malformed JSON in knowledge_item_name', async () => {\n+      await seedItem({ id: ITEM_1_ID, data: { source: 'beta', content: 'b' } })\n+      await seedItem({ id: NOTE_1_ID, data: { source: 'alpha', content: 'a' } })\n+      await seedItem({ id: ITEM_2_ID, data: { source: 'broken', content: 'x' } })\n+      corruptItemData(ITEM_2_ID, '')\n+\n+      const result = service.list(KNOWLEDGE_BASE_ID, { limit: 1, sortBy: 'name', sortOrder: 'asc' })\n+\n+      expect(result.items.map((item) => item.id)).toEqual([NOTE_1_ID])\n+      expect(result.total).toBe(2)\n+      expect(result.nextCursor).toBeDefined()\n+    })\n+\n+    it.each(['', '{truncated', 'null'])(\n+      'complete-membership reads throw instead of omitting an unreadable row (data = %j)',\n+      async (rawData) => {\n+        await seedItem({ id: DIR_ROOT_ID, type: 'directory', data: { source: '/docs' }, status: 'completed' })\n+        await seedItem({ id: CHILD_A_ID, groupId: DIR_ROOT_ID, data: { source: 'ok', content: 'ok' } })\n+        await seedItem({ id: CHILD_B_ID, groupId: DIR_ROOT_ID, data: { source: 'bad', content: 'bad' } })\n+        await seedItem({ id: ITEM_1_ID, data: { source: 'root', content: 'root' } })\n+        corruptItemData(CHILD_B_ID, rawData)\n+        corruptItemData(ITEM_1_ID, rawData)\n+\n+        expect(() => service.getSubtreeItems(KNOWLEDGE_BASE_ID, [DIR_ROOT_ID], { includeRoots: true })).toThrow()\n+        expect(() => service.getItemsByBaseId(KNOWLEDGE_BASE_ID)).toThrow()\n+        expect(() => service.getRootItemsByBaseId(KNOWLEDGE_BASE_ID)).toThrow()\n+      }\n+    )\n+\n+    it('delete physically removes a row with malformed JSON data', async () => {\n+      await seedItem({ id: ITEM_1_ID, data: { source: 'broken', content: 'bad' } })\n+      corruptItemData(ITEM_1_ID, '')\n+\n+      expect(() => service.delete(ITEM_1_ID)).not.toThrow()\n+      const row = dbh.sqlite.prepare('SELECT count(*) AS count FROM knowledge_item WHERE id = ?').get(ITEM_1_ID) as {\n+        count: number\n+      }\n+      expect(row.count).toBe(0)\n+    })\n+  })\n })"
+  },
+  {
+   "filename": "src/main/features/knowledge/__tests__/KnowledgeService.integration.test.ts",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -588,9 +588,9 @@ describe('KnowledgeService integration', () => {\n       expect(rows).toHaveLength(10)\n       expect(new Set(rows.map((row) => row.id)).size).toBe(10)\n       expect(rows.map((row) => (row.data as { url: string }).url).sort()).toEqual([...urls].sort())\n-      expect(rows.map((row) => row.data).sort((a, b) => a.source.localeCompare(b.source))).toEqual(\n-        urls.map((url) => ({ source: url, url })).sort((a, b) => a.source.localeCompare(b.source))\n-      )\n+      expect(\n+        rows.map((row) => row.data as { source: string; url: string }).sort((a, b) => a.source.localeCompare(b.source))\n+      ).toEqual(urls.map((url) => ({ source: url, url })).sort((a, b) => a.source.localeCompare(b.source)))\n       for (const row of rows) {\n         expect(row.type).toBe('url')\n         expect(row.status).toBe('processing')"
+  }
+ ],
+ "test_files": [
+  "src/main/data/services/__tests__/KnowledgeBaseService.test.ts",
+  "src/main/data/services/__tests__/KnowledgeItemService.test.ts",
+  "src/main/features/knowledge/__tests__/KnowledgeService.integration.test.ts"
+ ]
+}

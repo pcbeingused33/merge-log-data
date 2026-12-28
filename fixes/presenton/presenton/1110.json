@@ -1,0 +1,41 @@
+{
+ "repo": "presenton/presenton",
+ "number": 1110,
+ "url": "https://github.com/presenton/presenton/pull/1110",
+ "title": "fix(documents): decode non-UTF-8 text uploads instead of failing",
+ "merged_at": "2026-12-28T09:50:49Z",
+ "files": [
+  {
+   "filename": "servers/fastapi/services/documents_loader.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -25,6 +25,7 @@\n from services.liteparse_service import LiteParseError, LiteParseService\n from services.office_document_service import (\n     OfficeDocumentError,\n+    decode_text_bytes,\n     extract_office_document_text,\n     unreadable_document_message,\n )\n@@ -325,8 +326,8 @@ def _is_scanned_pdf(file_path: str, sample_pages: int = 5, threshold: int = 50)\n             return False\n \n     async def load_text(self, file_path: str) -> str:\n-        with open(file_path, \"r\", encoding=\"utf-8\") as file:\n-            return await asyncio.to_thread(file.read)\n+        data = await asyncio.to_thread(Path(file_path).read_bytes)\n+        return decode_text_bytes(data)\n \n     @staticmethod\n     def load_office_document(file_path: str) -> str:"
+  },
+  {
+   "filename": "servers/fastapi/services/office_document_service.py",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 2,
+   "patch": "@@ -1,3 +1,4 @@\n+import codecs\n import os\n import re\n import zipfile\n@@ -68,6 +69,23 @@ def unreadable_document_message(file_path: str) -> str:\n     )\n \n \n+def decode_text_bytes(data: bytes) -> str:\n+    \"\"\"Decode an uploaded text file: UTF-16 when it has a BOM, else UTF-8, else\n+    Windows ANSI (cp1252), else UTF-8 with replacement characters. Line endings\n+    are normalized to ``\\n``, as reading in text mode does.\"\"\"\n+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):\n+        text = data.decode(\"utf-16\", errors=\"replace\")\n+    else:\n+        try:\n+            text = data.decode(\"utf-8-sig\")\n+        except UnicodeDecodeError:\n+            try:\n+                text = data.decode(\"cp1252\")\n+            except UnicodeDecodeError:\n+                text = data.decode(\"utf-8\", errors=\"replace\")\n+    return text.replace(\"\\r\\n\", \"\\n\").replace(\"\\r\", \"\\n\")\n+\n+\n def _natural_key(value: str) -> list[object]:\n     return [\n         int(part) if part.isdigit() else part.lower()\n@@ -195,8 +213,7 @@ def _extract_odf(archive: zipfile.ZipFile) -> str:\n def extract_office_document_text(file_path: str) -> str:\n     extension = Path(file_path).suffix.lower()\n     if extension in _TEXT_EXTENSIONS:\n-        with open(file_path, \"r\", encoding=\"utf-8\", errors=\"replace\") as file:\n-            return file.read()\n+        return decode_text_bytes(Path(file_path).read_bytes())\n \n     if extension in _UNSUPPORTED_LEGACY_EXTENSIONS:\n         description, modern_extension = _LEGACY_FORMAT_HINTS[extension]"
+  },
+  {
+   "filename": "servers/fastapi/tests/unit/test_documents_loader.py",
+   "status": "modified",
+   "additions": 41,
+   "deletions": 0,
+   "patch": "@@ -76,6 +76,47 @@ def test_load_pdf_requires_temp_dir_when_images_are_requested():\n     assert \"temp_dir is required\" in exc.value.detail\n \n \n+def test_load_text_decodes_cp1252_file(tmp_path, monkeypatch):\n+    text_file = _managed_upload(\n+        tmp_path, monkeypatch, \"notes.txt\", \"Presentación\\nCafé con ñ\".encode(\"cp1252\")\n+    )\n+    loader = DocumentsLoader(file_paths=[text_file])\n+\n+    assert asyncio.run(loader.load_text(text_file)) == \"Presentación\\nCafé con ñ\"\n+\n+\n+def test_load_text_strips_utf8_bom(tmp_path, monkeypatch):\n+    text_file = _managed_upload(\n+        tmp_path,\n+        monkeypatch,\n+        \"notes.txt\",\n+        b\"\\xef\\xbb\\xbf\" + \"Presentación\".encode(),\n+    )\n+    loader = DocumentsLoader(file_paths=[text_file])\n+\n+    assert asyncio.run(loader.load_text(text_file)) == \"Presentación\"\n+\n+\n+def test_load_text_decodes_utf16_file_with_bom(tmp_path, monkeypatch):\n+    text_file = _managed_upload(\n+        tmp_path, monkeypatch, \"notes.txt\", \"Presentación\\r\\nCafé\".encode(\"utf-16\")\n+    )\n+    loader = DocumentsLoader(file_paths=[text_file])\n+\n+    assert asyncio.run(loader.load_text(text_file)) == \"Presentación\\nCafé\"\n+\n+\n+def test_load_documents_reads_cp1252_text_file(tmp_path, monkeypatch):\n+    text_file = _managed_upload(\n+        tmp_path, monkeypatch, \"notes.txt\", \"Presentación\".encode(\"cp1252\")\n+    )\n+    loader = DocumentsLoader(file_paths=[text_file])\n+\n+    asyncio.run(loader.load_documents())\n+\n+    assert loader.documents == [\"Presentación\"]\n+\n+\n def test_convert_image_to_png_writes_png_file(tmp_path):\n     source_path = tmp_path / \"upload.jpg\"\n     output_dir = tmp_path / \"converted\""
+  },
+  {
+   "filename": "servers/fastapi/tests/unit/test_office_document_service.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -45,6 +45,13 @@ def test_extracts_docx_paragraphs(tmp_path):\n     assert extract_office_document_text(str(path)) == \"Hello world\\nSecond paragraph\"\n \n \n+def test_extracts_cp1252_csv_preserving_accents(tmp_path):\n+    path = tmp_path / \"data.csv\"\n+    path.write_bytes(\"Presentación,Café\\n\".encode(\"cp1252\"))\n+\n+    assert extract_office_document_text(str(path)) == \"Presentación,Café\\n\"\n+\n+\n def test_rejects_legacy_binary_office_formats(tmp_path):\n     path = tmp_path / \"legacy.ppt\"\n     path.write_bytes(b\"legacy\")"
+  }
+ ],
+ "test_files": [
+  "servers/fastapi/tests/unit/test_documents_loader.py",
+  "servers/fastapi/tests/unit/test_office_document_service.py"
+ ]
+}

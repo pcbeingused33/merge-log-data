@@ -1,0 +1,41 @@
+{
+ "repo": "OpenCTI-Platform/opencti",
+ "number": 21424,
+ "url": "https://github.com/OpenCTI-Platform/opencti/pull/21424",
+ "title": "fix(dashboards): avoid useAuth crash in public dashboard list widgets (#21405)",
+ "merged_at": "2026-12-28T13:44:27Z",
+ "files": [
+  {
+   "filename": "opencti-platform/opencti-front/src/components/dataGrid/dataTablePublicContext.test.tsx",
+   "status": "added",
+   "additions": 51,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,51 @@\n+import React, { ReactNode } from 'react';\n+import { describe, expect, it, vi } from 'vitest';\n+import { renderHook } from '@testing-library/react';\n+import { IntlProvider } from 'react-intl';\n+import useDataTableColumnsEnabled from './useDataTableColumnsEnabled';\n+import { useDataCellHelpers } from './dataTableHooks';\n+import { DataTableVariant } from './dataTableTypes';\n+import { UserContext, UserContextType } from '../../utils/hooks/useAuth';\n+\n+vi.mock('../../utils/hooks/usePreloadedPaginationFragment', () => ({ default: vi.fn() }));\n+vi.mock('../../utils/hooks/useEntityToggle', () => ({ default: vi.fn() }));\n+vi.mock('../../utils/hooks/useLocalStorage', () => ({ default: vi.fn(), usePaginationLocalStorage: vi.fn() }));\n+vi.mock('../../utils/hooks/useAppData', () => ({ useComputeLink: vi.fn() }));\n+\n+const intlWrapper = ({ children }: { children: ReactNode }) => (\n+  <IntlProvider locale=\"en-us\">{children}</IntlProvider>\n+);\n+\n+describe('DataTable hooks without UserContext (public dashboards)', () => {\n+  it('useDataTableColumnsEnabled returns false when UserContext is not provided', () => {\n+    const { result } = renderHook(() => useDataTableColumnsEnabled());\n+    expect(result.current).toBe(false);\n+  });\n+\n+  it('useDataTableColumnsEnabled returns true when DATATABLE_COLUMNS feature flag is enabled in UserContext', () => {\n+    const wrapper = ({ children }: { children: ReactNode }) => (\n+      <UserContext.Provider\n+        value={{\n+          settings: {\n+            platform_feature_flags: [{ id: 'DATATABLE_COLUMNS', enable: true }],\n+          },\n+        } as unknown as UserContextType}\n+      >\n+        {children}\n+      </UserContext.Provider>\n+    );\n+    const { result } = renderHook(() => useDataTableColumnsEnabled(), { wrapper });\n+    expect(result.current).toBe(true);\n+  });\n+\n+  it('useDataCellHelpers returns default unit helpers when UserContext is not provided', () => {\n+    const { result } = renderHook(\n+      () => useDataCellHelpers({}, DataTableVariant.widget)({ id: 'name', label: 'Name', percentWidth: 100, order: 0 }),\n+      { wrapper: intlWrapper },\n+    );\n+    expect(result.current.lengthPrimaryUnit).toBe('\\'');\n+    expect(result.current.weightPrimaryUnit).toBe('lb');\n+    expect(typeof result.current.len).toBe('function');\n+    expect(typeof result.current.wgt).toBe('function');\n+  });\n+});"
+  },
+  {
+   "filename": "opencti-platform/opencti-front/src/components/dataGrid/useDataTableAvailableColumns.test.tsx",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -4,15 +4,15 @@ import { act, render, renderHook } from '@testing-library/react';\n import { RelayEnvironmentProvider } from 'react-relay';\n import { createMockEnvironment } from 'relay-test-utils';\n import type { RelayMockEnvironment } from 'relay-test-utils/lib/RelayModernMockEnvironment';\n-import useHelper from '../../utils/hooks/useHelper';\n+import useDataTableColumnsEnabled from './useDataTableColumnsEnabled';\n import { UserContext } from '../../utils/hooks/useAuth';\n import useDataTableAvailableColumns, { buildAvailableColumns } from './useDataTableAvailableColumns';\n import type { DataTableProps } from './dataTableTypes';\n \n-vi.mock('../../utils/hooks/useHelper', () => ({ default: vi.fn() }));\n+vi.mock('./useDataTableColumnsEnabled', () => ({ default: vi.fn() }));\n \n const enableFeature = (enabled: boolean) => {\n-  (useHelper as Mock).mockReturnValue({ isFeatureEnable: (flag: string) => enabled && flag === 'DATATABLE_COLUMNS' });\n+  (useDataTableColumnsEnabled as Mock).mockReturnValue(enabled);\n };\n \n const definitions = new Map(["
+  },
+  {
+   "filename": "opencti-platform/opencti-front/src/components/dataGrid/useDataTableColumnsEnabled.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 3,
+   "patch": "@@ -1,10 +1,13 @@\n-import useHelper from '../../utils/hooks/useHelper';\n+import { useContext } from 'react';\n+import { UserContext } from '../../utils/hooks/useAuth';\n+import platformModuleHelper from '../../utils/platformModulesHelper';\n \n // Columns chosen by the user (Manage columns panel) and saved in a private view of the list.\n // Without the feature, the lists behave as before: the Columns submenu, with the configuration kept in the browser.\n const useDataTableColumnsEnabled = (): boolean => {\n-  const { isFeatureEnable } = useHelper();\n-  return isFeatureEnable('DATATABLE_COLUMNS');\n+  const { settings } = useContext(UserContext);\n+  if (!settings) return false;\n+  return platformModuleHelper(settings).isFeatureEnable('DATATABLE_COLUMNS');\n };\n \n export default useDataTableColumnsEnabled;"
+  },
+  {
+   "filename": "opencti-platform/opencti-front/src/utils/hooks/useUserMetric.tsx",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -1,10 +1,11 @@\n+import { useContext } from 'react';\n import { FormatNumberOptions, useIntl } from 'react-intl';\n import convert, { Length, Mass, Unit } from 'convert';\n import {\n   ThreatActorIndividualEditionBiographics_ThreatActorIndividual$data,\n } from '@components/threats/threat_actors_individual/__generated__/ThreatActorIndividualEditionBiographics_ThreatActorIndividual.graphql';\n import { MeasureInput } from '@components/threats/threat_actors_individual/__generated__/ThreatActorIndividualCreationMutation.graphql';\n-import useAuth from './useAuth';\n+import { UserContext } from './useAuth';\n import { DEFAULT_LANG, LANGUAGES } from '../BrowserLanguage';\n import { isEmptyField } from '../utils';\n import { UnitSystem } from '../../private/__generated__/RootMe_data.graphql';\n@@ -93,9 +94,9 @@ const weightsConverterSave = (userMetricType: SupportedUnitType) => {\n };\n \n const useUserMetric = () => {\n-  const { me } = useAuth();\n+  const { me } = useContext(UserContext);\n   const intl = useIntl();\n-  const unitSystem = computeUserUnit(me.unit_system, intl.locale);\n+  const unitSystem = computeUserUnit(me?.unit_system, intl.locale);\n   const lengthPrimaryUnit = Units[unitSystem].length;\n   const weightPrimaryUnit = Units[unitSystem].weight;\n   const heightsConverterSaveFn = heightsConverterSave(unitSystem);"
+  }
+ ],
+ "test_files": [
+  "opencti-platform/opencti-front/src/components/dataGrid/dataTablePublicContext.test.tsx",
+  "opencti-platform/opencti-front/src/components/dataGrid/useDataTableAvailableColumns.test.tsx"
+ ]
+}

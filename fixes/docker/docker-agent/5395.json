@@ -1,0 +1,26 @@
+{
+ "repo": "docker/docker-agent",
+ "number": 5395,
+ "url": "https://github.com/docker/docker-agent/pull/5395",
+ "title": "fix(hooks): preserve UTF-8 rune boundaries in prompt truncate helper",
+ "merged_at": "2026-12-28T11:22:24Z",
+ "files": [
+  {
+   "filename": "pkg/hooks/model_handler_test.go",
+   "status": "modified",
+   "additions": 59,
+   "deletions": 0,
+   "patch": "@@ -3,8 +3,10 @@ package hooks\n import (\n \t\"context\"\n \t\"errors\"\n+\t\"fmt\"\n \t\"strings\"\n \t\"testing\"\n+\t\"unicode/utf8\"\n \n \t\"github.com/stretchr/testify/assert\"\n \t\"github.com/stretchr/testify/require\"\n@@ -339,3 +341,60 @@ func TestPromptTemplateTruncateHelper(t *testing.T) {\n \trequire.NoError(t, err)\n \tassert.Contains(t, client.gotUser, \"cwd: aaaaaaaaaaaaaaaa…\")\n }\n+\n+func TestPromptTemplateTruncateUTF8(t *testing.T) {\n+\tt.Parallel()\n+\n+\tcases := []struct {\n+\t\tname  string\n+\t\tlimit int\n+\t\tinput string\n+\t\twant  string\n+\t}{\n+\t\t{\n+\t\t\tname:  \"2-byte rune split\",\n+\t\t\tlimit: 2,\n+\t\t\tinput: \"héllo\",\n+\t\t\twant:  \"h…\",\n+\t\t},\n+\t\t{\n+\t\t\tname:  \"3-byte CJK rune split\",\n+\t\t\tlimit: 5,\n+\t\t\tinput: \"日本語テスト\",\n+\t\t\twant:  \"日…\",\n+\t\t},\n+\t\t{\n+\t\t\tname:  \"3-byte CJK exact boundary\",\n+\t\t\tlimit: 6,\n+\t\t\tinput: \"日本語テスト\",\n+\t\t\twant:  \"日本…\",\n+\t\t},\n+\t\t{\n+\t\t\tname:  \"4-byte emoji split\",\n+\t\t\tlimit: 5,\n+\t\t\tinput: \"🚀🔥🎉\",\n+\t\t\twant:  \"🚀…\",\n+\t\t},\n+\t\t{\n+\t\t\tname:  \"limit smaller than first multi-byte rune\",\n+\t\t\tlimit: 2,\n+\t\t\tinput: \"🚀🔥\",\n+\t\t\twant:  \"…\",\n+\t\t},\n+\t}\n+\n+\tfor _, tc := range cases {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\t\t\tclient := &fakeClient{reply: \"ok\"}\n+\t\t\t_, err := runModelHook(t, client, Hook{\n+\t\t\t\tType:   HookTypeModel,\n+\t\t\t\tModel:  \"openai/gpt-4o-mini\",\n+\t\t\t\tPrompt: fmt.Sprintf(\"{{ truncate %d .Cwd }}\", tc.limit),\n+\t\t\t}, &Input{HookEventName: EventTurnStart, Cwd: tc.input})\n+\t\t\trequire.NoError(t, err)\n+\t\t\tassert.True(t, utf8.ValidString(client.gotUser), \"truncated output must be valid UTF-8: %q\", client.gotUser)\n+\t\t\tassert.Equal(t, tc.want, client.gotUser)\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "pkg/hooks/model_prompt.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 2,
+   "patch": "@@ -7,6 +7,7 @@ import (\n \t\"fmt\"\n \t\"strings\"\n \t\"text/template\"\n+\t\"unicode/utf8\"\n )\n \n // parsePrompt compiles a model-hook prompt as a [text/template] over [Input].\n@@ -38,12 +39,16 @@ var promptFuncs = template.FuncMap{\n \t\t}\n \t\treturn string(b), nil\n \t},\n-\t// truncate caps a string at n bytes, appending \"…\" when cut. A\n-\t// safety net for prompts that interpolate large tool inputs.\n+\t// truncate caps a string at n bytes on a UTF-8 rune boundary,\n+\t// appending \"…\" when cut. A safety net for prompts that\n+\t// interpolate large tool inputs.\n \t\"truncate\": func(n int, s string) string {\n \t\tif n <= 0 || len(s) <= n {\n \t\t\treturn s\n \t\t}\n+\t\tfor n > 0 && !utf8.RuneStart(s[n]) {\n+\t\t\tn--\n+\t\t}\n \t\treturn s[:n] + \"…\"\n \t},\n }"
+  }
+ ],
+ "test_files": [
+  "pkg/hooks/model_handler_test.go"
+ ]
+}

@@ -1,0 +1,66 @@
+{
+ "repo": "agavra/tuicr",
+ "number": 1113,
+ "url": "https://github.com/agavra/tuicr/pull/1113",
+ "title": "feat(config): add remote key as the default for --remote",
+ "merged_at": "2026-12-28T07:05:33Z",
+ "files": [
+  {
+   "filename": "docs/CLI.md",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 2,
+   "patch": "@@ -34,8 +34,8 @@ subcommand.\n \n Without a target, `tuicr pr` reviews the open PR for the branch checked out in\n the current directory, like `gh pr view`. It finds the PR on the same repository\n-a bare number would use (`--repo-url` / `--remote` first, then the checkout's\n-`origin`, or its upstream for a fork). GitHub, GitLab, Gitea/Forgejo, Bitbucket and Azure\n+a bare number would use (`--repo-url` / `--remote` first, then the `remote` config\n+key, then the checkout's `origin`, or its upstream for a fork). GitHub, GitLab, Gitea/Forgejo, Bitbucket and Azure\n DevOps match the PR whose head branch is the checked-out branch, scanning at most\n 1,000 open PRs. Gerrit matches the `Change-Id` trailer of the `HEAD` commit. The\n command fails, naming `tuicr pr <number>` as the way out, when no PR matches, when\n@@ -142,6 +142,9 @@ lookup. They cannot be combined. When `--remote` is supplied, its lookup must\n succeed before a full PR URL or `owner/repo#N` target takes precedence. Omit\n `--remote` when using an explicit target outside a Git checkout.\n \n+The [`remote`](CONFIG.md#options) config key sets a default for `--remote`. Either\n+flag overrides it, and unlike the flag it is ignored where the remote does not resolve.\n+\n ### Scope selection\n \n `--stdin` selects a standalone review scope and cannot be combined with other"
+  },
+  {
+   "filename": "docs/CONFIG.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -62,6 +62,7 @@ no_update_check = false\n review_watch_interval_ms = 1000\n single_file_view = false\n username = \"user\"\n+remote = \"origin\"\n diff_watch_interval_ms = 0\n \n backend = \"libgit2\"\n@@ -160,6 +161,7 @@ count = true\n | `review_watch_interval_ms` | `1000`       | Poll interval for persisted review-session changes. Set to `0` to disable automatic local-session reloads.                                                 |\n | `single_file_view`         | `false`      | Start in single-file view for supported review targets. Pristine `--all-files` mode always starts in single-file view.                                     |\n | `username`                 | `\"user\"`     | Display name stamped on local comments and used as the viewer identity for local comment coloring.                                                         |\n+| `remote`                   | unset        | Default for [`--remote`](CLI.md#flags): the Git remote whose repository PR operations use. Set it to `\"origin\"` to work on a fork's own PRs instead of its upstream's. `--remote` and `--repo-url` override it. A checkout where the remote is missing or has no recognized forge URL uses the default repository, without a warning. |\n | `diff_watch_interval_ms`   | `0`          | Poll interval for re-reading the local diff so uncommitted changes show without `:e`. The same tick refreshes the commit pane, including the \"Staged changes\" and \"Unstaged changes\" rows (in Git repos both rows always stay, even when a side is empty). A commit-range review, from `-r` or picked in the commit selector, keeps its range in the pane. With `-w` it refreshes only those two rows. Without it the pane never gains them. `0` (default) disables it. Ignored for PR and `--all-files` reviews. |\n | `backend`                  | `libgit2`    | Git backend: `libgit2` or `cli`. Sparse-checkout repos auto-route to `cli`.                                                                                |\n | `clipboard`                | (none)       | Ordered list of clipboard mechanisms for `:clip` / visual yank, e.g. `[\"arboard\", \"osc52\"]`. Values: `arboard`, `pbcopy`, `subprocess` (xclip/wl-copy), `osc52`. Omit the key for automatic per-environment detection. |"
+  },
+  {
+   "filename": "docs/GITHUB.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -24,6 +24,9 @@ tuicr pr https://github.com/owner/repo/pull/125\n tuicr pr 125 --remote upstream    # resolve the repository from a named remote\n ```\n \n+For a fork that runs its own PRs, set `remote = \"origin\"` in [`config.toml`](CONFIG.md#options) to\n+use the fork instead of its upstream parent.\n+\n `tuicr` with no arguments opens the review target selector; its Pull Requests tab lists open PRs,\n and `r` cycles all open PRs, PRs requesting your review (or the `[forge] pr_search` query when set),\n and PRs requesting you by name (leaving out team requests). See [KEYBINDINGS.md](KEYBINDINGS.md#commit-selection--review-target-selector)."
+  },
+  {
+   "filename": "e2e/data/github/fork_parent/repo_parent.json",
+   "status": "added",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1 @@\n+{\"parent\":{\"full_name\":\"upstream/demo\"}}"
+  },
+  {
+   "filename": "e2e/scenarios/pr/config_remote_selects_repository.py",
+   "status": "added",
+   "additions": 41,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,41 @@\n+#!/usr/bin/env python3\n+# Covers #1111: the `remote` config key is the default of `--remote`. `origin` (octo/demo) is a fork of upstream/demo;\n+# with `remote = \"origin\"`, `tuicr pr` and the PR selector use the fork without looking up its parent. `--repo-url` and\n+# `--remote` still win, and a checkout without the configured remote keeps the fork-parent default.\n+from e2e import Scenario, Tui, repos, scenario\n+\n+\n+def pr_repos(tui: Tui, verb: str) -> set[str]:\n+    calls = [c[\"argv\"] for c in tui.forge_calls() if c[\"argv\"][:2] == [\"pr\", verb]]\n+    return {argv[argv.index(\"--repo\") + 1] for argv in calls}\n+\n+\n+@scenario\n+def main(s: Scenario) -> None:\n+    repo = repos.pr_repo(s.dir / \"repo\")\n+    repos.git(repo, \"remote\", \"add\", \"other\", \"https://github.com/other/demo.git\")\n+    config = s.dir / \"config\" / \"tuicr\" / \"config.toml\"\n+\n+    def check_open(what: str, expected: str, *args: str) -> Tui:\n+        tui = s.start(\"pr\", \"1\", *args, cwd=repo, keep=True, env={\"E2E_VARIANT\": \"fork_parent\"})\n+        tui.wait_for(\"Add greeting and tweak README\")\n+        opened = pr_repos(tui, \"view\")\n+        assert opened == {expected}, f\"{what}: `tuicr pr 1` opened the PR on {opened}, not {expected}\"\n+        return tui\n+\n+    repos.write(config, 'remote = \"origin\"\\n')\n+    tui = check_open(\"remote = origin\", \"octo/demo\")\n+    assert not tui.forge_count('\"api\", \"repos/octo/demo\", \"--jq\"'), \"the fork parent was looked up\"\n+    tui.quit()\n+\n+    tui = s.start(cwd=repo, keep=True, env={\"E2E_VARIANT\": \"fork_parent\"})\n+    tui.wait_for(\"Pull Requests\").settle().keys(\"Tab\").wait_for(\"Add greeting and tweak README\")\n+    listed = pr_repos(tui, \"list\")\n+    assert listed == {\"octo/demo\"}, f\"the PR selector listed {listed}, not octo/demo\"\n+    tui.quit()\n+\n+    check_open(\"--remote over config\", \"other/demo\", \"--remote\", \"other\").quit()\n+    check_open(\"--repo-url over config\", \"other/demo\", \"--repo-url\", \"https://github.com/other/demo\").quit()\n+\n+    repos.write(config, 'remote = \"absent\"\\n')\n+    check_open(\"remote missing from the checkout\", \"upstream/demo\").quit()"
+  },
+  {
+   "filename": "src/config/mod.rs",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 0,
+   "patch": "@@ -354,6 +354,10 @@ pub struct AppConfig {\n     /// used as the \"viewer\" identity for per-author coloring in the comment\n     /// pane. Defaults to `\"user\"` when unset.\n     pub username: Option<String>,\n+    /// Default for `--remote`: the Git remote whose repository PR operations\n+    /// use, without a fork-parent lookup. `--remote` and `--repo-url` win, and\n+    /// a checkout where it does not resolve behaves as if the key were unset.\n+    pub remote: Option<String>,\n     /// Ordered list of clipboard mechanisms to try for `:clip` / visual yank,\n     /// e.g. `[\"arboard\", \"osc52\"]`. Overrides the automatic per-environment\n     /// detection. Allowed values: `\"arboard\"`, `\"pbcopy\"`, `\"subprocess\"`\n@@ -442,6 +446,7 @@ const KNOWN_KEYS: &[&str] = &[\n     \"no_update_check\",\n     \"single_file_view\",\n     \"username\",\n+    \"remote\",\n     \"clipboard\",\n     \"clipboard_command\",\n     \"forge\",\n@@ -906,6 +911,7 @@ fn load_config_from_path(path: &Path) -> Result<ConfigLoadOutcome> {\n         no_update_check: read_bool(table, \"no_update_check\", &mut warnings),\n         single_file_view: read_bool(table, \"single_file_view\", &mut warnings),\n         username: read_string(table, \"username\", &mut warnings),\n+        remote: read_non_empty_string(table, \"remote\", &mut warnings),\n         clipboard_command: read_non_empty_string(table, \"clipboard_command\", &mut warnings),\n         clipboard: read_enum_list(\n             table,\n@@ -1545,6 +1551,26 @@ mod tests {\n         assert_eq!(outcome.warnings.len(), 2);\n     }\n \n+    #[test]\n+    fn should_parse_remote() {\n+        let outcome = parse_config(\"remote = \\\"origin\\\"\\n\");\n+        assert_eq!(\n+            outcome.config.and_then(|cfg| cfg.remote),\n+            Some(\"origin\".to_string())\n+        );\n+        assert!(outcome.warnings.is_empty());\n+    }\n+\n+    #[test]\n+    fn should_warn_and_ignore_blank_remote() {\n+        let outcome = parse_config(\"remote = \\\"\\\"\\n\");\n+        assert_eq!(outcome.config.and_then(|cfg| cfg.remote), None);\n+        assert_eq!(\n+            outcome.warnings,\n+            [\"Warning: Config key 'remote' cannot be empty; ignoring value\"]\n+        );\n+    }\n+\n     #[test]\n     fn should_parse_clipboard_command() {\n         let outcome = parse_config(\"clipboard_command = \\\"tmux load-buffer -\\\"\\n\");"
+  },
+  {
+   "filename": "src/forge/canonical.rs",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -15,7 +15,7 @@ use crate::forge::github::gh::{GhCommandRunner, SystemGhRunner};\n use crate::forge::traits::{ForgeKind, ForgeRepository};\n \n /// Resolve `origin` to its canonical (parent) repository. Order:\n-///   1. `override_repo` (resolved from `--repo-url` or `--remote`) wins, no I/O.\n+///   1. `override_repo` (resolved from `--repo-url`, `--remote` or the `remote` config key) wins, no I/O.\n ///   2. `gh api repos/<owner>/<repo>` parent lookup.\n ///   3. Fall back to `origin` if the lookup fails or the repo is not a fork.\n pub fn resolve_canonical_repository("
+  },
+  {
+   "filename": "src/main.rs",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 15,
+   "patch": "@@ -223,21 +223,26 @@ fn main() -> anyhow::Result<()> {\n         .and_then(|cfg| cfg.include_untracked)\n         .unwrap_or(true);\n \n-    let repo_url_override = match cli_args.remote.as_deref() {\n-        Some(name) => {\n-            let vcs = tuicr::vcs::GitBackend::discover(\n-                git_backend_preference,\n-                tuicr::vcs::VcsDiffOptions {\n-                    whitespace_mode: diff_whitespace_mode.clone(),\n-                    include_untracked,\n-                },\n-            )?;\n-            Some(tuicr::forge::resolve_remote_repository(&vcs, name)?)\n-        }\n-        None => cli_args\n-            .repo_url\n-            .as_deref()\n-            .and_then(tuicr::forge::parse_any_remote_url),\n+    let resolve_remote = |name: &str| {\n+        let vcs = tuicr::vcs::GitBackend::discover(\n+            git_backend_preference,\n+            tuicr::vcs::VcsDiffOptions {\n+                whitespace_mode: diff_whitespace_mode.clone(),\n+                include_untracked,\n+            },\n+        )?;\n+        tuicr::forge::resolve_remote_repository(&vcs, name)\n+    };\n+    let repo_url_override = match (cli_args.remote.as_deref(), cli_args.repo_url.as_deref()) {\n+        (Some(name), _) => Some(resolve_remote(name)?),\n+        (None, Some(url)) => tuicr::forge::parse_any_remote_url(url),\n+        // The config applies to every checkout, so one without this remote\n+        // keeps the default repository instead of failing to start.\n+        (None, None) => config_outcome\n+            .config\n+            .as_ref()\n+            .and_then(|cfg| cfg.remote.as_deref())\n+            .and_then(|name| resolve_remote(name).ok()),\n     };\n \n     let commit_order = match config_outcome"
+  }
+ ],
+ "test_files": []
+}

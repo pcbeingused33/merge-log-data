@@ -1,0 +1,26 @@
+{
+ "repo": "rhesis-ai/rhesis",
+ "number": 3685,
+ "url": "https://github.com/rhesis-ai/rhesis/pull/3685",
+ "title": "fix(backend): handle UTF-8 BOM and unicode line separators in file import parsers",
+ "merged_at": "2026-12-28T14:50:33Z",
+ "files": [
+  {
+   "filename": "apps/backend/src/rhesis/backend/app/services/file_import/parsers.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 3,
+   "patch": "@@ -112,7 +112,7 @@ def extract_headers_and_sample(\n \n def _parse_json(file_bytes: bytes) -> List[Dict[str, Any]]:\n     \"\"\"Parse JSON data – array, object with 'tests' key, or single object.\"\"\"\n-    text = file_bytes.decode(\"utf-8\")\n+    text = file_bytes.decode(\"utf-8-sig\")\n     try:\n         data = json.loads(text)\n     except json.JSONDecodeError as e:\n@@ -135,9 +135,11 @@ def _parse_json(file_bytes: bytes) -> List[Dict[str, Any]]:\n \n def _parse_jsonl(file_bytes: bytes) -> List[Dict[str, Any]]:\n     \"\"\"Parse newline-delimited JSON (one object per line).\"\"\"\n-    text = file_bytes.decode(\"utf-8\")\n+    text = file_bytes.decode(\"utf-8-sig\")\n     rows: List[Dict[str, Any]] = []\n-    for line_num, line in enumerate(text.splitlines(), 1):\n+    # Split on CR/LF only: str.splitlines() also breaks on U+2028, U+2029, and U+0085,\n+    # which JSON allows unescaped inside strings.\n+    for line_num, line in enumerate(text.replace(\"\\r\\n\", \"\\n\").replace(\"\\r\", \"\\n\").split(\"\\n\"), 1):\n         line = line.strip()\n         if not line:\n             continue"
+  },
+  {
+   "filename": "tests/backend/services/file_import/test_parsers.py",
+   "status": "modified",
+   "additions": 30,
+   "deletions": 0,
+   "patch": "@@ -110,6 +110,13 @@ def test_parse_json_invalid(self):\n         with pytest.raises(ValueError, match=\"Failed to parse\"):\n             parse_file(b\"not json\", \"json\")\n \n+    def test_parse_json_utf8_bom(self):\n+        data = [{\"category\": \"Safety\", \"prompt\": {\"content\": \"test\"}}]\n+        file_bytes = json.dumps(data).encode(\"utf-8-sig\")\n+        rows = parse_file(file_bytes, \"json\")\n+        assert len(rows) == 1\n+        assert rows[0][\"category\"] == \"Safety\"\n+\n \n # ── JSONL parsing ────────────────────────────────────────────────\n \n@@ -139,6 +146,29 @@ def test_parse_jsonl_empty(self):\n         rows = parse_file(b\"\", \"jsonl\")\n         assert len(rows) == 0\n \n+    def test_parse_jsonl_utf8_bom(self):\n+        lines = [\n+            json.dumps({\"category\": \"Safety\"}),\n+            json.dumps({\"category\": \"Security\"}),\n+        ]\n+        file_bytes = \"\\n\".join(lines).encode(\"utf-8-sig\")\n+        rows = parse_file(file_bytes, \"jsonl\")\n+        assert len(rows) == 2\n+        assert rows[0][\"category\"] == \"Safety\"\n+        assert rows[1][\"category\"] == \"Security\"\n+\n+    def test_parse_jsonl_preserves_unicode_line_separators(self):\n+        text = \"a\\u2028b\\u2029c\\x85d\"\n+        lines = [\n+            json.dumps({\"category\": \"Safety\", \"prompt\": text}, ensure_ascii=False),\n+            json.dumps({\"category\": \"Security\", \"prompt\": \"ok\"}, ensure_ascii=False),\n+        ]\n+        file_bytes = \"\\r\\n\".join(lines).encode(\"utf-8\")\n+        rows = parse_file(file_bytes, \"jsonl\")\n+        assert len(rows) == 2\n+        assert rows[0][\"prompt\"] == text\n+        assert rows[1][\"prompt\"] == \"ok\"\n+\n \n # ── CSV parsing ──────────────────────────────────────────────────\n "
+  }
+ ],
+ "test_files": [
+  "tests/backend/services/file_import/test_parsers.py"
+ ]
+}

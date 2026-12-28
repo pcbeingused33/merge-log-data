@@ -3,13 +3,50 @@
  "number": 2826,
  "url": "https://github.com/versity/versitygw/pull/2826",
  "state": "open",
- "reviews": [],
- "review_comments": [],
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-28T10:27:29Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "website/handler.go",
+   "created_at": "2026-12-28T10:25:13Z",
+   "body": "`If-Range` never matches on the azure backend. Azure ETags go out unquoted (`Etag: 0x2408E4C7CF67E20-1`), so a client that echoes the ETag back fails the `\"` prefix check and always gets a 200 with the whole object. `WebsiteHosting_range_and_conditional_headers` fails on azure for this reason.\n\nDates that S3 ignores also get a 206 even if the object has changed: a future date on every backend, and a pre-1970 date on the s3 backend. `If-Range: \"\"` does the same on the s3 backend. S3 answers 200 to all of these.\n\nCould you export `parseHTTPDate` from `s3api/utils`, use it here, and treat any other value as an ETag?\n\n```go\netag := utils.TrimQuotes(ifRange)\ndate := utils.ParseHTTPDate(ifRange)\n\nswitch {\ncase o.Conditions.IfMatch != nil || o.Conditions.IfUnmodeSince != nil:\n\to.Range = \"\"\ncase date != nil:\n\to.Conditions.IfUnmodeSince = date\ncase etag != \"\" && ifRange != \"*\":\n\to.Conditions.IfMatch = &etag\ndefault:\n\to.Range = \"\"\n}\n```\n\nThis also makes `W/\"<etag>\"` a 206, as on S3, so the \"If-Range, weak ETag\" unit test needs to expect 206."
+  },
+  {
+   "role": "contributor",
+   "path": "website/handler.go",
+   "created_at": "2026-12-28T10:25:53Z",
+   "body": "With the s3 backend, a 304 has no `ETag`, `Last-Modified`, `Cache-Control` or `x-amz-meta-*`. S3 sends them, and RFC 9110 requires `ETag` and `Cache-Control` if the 200 has them. Each 304 also costs a second upstream request, and its metadata is thrown away.\n\nPlease fix this in `backend/s3proxy`. The upstream 304 already carries these headers, including `x-amz-website-redirect-location`, so `GetObject` and `HeadObject` can read them from the `ResponseError`, as `getUpstreamDeleteMarker` does, and return them with `ErrNotModified`. Then the 304 case here can go, and the S3 endpoint's 304 is fixed too."
+  },
+  {
+   "role": "contributor",
+   "path": "website/handler.go",
+   "created_at": "2026-12-28T10:26:36Z",
+   "body": "`serveObject` copies the whole body into memory before sending anything. That was already so on `main`, but it defeats video seeking: players ask for `bytes=N-`, so each seek loads the rest of the file into memory. One `Range: bytes=0-` on a 400 MiB object took the gateway from 24 MiB to about 1.5 GiB, with 0.86s to the first byte.\n\nCould `serveObject` use `utils.StreamResponseBody`, as the S3 endpoint does? With that change, memory stayed flat in my test."
+  },
+  {
+   "role": "contributor",
+   "path": "tests/integration/WebsiteHosting.go",
+   "created_at": "2026-12-28T10:27:21Z",
+   "body": "Please extend this test:\n- check `ETag`, `Last-Modified` and `Cache-Control` on the 304 (this would have caught the missing headers on the s3 backend)\n- add `If-Modified-Since`, `If-Unmodified-Since`, and `If-Range` with a date (matching, older and future)"
+  }
+ ],
  "comments": [
   {
    "role": "collaborator",
    "created_at": "2026-12-25T16:27:07Z",
    "body": "This won't automatically run in continuous integration without approval. A member of the Versity organization must allow it."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-28T12:52:05Z",
+   "body": "Addressed all four review items:\n\n1. **`If-Range` parsing (`s3api/utils`, `website/handler.go`)**: Exported `utils.ParseHTTPDate` and updated `withIfRange` to parse dates with it and treat other non-empty, non-`*` values as ETags (matching unquoted Azure ETags and weak ETags, and falling back to 200 on `\"\"`, `*`, future dates, and pre-1970 dates). Updated the weak ETag unit test to expect 206 and added cases for unquoted ETag, `\"\"`, `*`, future date, and pre-epoch date.\n2. **304 headers in `backend/s3proxy` (`backend/s3proxy/s3.go`)**: Added `getUpstreamNotModified` so `GetObject` and `HeadObject` extract the 304 object headers (`ETag`, `Last-Modified`, `Cache-Control`, `Expires`, `x-amz-website-redirect-location`, `x-amz-version-id`, `x-amz-storage-class`, `x-amz-tagging-count`, `x-amz-mp-parts-count`, `x-amz-object-lock-mode`, `x-amz-object-lock-legal-hold`, `x-amz-object-lock-retain-until-date`, `x-amz-restore`, and `x-amz-meta-*`) from the upstream 304 `ResponseError` and return them with `ErrNotModified`. Removed the 304 fallback `HeadObject` in `website/handler.go` and added `TestNotModifiedReturnsHeaders` in `backend/s3proxy/s3_test.go`.\n3. **Streaming `serveObject` (`website/handler.go`)**: Switched `serveObject` from `io.Copy` to `utils.StreamResponseBody` so responses stream without buffering the full body in memory, with a unit test (`TestServeObjectStreamsBody`) in `website/handler_test.go`.\n4. **Integration test (`tests/integration/WebsiteHosting.go`)**: Extended `WebsiteHosting_range_and_conditional_headers` to check `ETag`, `Last-Modified`, and `Cache-Control` on 304 responses and to cover `If-Modified-Since`, `If-Unmodified-Since`, and `If-Range` with matching, older, and future dates.\n\nThis comment was drafted with Claude Code.\n"
   }
  ]
 }

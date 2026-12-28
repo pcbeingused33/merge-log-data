@@ -1,0 +1,62 @@
+{
+ "repo": "unslothai/unsloth",
+ "number": 27468,
+ "url": "https://github.com/unslothai/unsloth/pull/27468",
+ "title": "Studio: Use as persona updates the card's persona and makes it the default",
+ "merged_at": "2026-12-28T06:59:10Z",
+ "files": [
+  {
+   "filename": "studio/backend/routes/characters.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -149,6 +149,7 @@ class PersonaCreate(BaseModel):\n     name: Name\n     description: LongText = \"\"\n     isDefault: bool = False\n+    characterId: Optional[Id] = None\n \n \n class PersonaUpdate(BaseModel):\n@@ -531,7 +532,9 @@ def list_personas():\n @personas_router.post(\"\", status_code = 201)\n def create_persona(payload: PersonaCreate):\n     try:\n-        return db.create_persona(payload.name, payload.description, payload.isDefault)\n+        return db.create_persona(\n+            payload.name, payload.description, payload.isDefault, payload.characterId\n+        )\n     except db.CharacterLimitReached as exc:\n         raise HTTPException(status_code = 409, detail = str(exc)) from None\n "
+  },
+  {
+   "filename": "studio/backend/storage/characters_db.py",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 3,
+   "patch": "@@ -382,10 +382,26 @@ def create_persona(\n     name: str,\n     description: str = \"\",\n     is_default: bool = False,\n+    character_id: Optional[str] = None,\n ) -> dict:\n     persona_id = uuid.uuid4().hex\n     now = now_ms()\n     with _connect(\"BEGIN IMMEDIATE\") as conn:\n+        made = conn.execute(\n+            \"SELECT id FROM personas WHERE character_id = ? ORDER BY updated_at DESC LIMIT 1\",\n+            (character_id,),\n+        ).fetchone()\n+        if made:\n+            if is_default:\n+                conn.execute(\"UPDATE personas SET is_default = 0\")\n+            conn.execute(\n+                \"UPDATE personas SET name = ?, description = ?, character_id = ?,\"\n+                \" is_default = MAX(is_default, ?), updated_at = ? WHERE id = ?\",\n+                (name, description, character_id, int(is_default), now, made[\"id\"]),\n+            )\n+            return _persona_from_row(\n+                conn.execute(\"SELECT * FROM personas WHERE id = ?\", (made[\"id\"],)).fetchone()\n+            )\n         (count,) = conn.execute(\"SELECT COUNT(*) FROM personas\").fetchone()\n         if count >= MAX_PERSONAS:\n             raise CharacterLimitReached(f\"An account can hold up to {MAX_PERSONAS} personas.\")\n@@ -395,9 +411,10 @@ def create_persona(\n         if is_default:\n             conn.execute(\"UPDATE personas SET is_default = 0\")\n         conn.execute(\n-            \"INSERT INTO personas (id, name, description, is_default, created_at, updated_at)\"\n-            \" VALUES (?, ?, ?, ?, ?, ?)\",\n-            (persona_id, name, description, 1 if is_default else 0, now, now),\n+            \"INSERT INTO personas\"\n+            \" (id, name, description, is_default, character_id, created_at, updated_at)\"\n+            \" VALUES (?, ?, ?, ?, ?, ?, ?)\",\n+            (persona_id, name, description, 1 if is_default else 0, character_id, now, now),\n         )\n     return get_persona(persona_id)  # type: ignore[return-value]\n "
+  },
+  {
+   "filename": "studio/backend/storage/studio_db.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -1541,11 +1541,15 @@ def _ensure_character_schema(conn: sqlite3.Connection) -> None:\n             avatar_type TEXT,\n             avatar_rev INTEGER NOT NULL DEFAULT 0,\n             is_default INTEGER NOT NULL DEFAULT 0,\n+            character_id TEXT,\n             created_at INTEGER NOT NULL,\n             updated_at INTEGER NOT NULL\n         )\n         \"\"\"\n     )\n+    # No foreign key: deleting a character leaves personas that still name it.\n+    if \"character_id\" not in {row[1] for row in conn.execute(\"PRAGMA table_info(personas)\")}:\n+        conn.execute(\"ALTER TABLE personas ADD COLUMN character_id TEXT\")\n     conn.execute(\n         \"\"\"\n         CREATE TABLE IF NOT EXISTS chat_cast ("
+  },
+  {
+   "filename": "studio/backend/tests/test_characters.py",
+   "status": "modified",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -475,6 +475,49 @@ def test_personas_keep_exactly_one_default(client):\n     assert client.get(\"/api/characters/personas\").json()[\"personas\"][0][\"isDefault\"] is True\n \n \n+def test_use_as_persona_keeps_one_persona_per_character_and_makes_it_the_default(client):\n+    def use(character_id, name, description):\n+        body = {\"name\": name, \"description\": description, \"isDefault\": True}\n+        body[\"characterId\"] = character_id\n+        return client.post(\"/api/characters/personas\", json = body).json()\n+\n+    def listed():\n+        personas = client.get(\"/api/characters/personas\").json()[\"personas\"]\n+        return [(p[\"id\"], p[\"name\"], p[\"description\"], p[\"isDefault\"]) for p in personas]\n+\n+    own = client.post(\n+        \"/api/characters/personas\", json = {\"name\": \"Alex\", \"description\": \"Mine\"}\n+    ).json()\n+    first = use(\"a\", \"Alex\", \"1.7m\")\n+    assert listed() == [\n+        (first[\"id\"], \"Alex\", \"1.7m\", True),\n+        (own[\"id\"], \"Alex\", \"Mine\", False),\n+    ], \"a persona the user wrote under the same name is left alone\"\n+\n+    other = use(\"b\", \"Sam\", \"\")\n+    assert listed()[0] == (other[\"id\"], \"Sam\", \"\", True)\n+    assert use(\"a\", \"Alexa\", \"1.85m\")[\"id\"] == first[\"id\"]\n+    assert listed() == [\n+        (first[\"id\"], \"Alexa\", \"1.85m\", True),\n+        (own[\"id\"], \"Alex\", \"Mine\", False),\n+        (other[\"id\"], \"Sam\", \"\", False),\n+    ]\n+\n+\n+def test_personas_from_before_the_character_link_are_never_taken_over(client):\n+    old = db.create_persona(\"Alex\")\n+    with studio_db.get_connection() as conn:\n+        conn.execute(\"ALTER TABLE personas DROP COLUMN character_id\")\n+        conn.commit()\n+    studio_db.reset_schema_state_for_tests()\n+    body = {\"name\": \"Alex\", \"isDefault\": True, \"characterId\": \"a\"}\n+    made = client.post(\"/api/characters/personas\", json = body).json()\n+    again = client.post(\"/api/characters/personas\", json = {**body, \"description\": \"1.9m\"}).json()\n+    assert again[\"id\"] == made[\"id\"] != old[\"id\"]\n+    personas = {p[\"id\"]: (p[\"description\"], p[\"isDefault\"]) for p in db.list_personas()}\n+    assert personas == {old[\"id\"]: (\"\", False), made[\"id\"]: (\"1.9m\", True)}\n+\n+\n def test_deleting_a_persona_moves_its_chats_to_the_default(client):\n     character = _import(client, _with_text(_png(), \"chara\", V2)).json()[\"character\"]\n "
+  },
+  {
+   "filename": "studio/frontend/src/features/characters/actions.ts",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -248,6 +248,8 @@ export async function makePersonaFromCharacter(character: Character, t: T): Prom\n         \"{{user}}\",\n         \"{{char}}\",\n       ),\n+      isDefault: true,\n+      characterId: character.id,\n     });\n     if (!sameSession()) return;\n     const store = useCharactersStore.getState();"
+  },
+  {
+   "filename": "studio/frontend/src/features/characters/api.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -199,7 +199,12 @@ export async function listPersonas(): Promise<Persona[]> {\n   return result.personas;\n }\n \n-export async function createPersona(input: { name: string; description?: string; isDefault?: boolean }): Promise<Persona> {\n+export async function createPersona(input: {\n+  name: string;\n+  description?: string;\n+  isDefault?: boolean;\n+  characterId?: string;\n+}): Promise<Persona> {\n   return json(\n     await authFetch(`${CHARACTERS_API}/personas`, { method: \"POST\", ...body(input) }),\n     \"Could not create the persona\","
+  },
+  {
+   "filename": "studio/frontend/tests/characters-wiring.test.ts",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 0,
+   "patch": "@@ -6,6 +6,7 @@ import { readFileSync } from \"node:fs\";\n import test from \"node:test\";\n import { mergeCharacters, pickPersona } from \"../src/features/characters/meta.ts\";\n import type { Character, ChatScene, Persona } from \"../src/features/characters/types.ts\";\n+import { loadWithStubs } from \"./helpers/module-stubs.ts\";\n \n const read = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), \"utf8\");\n \n@@ -157,6 +158,27 @@ test(\"Use as persona swaps the card's {{char}} and {{user}}, so the persona desc\n   );\n });\n \n+test(\"Use as persona names its card and becomes the default, so the server updates it instead of adding another\", async () => {\n+  const sent: object[] = [];\n+  const kept: object[] = [];\n+  const persona = { id: \"p\", name: \"Ann\" };\n+  const { makePersonaFromCharacter } = loadWithStubs<{\n+    makePersonaFromCharacter: (character: Character, t: (key: string) => string) => Promise<void>;\n+  }>(new URL(\"../src/features/characters/actions.ts\", import.meta.url), {\n+    ...Object.fromEntries(\n+      [...read(\"features/characters/actions.ts\").matchAll(/from \"([^\"]+)\"/g)].map(([, path]) => [path, {}]),\n+    ),\n+    \"@/features/auth\": { getAuthSessionEpoch: () => 1 },\n+    \"@/lib/toast\": { toast: { success: () => undefined } },\n+    \"./api\": { createPersona: async (input: object) => (sent.push(input), persona) },\n+    \"./prompt/macros\": { applyNameMacros: (text: string) => text },\n+    \"./store\": { useCharactersStore: { getState: () => ({ upsertPersona: (p: object) => kept.push(p) }) } },\n+  });\n+  await makePersonaFromCharacter({ ...character(\"ann\"), name: \"Ann\", description: \"1.85m\" }, (key) => key);\n+  assert.deepEqual(sent, [{ name: \"Ann\", description: \"1.85m\", isDefault: true, characterId: \"ann\" }]);\n+  assert.deepEqual(kept, [persona]);\n+});\n+\n test(\"a card import batch stops when the signed-in account changes\", () => {\n   const actions = read(\"features/characters/actions.ts\");\n   const body = actions.slice(actions.indexOf(\"export async function importCards\"), actions.indexOf(\"export async function exportCharacter\"));"
+  }
+ ],
+ "test_files": [
+  "studio/backend/tests/test_characters.py",
+  "studio/frontend/tests/characters-wiring.test.ts"
+ ]
+}

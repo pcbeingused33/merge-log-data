@@ -1,0 +1,56 @@
+{
+ "repo": "bruin-data/ingestr",
+ "number": 1545,
+ "url": "https://github.com/bruin-data/ingestr/pull/1545",
+ "title": "fix(source): keep sub-second interval bounds in ClickHouse, CrateDB and Fabric",
+ "merged_at": "2026-12-28T11:12:28Z",
+ "files": [
+  {
+   "filename": "pkg/source/clickhouse/clickhouse.go",
+   "status": "modified",
+   "additions": 17,
+   "deletions": 2,
+   "patch": "@@ -393,10 +393,10 @@ func buildSelectQuery(database, table string, columns []schema.Column, opts sour\n \tvar conditions []string\n \tif opts.IncrementalKey != \"\" {\n \t\tif opts.IntervalStart != nil {\n-\t\t\tconditions = append(conditions, fmt.Sprintf(\"%s >= '%s'\", quoteIdentifier(opts.IncrementalKey), formatIntervalValue(opts.IntervalStart)))\n+\t\t\tconditions = append(conditions, fmt.Sprintf(\"%s >= %s\", quoteIdentifier(opts.IncrementalKey), intervalLiteral(columns, opts.IncrementalKey, opts.IntervalStart)))\n \t\t}\n \t\tif opts.IntervalEnd != nil {\n-\t\t\tconditions = append(conditions, fmt.Sprintf(\"%s <= '%s'\", quoteIdentifier(opts.IncrementalKey), formatIntervalValue(opts.IntervalEnd)))\n+\t\t\tconditions = append(conditions, fmt.Sprintf(\"%s <= %s\", quoteIdentifier(opts.IncrementalKey), intervalLiteral(columns, opts.IncrementalKey, opts.IntervalEnd)))\n \t\t}\n \t}\n \n@@ -411,6 +411,21 @@ func buildSelectQuery(database, table string, columns []schema.Column, opts sour\n \treturn query\n }\n \n+// intervalLiteral renders an interval bound. A fraction of a second is only kept\n+// for DateTime and DateTime64 columns: DateTime rejects a string literal with a\n+// fraction, so the bound is typed, in the column's time zone. The array wrapper\n+// lets timezoneOf accept LowCardinality columns.\n+func intervalLiteral(columns []schema.Column, key string, t *time.Time) string {\n+\tif t.Truncate(time.Microsecond).Nanosecond() != 0 {\n+\t\tfor _, col := range columns {\n+\t\t\tif col.Name == key && col.DataType == schema.TypeTimestamp {\n+\t\t\t\treturn fmt.Sprintf(\"toDateTime64('%s', 6, timezoneOf(arrayElement([%s], 1)))\", source.NativeSQLTimeFormat(*t), quoteIdentifier(key))\n+\t\t\t}\n+\t\t}\n+\t}\n+\treturn \"'\" + formatIntervalValue(t) + \"'\"\n+}\n+\n func formatIntervalValue(v interface{}) string {\n \tswitch val := v.(type) {\n \tcase time.Time:"
+  },
+  {
+   "filename": "pkg/source/clickhouse/interval_test.go",
+   "status": "added",
+   "additions": 37,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,37 @@\n+package clickhouse\n+\n+import (\n+\t\"testing\"\n+\t\"time\"\n+\n+\t\"github.com/bruin-data/ingestr/pkg/schema\"\n+\t\"github.com/bruin-data/ingestr/pkg/source\"\n+\t\"github.com/stretchr/testify/assert\"\n+)\n+\n+func TestBuildSelectQueryFractionalIntervalEnd(t *testing.T) {\n+\tcolumns := []schema.Column{\n+\t\t{Name: \"ts\", DataType: schema.TypeTimestamp},\n+\t\t{Name: \"d\", DataType: schema.TypeDate},\n+\t}\n+\tfraction := time.Date(2024, 1, 31, 23, 59, 59, 999999000, time.UTC)\n+\twhole := time.Date(2024, 1, 31, 23, 59, 59, 0, time.UTC)\n+\n+\ttests := []struct {\n+\t\tname string\n+\t\tkey  string\n+\t\tend  time.Time\n+\t\twant string\n+\t}{\n+\t\t{`fraction on DateTime`, `ts`, fraction, \"WHERE `ts` <= toDateTime64('2024-01-31 23:59:59.999999', 6, timezoneOf(arrayElement([`ts`], 1)))\"},\n+\t\t{`whole second`, `ts`, whole, \"WHERE `ts` <= '2024-01-31 23:59:59'\"},\n+\t\t{`date column`, `d`, fraction, \"WHERE `d` <= '2024-01-31 23:59:59'\"},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tquery := buildSelectQuery(\"db\", \"t\", columns, source.ReadOptions{IncrementalKey: tt.key, IntervalEnd: &tt.end})\n+\t\t\tassert.Contains(t, query, tt.want)\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "pkg/source/cratedb/cratedb.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -398,10 +398,10 @@ func buildSelectQuery(table string, columns []schema.Column, opts source.ReadOpt\n \tvar conditions []string\n \tif opts.IncrementalKey != \"\" {\n \t\tif opts.IntervalStart != nil {\n-\t\t\tconditions = append(conditions, fmt.Sprintf(`%s >= '%s'`, quoteIdentifier(opts.IncrementalKey), opts.IntervalStart.Format(\"2006-01-02 15:04:05\")))\n+\t\t\tconditions = append(conditions, fmt.Sprintf(`%s >= '%s'`, quoteIdentifier(opts.IncrementalKey), source.NativeSQLTimeFormat(*opts.IntervalStart)))\n \t\t}\n \t\tif opts.IntervalEnd != nil {\n-\t\t\tconditions = append(conditions, fmt.Sprintf(`%s <= '%s'`, quoteIdentifier(opts.IncrementalKey), opts.IntervalEnd.Format(\"2006-01-02 15:04:05\")))\n+\t\t\tconditions = append(conditions, fmt.Sprintf(`%s <= '%s'`, quoteIdentifier(opts.IncrementalKey), source.NativeSQLTimeFormat(*opts.IntervalEnd)))\n \t\t}\n \t}\n "
+  },
+  {
+   "filename": "pkg/source/cratedb/interval_test.go",
+   "status": "added",
+   "additions": 35,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,35 @@\n+package cratedb\n+\n+import (\n+\t\"testing\"\n+\t\"time\"\n+\n+\t\"github.com/bruin-data/ingestr/pkg/schema\"\n+\t\"github.com/bruin-data/ingestr/pkg/source\"\n+\t\"github.com/stretchr/testify/assert\"\n+)\n+\n+func TestBuildSelectQueryFractionalIntervalEnd(t *testing.T) {\n+\tcolumns := []schema.Column{\n+\t\t{Name: \"ts\", DataType: schema.TypeTimestamp},\n+\t}\n+\tfraction := time.Date(2024, 1, 31, 23, 59, 59, 999999000, time.UTC)\n+\twhole := time.Date(2024, 1, 31, 23, 59, 59, 0, time.UTC)\n+\n+\ttests := []struct {\n+\t\tname string\n+\t\tkey  string\n+\t\tend  time.Time\n+\t\twant string\n+\t}{\n+\t\t{`fraction`, `ts`, fraction, `<= '2024-01-31 23:59:59.999999'`},\n+\t\t{`whole second`, `ts`, whole, `<= '2024-01-31 23:59:59'`},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tquery := buildSelectQuery(\"t\", columns, source.ReadOptions{IncrementalKey: tt.key, IntervalEnd: &tt.end})\n+\t\t\tassert.Contains(t, query, tt.want)\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "pkg/source/fabric/fabric.go",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 2,
+   "patch": "@@ -462,6 +462,20 @@ func buildArrowSchema(columns []schema.Column) *arrow.Schema {\n \treturn arrow.NewSchema(fields, nil)\n }\n \n+// intervalLiteral renders an interval bound. A fraction of a second is only kept\n+// for timestamp columns, and typed as datetime2(6) because a datetime column\n+// cannot convert a string with six fractional digits.\n+func intervalLiteral(columns []schema.Column, key string, t time.Time) string {\n+\tif t.Truncate(time.Microsecond).Nanosecond() != 0 {\n+\t\tfor _, col := range columns {\n+\t\t\tif strings.EqualFold(col.Name, key) && (col.DataType == schema.TypeTimestamp || col.DataType == schema.TypeTimestampTZ) {\n+\t\t\t\treturn fmt.Sprintf(\"CAST('%s' AS datetime2(6))\", source.NativeSQLTimeFormat(t))\n+\t\t\t}\n+\t\t}\n+\t}\n+\treturn \"'\" + t.Format(\"2006-01-02 15:04:05\") + \"'\"\n+}\n+\n func buildSelectQuery(table string, columns []schema.Column, opts source.ReadOptions) string {\n \tcolNames := make([]string, len(columns))\n \tfor i, col := range columns {\n@@ -479,10 +493,10 @@ func buildSelectQuery(table string, columns []schema.Column, opts source.ReadOpt\n \tvar conditions []string\n \tif opts.IncrementalKey != \"\" {\n \t\tif opts.IntervalStart != nil {\n-\t\t\tconditions = append(conditions, fmt.Sprintf(\"%s >= '%s'\", quoteColumn(opts.IncrementalKey), opts.IntervalStart.Format(\"2006-01-02 15:04:05\")))\n+\t\t\tconditions = append(conditions, fmt.Sprintf(\"%s >= %s\", quoteColumn(opts.IncrementalKey), intervalLiteral(columns, opts.IncrementalKey, *opts.IntervalStart)))\n \t\t}\n \t\tif opts.IntervalEnd != nil {\n-\t\t\tconditions = append(conditions, fmt.Sprintf(\"%s <= '%s'\", quoteColumn(opts.IncrementalKey), opts.IntervalEnd.Format(\"2006-01-02 15:04:05\")))\n+\t\t\tconditions = append(conditions, fmt.Sprintf(\"%s <= %s\", quoteColumn(opts.IncrementalKey), intervalLiteral(columns, opts.IncrementalKey, *opts.IntervalEnd)))\n \t\t}\n \t}\n "
+  },
+  {
+   "filename": "pkg/source/fabric/interval_test.go",
+   "status": "added",
+   "additions": 37,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,37 @@\n+package fabric\n+\n+import (\n+\t\"testing\"\n+\t\"time\"\n+\n+\t\"github.com/bruin-data/ingestr/pkg/schema\"\n+\t\"github.com/bruin-data/ingestr/pkg/source\"\n+\t\"github.com/stretchr/testify/assert\"\n+)\n+\n+func TestBuildSelectQueryFractionalIntervalEnd(t *testing.T) {\n+\tcolumns := []schema.Column{\n+\t\t{Name: \"ts\", DataType: schema.TypeTimestamp},\n+\t\t{Name: \"d\", DataType: schema.TypeDate},\n+\t}\n+\tfraction := time.Date(2024, 1, 31, 23, 59, 59, 999999000, time.UTC)\n+\twhole := time.Date(2024, 1, 31, 23, 59, 59, 0, time.UTC)\n+\n+\ttests := []struct {\n+\t\tname string\n+\t\tkey  string\n+\t\tend  time.Time\n+\t\twant string\n+\t}{\n+\t\t{`fraction on timestamp`, `ts`, fraction, `<= CAST('2024-01-31 23:59:59.999999' AS datetime2(6))`},\n+\t\t{`whole second`, `ts`, whole, `<= '2024-01-31 23:59:59'`},\n+\t\t{`date column`, `d`, fraction, `<= '2024-01-31 23:59:59'`},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tquery := buildSelectQuery(\"t\", columns, source.ReadOptions{IncrementalKey: tt.key, IntervalEnd: &tt.end})\n+\t\t\tassert.Contains(t, query, tt.want)\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "pkg/source/clickhouse/interval_test.go",
+  "pkg/source/cratedb/interval_test.go",
+  "pkg/source/fabric/interval_test.go"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "infiniflow/ragflow",
+ "number": 22176,
+ "url": "https://github.com/infiniflow/ragflow/pull/22176",
+ "title": "fix(common): keep year-like (2023) suffixes in names when de-duplicating uploads",
+ "merged_at": "2026-12-28T15:52:29Z",
+ "files": [
+  {
+   "filename": "internal/common/app_name.go",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 15,
+   "patch": "@@ -24,15 +24,15 @@ import (\n \t\"strings\"\n )\n \n-// maxNameRetries bounds how many numbered suffixes UniqueName may try before\n-// giving up on a free name.\n+// maxNameRetries bounds how many candidates UniqueName checks before giving up.\n const maxNameRetries = 1000\n \n var nameCounterRe = regexp.MustCompile(`^(.*)\\((\\d+)\\)$`)\n \n // splitNameCounter splits a name stem (already stripped of its file extension)\n // into its base and a trailing \"(N)\" counter. The boolean reports whether a\n-// trailing counter was present.\n+// trailing counter was present. Values at or above maxNameRetries in the\n+// original stem are kept as part of the name, including year-like suffixes.\n //\n // Example:\n //\n@@ -44,7 +44,7 @@ func splitNameCounter(stem string) (string, int, bool) {\n \t\treturn stem, 0, false\n \t}\n \tcounter, err := strconv.Atoi(matches[2])\n-\tif err != nil {\n+\tif err != nil || counter >= maxNameRetries {\n \t\treturn stem, 0, false\n \t}\n \treturn strings.TrimRight(matches[1], \" \"), counter, true\n@@ -89,6 +89,15 @@ func uniqueName(name string, maxLen int, keepExtension bool, exists func(candida\n \tif err := ValidateNameRunes(current, maxLen); err != nil {\n \t\treturn \"\", err\n \t}\n+\n+\tstem := name\n+\text := \"\"\n+\tif keepExtension {\n+\t\text = path.Ext(name)\n+\t\tstem = strings.TrimSuffix(name, ext)\n+\t}\n+\tbase, counter, _ := splitNameCounter(stem)\n+\n \tfor i := 0; i < maxNameRetries; i++ {\n \t\ttaken, err := exists(current)\n \t\tif err != nil {\n@@ -98,17 +107,8 @@ func uniqueName(name string, maxLen int, keepExtension bool, exists func(candida\n \t\t\treturn current, nil\n \t\t}\n \n-\t\tstem := current\n-\t\text := \"\"\n-\t\tif keepExtension {\n-\t\t\text = path.Ext(current)\n-\t\t\tstem = strings.TrimSuffix(current, ext)\n-\t\t}\n-\t\tbase, counter, ok := splitNameCounter(stem)\n-\t\tif !ok {\n-\t\t\tbase = stem\n-\t\t}\n-\t\tcurrent = fmt.Sprintf(\"%s(%d)%s\", base, counter+1, ext)\n+\t\tcounter++\n+\t\tcurrent = fmt.Sprintf(\"%s(%d)%s\", base, counter, ext)\n \t\tif err := ValidateNameRunes(current, maxLen); err != nil {\n \t\t\treturn \"\", err\n \t\t}"
+  },
+  {
+   "filename": "internal/common/app_name_test.go",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 0,
+   "patch": "@@ -36,6 +36,9 @@ func TestSplitNameCounter(t *testing.T) {\n \t\t{\"报告(12)\", \"报告\", 12, true},\n \t\t{\"(3)\", \"\", 3, true},\n \t\t{\"test()\", \"test()\", 0, false},\n+\t\t{\"report(2023)\", \"report(2023)\", 0, false},\n+\t\t{\"report(999)\", \"report\", 999, true},\n+\t\t{\"report(1000)\", \"report(1000)\", 0, false},\n \t}\n \tfor _, tc := range cases {\n \t\tbase, count, ok := splitNameCounter(tc.stem)\n@@ -66,6 +69,7 @@ func TestUniqueName_CounterContinuation(t *testing.T) {\n \t\t{\"topic\", map[string]bool{\"topic\": true, \"topic(1)\": true}, \"topic(2)\"},\n \t\t{\"topic(1)\", map[string]bool{\"topic(1)\": true}, \"topic(2)\"},\n \t\t{\"topic(2)\", map[string]bool{\"topic(2)\": true, \"topic(3)\": true}, \"topic(4)\"},\n+\t\t{\"topic(2023)\", map[string]bool{\"topic(2023)\": true}, \"topic(2023)(1)\"},\n \t}\n \tfor _, tc := range cases {\n \t\ttaken := tc.taken\n@@ -102,6 +106,8 @@ func TestUniqueFileName_PreservesExtension(t *testing.T) {\n \t\t{\"report.pdf\", map[string]bool{\"report.pdf\": true, \"report(1).pdf\": true}, \"report(2).pdf\"},\n \t\t{\"report(1).pdf\", map[string]bool{\"report(1).pdf\": true}, \"report(2).pdf\"},\n \t\t{\"archive.tar.gz\", map[string]bool{\"archive.tar.gz\": true}, \"archive.tar(1).gz\"},\n+\t\t// A year in parentheses is part of the name, not an upload counter.\n+\t\t{\"report(2023).pdf\", map[string]bool{\"report(2023).pdf\": true}, \"report(2023)(1).pdf\"},\n \t}\n \tfor _, tc := range cases {\n \t\ttaken := tc.taken\n@@ -115,6 +121,20 @@ func TestUniqueFileName_PreservesExtension(t *testing.T) {\n \t}\n }\n \n+func TestUniqueFileName_ContinuesPastCounterThreshold(t *testing.T) {\n+\tconst name = \"report(999).pdf\"\n+\tconst want = \"report(1001).pdf\"\n+\tgot, err := UniqueFileName(name, len(want), func(candidate string) (bool, error) {\n+\t\treturn candidate == name || candidate == \"report(1000).pdf\", nil\n+\t})\n+\tif err != nil {\n+\t\tt.Fatalf(\"UniqueFileName(%q) error: %v\", name, err)\n+\t}\n+\tif got != want {\n+\t\tt.Fatalf(\"UniqueFileName(%q) = %q, want %q\", name, got, want)\n+\t}\n+}\n+\n func TestUniqueName_PropagatesLookupError(t *testing.T) {\n \twantErr := errors.New(\"lookup failed\")\n \t_, err := UniqueName(\"topic\", 0, func(string) (bool, error) { return false, wantErr })"
+  }
+ ],
+ "test_files": [
+  "internal/common/app_name_test.go"
+ ]
+}

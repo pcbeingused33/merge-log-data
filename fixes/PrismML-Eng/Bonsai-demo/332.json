@@ -1,0 +1,26 @@
+{
+ "repo": "PrismML-Eng/Bonsai-demo",
+ "number": 332,
+ "url": "https://github.com/PrismML-Eng/Bonsai-demo/pull/332",
+ "title": "fix(openwebui): encode non-ASCII and space characters in web_fetch URLs",
+ "merged_at": "2026-12-28T19:01:48Z",
+ "files": [
+  {
+   "filename": "scripts/openwebui/tool_web_fetch.py",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -9,6 +9,7 @@\n import ipaddress\n import re\n import socket\n+import string\n import threading\n import urllib.error\n import urllib.parse\n@@ -228,6 +229,22 @@ def _is_public_ip(ip_str: str) -> bool:\n     return ip.is_global\n \n \n+def _ascii_url(url):\n+    \"\"\"Percent-encode what http.client rejects (spaces, non-ASCII) and punycode\n+    an international host. Existing escapes are kept.\"\"\"\n+    url = url.strip()\n+    parts = urllib.parse.urlsplit(url)\n+    if not parts.netloc.isascii():\n+        userinfo, sep, hostport = parts.netloc.rpartition(\"@\")\n+        if not hostport.startswith(\"[\"):\n+            host, colon, port = hostport.partition(\":\")\n+            if host and not host.isascii():\n+                host = host.encode(\"idna\").decode(\"ascii\")\n+                netloc = f\"{userinfo}{sep}{host}{colon}{port}\"\n+                url = urllib.parse.urlunsplit(parts._replace(netloc=netloc))\n+    return urllib.parse.quote(url, safe=string.punctuation)\n+\n+\n def _check_url_public(url):\n     \"\"\"Return an error string if the URL is unsafe to fetch, else None.\"\"\"\n     parts = urllib.parse.urlsplit(url)\n@@ -300,6 +317,10 @@ def fetch_url(self, url: str, __chat_id__: str = \"\") -> str:\n             # 302 to an internal address). NOTE: this validates then connects, so it\n             # is not proof against DNS rebinding (the IP changing between check and\n             # connect) - acceptable for a local demo tool, not a hardened proxy.\n+            try:\n+                url = _ascii_url(url)\n+            except ValueError as e:\n+                return f\"Fetch failed: {e}\"\n             current = url\n             raw = b\"\"\n             ctype = \"\""
+  },
+  {
+   "filename": "tests/test_tool_web_fetch.py",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 0,
+   "patch": "@@ -57,6 +57,38 @@ def _fetch_with_response(self, response, chat_id=\"chat-1\"):\n                 \"https://example.com/article\", __chat_id__=chat_id\n             )\n \n+    def test_non_ascii_url_is_percent_encoded(self):\n+        opened = []\n+\n+        class _Recorder(_Opener):\n+            def open(self, request, timeout):\n+                opened.append(request.full_url)\n+                return self.response\n+\n+        opener = _Recorder(_Response(\"<p>\" + \"Readable text. \" * 30 + \"</p>\"))\n+        with (\n+            mock.patch.object(web_fetch, \"_check_url_public\", return_value=None),\n+            mock.patch.object(web_fetch.urllib.request, \"build_opener\", return_value=opener),\n+        ):\n+            for url in (\n+                \"https://ja.wikipedia.org/wiki/\\u6771\\u4eac\",\n+                \"https://ja.wikipedia.org/wiki/%E6%9D%B1%E4%BA%AC\",\n+                \"https://example.com/a b?q=stra\\u00dfe&x=%20\",\n+                \"https://m\\u00fcnchen.de/\",\n+                \"https://example.\\u0440\\u0444:8443/path\",\n+                \"https://user:pass@m\\u00fcnchen.de/path\",\n+            ):\n+                result = web_fetch.Tools().fetch_url(url, __chat_id__=url)\n+                self.assertNotIn(\"Redirected from\", result)\n+        self.assertEqual(opened, [\n+            \"https://ja.wikipedia.org/wiki/%E6%9D%B1%E4%BA%AC\",\n+            \"https://ja.wikipedia.org/wiki/%E6%9D%B1%E4%BA%AC\",\n+            \"https://example.com/a%20b?q=stra%C3%9Fe&x=%20\",\n+            \"https://xn--mnchen-3ya.de/\",\n+            \"https://example.xn--p1ai:8443/path\",\n+            \"https://user:pass@xn--mnchen-3ya.de/path\",\n+        ])\n+\n     def test_prefers_article_and_returns_source_metadata(self):\n         body = \" \".join(\n             ["
+  }
+ ],
+ "test_files": [
+  "tests/test_tool_web_fetch.py"
+ ]
+}
