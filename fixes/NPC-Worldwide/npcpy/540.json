@@ -1,0 +1,33 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 540,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/540",
+ "title": "fix: guard empty dirname in capture_screenshot and _ensure_index_db",
+ "merged_at": "2026-12-28T00:21:36Z",
+ "files": [
+  {
+   "filename": "npcpy/data/image.py",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 2,
+   "patch": "@@ -113,8 +113,12 @@ def capture_screenshot(path: str = None, full=False) -> Dict[str, Any]:\n         return None\n \n     if path:\n-        os.makedirs(os.path.dirname(os.path.expanduser(path)), exist_ok=True)\n-        img.save(path, \"PNG\")\n+        expanded_path = os.path.expanduser(path)\n+        parent = os.path.dirname(expanded_path)\n+        if parent:\n+            os.makedirs(parent, exist_ok=True)\n+        img.save(expanded_path, \"PNG\")\n+        path = expanded_path\n \n     buf = io.BytesIO()\n     img.save(buf, format=\"PNG\")"
+  },
+  {
+   "filename": "npcpy/memory/knowledge_index.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -23,7 +23,9 @@\n \n \n def _ensure_index_db(db_path: str):\n-    os.makedirs(os.path.dirname(db_path), exist_ok=True)\n+    parent = os.path.dirname(db_path)\n+    if parent:\n+        os.makedirs(parent, exist_ok=True)\n     conn = sqlite3.connect(db_path)\n     conn.execute(\"\"\"\n         CREATE TABLE IF NOT EXISTS knowledge_files ("
+  },
+  {
+   "filename": "tests/test_bare_filename_paths.py",
+   "status": "added",
+   "additions": 55,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,55 @@\n+import os\n+from unittest.mock import patch\n+\n+from PIL import Image\n+\n+from npcpy.data.image import capture_screenshot\n+from npcpy.memory.knowledge_index import _ensure_index_db, upsert_directory, get_known_directories\n+\n+\n+def _fake_capture_linux(tmp_path):\n+    \"\"\"Patch subprocess.run in npcpy.data.image so capture_screenshot produces a 2x2 PNG.\"\"\"\n+    def fake_run(cmd, *args, **kwargs):\n+        class Res:\n+            returncode = 0\n+        if isinstance(cmd, list) and cmd and cmd[0] == \"which\":\n+            return Res()\n+        # cmd is [\"grim\", tmp] when full=True\n+        target = cmd[-1]\n+        Image.new(\"RGB\", (2, 2), color=\"blue\").save(target, \"PNG\")\n+        return Res()\n+    return fake_run\n+\n+\n+def test_capture_screenshot_bare_relative_filename(tmp_path, monkeypatch):\n+    monkeypatch.chdir(tmp_path)\n+    with patch(\"npcpy.data.image.platform.system\", return_value=\"Linux\"), \\\n+         patch(\"npcpy.data.image.subprocess.run\", side_effect=_fake_capture_linux(tmp_path)):\n+        result = capture_screenshot(path=\"shot.png\", full=True)\n+\n+    assert result is not None\n+    assert (tmp_path / \"shot.png\").exists()\n+    assert result[\"path\"] == \"shot.png\"\n+\n+\n+def test_capture_screenshot_tilde_path(tmp_path, monkeypatch):\n+    monkeypatch.setenv(\"HOME\", str(tmp_path))\n+    with patch(\"npcpy.data.image.platform.system\", return_value=\"Linux\"), \\\n+         patch(\"npcpy.data.image.subprocess.run\", side_effect=_fake_capture_linux(tmp_path)):\n+        result = capture_screenshot(path=\"~/shots/shot.png\", full=True)\n+\n+    expected = os.path.join(str(tmp_path), \"shots\", \"shot.png\")\n+    assert result is not None\n+    assert os.path.exists(expected)\n+    assert result[\"path\"] == expected\n+\n+\n+def test_ensure_index_db_bare_relative_filename(tmp_path, monkeypatch):\n+    monkeypatch.chdir(tmp_path)\n+    _ensure_index_db(\"knowledge.db\")\n+    assert (tmp_path / \"knowledge.db\").exists()\n+\n+    upsert_directory(\"knowledge.db\", str(tmp_path), memory_count=1, link_count=0)\n+    dirs = get_known_directories(\"knowledge.db\")\n+    assert len(dirs) == 1\n+    assert dirs[0][\"directory\"] == str(tmp_path)"
+  }
+ ],
+ "test_files": [
+  "tests/test_bare_filename_paths.py"
+ ]
+}

@@ -1,0 +1,41 @@
+{
+ "repo": "ThinkInAIXYZ/deepchat",
+ "number": 2845,
+ "url": "https://github.com/ThinkInAIXYZ/deepchat/pull/2845",
+ "title": "fix: decode child stdout chunks as full UTF-8",
+ "merged_at": "2026-12-28T01:57:04Z",
+ "files": [
+  {
+   "filename": "src/main/agent/shared/process/childProcessRegistry.ts",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 3,
+   "patch": "@@ -81,7 +81,7 @@ async function runAndCapture(\n   args: string[]\n ): Promise<{ code: number | null; stdout: string }> {\n   return await new Promise((resolve) => {\n-    let stdout = ''\n+    const stdoutChunks: Buffer[] = []\n     try {\n       const child = spawn(command, args, {\n         stdio: ['ignore', 'pipe', 'ignore'],\n@@ -91,10 +91,12 @@ async function runAndCapture(\n         ...(process.platform === 'win32' ? { windowsHide: true } : {})\n       })\n       child.stdout?.on('data', (chunk: Buffer | string) => {\n-        stdout += chunk.toString()\n+        stdoutChunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk)\n       })\n       child.on('error', () => resolve({ code: null, stdout: '' }))\n-      child.on('close', (code) => resolve({ code, stdout }))\n+      child.on('close', (code) =>\n+        resolve({ code, stdout: Buffer.concat(stdoutChunks).toString('utf8') })\n+      )\n     } catch {\n       resolve({ code: null, stdout: '' })\n     }"
+  },
+  {
+   "filename": "src/main/plugin/userPluginSource.ts",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 8,
+   "patch": "@@ -76,7 +76,7 @@ export async function snapshotPluginTree(\n   return hash.digest('hex')\n }\n \n-async function runGit(args: string[], cwd: string, signal: AbortSignal): Promise<string> {\n+export async function runGit(args: string[], cwd: string, signal: AbortSignal): Promise<string> {\n   signal.throwIfAborted()\n   return await new Promise((resolve, reject) => {\n     const child = spawn(\n@@ -107,7 +107,7 @@ async function runGit(args: string[], cwd: string, signal: AbortSignal): Promise\n         }\n       }\n     )\n-    let output = ''\n+    const outputChunks: Buffer[] = []\n     let bytes = 0\n     let settled = false\n     let checkingSize = false\n@@ -147,18 +147,20 @@ async function runGit(args: string[], cwd: string, signal: AbortSignal): Promise\n       signal.removeEventListener('abort', abort)\n       if (error) {\n         void terminateProcessTree(child, { graceMs: 100 }).finally(() => reject(error))\n-      } else resolve(output.trim())\n+      } else resolve(Buffer.concat(outputChunks).toString('utf8').trim())\n     }\n     const abort = () => finish(new Error('Plugin source operation cancelled'))\n     const timer = setTimeout(() => finish(new Error('Git operation timed out')), 60000)\n     signal.addEventListener('abort', abort, { once: true })\n-    child.stdout.on('data', (chunk: Buffer) => {\n-      bytes += chunk.length\n+    child.stdout.on('data', (chunk: Buffer | string) => {\n+      const buffer = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk\n+      bytes += buffer.length\n       if (bytes > 65536) finish(new Error('Git output exceeded its limit'))\n-      else output += chunk.toString('utf8')\n+      else outputChunks.push(buffer)\n     })\n-    child.stderr.on('data', (chunk: Buffer) => {\n-      bytes += chunk.length\n+    child.stderr.on('data', (chunk: Buffer | string) => {\n+      const buffer = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk\n+      bytes += buffer.length\n       if (bytes > 65536) finish(new Error('Git output exceeded its limit'))\n     })\n     child.on('error', (error) => finish(error))"
+  },
+  {
+   "filename": "test/main/agent/shared/process/childProcessRegistry.test.ts",
+   "status": "modified",
+   "additions": 49,
+   "deletions": 0,
+   "patch": "@@ -367,6 +367,55 @@ describe('ChildProcessRegistry', () => {\n     expect(terminate).not.toHaveBeenCalled()\n   })\n \n+  it('decodes multi-byte UTF-8 sequences split across stdout chunks during observation', async () => {\n+    const { EventEmitter } = await import('node:events')\n+    const startedAtMs = Date.parse('Mon Dec 22 10:00:00 2025 GMT')\n+    const commandLine = '/usr/bin/node /tmp/测试/app.js'\n+    const record = makeRecord({\n+      subsystem: 'mcp-stdio',\n+      pid: process.ppid,\n+      commandLine: ['/usr/bin/node', '/tmp/测试/app.js'],\n+      recordedAt: startedAtMs + 2_000,\n+      startedAtMs\n+    })\n+    writeRecord('mcp-stdio', record)\n+\n+    const payload =\n+      process.platform === 'win32'\n+        ? JSON.stringify({\n+            CommandLine: commandLine,\n+            CreationDate: new Date(startedAtMs).toISOString()\n+          })\n+        : `Mon Dec 22 10:00:00 2025 ${commandLine}\\n`\n+    const fullBuffer = Buffer.from(payload, 'utf8')\n+    const splitIndex = fullBuffer.indexOf(Buffer.from('测试', 'utf8')) + 1\n+\n+    vi.mocked(spawn).mockImplementationOnce(() => {\n+      const child = new EventEmitter() as ReturnType<typeof spawn>\n+      const stdout = new EventEmitter()\n+      Object.assign(child, { stdout })\n+      queueMicrotask(() => {\n+        stdout.emit('data', fullBuffer.subarray(0, splitIndex))\n+        stdout.emit('data', fullBuffer.subarray(splitIndex))\n+        child.emit('close', 0)\n+      })\n+      return child\n+    })\n+\n+    const splitChunkRegistry = new ChildProcessRegistry({\n+      rootDir,\n+      now: () => startedAtMs + 60_000,\n+      isAlive: (pid) => pid === record.pid,\n+      terminate,\n+      log: () => {}\n+    })\n+\n+    const result = await splitChunkRegistry.reapStale('mcp-stdio')\n+\n+    expect(result.reaped).toEqual([record.recordId])\n+    expect(terminate).toHaveBeenCalledWith(record.pid, expect.anything())\n+  })\n+\n   it('never terminates the current process', async () => {\n     const record = makeRecord({ pid: process.pid })\n     writeRecord('background-exec', record)"
+  },
+  {
+   "filename": "test/main/plugin/userPluginSource.test.ts",
+   "status": "added",
+   "additions": 38,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,38 @@\n+import { EventEmitter } from 'node:events'\n+import { afterEach, describe, expect, it, vi } from 'vitest'\n+\n+vi.mock('node:child_process', async (importOriginal) => {\n+  const actual = await importOriginal<typeof import('node:child_process')>()\n+  return { ...actual, spawn: vi.fn(actual.spawn) }\n+})\n+\n+import { spawn } from 'node:child_process'\n+import { runGit } from '@/plugin/userPluginSource'\n+\n+afterEach(() => {\n+  vi.restoreAllMocks()\n+})\n+\n+describe('runGit', () => {\n+  it('decodes multi-byte UTF-8 sequences split across stdout chunks', async () => {\n+    const expected = 'refs/heads/测试-branch'\n+    const fullBuffer = Buffer.from(`${expected}\\n`, 'utf8')\n+    const splitIndex = fullBuffer.indexOf(Buffer.from('测试', 'utf8')) + 1\n+\n+    vi.mocked(spawn).mockImplementationOnce(() => {\n+      const child = new EventEmitter() as ReturnType<typeof spawn>\n+      const stdout = new EventEmitter()\n+      const stderr = new EventEmitter()\n+      Object.assign(child, { stdout, stderr })\n+      queueMicrotask(() => {\n+        stdout.emit('data', fullBuffer.subarray(0, splitIndex))\n+        stdout.emit('data', fullBuffer.subarray(splitIndex))\n+        child.emit('close', 0)\n+      })\n+      return child\n+    })\n+\n+    const output = await runGit(['rev-parse', 'HEAD'], process.cwd(), new AbortController().signal)\n+    expect(output).toBe(expected)\n+  })\n+})"
+  }
+ ],
+ "test_files": [
+  "test/main/agent/shared/process/childProcessRegistry.test.ts",
+  "test/main/plugin/userPluginSource.test.ts"
+ ]
+}

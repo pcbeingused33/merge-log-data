@@ -1,0 +1,33 @@
+{
+ "repo": "EverMind-AI/Raven",
+ "number": 1639,
+ "url": "https://github.com/EverMind-AI/Raven/pull/1639",
+ "title": "fix(providers): surface message.refusal in AzureOpenAIProvider",
+ "merged_at": "2026-12-28T06:18:43Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -582,6 +582,11 @@ All notable changes to Raven are documented here.\n   such as `demo1` as o-series; a follow-up should consider a clearer\n   model-family check instead of boundary matching.\n \n+- `AzureOpenAIProvider._parse_response` now surfaces `message.refusal` as\n+  `content` (when `content` is empty) and sets `finish_reason=\"refusal\"`,\n+  matching the LiteLLM and OpenAI Responses providers instead of returning\n+  empty content with `finish_reason=\"stop\"`.\n+\n - A message containing U+2028, U+2029 or another Unicode line separator (common\n   in pasted text) no longer splits its record when trajectory tools read\n   `session.jsonl` and `spans.jsonl`: bug reports keep the message instead of"
+  },
+  {
+   "filename": "raven/providers/azure_openai_provider.py",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 4,
+   "patch": "@@ -320,12 +320,22 @@ def _parse_response(self, response: dict[str, Any]) -> LLMResponse:\n \n             reasoning_content = message.get(\"reasoning_content\") or None\n \n+            content = message.get(\"content\")\n+            # A choice that names none never said how it ended; ``stop`` here\n+            # made a cut reply read as a finished one.\n+            finish_reason = choice.get(\"finish_reason\") or \"unknown\"\n+            # Chat Completions carries a model refusal in ``message.refusal``\n+            # with ``content: null`` and ``finish_reason: \"stop\"``; surface it\n+            # the same way the LiteLLM and Responses paths do.\n+            refusal = message.get(\"refusal\")\n+            if isinstance(refusal, str) and refusal:\n+                content = content or refusal\n+                finish_reason = \"refusal\"\n+\n             return LLMResponse(\n-                content=message.get(\"content\"),\n+                content=content,\n                 tool_calls=tool_calls,\n-                # A choice that names none never said how it ended; ``stop`` here\n-                # made a cut reply read as a finished one.\n-                finish_reason=choice.get(\"finish_reason\") or \"unknown\",\n+                finish_reason=finish_reason,\n                 usage=usage,\n                 reasoning_content=reasoning_content,\n             )"
+  },
+  {
+   "filename": "tests/test_azure_openai_provider.py",
+   "status": "modified",
+   "additions": 57,
+   "deletions": 0,
+   "patch": "@@ -578,3 +578,60 @@ async def post(self, url: str, *, headers: dict[str, str], json: dict[str, Any])\n     assert response.finish_reason == \"stop\"\n     assert \"/deployments/gpt-6-eu/chat/completions\" in seen[\"url\"]\n     assert \"temperature\" not in seen[\"body\"]\n+\n+\n+def test_refusal_sets_content_and_finish_reason() -> None:\n+    \"\"\"Chat Completions returns a model refusal in ``message.refusal`` with\n+    ``content: null`` and ``finish_reason: \"stop\"``; surface the refusal text\n+    and mark ``finish_reason=\"refusal\"`` like LiteLLM and Responses.\"\"\"\n+    provider = AzureOpenAIProvider(api_key=\"k\", api_base=\"https://x.openai.azure.com\")\n+\n+    for content in (None, \"\"):\n+        response = provider._parse_response(\n+            {\n+                \"choices\": [\n+                    {\n+                        \"message\": {\"content\": content, \"refusal\": \"I cannot assist with that.\"},\n+                        \"finish_reason\": \"stop\",\n+                    }\n+                ]\n+            }\n+        )\n+        assert response.content == \"I cannot assist with that.\"\n+        assert response.finish_reason == \"refusal\"\n+\n+\n+def test_refusal_preserves_existing_content_and_marks_refusal() -> None:\n+    provider = AzureOpenAIProvider(api_key=\"k\", api_base=\"https://x.openai.azure.com\")\n+\n+    response = provider._parse_response(\n+        {\n+            \"choices\": [\n+                {\n+                    \"message\": {\"content\": \"Partial answer\", \"refusal\": \"Cannot continue.\"},\n+                    \"finish_reason\": \"stop\",\n+                }\n+            ]\n+        }\n+    )\n+\n+    assert response.content == \"Partial answer\"\n+    assert response.finish_reason == \"refusal\"\n+\n+\n+def test_empty_or_non_string_refusal_is_ignored() -> None:\n+    provider = AzureOpenAIProvider(api_key=\"k\", api_base=\"https://x.openai.azure.com\")\n+\n+    for refusal in (None, \"\", 123):\n+        response = provider._parse_response(\n+            {\n+                \"choices\": [\n+                    {\n+                        \"message\": {\"content\": \"hi\", \"refusal\": refusal},\n+                        \"finish_reason\": \"stop\",\n+                    }\n+                ]\n+            }\n+        )\n+        assert response.content == \"hi\"\n+        assert response.finish_reason == \"stop\""
+  }
+ ],
+ "test_files": [
+  "tests/test_azure_openai_provider.py"
+ ]
+}

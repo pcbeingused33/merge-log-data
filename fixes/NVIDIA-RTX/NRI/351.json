@@ -1,0 +1,38 @@
+{
+ "repo": "NVIDIA-RTX/NRI",
+ "number": 351,
+ "url": "https://github.com/NVIDIA-RTX/NRI/pull/351",
+ "title": "fix(vk): honor slice range in 3D color attachment views",
+ "merged_at": "2026-12-28T03:41:37Z",
+ "files": [
+  {
+   "filename": "Include/Extensions/NRIWrapperVK.h",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -83,7 +83,7 @@ NriStruct(TextureVKDesc) {\n     Nri(Dim_t) mipNum;\n     Nri(Dim_t) layerNum;\n     Nri(Sample_t) sampleNum;\n-    NriOptional VKFlags vkImageCreateFlags;             // \"VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT\" sets \"TextureUsageBits::SPARSE\"; sparse binding and aliasing are also required\n+    NriOptional VKFlags vkImageCreateFlags;             // \"VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT\" sets \"TextureUsageBits::SPARSE\"; sparse binding and aliasing are also required. \"VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT\" is needed to select slices of a 3D texture in \"COLOR_ATTACHMENT\" views\n };\n \n // The wrapper borrows native objects. Release NRI views and the wrapper before replacing those objects."
+  },
+  {
+   "filename": "Source/VK/DescriptorVK.hpp",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -275,6 +275,13 @@ Result DescriptorVK::Create(const TextureViewDesc& textureViewDesc) {\n     createInfo.components.b = GetComponentSwizzle(textureViewDescFixed.components.b);\n     createInfo.components.a = GetComponentSwizzle(textureViewDescFixed.components.a);\n \n+    // 3D views can't select slices, so expose them as layers if the image allows it\n+    if (textureDesc.type == TextureType::TEXTURE_3D && textureViewDescFixed.type == TextureView::COLOR_ATTACHMENT && textureVK.Is2DArrayCompatible()) {\n+        createInfo.viewType = sliceNum > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;\n+        createInfo.subresourceRange.baseArrayLayer = textureViewDescFixed.sliceOffset;\n+        createInfo.subresourceRange.layerCount = sliceNum;\n+    }\n+\n     const auto& vk = m_Device.GetDispatchTable();\n     VkResult vkResult = vk.CreateImageView(m_Device, &createInfo, m_Device.GetVkAllocationCallbacks(), &m_View.image);\n     NRI_RETURN_ON_BAD_VKRESULT(&m_Device, vkResult, \"vkCreateImageView\");"
+  },
+  {
+   "filename": "Source/VK/TextureVK.h",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -25,6 +25,10 @@ struct TextureVK final : public DebugNameBase {\n         return m_IsConcurrent;\n     }\n \n+    inline bool Is2DArrayCompatible() const {\n+        return m_Is2DArrayCompatible;\n+    }\n+\n     inline Dim_t GetSize(Dim_t dimensionIndex, Dim_t mip = 0) const {\n         return GetDimension(GraphicsAPI::VK, m_Desc, dimensionIndex, mip);\n     }\n@@ -68,6 +72,7 @@ struct TextureVK final : public DebugNameBase {\n     mutable void* m_SharedHandle = nullptr; // Win32: the one export of \"m_SharedMemory\", duplicated for each \"GetSharedHandle\"\n     bool m_OwnsNativeObjects = true;\n     bool m_IsConcurrent = false; // TODO: sharing mode is unknown for wrapped images\n+    bool m_Is2DArrayCompatible = false;\n };\n \n } // namespace nri"
+  },
+  {
+   "filename": "Source/VK/TextureVK.hpp",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -22,6 +22,7 @@ Result TextureVK::Create(const TextureDesc& textureDesc) {\n     VkImageCreateInfo info = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};\n     m_Device.FillCreateInfo(m_Desc, info);\n     m_IsConcurrent = info.sharingMode == VK_SHARING_MODE_CONCURRENT;\n+    m_Is2DArrayCompatible = (info.flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0;\n \n     VideoResourceProfileListVK videoProfiles = {};\n     m_Device.AppendVideoProfileList(m_Desc, info, videoProfiles);\n@@ -131,6 +132,7 @@ Result TextureVK::Create(const TextureVKDesc& textureVKDesc) {\n \n     m_OwnsNativeObjects = false;\n     m_Handle = (VkImage)textureVKDesc.vkImage;\n+    m_Is2DArrayCompatible = (textureVKDesc.vkImageCreateFlags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0;\n \n     if (textureVKDesc.vkImageCreateFlags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) {\n         m_Desc.usage |= TextureUsageBits::SPARSE;"
+  }
+ ],
+ "test_files": []
+}

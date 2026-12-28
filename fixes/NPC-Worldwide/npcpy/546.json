@@ -1,0 +1,26 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 546,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/546",
+ "title": "fix(audio): validate fmt chunk bounds and RIFF alignment in wav_to_pcm16",
+ "merged_at": "2026-12-28T00:20:48Z",
+ "files": [
+  {
+   "filename": "npcpy/gen/audio_gen.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 2,
+   "patch": "@@ -969,16 +969,18 @@ def wav_to_pcm16(wav_data: bytes) -> tuple:\n \n     pos = 12\n     sample_rate = 24000\n-    while pos < len(wav_data) - 8:\n+    while pos + 8 <= len(wav_data):\n         chunk_id = wav_data[pos:pos+4]\n         chunk_size = struct.unpack('<I', wav_data[pos+4:pos+8])[0]\n \n         if chunk_id == b'fmt ':\n+            if chunk_size < 8 or pos + 16 > len(wav_data):\n+                raise ValueError(\"Invalid or truncated WAV fmt chunk\")\n             sample_rate = struct.unpack('<I', wav_data[pos+12:pos+16])[0]\n         elif chunk_id == b'data':\n             return wav_data[pos+8:pos+8+chunk_size], sample_rate\n \n-        pos += 8 + chunk_size\n+        pos += 8 + chunk_size + (chunk_size & 1)\n \n     raise ValueError(\"No data chunk found in WAV\")\n "
+  },
+  {
+   "filename": "tests/test_wav_to_pcm16.py",
+   "status": "added",
+   "additions": 87,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,87 @@\n+import struct\n+\n+import pytest\n+from npcpy.gen.audio_gen import pcm16_to_wav, wav_to_pcm16\n+\n+\n+def test_wav_to_pcm16_roundtrip():\n+    pcm = b\"\\x01\\x02\\x03\\x04\" * 10\n+    wav = pcm16_to_wav(pcm, sample_rate=16000, channels=1)\n+    out_pcm, rate = wav_to_pcm16(wav)\n+    assert out_pcm == pcm\n+    assert rate == 16000\n+\n+\n+def test_wav_to_pcm16_truncated_fmt_chunk_raises_value_error():\n+    # RIFF header (12 bytes) + 'fmt ' header (8 bytes) + only 4 bytes of fmt payload (need >= 8 for sample_rate)\n+    wav = (\n+        b\"RIFF\"\n+        + struct.pack(\"<I\", 16)\n+        + b\"WAVE\"\n+        + b\"fmt \"\n+        + struct.pack(\"<I\", 16)\n+        + b\"\\x01\\x00\\x01\\x00\"\n+    )\n+    with pytest.raises(ValueError, match=\"Invalid|Truncated|WAV|fmt\"):\n+        wav_to_pcm16(wav)\n+\n+\n+def test_wav_to_pcm16_undersized_fmt_chunk_raises_value_error():\n+    # 'fmt ' chunk declaring size 4 (< 8 bytes needed to contain sample_rate), followed by 'data'\n+    wav = (\n+        b\"RIFF\"\n+        + struct.pack(\"<I\", 24)\n+        + b\"WAVE\"\n+        + b\"fmt \"\n+        + struct.pack(\"<I\", 4)\n+        + b\"\\x01\\x00\\x01\\x00\"\n+        + b\"data\"\n+        + struct.pack(\"<I\", 4)\n+        + b\"\\x00\\x00\\x00\\x00\"\n+    )\n+    with pytest.raises(ValueError, match=\"Invalid|Truncated|WAV|fmt\"):\n+        wav_to_pcm16(wav)\n+\n+\n+def test_wav_to_pcm16_odd_sized_chunk_padding():\n+    # RIFF chunks with odd sizes are padded with 1 extra byte\n+    junk_payload = b\"abc\"  # 3 bytes (odd) + 1 pad byte\n+    fmt_payload = struct.pack(\"<HHIIHH\", 1, 1, 22050, 44100, 2, 16)\n+    pcm = b\"\\x10\\x20\\x30\\x40\"\n+    body = (\n+        b\"WAVE\"\n+        + b\"JUNK\"\n+        + struct.pack(\"<I\", len(junk_payload))\n+        + junk_payload\n+        + b\"\\x00\"\n+        + b\"fmt \"\n+        + struct.pack(\"<I\", len(fmt_payload))\n+        + fmt_payload\n+        + b\"data\"\n+        + struct.pack(\"<I\", len(pcm))\n+        + pcm\n+    )\n+    wav = b\"RIFF\" + struct.pack(\"<I\", len(body)) + body\n+    out_pcm, rate = wav_to_pcm16(wav)\n+    assert out_pcm == pcm\n+    assert rate == 22050\n+\n+\n+def test_wav_to_pcm16_empty_data_chunk_at_eof():\n+    wav = pcm16_to_wav(b\"\", sample_rate=8000, channels=1)\n+    out_pcm, rate = wav_to_pcm16(wav)\n+    assert out_pcm == b\"\"\n+    assert rate == 8000\n+\n+\n+def test_wav_to_pcm16_invalid_header_raises_value_error():\n+    with pytest.raises(ValueError, match=\"Invalid WAV\"):\n+        wav_to_pcm16(b\"not a wav\")\n+\n+\n+def test_wav_to_pcm16_missing_data_chunk_raises_value_error():\n+    fmt_payload = struct.pack(\"<HHIIHH\", 1, 1, 16000, 32000, 2, 16)\n+    body = b\"WAVE\" + b\"fmt \" + struct.pack(\"<I\", len(fmt_payload)) + fmt_payload\n+    wav = b\"RIFF\" + struct.pack(\"<I\", len(body)) + body\n+    with pytest.raises(ValueError, match=\"No data chunk\"):\n+        wav_to_pcm16(wav)"
+  }
+ ],
+ "test_files": [
+  "tests/test_wav_to_pcm16.py"
+ ]
+}

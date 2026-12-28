@@ -1,0 +1,33 @@
+{
+ "repo": "activeagents/activeagent",
+ "number": 830,
+ "url": "https://github.com/activeagents/activeagent/pull/830",
+ "title": "fix(openai): guard blank and Hash tool call arguments before JSON.parse",
+ "merged_at": "2026-12-28T02:03:26Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n \n ### Fixed\n \n+- **OpenAI-family providers handle blank and Hash tool call arguments** (`activeagent`). `ActiveAgent::Providers::OpenAI::Base#process_tool_call_function` now treats empty or whitespace-only argument strings as `{}` and deeply symbolizes already-parsed `Hash` arguments instead of raising `JSON::ParserError` or `TypeError`.\n - `ActionAgent::SandboxRunJob#execute_with_ollama` now reads `OLLAMA_HOST` as a fallback to `OLLAMA_URL` and normalizes scheme-less hosts, trailing slashes, and `/v1` suffixes via `ActiveAgent::Providers::Ollama::Cloud`.\n - **Subclass `generate_with` and `embed_with` provider switches isolate options and credentials** (`activeagent`). When a subclass switches to a different provider class, parent `prompt_options` or `embed_options` are no longer carried over. When a subclass selects a same-class configured connection that defines its own endpoint or credential options, inherited connection options are dropped so parent inline credentials are not sent to the selected endpoint.\n - **Dashboard queries run on MySQL through Trilogy** (`actionagent`)."
+  },
+  {
+   "filename": "lib/active_agent/providers/open_ai/_base.rb",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 1,
+   "patch": "@@ -47,12 +47,25 @@ def client\n         #   # => calls tools_function.call(\"get_weather\", location: \"NYC\")\n         def process_tool_call_function(api_function_call)\n           name   = api_function_call[:name]\n-          kwargs = JSON.parse(api_function_call[:arguments], symbolize_names: true) if api_function_call[:arguments]\n+          kwargs = parse_tool_call_function_arguments(api_function_call[:arguments])\n \n           instrument(\"tool_call.active_agent\", tool_name: name) do\n             call_tool_function(name, **kwargs)\n           end\n         end\n+\n+        private\n+\n+        def parse_tool_call_function_arguments(arguments)\n+          case arguments\n+          when Hash\n+            arguments.deep_symbolize_keys\n+          when String\n+            arguments.blank? ? {} : (JSON.parse(arguments, symbolize_names: true) || {})\n+          else\n+            {}\n+          end\n+        end\n       end\n     end\n   end"
+  },
+  {
+   "filename": "test/providers/open_ai/base_test.rb",
+   "status": "added",
+   "additions": 70,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,70 @@\n+# frozen_string_literal: true\n+\n+require \"test_helper\"\n+\n+begin\n+  require \"openai\"\n+rescue LoadError\n+  puts \"OpenAI gem not available, skipping OpenAI Base provider tests\"\n+  return\n+end\n+\n+require_relative \"../../../lib/active_agent/providers/open_ai/chat_provider\"\n+\n+module Providers\n+  module OpenAI\n+    class BaseTest < ActiveSupport::TestCase\n+      setup do\n+        @calls = []\n+        @provider = ActiveAgent::Providers::OpenAI::ChatProvider.new(\n+          tools_function: ->(name, **kwargs) {\n+            @calls << [ name, kwargs ]\n+            \"ok\"\n+          }\n+        )\n+      end\n+\n+      test \"process_tool_call_function parses JSON string arguments\" do\n+        result = @provider.send(:process_tool_call_function, { name: \"get_weather\", arguments: '{\"location\":\"NYC\",\"units\":\"celsius\"}' })\n+\n+        assert_equal \"ok\", result\n+        assert_equal [ [ \"get_weather\", { location: \"NYC\", units: \"celsius\" } ] ], @calls\n+      end\n+\n+      test \"process_tool_call_function handles empty string arguments\" do\n+        result = @provider.send(:process_tool_call_function, { name: \"current_time\", arguments: \"\" })\n+\n+        assert_equal \"ok\", result\n+        assert_equal [ [ \"current_time\", {} ] ], @calls\n+      end\n+\n+      test \"process_tool_call_function handles whitespace-only string arguments\" do\n+        result = @provider.send(:process_tool_call_function, { name: \"current_time\", arguments: \"   \" })\n+\n+        assert_equal \"ok\", result\n+        assert_equal [ [ \"current_time\", {} ] ], @calls\n+      end\n+\n+      test \"process_tool_call_function handles nil arguments\" do\n+        result = @provider.send(:process_tool_call_function, { name: \"current_time\", arguments: nil })\n+\n+        assert_equal \"ok\", result\n+        assert_equal [ [ \"current_time\", {} ] ], @calls\n+      end\n+\n+      test \"process_tool_call_function handles Hash arguments\" do\n+        result = @provider.send(:process_tool_call_function, { name: \"get_weather\", arguments: { \"location\" => \"NYC\", \"options\" => { \"units\" => \"celsius\" } } })\n+\n+        assert_equal \"ok\", result\n+        assert_equal [ [ \"get_weather\", { location: \"NYC\", options: { units: \"celsius\" } } ] ], @calls\n+      end\n+\n+      test \"process_tool_call_function handles JSON null arguments\" do\n+        result = @provider.send(:process_tool_call_function, { name: \"current_time\", arguments: \"null\" })\n+\n+        assert_equal \"ok\", result\n+        assert_equal [ [ \"current_time\", {} ] ], @calls\n+      end\n+    end\n+  end\n+end"
+  }
+ ],
+ "test_files": [
+  "test/providers/open_ai/base_test.rb"
+ ]
+}

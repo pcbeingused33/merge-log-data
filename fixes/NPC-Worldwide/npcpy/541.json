@@ -1,0 +1,26 @@
+{
+ "repo": "NPC-Worldwide/npcpy",
+ "number": 541,
+ "url": "https://github.com/NPC-Worldwide/npcpy/pull/541",
+ "title": "fix(ollama): tolerate invalid or non-positive OLLAMA_NUM_CTX",
+ "merged_at": "2026-12-28T01:32:11Z",
+ "files": [
+  {
+   "filename": "npcpy/gen/response.py",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 2,
+   "patch": "@@ -519,8 +519,17 @@ def get_ollama_response(\n \n     options = {}\n \n-    num_ctx = int(os.environ.get(\"OLLAMA_NUM_CTX\", 0)) or kwargs.pop(\"num_ctx\", 32768)\n-    options[\"num_ctx\"] = num_ctx\n+    kw_num_ctx = kwargs.pop(\"num_ctx\", None)\n+    env_num_ctx = 0\n+    env_ctx = os.environ.get(\"OLLAMA_NUM_CTX\")\n+    if env_ctx:\n+        try:\n+            env_val = int(env_ctx)\n+            if env_val > 0:\n+                env_num_ctx = env_val\n+        except ValueError:\n+            pass\n+    options[\"num_ctx\"] = kw_num_ctx or env_num_ctx or 32768\n \n     image_paths = []\n     if images:"
+  },
+  {
+   "filename": "tests/test_ollama_num_ctx.py",
+   "status": "added",
+   "additions": 72,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,72 @@\n+\"\"\"OLLAMA_NUM_CTX parsing in get_ollama_response must tolerate non-numeric values.\"\"\"\n+\n+from typing import ClassVar\n+\n+import pytest\n+\n+from npcpy.gen import response as response_module\n+\n+\n+class _FakeClient:\n+    calls: ClassVar[list] = []\n+\n+    def __init__(self, **kwargs):\n+        pass\n+\n+    def chat(self, **kwargs):\n+        type(self).calls.append(kwargs)\n+        return {\"message\": {\"role\": \"assistant\", \"content\": \"ok\"}}\n+\n+\n+@pytest.fixture\n+def fake_ollama(monkeypatch):\n+    _FakeClient.calls = []\n+\n+    class _FakeOllama:\n+        Client = _FakeClient\n+\n+    monkeypatch.setattr(response_module, \"ollama\", _FakeOllama)\n+    monkeypatch.setattr(response_module, \"HAS_OLLAMA\", True)\n+    return _FakeClient\n+\n+\n+def _call_options(fake, **kwargs):\n+    response_module.get_ollama_response(\n+        prompt=\"hi\", model=\"llama3.2:latest\", messages=[], **kwargs\n+    )\n+    return fake.calls[-1][\"options\"]\n+\n+\n+@pytest.mark.parametrize(\"raw_value\", [\"\", \"   \", \"32k\", \"auto\", \"0\", \"-1024\"])\n+def test_invalid_or_non_positive_env_num_ctx_falls_back_to_default(\n+    fake_ollama, monkeypatch, raw_value\n+):\n+    monkeypatch.setenv(\"OLLAMA_NUM_CTX\", raw_value)\n+\n+    options = _call_options(fake_ollama)\n+\n+    assert options[\"num_ctx\"] == 32768\n+\n+\n+@pytest.mark.parametrize(\"raw_value\", [\"\", \"invalid\", \"0\"])\n+def test_invalid_env_num_ctx_falls_back_to_kwarg(fake_ollama, monkeypatch, raw_value):\n+    monkeypatch.setenv(\"OLLAMA_NUM_CTX\", raw_value)\n+\n+    options = _call_options(fake_ollama, num_ctx=4096)\n+\n+    assert options[\"num_ctx\"] == 4096\n+\n+\n+def test_valid_env_num_ctx_overrides_default_and_kwarg(fake_ollama, monkeypatch):\n+    monkeypatch.setenv(\"OLLAMA_NUM_CTX\", \"8192\")\n+\n+    options = _call_options(fake_ollama, num_ctx=4096)\n+\n+    assert options[\"num_ctx\"] == 8192\n+\n+\n+def test_unset_env_num_ctx_uses_kwarg_or_default(fake_ollama, monkeypatch):\n+    monkeypatch.delenv(\"OLLAMA_NUM_CTX\", raising=False)\n+\n+    assert _call_options(fake_ollama)[\"num_ctx\"] == 32768\n+    assert _call_options(fake_ollama, num_ctx=16384)[\"num_ctx\"] == 16384"
+  }
+ ],
+ "test_files": [
+  "tests/test_ollama_num_ctx.py"
+ ]
+}

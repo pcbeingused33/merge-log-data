@@ -1,0 +1,26 @@
+{
+ "repo": "aurelio-labs/semantic-router",
+ "number": 911,
+ "url": "https://github.com/aurelio-labs/semantic-router/pull/911",
+ "title": "fix: count empty and default Pinecone namespaces",
+ "merged_at": "2026-12-28T05:20:32Z",
+ "files": [
+  {
+   "filename": "semantic_router/index/pinecone.py",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 14,
+   "patch": "@@ -823,7 +823,7 @@ def describe(self) -> IndexConfig:\n             return IndexConfig(\n                 type=self.type,\n                 dimensions=stats[\"dimension\"],\n-                vectors=stats[\"namespaces\"][self.namespace][\"vector_count\"],\n+                vectors=self._vector_count(stats),\n             )\n         else:\n             return IndexConfig(\n@@ -1428,6 +1428,21 @@ async def _async_fetch_metadata(\n             id: getattr(vec, \"metadata\", None) or {} for id, vec in data.vectors.items()\n         }\n \n+    def _vector_count(self, stats) -> int:\n+        \"\"\"The number of vectors in the index's namespace.\n+\n+        Pinecone reports the default namespace as \"\" and leaves out namespaces that\n+        hold no vectors, or the whole map when none do.\n+\n+        :param stats: The response of describe_index_stats.\n+        :return: The number of vectors in the namespace.\n+        :rtype: int\n+        \"\"\"\n+        if not stats or \"namespaces\" not in stats:\n+            return 0\n+        namespace_stats = stats[\"namespaces\"].get(self.namespace or \"\")\n+        return namespace_stats[\"vector_count\"] if namespace_stats else 0\n+\n     def __len__(self):\n         \"\"\"Returns the total number of vectors in the index. If the index is not initialized\n         returns 0.\n@@ -1438,13 +1453,7 @@ def __len__(self):\n         if self.index is None:\n             logger.warning(\"Index is not initialized, returning 0\")\n             return 0\n-        namespace_stats = self.index.describe_index_stats()[\"namespaces\"].get(\n-            self.namespace\n-        )\n-        if namespace_stats:\n-            return namespace_stats[\"vector_count\"]\n-        else:\n-            return 0\n+        return self._vector_count(self.index.describe_index_stats())\n \n     async def alen(self):\n         \"\"\"Async version of __len__. Returns the total number of vectors in the index.\n@@ -1457,12 +1466,7 @@ async def alen(self):\n             logger.warning(\"Index is not ready, returning 0\")\n             return 0\n \n-        namespace_stats = await self._async_describe_index_stats()\n-        if namespace_stats and \"namespaces\" in namespace_stats:\n-            ns_stats = namespace_stats[\"namespaces\"].get(self.namespace)\n-            if ns_stats:\n-                return ns_stats[\"vector_count\"]\n-        return 0\n+        return self._vector_count(await self._async_describe_index_stats())\n \n     async def _async_describe_index_stats(self):\n         \"\"\"Async version of describe_index_stats."
+  },
+  {
+   "filename": "tests/unit/test_pinecone_index.py",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 0,
+   "patch": "@@ -264,3 +264,34 @@ async def test_aquery_scores_by_the_metric_of_the_index(listed, dimensions, host\n \n     assert got.tolist() == [1.0, 0.25]\n     assert utterances == [\"a\", \"b\"]\n+\n+\n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\n+    \"namespace, namespaces, count\",\n+    [\n+        (\"\", None, 0),\n+        (\"\", {}, 0),\n+        (\"a\", {\"b\": {\"vector_count\": 2}}, 0),\n+        (\"a\", {\"a\": {\"vector_count\": 1}, \"b\": {\"vector_count\": 2}}, 1),\n+        (None, {}, 0),\n+        (None, {\"\": {\"vector_count\": 3}, \"b\": {\"vector_count\": 2}}, 3),\n+    ],\n+)\n+async def test_counts_the_vectors_of_the_namespace(namespace, namespaces, count):\n+    stats = {\"dimension\": 3}\n+    if namespaces is not None:\n+        stats[\"namespaces\"] = namespaces\n+    idx = PineconeIndex.model_construct(namespace=namespace)\n+    idx.index = MagicMock()\n+    idx.index.describe_index_stats.return_value = stats\n+\n+    assert len(idx) == count\n+    assert idx.describe().vectors == count\n+    with (\n+        patch.object(PineconeIndex, \"ais_ready\", AsyncMock(return_value=True)),\n+        patch.object(\n+            PineconeIndex, \"_async_describe_index_stats\", AsyncMock(return_value=stats)\n+        ),\n+    ):\n+        assert await idx.alen() == count"
+  }
+ ],
+ "test_files": [
+  "tests/unit/test_pinecone_index.py"
+ ]
+}

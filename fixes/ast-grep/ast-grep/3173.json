@@ -1,0 +1,31 @@
+{
+ "repo": "ast-grep/ast-grep",
+ "number": 3173,
+ "url": "https://github.com/ast-grep/ast-grep/pull/3173",
+ "title": "fix(config): detect cyclic utility through nthChild.ofRule",
+ "merged_at": "2026-12-28T02:06:44Z",
+ "files": [
+  {
+   "filename": "crates/config/src/rule/deserialize_env.rs",
+   "status": "modified",
+   "additions": 53,
+   "deletions": 4,
+   "patch": "@@ -2,7 +2,9 @@ use super::parameterized_util::{validate_utility_arguments, validate_utility_id}\n use super::referent_rule::{GlobalRules, ReferentRuleError, RuleRegistration};\n use crate::check_var::CheckHint;\n use crate::maybe::Maybe;\n-use crate::rule::{self, Rule, RuleSerializeError, SerializableMatches, SerializableRule};\n+use crate::rule::{\n+  self, Rule, RuleSerializeError, SerializableMatches, SerializableNthChild, SerializableRule,\n+};\n use crate::rule_core::{RuleCoreError, SerializableRuleCore};\n use crate::transform::Trans;\n use ast_grep_core::meta_var::MetaVariable;\n@@ -161,9 +163,9 @@ fn visit_dependent_rule_ids_with_params<'a, T: DependentRule>(\n   sort: &mut TopologicalSort<'a, T>,\n   params: Option<&[String]>,\n ) -> OrderResult<()> {\n-  // Only traverse composite rules (matches/all/any/not). Relational sub-rules\n-  // (has/inside/precedes/follows) are intentionally skipped because they will\n-  // not introduce recursion.\n+  // Only traverse rules that apply to the same node (matches/all/any/not and\n+  // nthChild's ofRule). Relational sub-rules (has/inside/precedes/follows) are\n+  // intentionally skipped because they will not introduce recursion.\n   if let Maybe::Present(matches) = &rule.matches {\n     match matches {\n       SerializableMatches::Id(id) => {\n@@ -194,6 +196,13 @@ fn visit_dependent_rule_ids_with_params<'a, T: DependentRule>(\n   if let Maybe::Present(not) = &rule.not {\n     visit_dependent_rule_ids_with_params(not, sort, params)?;\n   }\n+  if let Maybe::Present(SerializableNthChild::Complex {\n+    of_rule: Some(of_rule),\n+    ..\n+  }) = &rule.nth_child\n+  {\n+    visit_dependent_rule_ids_with_params(of_rule, sort, params)?;\n+  }\n   Ok(())\n }\n \n@@ -399,6 +408,46 @@ local-rule-b:\n     Ok(())\n   }\n \n+  #[test]\n+  fn test_cyclic_nth_child_of_rule() {\n+    let utils = from_str(\n+      \"\n+local-rule-a:\n+  nthChild: {position: 1, ofRule: {matches: local-rule-b}}\n+local-rule-b:\n+  matches: local-rule-a\",\n+    )\n+    .expect(\"failed to parse utils\");\n+    let ret = DeserializeEnv::new(TypeScript::Tsx).with_utils(&utils);\n+    assert!(matches!(\n+      ret,\n+      Err(RuleSerializeError::MatchesReference(\n+        ReferentRuleError::CyclicRule(_)\n+      ))\n+    ));\n+  }\n+\n+  #[test]\n+  fn test_global_cyclic_nth_child_of_rule() {\n+    let globals: Vec<SerializableGlobalRule<TypeScript>> = from_str(\n+      r\"\n+- id: self-ref\n+  language: Tsx\n+  rule:\n+    kind: number\n+    nthChild: {position: 1, ofRule: {matches: self-ref}}\n+\",\n+    )\n+    .expect(\"failed to parse globals\");\n+    let ret = DeserializeEnv::parse_global_utils(globals);\n+    assert!(matches!(\n+      ret,\n+      Err(RuleCoreError::Rule(RuleSerializeError::MatchesReference(\n+        ReferentRuleError::CyclicRule(_)\n+      )))\n+    ));\n+  }\n+\n   #[test]\n   fn test_local_utils_reject_reserved_id_chars() {\n     let utils = from_str("
+  },
+  {
+   "filename": "crates/config/src/rule/mod.rs",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -251,6 +251,7 @@ impl Rule {\n       Rule::Any(any) => any.inner().iter().any(|r| r.check_cyclic(id)),\n       Rule::Not(not) => not.inner().check_cyclic(id),\n       Rule::Matches(rule) => rule.check_cyclic(id),\n+      Rule::NthChild(n) => n.check_cyclic(id),\n       _ => false,\n     }\n   }"
+  },
+  {
+   "filename": "crates/config/src/rule/nth_child.rs",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -280,6 +280,10 @@ impl NthChild {\n     }\n   }\n \n+  pub(crate) fn check_cyclic(&self, id: &str) -> bool {\n+    self.of_rule.as_ref().is_some_and(|r| r.check_cyclic(id))\n+  }\n+\n   pub fn verify_util(&self) -> Result<(), RuleSerializeError> {\n     if let Some(rule) = &self.of_rule {\n       rule.verify_util()"
+  }
+ ],
+ "test_files": []
+}

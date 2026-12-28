@@ -1,0 +1,97 @@
+{
+ "repo": "logto-io/logto",
+ "number": 10394,
+ "url": "https://github.com/logto-io/logto/pull/10394",
+ "title": "fix(connector): send non-GSM-7 messages as unicode in vonage and gatewayapi sms",
+ "merged_at": "2026-12-28T06:44:12Z",
+ "files": [
+  {
+   "filename": ".changeset/sms-connectors-unicode.md",
+   "status": "added",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,6 @@\n+---\n+\"@logto/connector-vonage-sms\": patch\n+\"@logto/connector-gatewayapi-sms\": patch\n+---\n+\n+send SMS messages with characters outside the GSM-7 character set, such as Chinese or Arabic, as Unicode"
+  },
+  {
+   "filename": "packages/connectors/connector-gatewayapi-sms/src/index.test.ts",
+   "status": "modified",
+   "additions": 56,
+   "deletions": 0,
+   "patch": "@@ -1,10 +1,66 @@\n+import nock from 'nock';\n+\n+import { TemplateType } from '@logto/connector-kit';\n+\n import createConnector from './index.js';\n import { mockedConfig } from './mock.js';\n \n const getConfig = vi.fn().mockResolvedValue(mockedConfig);\n \n+/** Send a message with the given template content and return the request body. */\n+const sendAndGetBody = async (content: string): Promise<unknown> => {\n+  const onRequest = vi.fn();\n+  nock('https://gatewayapi.com')\n+    .post('/rest/mtsms', (body) => {\n+      onRequest(body);\n+      return true;\n+    })\n+    .reply(200, { ids: [1] });\n+\n+  const { sendMessage } = await createConnector({ getConfig });\n+  await sendMessage(\n+    { to: '13800138000', type: TemplateType.SignIn, payload: { code: '1234' } },\n+    { ...mockedConfig, templates: mockedConfig.templates.map((item) => ({ ...item, content })) }\n+  );\n+\n+  expect(onRequest).toHaveBeenCalledTimes(1);\n+  return onRequest.mock.calls[0]?.[0];\n+};\n+\n describe('GatewayAPI SMS connector', () => {\n+  beforeAll(() => {\n+    nock.disableNetConnect();\n+  });\n+\n+  afterEach(() => {\n+    nock.cleanAll();\n+  });\n+\n+  afterAll(() => {\n+    nock.enableNetConnect();\n+  });\n+\n   it('init without throwing errors', async () => {\n     await expect(createConnector({ getConfig })).resolves.not.toThrow();\n   });\n+\n+  it.each(['Your code is {{code}}.', 'Dein Code für [Größe] ~ 5 €: {{code}}\\n'])(\n+    'should use the default encoding for GSM-7 text: %s',\n+    async (content) => {\n+      const body = await sendAndGetBody(content);\n+\n+      expect(body).toMatchObject({ message: content.replace('{{code}}', '1234') });\n+      expect(body).not.toHaveProperty('encoding');\n+    }\n+  );\n+\n+  it.each(['您的验证码是 {{code}}', 'رمز التحقق الخاص بك هو {{code}}', 'Tu código es {{code}}'])(\n+    'should request UCS2 for text outside GSM-7: %s',\n+    async (content) => {\n+      await expect(sendAndGetBody(content)).resolves.toMatchObject({\n+        message: content.replace('{{code}}', '1234'),\n+        encoding: 'UCS2',\n+      });\n+    }\n+  );\n });"
+  },
+  {
+   "filename": "packages/connectors/connector-gatewayapi-sms/src/index.ts",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -18,6 +18,7 @@ import {\n \n import { defaultMetadata } from './constant.js';\n import { gatewayApiSmsConfigGuard, type GatewayApiSmsPayload } from './types.js';\n+import { isGsm7Text } from './utils.js';\n \n const sendMessage =\n   (getConfig: GetConnectorConfig): SendMessageFunction =>\n@@ -37,10 +38,13 @@ const sendMessage =\n     );\n \n     const encodedAuth = Buffer.from(`${apiToken}:`).toString('base64');\n+    const message = replaceSendMessageHandlebars(template.content, payload);\n     const body: GatewayApiSmsPayload = {\n       sender,\n-      message: replaceSendMessageHandlebars(template.content, payload),\n+      message,\n       recipients: [{ msisdn: to }],\n+      // GatewayAPI defaults to `UTF8`, which is sent as GSM-7\n+      ...(!isGsm7Text(message) && { encoding: 'UCS2' }),\n     };\n \n     try {"
+  },
+  {
+   "filename": "packages/connectors/connector-gatewayapi-sms/src/mock.ts",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 0,
+   "patch": "@@ -9,6 +9,18 @@ export const mockedConfig: GatewayApiSmsConfig = {\n   apiToken: mockedApiToken,\n   sender: mockedSender,\n   templates: [\n+    {\n+      usageType: 'Register',\n+      content: 'Your register code is {{code}}.',\n+    },\n+    {\n+      usageType: 'SignIn',\n+      content: 'Your sign-in code is {{code}}.',\n+    },\n+    {\n+      usageType: 'ForgotPassword',\n+      content: 'Your password reset code is {{code}}.',\n+    },\n     {\n       usageType: 'Generic',\n       content: 'This is for testing purposes only. Your verification code is {{code}}.',"
+  },
+  {
+   "filename": "packages/connectors/connector-gatewayapi-sms/src/types.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -36,4 +36,5 @@ export type GatewayApiSmsPayload = {\n   sender: string;\n   message: string;\n   recipients: Array<{ msisdn: string }>;\n+  encoding?: 'UCS2';\n };"
+  },
+  {
+   "filename": "packages/connectors/connector-gatewayapi-sms/src/utils.ts",
+   "status": "added",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,8 @@\n+/**\n+ * The characters of the GSM 03.38 basic character set and its extension table.\n+ */\n+const gsm7Regex =\n+  /^[\\w\\n\\f\\r !\"#$%&'()*+,./:;<=>?@[\\\\\\]^{|}~¡£¤¥§¿ÄÅÆÇÉÑÖØÜßàäåæèéìñòöøùüΓΔΘΛΞΠΣΦΨΩ€-]*$/;\n+\n+/** Check whether the text can be sent with the GSM-7 encoding without losing characters. */\n+export const isGsm7Text = (text: string) => gsm7Regex.test(text);"
+  },
+  {
+   "filename": "packages/connectors/connector-vonage-sms/package.json",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -8,6 +8,7 @@\n     \"@silverhand/essentials\": \"^2.9.3\",\n     \"@vonage/auth\": \"^1.12.0\",\n     \"@vonage/server-sdk\": \"^3.19.0\",\n+    \"@vonage/sms\": \"^1.17.0\",\n     \"zod\": \"3.24.3\"\n   },\n   \"main\": \"./lib/index.js\",\n@@ -59,6 +60,7 @@\n     \"@vitest/coverage-v8\": \"^4.1.12\",\n     \"eslint\": \"^8.56.0\",\n     \"lint-staged\": \"^15.0.2\",\n+    \"nock\": \"^14.0.3\",\n     \"prettier\": \"^3.5.3\",\n     \"supertest\": \"^7.0.0\",\n     \"tsup\": \"^8.5.1\","
+  },
+  {
+   "filename": "packages/connectors/connector-vonage-sms/src/index.test.ts",
+   "status": "modified",
+   "additions": 56,
+   "deletions": 0,
+   "patch": "@@ -1,10 +1,66 @@\n+import nock from 'nock';\n+\n+import { TemplateType } from '@logto/connector-kit';\n+\n import createConnector from './index.js';\n import { mockedConfig } from './mock.js';\n \n const getConfig = vi.fn().mockResolvedValue(mockedConfig);\n \n+/** Send a message with the given template content and return the request body. */\n+const sendAndGetBody = async (content: string): Promise<unknown> => {\n+  const onRequest = vi.fn();\n+  nock('https://rest.nexmo.com')\n+    .post('/sms/json', (body) => {\n+      onRequest(body);\n+      return true;\n+    })\n+    .reply(200, { 'message-count': '1', messages: [{ status: '0' }] });\n+\n+  const { sendMessage } = await createConnector({ getConfig });\n+  await sendMessage(\n+    { to: '13800138000', type: TemplateType.SignIn, payload: { code: '1234' } },\n+    { ...mockedConfig, templates: mockedConfig.templates.map((item) => ({ ...item, content })) }\n+  );\n+\n+  expect(onRequest).toHaveBeenCalledTimes(1);\n+  return onRequest.mock.calls[0]?.[0];\n+};\n+\n describe('Vonage SMS connector', () => {\n+  beforeAll(() => {\n+    nock.disableNetConnect();\n+  });\n+\n+  afterEach(() => {\n+    nock.cleanAll();\n+  });\n+\n+  afterAll(() => {\n+    nock.enableNetConnect();\n+  });\n+\n   it('init without throwing errors', async () => {\n     await expect(createConnector({ getConfig })).resolves.not.toThrow();\n   });\n+\n+  it.each(['Your code is {{code}}.', 'Dein Code für [Größe] ~ 5 €: {{code}}\\n'])(\n+    'should use the default encoding for GSM-7 text: %s',\n+    async (content) => {\n+      const body = await sendAndGetBody(content);\n+\n+      expect(body).toMatchObject({ text: content.replace('{{code}}', '1234') });\n+      expect(body).not.toHaveProperty('type');\n+    }\n+  );\n+\n+  it.each(['您的验证码是 {{code}}', 'رمز التحقق الخاص بك هو {{code}}', 'Tu código es {{code}}'])(\n+    'should request unicode for text outside GSM-7: %s',\n+    async (content) => {\n+      await expect(sendAndGetBody(content)).resolves.toMatchObject({\n+        text: content.replace('{{code}}', '1234'),\n+        type: 'unicode',\n+      });\n+    }\n+  );\n });"
+  },
+  {
+   "filename": "packages/connectors/connector-vonage-sms/src/index.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 1,
+   "patch": "@@ -16,9 +16,11 @@ import {\n } from '@logto/connector-kit';\n import { Auth } from '@vonage/auth';\n import { Vonage } from '@vonage/server-sdk';\n+import { TypeEnum } from '@vonage/sms';\n \n import { defaultMetadata } from './constant.js';\n import { vonageSmsConfigGuard } from './types.js';\n+import { isGsm7Text } from './utils.js';\n \n const sendMessage =\n   (getConfig: GetConnectorConfig): SendMessageFunction =>\n@@ -42,12 +44,15 @@ const sendMessage =\n       apiSecret,\n     });\n     const vonage = new Vonage(vonageAuth);\n+    const text = replaceSendMessageHandlebars(template.content, payload);\n \n     try {\n       return await vonage.sms.send({\n         from: brandName,\n         to,\n-        text: replaceSendMessageHandlebars(template.content, payload),\n+        text,\n+        // Vonage defaults to `text`, which only covers the GSM character set\n+        ...(!isGsm7Text(text) && { type: TypeEnum.UNICODE }),\n       });\n     } catch (error: unknown) {\n       if (error instanceof Error) {"
+  },
+  {
+   "filename": "packages/connectors/connector-vonage-sms/src/mock.ts",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 0,
+   "patch": "@@ -9,6 +9,18 @@ export const mockedConfig: VonageSmsConfig = {\n   apiSecret: mockedApiSecret,\n   brandName: mockedBrandName,\n   templates: [\n+    {\n+      usageType: 'Register',\n+      content: 'Your register code is {{code}}.',\n+    },\n+    {\n+      usageType: 'SignIn',\n+      content: 'Your sign-in code is {{code}}.',\n+    },\n+    {\n+      usageType: 'ForgotPassword',\n+      content: 'Your password reset code is {{code}}.',\n+    },\n     {\n       usageType: 'Generic',\n       content: 'This is for testing purposes only. Your verification code is {{code}}.',"
+  },
+  {
+   "filename": "packages/connectors/connector-vonage-sms/src/utils.ts",
+   "status": "added",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,8 @@\n+/**\n+ * The characters of the GSM 03.38 basic character set and its extension table.\n+ */\n+const gsm7Regex =\n+  /^[\\w\\n\\f\\r !\"#$%&'()*+,./:;<=>?@[\\\\\\]^{|}~¡£¤¥§¿ÄÅÆÇÉÑÖØÜßàäåæèéìñòöøùüΓΔΘΛΞΠΣΦΨΩ€-]*$/;\n+\n+/** Check whether the text can be sent with the GSM-7 encoding without losing characters. */\n+export const isGsm7Text = (text: string) => gsm7Regex.test(text);"
+  },
+  {
+   "filename": "pnpm-lock.yaml",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -3597,6 +3597,9 @@ importers:\n       '@vonage/server-sdk':\n         specifier: ^3.19.0\n         version: 3.19.0(supports-color@10.0.0)\n+      '@vonage/sms':\n+        specifier: ^1.17.0\n+        version: 1.17.0(supports-color@10.0.0)\n       zod:\n         specifier: 3.24.3\n         version: 3.24.3\n@@ -3622,6 +3625,9 @@ importers:\n       lint-staged:\n         specifier: ^15.0.2\n         version: 15.0.2(supports-color@10.0.0)\n+      nock:\n+        specifier: ^14.0.3\n+        version: 14.0.6\n       prettier:\n         specifier: ^3.5.3\n         version: 3.5.3"
+  }
+ ],
+ "test_files": [
+  "packages/connectors/connector-gatewayapi-sms/src/index.test.ts",
+  "packages/connectors/connector-vonage-sms/src/index.test.ts"
+ ]
+}
