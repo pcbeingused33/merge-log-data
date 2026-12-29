@@ -1,0 +1,25 @@
+{
+ "repo": "NVIDIA-RTX/NRI",
+ "number": 360,
+ "url": "https://github.com/NVIDIA-RTX/NRI/pull/360",
+ "state": "merged",
+ "reviews": [],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-29T06:31:07Z",
+   "body": "I found a potential regression in the native deferred-context path at head `43608e7badf3db638f53df070055435f9cf6de6a`: pending query copies are still registered on the destination buffer during command recording, but `MapBuffer` now processes every retained range.\n\nConsider this sequence:\n\n1. Record command buffer A: end a fresh timestamp query and copy its result to readback buffer offset 0. Do not submit A.\n2. Record command buffer B: end a different timestamp query and copy its result to the same buffer at offset 8. Submit B and wait for completion.\n3. Map the readback buffer to read B's result.\n\nBefore this change, B replaced A's pending range. With the vector, A's disjoint range survives and `Map` calls `GetData` for it too. Since A's query was never executed, the `while (GetData(...) == S_FALSE)` loop can wait indefinitely. Thus an unsubmitted command buffer can interfere with reading results from a completed submission. The PR's single-copy/unsubmitted test would not cover this mixed case. This finding is from source inspection; I have not reproduced the hang at runtime.\n\nSuggested fix: keep pending query-copy records on the command buffer while recording, then transfer them to the destination buffer in `CommandBufferD3D11::Submit`, after executing the command list, following the existing pending texture-readback pattern. Clear pending records when the recording is discarded/reset, and perform overwrite pruning when records reach the destination in submission order. The emulated path should register them when replayed/submitted as well. This also avoids making overlap precedence depend on recording order when command buffers are submitted in a different order.\n\nPlease add a regression case with an unsubmitted A and a submitted B targeting disjoint offsets in the same buffer, plus overlapping copies recorded and submitted in opposite orders."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-29T06:51:55Z",
+   "body": "You are right, and it is a regression from this PR. Fixed in fb00ed4 the way you suggested: the ranges stay in the command buffer while recording and go to the destination buffer in `Submit`, after `ExecuteCommandList`. `Begin` clears them, and overwritten ranges are now dropped in submission order. The emulated path adds them during replay, as before.\n\nThe PR description also needs a correction: the earlier build had no NVAPI, and without it NRI always emulates deferred contexts, so both previous runs used the emulated path. The test has now been run with NVAPI enabled, on native deferred contexts (NVIDIA GPU, Windows). Wrong results after `MapBuffer`:\n\n| Native deferred contexts | 43608e7 | fb00ed4 |\n|---|---|---|\n| A not submitted, B submitted, disjoint offsets, fresh queries | 0 of 2 | 0 of 2 |\n| Same, but the queries already had results | 1 of 2 | 0 of 2 |\n| A not submitted, recorded over the slot of B | 1 of 1 | 0 of 1 |\n| Overlap, recorded A B, submitted B A | 1 of 3 | 0 of 3 |\n| Overlap, recorded B A, submitted A B | 1 of 3 | 0 of 3 |\n| A recorded again before it is submitted | 1 of 2 | 0 of 2 |\n| A destroyed without being submitted | 1 of 2 | 0 of 2 |\n\nNo hang occurred in this setup: for a query which was never executed, `GetData` returned `DXGI_ERROR_INVALID_CALL` here, not `S_FALSE`, so the loop ended. With reused queries, the old result of A was written into the buffer instead.\n\nNRI has no test target, so these cases are not in this PR. They can go to NRISamples as a small query readback test, if you want it there.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2026-12-29T07:03:53Z",
+   "body": "Thanks. Merged!"
+  }
+ ]
+}

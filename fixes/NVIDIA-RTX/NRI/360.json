@@ -1,0 +1,38 @@
+{
+ "repo": "NVIDIA-RTX/NRI",
+ "number": 360,
+ "url": "https://github.com/NVIDIA-RTX/NRI/pull/360",
+ "title": "fix(d3d11): keep all query copies into a buffer until it is mapped",
+ "merged_at": "2026-12-29T07:03:59Z",
+ "files": [
+  {
+   "filename": "Source/D3D11/BufferD3D11.h",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 8,
+   "patch": "@@ -7,6 +7,7 @@ namespace nri {\n struct QueryRange {\n     const QueryPoolD3D11* pool;\n     uint64_t bufferOffset;\n+    uint64_t bufferSize;\n     uint32_t offset;\n     uint32_t num;\n };\n@@ -31,21 +32,16 @@ struct BufferD3D11 final : public DebugNameBase {\n         return m_Device;\n     }\n \n-    inline void AssignQueryPoolRange(const QueryPoolD3D11* queryPool, uint32_t offset, uint32_t num, uint64_t bufferOffset) {\n-        m_QueryRange.pool = queryPool;\n-        m_QueryRange.offset = offset;\n-        m_QueryRange.num = num;\n-        m_QueryRange.bufferOffset = bufferOffset;\n-    }\n-\n     inline BufferD3D11(DeviceD3D11& device)\n         : m_TextureReadbacks(device.GetStdAllocator())\n+        , m_QueryRanges(device.GetStdAllocator())\n         , m_Device(device) {\n     }\n \n     ~BufferD3D11();\n \n     void AddTextureReadback(TextureReadbackD3D11& textureReadback);\n+    void AddQueryRange(const QueryRange& queryRange);\n     Result Create(const BufferDesc& bufferDesc);\n     Result Create(const BufferD3D11Desc& bufferD3D11Desc);\n     Result Allocate(MemoryLocation memoryLocation, float priority);\n@@ -63,7 +59,7 @@ struct BufferD3D11 final : public DebugNameBase {\n \n private:\n     Vector<TextureReadbackD3D11> m_TextureReadbacks;\n-    QueryRange m_QueryRange = {};\n+    Vector<QueryRange> m_QueryRanges;\n     BufferDesc m_Desc = {};\n     DeviceD3D11& m_Device;\n     ComPtr<ID3D11Buffer> m_Buffer;"
+  },
+  {
+   "filename": "Source/D3D11/BufferD3D11.hpp",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 4,
+   "patch": "@@ -12,6 +12,21 @@ void BufferD3D11::AddTextureReadback(TextureReadbackD3D11& textureReadback) {\n     textureReadback.texture = nullptr;\n }\n \n+void BufferD3D11::AddQueryRange(const QueryRange& queryRange) {\n+    MultiThreadProtection mutiThreadProtection(m_Device);\n+\n+    // Drop completely overwritten ranges to keep the list bounded if the buffer is never mapped\n+    for (size_t i = 0; i < m_QueryRanges.size();) {\n+        const QueryRange& prev = m_QueryRanges[i];\n+        if (prev.bufferOffset >= queryRange.bufferOffset && (prev.bufferOffset + prev.bufferSize) <= (queryRange.bufferOffset + queryRange.bufferSize))\n+            m_QueryRanges.erase(m_QueryRanges.begin() + i);\n+        else\n+            i++;\n+    }\n+\n+    m_QueryRanges.push_back(queryRange);\n+}\n+\n Result BufferD3D11::Create(const BufferDesc& bufferDesc) {\n     m_Desc = bufferDesc;\n \n@@ -132,10 +147,9 @@ NRI_INLINE void* BufferD3D11::Map(uint64_t offset) {\n     uint8_t* ptr = (uint8_t*)mappedData.pData;\n \n     // Finalize queries\n-    if (m_QueryRange.pool) {\n-        m_QueryRange.pool->GetData(ptr + m_QueryRange.bufferOffset, m_QueryRange.offset, m_QueryRange.num);\n-        m_QueryRange.pool = nullptr;\n-    }\n+    for (const QueryRange& queryRange : m_QueryRanges)\n+        queryRange.pool->GetData(ptr + queryRange.bufferOffset, queryRange.offset, queryRange.num);\n+    m_QueryRanges.clear();\n \n     // Finalize readback\n     for (const TextureReadbackD3D11& textureReadback : m_TextureReadbacks) {"
+  },
+  {
+   "filename": "Source/D3D11/CommandBufferD3D11.h",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -14,6 +14,11 @@ struct PendingTextureReadbackD3D11 {\n     TextureReadbackD3D11 textureReadback;\n };\n \n+struct PendingQueryRangeD3D11 {\n+    BufferD3D11* dstBuffer;\n+    QueryRange queryRange;\n+};\n+\n struct CommandBufferD3D11 final : public CommandBufferBase {\n     inline DeviceD3D11& GetDevice() const {\n         return m_Device;\n@@ -99,6 +104,7 @@ struct CommandBufferD3D11 final : public CommandBufferBase {\n     std::array<AttachmentDescD3D11, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> m_RenderTargets = {};\n     SamplePositionsState m_SamplePositionsState = {};\n     Vector<PendingTextureReadbackD3D11> m_PendingTextureReadbacks;\n+    Vector<PendingQueryRangeD3D11> m_PendingQueryRanges;\n     Color32f m_BlendFactor = {};\n     DeviceD3D11& m_Device;\n     ComPtr<ID3D11DeviceContextBest> m_DeferredContext; // can be immediate to redirect data from emulation"
+  },
+  {
+   "filename": "Source/D3D11/CommandBufferD3D11.hpp",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 1,
+   "patch": "@@ -50,6 +50,7 @@ static inline Result CreateTextureReadback(DeviceD3D11& device, const TextureD3D\n CommandBufferD3D11::CommandBufferD3D11(DeviceD3D11& device)\n     : m_BindingState(device.GetStdAllocator())\n     , m_PendingTextureReadbacks(device.GetStdAllocator())\n+    , m_PendingQueryRanges(device.GetStdAllocator())\n     , m_Device(device)\n     , m_DeferredContext(device.GetImmediateContext())\n     , m_Version(device.GetImmediateContextVersion()) {\n@@ -85,6 +86,10 @@ void CommandBufferD3D11::Submit() {\n     for (PendingTextureReadbackD3D11& pendingTextureReadback : m_PendingTextureReadbacks)\n         pendingTextureReadback.dstBuffer->AddTextureReadback(pendingTextureReadback.textureReadback);\n     m_PendingTextureReadbacks.clear();\n+\n+    for (const PendingQueryRangeD3D11& pendingQueryRange : m_PendingQueryRanges)\n+        pendingQueryRange.dstBuffer->AddQueryRange(pendingQueryRange.queryRange);\n+    m_PendingQueryRanges.clear();\n }\n \n Result CommandBufferD3D11::Create(ID3D11DeviceContext* precreatedContext) {\n@@ -834,7 +839,21 @@ NRI_INLINE void CommandBufferD3D11::EndQuery(QueryPool& queryPool, uint32_t offs\n }\n \n NRI_INLINE void CommandBufferD3D11::CopyQueries(const QueryPool& queryPool, uint32_t offset, uint32_t num, Buffer& dstBuffer, uint64_t dstOffset) {\n-    ((BufferD3D11&)dstBuffer).AssignQueryPoolRange((QueryPoolD3D11*)&queryPool, offset, num, dstOffset);\n+    BufferD3D11& dst = (BufferD3D11&)dstBuffer;\n+    const QueryPoolD3D11& pool = (QueryPoolD3D11&)queryPool;\n+\n+    QueryRange queryRange = {};\n+    queryRange.pool = &pool;\n+    queryRange.bufferOffset = dstOffset;\n+    queryRange.bufferSize = (uint64_t)num * pool.GetQuerySize();\n+    queryRange.offset = offset;\n+    queryRange.num = num;\n+\n+    // On a deferred context the copy \"happens\" only if and when the command buffer is submitted\n+    if (m_DeferredContext->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED)\n+        m_PendingQueryRanges.push_back({&dst, queryRange});\n+    else\n+        dst.AddQueryRange(queryRange);\n }\n \n NRI_INLINE void CommandBufferD3D11::BeginAnnotation(const char* name, uint32_t bgra) {\n@@ -871,6 +890,7 @@ NRI_INLINE Result CommandBufferD3D11::Begin(const DescriptorPool* descriptorPool\n     m_PipelineBindPoint = BindPoint::INHERIT;\n \n     DiscardTextureReadbacks();\n+    m_PendingQueryRanges.clear();\n     ResetAttachments();\n \n     // Dynamic state"
+  }
+ ],
+ "test_files": []
+}

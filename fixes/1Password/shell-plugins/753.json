@@ -1,0 +1,26 @@
+{
+ "repo": "1Password/shell-plugins",
+ "number": 753,
+ "url": "https://github.com/1Password/shell-plugins/pull/753",
+ "title": "fix(huggingface): provision HF_TOKEN and import both HF_TOKEN and HUGGING_FACE_HUB_TOKEN",
+ "merged_at": "2026-12-28T23:36:28Z",
+ "files": [
+  {
+   "filename": "plugins/huggingface/user_access_token.go",
+   "status": "modified",
+   "additions": 36,
+   "deletions": 4,
+   "patch": "@@ -2,6 +2,7 @@ package huggingface\n \n import (\n \t\"context\"\n+\t\"os\"\n \n \t\"github.com/1Password/shell-plugins/sdk\"\n \t\"github.com/1Password/shell-plugins/sdk/importer\"\n@@ -62,15 +63,46 @@ func UserAccessToken() schema.CredentialType {\n \t\t},\n \t\tDefaultProvisioner: provision.EnvVars(defaultEnvVarMapping),\n \t\tImporter: importer.TryAll(\n-\t\t\timporter.TryEnvVarPair(defaultEnvVarMapping),\n+\t\t\tTryHuggingFaceEnvVars(),\n \t\t\tTryHuggingFaceTokenFile(),\n \t\t)}\n }\n \n var defaultEnvVarMapping = map[string]sdk.FieldName{\n-\t\"HUGGING_FACE_HUB_TOKEN\": fieldname.UserAccessToken,\n-\t\"HF_ENDPOINT\":            fieldname.Endpoint,\n-\t\"HF_INFERENCE_ENDPOINT\":  fieldname.APIUrl,\n+\t\"HF_TOKEN\":              fieldname.UserAccessToken,\n+\t\"HF_ENDPOINT\":           fieldname.Endpoint,\n+\t\"HF_INFERENCE_ENDPOINT\": fieldname.APIUrl,\n+}\n+\n+func TryHuggingFaceEnvVars() sdk.Importer {\n+\treturn func(ctx context.Context, in sdk.ImportInput, out *sdk.ImportOutput) {\n+\t\ttokenEnvVar := \"HF_TOKEN\"\n+\t\ttoken := os.Getenv(tokenEnvVar)\n+\t\tif token == \"\" {\n+\t\t\tif legacyToken := os.Getenv(\"HUGGING_FACE_HUB_TOKEN\"); legacyToken != \"\" {\n+\t\t\t\ttokenEnvVar = \"HUGGING_FACE_HUB_TOKEN\"\n+\t\t\t\ttoken = legacyToken\n+\t\t\t}\n+\t\t}\n+\n+\t\tcandidateFields := make(map[sdk.FieldName]string)\n+\t\tif token != \"\" {\n+\t\t\tcandidateFields[fieldname.UserAccessToken] = token\n+\t\t}\n+\t\tif endpoint := os.Getenv(\"HF_ENDPOINT\"); endpoint != \"\" {\n+\t\t\tcandidateFields[fieldname.Endpoint] = endpoint\n+\t\t}\n+\t\tif apiURL := os.Getenv(\"HF_INFERENCE_ENDPOINT\"); apiURL != \"\" {\n+\t\t\tcandidateFields[fieldname.APIUrl] = apiURL\n+\t\t}\n+\n+\t\tattempt := out.NewAttempt(importer.SourceEnvVars(tokenEnvVar, \"HF_ENDPOINT\", \"HF_INFERENCE_ENDPOINT\"))\n+\t\tif len(candidateFields) > 0 {\n+\t\t\tattempt.AddCandidate(sdk.ImportCandidate{\n+\t\t\t\tFields: candidateFields,\n+\t\t\t})\n+\t\t}\n+\t}\n }\n \n func TryHuggingFaceTokenFile() sdk.Importer {"
+  },
+  {
+   "filename": "plugins/huggingface/user_access_token_test.go",
+   "status": "modified",
+   "additions": 35,
+   "deletions": 3,
+   "patch": "@@ -19,9 +19,9 @@ func TestAPITokenProvisioner(t *testing.T) {\n \t\t\t\t},\n \t\t\t\tExpectedOutput: sdk.ProvisionOutput{\n \t\t\t\t\tEnvironment: map[string]string{\n-\t\t\t\t\t\t\"HUGGING_FACE_HUB_TOKEN\": \"[redacted]\",\n-\t\t\t\t\t\t\"HF_ENDPOINT\":            \"https://huggingface.co\",\n-\t\t\t\t\t\t\"HF_INFERENCE_ENDPOINT\":  \"https://api-inference.huggingface.com\",\n+\t\t\t\t\t\t\"HF_TOKEN\":              \"[redacted]\",\n+\t\t\t\t\t\t\"HF_ENDPOINT\":           \"https://huggingface.co\",\n+\t\t\t\t\t\t\"HF_INFERENCE_ENDPOINT\": \"https://api-inference.huggingface.com\",\n \t\t\t\t\t},\n \t\t\t\t},\n \t\t\t},\n@@ -31,6 +31,38 @@ func TestAPITokenProvisioner(t *testing.T) {\n func TestAPITokenImporter(t *testing.T) {\n \tplugintest.TestImporter(\n \t\tt, UserAccessToken().Importer, map[string]plugintest.ImportCase{\n+\t\t\t\"HF_TOKEN environment variable\": {\n+\t\t\t\tEnvironment: map[string]string{\n+\t\t\t\t\t\"HF_TOKEN\":              \"[redacted]\",\n+\t\t\t\t\t\"HF_ENDPOINT\":           \"https://huggingface.co\",\n+\t\t\t\t\t\"HF_INFERENCE_ENDPOINT\": \"https://api-inference.huggingface.com\",\n+\t\t\t\t},\n+\t\t\t\tExpectedCandidates: []sdk.ImportCandidate{\n+\t\t\t\t\t{\n+\t\t\t\t\t\tFields: map[sdk.FieldName]string{\n+\t\t\t\t\t\t\tfieldname.UserAccessToken: \"[redacted]\",\n+\t\t\t\t\t\t\tfieldname.Endpoint:        \"https://huggingface.co\",\n+\t\t\t\t\t\t\tfieldname.APIUrl:          \"https://api-inference.huggingface.com\",\n+\t\t\t\t\t\t},\n+\t\t\t\t\t},\n+\t\t\t\t},\n+\t\t\t},\n+\t\t\t\"HUGGING_FACE_HUB_TOKEN environment variable\": {\n+\t\t\t\tEnvironment: map[string]string{\n+\t\t\t\t\t\"HUGGING_FACE_HUB_TOKEN\": \"[redacted]\",\n+\t\t\t\t\t\"HF_ENDPOINT\":            \"https://huggingface.co\",\n+\t\t\t\t\t\"HF_INFERENCE_ENDPOINT\":  \"https://api-inference.huggingface.com\",\n+\t\t\t\t},\n+\t\t\t\tExpectedCandidates: []sdk.ImportCandidate{\n+\t\t\t\t\t{\n+\t\t\t\t\t\tFields: map[sdk.FieldName]string{\n+\t\t\t\t\t\t\tfieldname.UserAccessToken: \"[redacted]\",\n+\t\t\t\t\t\t\tfieldname.Endpoint:        \"https://huggingface.co\",\n+\t\t\t\t\t\t\tfieldname.APIUrl:          \"https://api-inference.huggingface.com\",\n+\t\t\t\t\t\t},\n+\t\t\t\t\t},\n+\t\t\t\t},\n+\t\t\t},\n \t\t\t\"config file (macOS)\": {\n \t\t\t\tFiles: map[string]string{\n \t\t\t\t\t\"~/.cache/huggingface/token\": plugintest.LoadFixture(t, \"token\"),"
+  }
+ ],
+ "test_files": [
+  "plugins/huggingface/user_access_token_test.go"
+ ]
+}

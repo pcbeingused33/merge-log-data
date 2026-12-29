@@ -1,0 +1,33 @@
+{
+ "repo": "PostHog/hoglake",
+ "number": 877,
+ "url": "https://github.com/PostHog/hoglake/pull/877",
+ "title": "fix(server): refuse a relayed gzip body that ends before its member does",
+ "merged_at": "2026-12-29T06:07:40Z",
+ "files": [
+  {
+   "filename": ".sampo/changesets/mount-gzip-truncated-member.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+hoglake: patch (Server)\n+---\n+\n+The mount relay no longer answers 200 with a gzip body that ends before its member does (a deflate stream cut short, or a missing or partial trailer). It is refused as an invalid Host response: a 502 before the response starts, a cut connection after."
+  },
+  {
+   "filename": "server/src/main/kotlin/com/posthog/hoglake/store/MountHostClient.kt",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 3,
+   "patch": "@@ -231,7 +231,10 @@ class MountHostClient(\n             val inflated =\n                 if (isGzip) GzipInflated(maxResponseBytes, { tooLarge(mounts) }, { invalid(mounts, it) }) else null\n             try {\n-                if (inflated != null) withContext(io) { inflated.feed(head) }\n+                if (inflated != null) {\n+                    withContext(io) { inflated.feed(head) }\n+                    if (head.size <= prebufferBytes) inflated.end()\n+                }\n                 if (isGzip) {\n                     call.response.headers.append(HttpHeaders.ContentEncoding, \"gzip\")\n                     call.response.headers.append(HttpHeaders.Vary, HttpHeaders.AcceptEncoding)\n@@ -269,6 +272,7 @@ class MountHostClient(\n                                     if (chunk == null) out.writeFully(buffer, 0, n) else out.writeFully(chunk)\n                                     out.flush()\n                                 }\n+                                inflated?.end()\n                                 rewrite?.let { out.writeFully(it.end()) }\n                             }\n                         } catch (cause: Throwable) {\n@@ -573,8 +577,9 @@ class MountHostClient(\n     /**\n      * Counts what a gzip body inflates to, and throws once that is over [cap]\n      * or once the body cannot be measured: the header must be valid and whole\n-     * in the first chunk, the deflate stream must inflate, and nothing may\n-     * follow the first member's trailer.\n+     * in the first chunk, the deflate stream must inflate and finish, and\n+     * the first member's trailer must arrive whole with nothing after it.\n+     * [end] is called once the whole body has been fed.\n      */\n     internal class GzipInflated(\n         private val cap: Long,\n@@ -619,6 +624,12 @@ class MountHostClient(\n             afterMember(inflater.remaining)\n         }\n \n+        fun end() {\n+            if (!inflater.finished() || trailer < TRAILER_BYTES) {\n+                throw invalid(\"a gzip body that ends before its member does\")\n+            }\n+        }\n+\n         private fun afterMember(bytes: Int) {\n             trailer += bytes\n             if (trailer > TRAILER_BYTES) throw invalid(\"bytes after the gzip member\")"
+  },
+  {
+   "filename": "server/src/test/kotlin/com/posthog/hoglake/store/MountHostClientTest.kt",
+   "status": "modified",
+   "additions": 38,
+   "deletions": 0,
+   "patch": "@@ -1002,6 +1002,9 @@ class MountHostClientTest {\n                 \"two members, over the cap together\" to\n                     small + gzipBytes((\"[\" + \"1,\".repeat(2_000) + \"1]\").toByteArray()),\n                 \"bytes after the trailer\" to small + byteArrayOf(0),\n+                \"deflate stream cut short\" to small.copyOf(small.size - 12),\n+                \"trailer missing\" to small.copyOf(small.size - 8),\n+                \"trailer half present\" to small.copyOf(small.size - 4),\n             )\n         for ((name, gz) in bodies) {\n             assertThat(gz.size).describedAs(name).isLessThanOrEqualTo(1_000)\n@@ -1036,6 +1039,41 @@ class MountHostClientTest {\n         }\n     }\n \n+    /** Past the prebuffer the status is already sent, so the refusal is a cut connection. */\n+    @Test\n+    fun `a streamed gzip body the relay cannot measure cuts the connection`() {\n+        val prebufferBytes = 1_024\n+        val gz = gzipBytes((\"[\" + (1..2_000).joinToString(\",\") + \"]\").toByteArray())\n+        assertThat(gz.size).isGreaterThan(prebufferBytes + 12)\n+        val bodies =\n+            mapOf(\n+                \"deflate stream cut short\" to gz.copyOf(gz.size - 12),\n+                \"trailer missing\" to gz.copyOf(gz.size - 8),\n+                \"trailer half present\" to gz.copyOf(gz.size - 4),\n+                \"second member in a later chunk\" to gz + gzipBytes(\"[1]\".toByteArray()),\n+            )\n+        for ((name, body) in bodies) {\n+            StubHost().use { host ->\n+                val registry = SimpleMeterRegistry().also { Metrics.bind(it) }\n+                host.answer = { exchange ->\n+                    exchange.responseHeaders.add(\"Content-Type\", \"application/json\")\n+                    exchange.responseHeaders.add(\"Content-Encoding\", \"gzip\")\n+                    exchange.sendResponseHeaders(200, 0)\n+                    exchange.responseBody.use { it.write(body) }\n+                }\n+                val proxy = hostClient(host.origin, prebufferBytes = prebufferBytes)\n+                onNetty(proxy) { port ->\n+                    assertThatThrownBy { fetch(port, scan, scoped(), acceptEncoding = \"gzip\") }\n+                        .describedAs(name)\n+                        .isInstanceOf(java.io.IOException::class.java)\n+                }\n+                val errors = registry.find(\"hoglake_mount_proxy_upstream_errors_total\").counters()\n+                assertThat(errors.map { it.id.getTag(\"reason\") }).describedAs(name).containsExactly(\"invalid_response\")\n+                Metrics.clear()\n+            }\n+        }\n+    }\n+\n     @Test\n     fun `the gzip header's optional fields are skipped`() {\n         fun header("
+  }
+ ],
+ "test_files": [
+  "server/src/test/kotlin/com/posthog/hoglake/store/MountHostClientTest.kt"
+ ]
+}

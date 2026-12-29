@@ -1,0 +1,33 @@
+{
+ "repo": "craftcms/commerce",
+ "number": 4536,
+ "url": "https://github.com/craftcms/commerce/pull/4536",
+ "title": "[5.x] Fix Top Products revenue including adjustments from other orders",
+ "merged_at": "2026-12-29T01:23:39Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -11,6 +11,7 @@\n - Fixed a bug where control panel payments weren’t capped at the order’s outstanding balance if the current store’s currency had fewer decimals than the order’s currency. ([#4503](https://github.com/craftcms/commerce/pull/4503))\n - Fixed a bug where links in the HTML versions of the PDF download and cart recovery emails were double-encoded. ([#4506](https://github.com/craftcms/commerce/issues/4506), [#4531](https://github.com/craftcms/commerce/pull/4531))\n - Fixed a bug where some catalog prices could stop updating after a queue job failed. ([#4505](https://github.com/craftcms/commerce/issues/4505))\n+- Fixed a bug where the Top Products widget’s revenue could include adjustments from carts and orders outside the widget’s date range, store, or order statuses when some revenue options were deselected. ([#4536](https://github.com/craftcms/commerce/pull/4536))\n \n ## 5.7.11 - 2026-12-16\n "
+  },
+  {
+   "filename": "src/stats/TopProducts.php",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 4,
+   "patch": "@@ -232,18 +232,20 @@ protected function createAdjustmentsSubQuery(): Query\n         }\n         $types = array_unique($types);\n \n-        return (new Query())\n+        /** @var Query $query */\n+        $query = $this->_createStatQuery();\n+\n+        return $query\n             ->select([\n                 '[[v.primaryOwnerId]]',\n                 'discount' => new Expression($this->_ifNullDbFunc . '(SUM(CASE WHEN [[oa.type]]=\\'discount\\' THEN amount END), 0)'),\n                 'shipping' => new Expression($this->_ifNullDbFunc . '(SUM(CASE WHEN [[oa.type]]=\\'shipping\\' THEN amount END), 0)'),\n                 'tax' => new Expression($this->_ifNullDbFunc . '(SUM(CASE WHEN [[oa.type]]=\\'tax\\' AND included=false THEN amount END), 0)'),\n                 'tax_included' => new Expression($this->_ifNullDbFunc . '(SUM(CASE WHEN [[oa.type]]=\\'tax\\' AND included=true THEN amount END), 0)'),\n             ])\n-            ->from(Table::ORDERADJUSTMENTS . ' oa')\n-            ->leftJoin(Table::LINEITEMS . ' li', '[[li.id]] = [[lineItemId]]')\n+            ->innerJoin(Table::LINEITEMS . ' li', '[[li.orderId]] = [[orders.id]]')\n+            ->innerJoin(Table::ORDERADJUSTMENTS . ' oa', '[[oa.lineItemId]] = [[li.id]]')\n             ->leftJoin(Table::VARIANTS . ' v', '[[v.id]] = [[li.purchasableId]]')\n-            ->where(['not', ['lineItemId' => null]])\n             ->andWhere(['not', ['[[v.primaryOwnerId]]' => null]])\n             ->andWhere(['[[oa.type]]' => $types])\n             ->groupBy('[[v.primaryOwnerId]]');"
+  },
+  {
+   "filename": "tests/unit/stats/TopProductsTest.php",
+   "status": "modified",
+   "additions": 61,
+   "deletions": 0,
+   "patch": "@@ -8,8 +8,11 @@\n namespace craftcommercetests\\unit\\stats;\n \n use Codeception\\Test\\Unit;\n+use Craft;\n+use craft\\commerce\\elements\\Order;\n use craft\\commerce\\elements\\Product;\n use craft\\commerce\\Plugin;\n+use craft\\commerce\\records\\OrderAdjustment;\n use craft\\commerce\\stats\\TopProducts;\n use craftcommercetests\\fixtures\\OrdersFixture;\n use DateTime;\n@@ -79,6 +82,64 @@ public function testGetData(string $dateRange,  string $type, DateTime $startDat\n         }\n     }\n \n+    /**\n+     * Only adjustments from the orders the stat covers should count towards the custom revenue.\n+     */\n+    public function testCustomRevenueIgnoresAdjustmentsFromOtherOrders(): void\n+    {\n+        $orders = $this->tester->grabFixture('orders');\n+        /** @var Order $order */\n+        $order = $orders->getElement('completed-new');\n+        /** @var Order $pastOrder */\n+        $pastOrder = $orders->getElement('completed-new-past');\n+\n+        $cart = new Order();\n+        $cart->number = Plugin::getInstance()->getCarts()->generateCartNumber();\n+        $cart->setLineItems([\n+            Plugin::getInstance()->getLineItems()->create($cart, [\n+                'purchasableId' => $order->getLineItems()[0]->purchasableId,\n+                'qty' => 1,\n+            ]),\n+        ]);\n+        self::assertTrue(Craft::$app->getElements()->saveElement($cart, false));\n+\n+        $this->_addDiscount($order, -10);\n+        $this->_addDiscount($pastOrder, -20);\n+        $this->_addDiscount($cart, -40);\n+\n+        $today = (new DateTime('now', new DateTimeZone('America/Los_Angeles')))->setTime(0, 0);\n+        $stat = new TopProducts(\n+            TopProducts::DATE_RANGE_TODAY,\n+            TopProducts::TYPE_REVENUE,\n+            $today,\n+            clone $today,\n+            [TopProducts::REVENUE_OPTION_DISCOUNT, TopProducts::REVENUE_OPTION_TAX, TopProducts::REVENUE_OPTION_TAX_INCLUDED],\n+            Plugin::getInstance()->getStores()->getPrimaryStore()->id,\n+        );\n+        $stat->cache = false;\n+        $data = $stat->get();\n+\n+        self::assertCount(1, $data);\n+        self::assertEquals(127.94, $data[0]['revenue_subtotal']);\n+        self::assertEquals(117.94, $data[0]['revenue_custom']);\n+    }\n+\n+    /**\n+     * Adds a discount adjustment to the order's first line item.\n+     */\n+    private function _addDiscount(Order $order, float $amount): void\n+    {\n+        $adjustment = new OrderAdjustment();\n+        $adjustment->orderId = $order->id;\n+        $adjustment->lineItemId = $order->getLineItems()[0]->id;\n+        $adjustment->type = 'discount';\n+        $adjustment->name = 'Discount';\n+        $adjustment->amount = $amount;\n+        $adjustment->included = false;\n+        $adjustment->sourceSnapshot = [];\n+        self::assertTrue($adjustment->save(false));\n+    }\n+\n     /**\n      * @return array[]\n      * @throws Exception"
+  }
+ ],
+ "test_files": [
+  "tests/unit/stats/TopProductsTest.php"
+ ]
+}

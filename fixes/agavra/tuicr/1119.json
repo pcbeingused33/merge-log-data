@@ -1,0 +1,31 @@
+{
+ "repo": "agavra/tuicr",
+ "number": 1119,
+ "url": "https://github.com/agavra/tuicr/pull/1119",
+ "title": "fix(github): preserve stderr for non-permission HTTP 403 on review submit",
+ "merged_at": "2026-12-29T07:14:13Z",
+ "files": [
+  {
+   "filename": "e2e/fakeforge/gh.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -171,6 +171,8 @@ def rest(f: Fake, endpoint: str) -> None:\n     path = m.group(1)\n     method = f.flag(\"--method\")\n     if method == \"POST\" and re.fullmatch(r\"pulls/\\d+/reviews\", path):\n+        if err := os.environ.get(\"E2E_SUBMIT_ERROR\"):\n+            f.fail(err)\n         f.serve(\"review_created.json\", REVIEW_CREATED)\n     if method not in (None, \"GET\"):\n         f.unexpected(f\"unexpected {method} to {path}\")"
+  },
+  {
+   "filename": "e2e/scenarios/pr/submit_non_permission_403_preserves_error.py",
+   "status": "added",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,13 @@\n+#!/usr/bin/env python3\n+# Covers #1019: a non-permission HTTP 403 on review submit surfaces the real error instead of missing write permission.\n+from e2e import Scenario, pr_comment, scenario\n+\n+\n+@scenario\n+def main(s: Scenario) -> None:\n+    tui = s.pr_open(env={\"E2E_SUBMIT_ERROR\": \"gh: You have exceeded a secondary rate limit (HTTP 403)\"})\n+    pr_comment(tui, \"inline comment\")\n+    tui.cmd(\"submit comment\").wait_for(\"Submit review to GitHub\").keys(\"y\")\n+    tui.wait_for(\"secondary rate limit\")\n+    assert \"pull request write permission\" not in tui.screen(), tui.screen()\n+    tui.quit()"
+  },
+  {
+   "filename": "src/forge/github/gh.rs",
+   "status": "modified",
+   "additions": 70,
+   "deletions": 3,
+   "patch": "@@ -1041,10 +1041,11 @@ fn looks_like_auth_failure(stderr: &str) -> bool {\n fn looks_like_permission_failure(stderr: &str) -> bool {\n     let lower = stderr.to_ascii_lowercase();\n     lower.contains(\"resource not accessible by integration\")\n+        || lower.contains(\"resource not accessible by personal access token\")\n         || lower.contains(\"must have pull request write\")\n-        || lower.contains(\"http 403\")\n-        || lower.contains(\"status: 403\")\n-        || lower.contains(\"403 forbidden\")\n+        || lower.contains(\"insufficient permission\")\n+        || lower.contains(\"does not have permission\")\n+        || lower.contains(\"do not have permission\")\n }\n \n fn looks_like_pending_review_conflict(stderr: &str) -> bool {\n@@ -3210,6 +3211,72 @@ Match host github-work\n         assert!(err.to_string().contains(\"pull request write permission\"));\n     }\n \n+    #[test]\n+    fn should_preserve_stderr_for_non_permission_403_during_create_review() {\n+        // given — a 403 that is NOT a missing write permission (e.g., secondary rate limit)\n+        let runner = FakeGhRunner::default();\n+        *runner.stdin_error.lock().unwrap() = Some(GhCommandError::Failed {\n+            status: Some(1),\n+            stderr: \"gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)\".to_string(),\n+        });\n+        let backend = GitHubGhBackend::with_runner(Some(repo()), runner);\n+        let details = backend\n+            .get_pull_request(parse_pull_request_target(\"125\").unwrap())\n+            .unwrap();\n+        // when\n+        let err = backend\n+            .create_review(\n+                &details,\n+                CreateReviewRequest {\n+                    event: SubmitEvent::Comment,\n+                    commit_id: \"sha\",\n+                    base_commit_id: None,\n+                    body: \"\",\n+                    comments: &[],\n+                },\n+            )\n+            .unwrap_err();\n+        // then — must surface the real GitHub error, not a bogus permission message\n+        let msg = err.to_string();\n+        assert!(\n+            msg.contains(\"secondary rate limit\"),\n+            \"expected original stderr to be preserved, got: {msg:?}\"\n+        );\n+        assert!(\n+            !msg.contains(\"pull request write permission\"),\n+            \"non-permission 403 must not be reported as missing write permission, got: {msg:?}\"\n+        );\n+    }\n+\n+    #[test]\n+    fn should_recognize_pat_permission_failure_during_create_review() {\n+        // given — fine-grained PAT lacking write permission\n+        let runner = FakeGhRunner::default();\n+        *runner.stdin_error.lock().unwrap() = Some(GhCommandError::Failed {\n+            status: Some(1),\n+            stderr: \"HTTP 403: Resource not accessible by personal access token\".to_string(),\n+        });\n+        let backend = GitHubGhBackend::with_runner(Some(repo()), runner);\n+        let details = backend\n+            .get_pull_request(parse_pull_request_target(\"125\").unwrap())\n+            .unwrap();\n+        // when\n+        let err = backend\n+            .create_review(\n+                &details,\n+                CreateReviewRequest {\n+                    event: SubmitEvent::Comment,\n+                    commit_id: \"sha\",\n+                    base_commit_id: None,\n+                    body: \"\",\n+                    comments: &[],\n+                },\n+            )\n+            .unwrap_err();\n+        // then\n+        assert!(err.to_string().contains(\"pull request write permission\"));\n+    }\n+\n     #[test]\n     fn should_map_pending_review_conflict_to_finish_or_discard_message() {\n         // 422 from GitHub when a pending review already exists for this user"
+  }
+ ],
+ "test_files": []
+}

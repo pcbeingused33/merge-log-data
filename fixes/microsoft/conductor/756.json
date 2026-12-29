@@ -1,0 +1,56 @@
+{
+ "repo": "microsoft/conductor",
+ "number": 756,
+ "url": "https://github.com/microsoft/conductor/pull/756",
+ "title": "fix(frontmatter): handle UTF-8 BOM in skill and plugin agent files",
+ "merged_at": "2026-12-28T23:04:40Z",
+ "files": [
+  {
+   "filename": "changelog.d/+utf8-bom-frontmatter.fixed.md",
+   "status": "added",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,4 @@\n+**UTF-8 BOM frontmatter support for skills and plugin agents**: `SKILL.md`\n+manifests and plugin `*.agent.md` definitions saved with a leading UTF-8 BOM\n+now parse their YAML frontmatter instead of failing with a missing-frontmatter\n+error, matching instruction file loading."
+  },
+  {
+   "filename": "src/conductor/frontmatter.py",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -26,9 +26,10 @@\n from ruamel.yaml import YAML\n from ruamel.yaml.error import YAMLError\n \n-# The leading ``---`` fenced block. Anchored at the start of the file:\n-# a ``---`` further down is a thematic break in the body, not metadata.\n-_FRONTMATTER = re.compile(r\"\\A---[ \\t]*\\r?\\n(.*?)\\r?\\n---[ \\t]*(?:\\r?\\n|\\Z)\", re.DOTALL)\n+# The leading ``---`` fenced block. Anchored at the start of the file\n+# (allowing an optional leading UTF-8 BOM): a ``---`` further down is a\n+# thematic break in the body, not metadata.\n+_FRONTMATTER = re.compile(r\"\\A\\ufeff?---[ \\t]*\\r?\\n(.*?)\\r?\\n---[ \\t]*(?:\\r?\\n|\\Z)\", re.DOTALL)\n \n # Appended to parse failures by callers: the block-scalar form sidesteps\n # the colon-in-a-plain-scalar trap entirely, which is by far the most"
+  },
+  {
+   "filename": "src/conductor/skills/loader.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -74,7 +74,7 @@ def _read_file(path: Path, label: str) -> str:\n     from conductor.skills.frontmatter import SkillManifestError\n \n     try:\n-        return path.read_text(encoding=\"utf-8\").strip()\n+        return path.read_text(encoding=\"utf-8\").removeprefix(\"\\ufeff\").strip()\n     except (OSError, UnicodeDecodeError) as exc:\n         raise SkillManifestError(\n             f\"Skill {label} at {path} could not be read: {exc}. It is part of the \""
+  },
+  {
+   "filename": "tests/test_plugins/test_agents.py",
+   "status": "modified",
+   "additions": 20,
+   "deletions": 0,
+   "patch": "@@ -60,6 +60,17 @@ def test_custom_agent_config_omits_absent_tools(self, tmp_path: Path) -> None:\n         path = write_agent(tmp_path / \"agents\", \"review\")\n         assert \"tools\" not in read_plugin_agent(path, \"p\").to_custom_agent_config()\n \n+    def test_utf8_bom_agent_definition_parses(self, tmp_path: Path) -> None:\n+        \"\"\"Windows-authored *.agent.md files with a UTF-8 BOM must parse.\"\"\"\n+        path = tmp_path / \"bom-agent.agent.md\"\n+        path.write_bytes(\n+            b\"\\xef\\xbb\\xbf---\\nname: bom-agent\\ndescription: Handles BOM.\\n---\\nYou are helpful.\\n\"\n+        )\n+        agent = read_plugin_agent(path, \"prs\")\n+        assert agent.name == \"bom-agent\"\n+        assert agent.description == \"Handles BOM.\"\n+        assert agent.prompt == \"You are helpful.\"\n+\n \n class TestRejections:\n     \"\"\"Each of these would otherwise register an unusable agent.\"\"\"\n@@ -190,6 +201,15 @@ def test_malformed_frontmatter_still_raises_under_both_flavors(self, tmp_path: P\n         with pytest.raises(PluginManifestError, match=\"invalid YAML frontmatter\"):\n             read_plugin_agents(root, \"demo\", flavor=\"claude\")\n \n+    @pytest.mark.parametrize(\"prefix\", [b\"\\xef\", b\"\\xef\\xbb\"], ids=[\"one-byte\", \"two-bytes\"])\n+    def test_truncated_bom_raises_under_claude_flavor(self, tmp_path: Path, prefix: bytes) -> None:\n+        # ``utf-8-sig`` decodes a partial BOM to \"\", which has no frontmatter\n+        # and would be skipped as documentation instead of reported unreadable.\n+        root = make_plugin(tmp_path / \"p\", \"demo\", agents=[\"real\"], agent_suffix=\".md\")\n+        (root / \"agents\" / \"bad.md\").write_bytes(prefix)\n+        with pytest.raises(PluginManifestError, match=\"could not be read\"):\n+            read_plugin_agents(root, \"demo\", flavor=\"claude\")\n+\n     def test_missing_name_still_raises_under_both_flavors(self, tmp_path: Path) -> None:\n         root = make_plugin(tmp_path / \"p\", \"demo\")\n         (root / \"agents\").mkdir(parents=True)"
+  },
+  {
+   "filename": "tests/test_skills/test_frontmatter.py",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 0,
+   "patch": "@@ -62,6 +62,25 @@ def test_crlf_line_endings_parse(self, tmp_path: Path) -> None:\n         )\n         assert read_skill_frontmatter(skill).name == \"acme\"\n \n+    def test_utf8_bom_frontmatter_parses(self, tmp_path: Path) -> None:\n+        \"\"\"Windows-authored SKILL.md files with a UTF-8 BOM must parse.\"\"\"\n+        skill_dir = tmp_path / \"s\"\n+        skill_dir.mkdir(parents=True, exist_ok=True)\n+        (skill_dir / \"SKILL.md\").write_bytes(\n+            b\"\\xef\\xbb\\xbf---\\nname: acme\\ndescription: Does acme things.\\n---\\nBody\\n\"\n+        )\n+        assert read_skill_frontmatter(skill_dir) == SkillFrontmatter(\n+            name=\"acme\", description=\"Does acme things.\"\n+        )\n+\n+    def test_split_frontmatter_strips_utf8_bom(self) -> None:\n+        \"\"\"Direct callers passing BOM-prefixed strings still split frontmatter.\"\"\"\n+        from conductor.frontmatter import split_frontmatter\n+\n+        parsed, body = split_frontmatter(\"\\ufeff---\\nname: acme\\n---\\nBody\\n\")\n+        assert parsed == {\"name\": \"acme\"}\n+        assert body == \"Body\\n\"\n+\n     def test_surrounding_whitespace_is_stripped(self, tmp_path: Path) -> None:\n         skill = _write_skill(tmp_path / \"s\", \"---\\nname: '  acme  '\\ndescription: '  D  '\\n---\\n\")\n         assert read_skill_frontmatter(skill) == SkillFrontmatter(name=\"acme\", description=\"D\")"
+  },
+  {
+   "filename": "tests/test_skills/test_loader.py",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -57,6 +57,18 @@ def test_empty_dir_returns_empty(self, tmp_path: Path) -> None:\n         # No SKILL.md, no references/.\n         assert load_skill_content([(\"empty\", tmp_path)]) == \"\"\n \n+    def test_strips_utf8_bom_from_manifest_and_references(self, tmp_path: Path) -> None:\n+        skill = tmp_path / \"bom-skill\"\n+        (skill / \"references\").mkdir(parents=True)\n+        (skill / \"SKILL.md\").write_bytes(\n+            b\"\\xef\\xbb\\xbf---\\nname: bom-skill\\ndescription: BOM test.\\n---\\nBody\\n\"\n+        )\n+        (skill / \"references\" / \"ref.md\").write_bytes(b\"\\xef\\xbb\\xbfReference body\\n\")\n+        content = load_skill_content([(\"bom-skill\", skill)])\n+        assert \"\\ufeff\" not in content\n+        assert \"# SKILL.md\\n\\n---\\nname: bom-skill\" in content\n+        assert \"# references/ref.md\\n\\nReference body\" in content\n+\n \n class TestUnreadableContentFailsLoudly:\n     \"\"\"A skill file that cannot be read must raise, not be skipped.\n@@ -84,6 +96,15 @@ def test_undecodable_reference_raises(self, tmp_path: Path) -> None:\n         with pytest.raises(SkillManifestError, match=\"reference.*could not be read\"):\n             load_skill_content([(\"acme\", skill)])\n \n+    @pytest.mark.parametrize(\"prefix\", [b\"\\xef\", b\"\\xef\\xbb\"], ids=[\"one-byte\", \"two-bytes\"])\n+    def test_truncated_bom_reference_raises(self, tmp_path: Path, prefix: bytes) -> None:\n+        \"\"\"``utf-8-sig`` decodes a partial BOM to ``\"\"``, which would drop the\n+        reference as if it were empty; strict UTF-8 rejects it.\"\"\"\n+        skill = self._make_skill(tmp_path / \"acme\")\n+        (skill / \"references\" / \"bad.md\").write_bytes(prefix)\n+        with pytest.raises(SkillManifestError, match=\"reference.*could not be read\"):\n+            load_skill_content([(\"acme\", skill)])\n+\n     def test_undecodable_manifest_raises(self, tmp_path: Path) -> None:\n         skill = self._make_skill(tmp_path / \"acme\")\n         (skill / \"SKILL.md\").write_bytes(b\"\\xff\\xfe not utf-8\")"
+  }
+ ],
+ "test_files": [
+  "tests/test_plugins/test_agents.py",
+  "tests/test_skills/test_frontmatter.py",
+  "tests/test_skills/test_loader.py"
+ ]
+}

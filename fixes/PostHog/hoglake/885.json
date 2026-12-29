@@ -1,0 +1,108 @@
+{
+ "repo": "PostHog/hoglake",
+ "number": 885,
+ "url": "https://github.com/PostHog/hoglake/pull/885",
+ "title": "feat(webui): show namespace count on the Catalogs page",
+ "merged_at": "2026-12-29T06:52:05Z",
+ "files": [
+  {
+   "filename": ".sampo/changesets/webui-catalogs-namespace-count.md",
+   "status": "added",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,5 @@\n+---\n+hoglake: minor (webui)\n+---\n+\n+Expose live `namespace_count` per catalog from the metrics sampler in `GET /v1/catalogs` and display a sortable `namespaces` column next to `tables` on the console's Catalogs page (#802)."
+  },
+  {
+   "filename": "server/src/main/kotlin/com/posthog/hoglake/api/Dto.kt",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -140,6 +140,7 @@ data class CatalogDto(\n      * also omitted while the generation did not measure rows.\n      */\n     val tableCount: Long? = null,\n+    val namespaceCount: Long? = null,\n     val liveRows: Long? = null,\n     val liveSizeBytes: Long? = null,\n     /**\n@@ -175,6 +176,7 @@ fun CatalogInfo.toDto(totals: CatalogTotals? = null) =\n         capabilities =\n             CatalogDto(\"\", \"\", 0, 0).capabilities.filter { orgMarkedContainment || it != ORG_MARKED_CONTAINMENT },\n         tableCount = totals?.tableCount,\n+        namespaceCount = totals?.namespaceCount,\n         liveRows = totals?.liveRows,\n         liveSizeBytes = totals?.liveBytes,\n         oldestSnapshotTime = totals?.oldestSnapshotTime,"
+  },
+  {
+   "filename": "server/src/main/kotlin/com/posthog/hoglake/observability/CatalogMetrics.kt",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 1,
+   "patch": "@@ -531,6 +531,7 @@ object IndexBloatGauges {\n  */\n data class CatalogTotals(\n     val tableCount: Long,\n+    val namespaceCount: Long,\n     /**\n      * As of the maintenance summary's published generation; null while\n      * the catalog has no stamped generation (SAMPLE_SQL's KDoc), and\n@@ -932,6 +933,7 @@ class CatalogMetrics(\n         val missingFieldIds: Long,\n         val prefixQuarantined: Long,\n         val tables: Long,\n+        val namespaces: Long,\n         /** Whether the maintenance summary has stamped this catalog's live totals (V27). */\n         val liveSampled: Boolean,\n         /** Seconds since the generation the totals are as of was published; null when unsampled. */\n@@ -1085,7 +1087,7 @@ class CatalogMetrics(\n         latestByCatalog =\n             rows.associate {\n                 it.name to\n-                    CatalogTotals(it.tables, it.liveRows, it.liveBytes, it.oldestSnapshotTime)\n+                    CatalogTotals(it.tables, it.namespaces, it.liveRows, it.liveBytes, it.oldestSnapshotTime)\n             }\n \n         val headByCatalog = rows.associate { it.name to it.head }\n@@ -1363,6 +1365,7 @@ class CatalogMetrics(\n                             missingFieldIds = rs.getLong(\"missing_field_ids\"),\n                             prefixQuarantined = rs.getLong(\"prefix_quarantined\"),\n                             tables = rs.getLong(\"table_count\"),\n+                            namespaces = rs.getLong(\"namespace_count\"),\n                             liveSampled = rs.getBoolean(\"live_sampled\"),\n                             liveTotalsAgeSeconds =\n                                 rs.getObject(\"live_totals_age_seconds\")?.let {\n@@ -1653,6 +1656,9 @@ class CatalogMetrics(\n                    (SELECT count(*) FROM hog_table t\n                      WHERE t.catalog_id = c.catalog_id\n                        AND t.dropped_snapshot IS NULL) AS table_count,\n+                   (SELECT count(*) FROM hog_namespace n\n+                     WHERE n.catalog_id = c.catalog_id\n+                       AND NOT n.dropped) AS namespace_count,\n                    -- Each count: the index range GROUPED BY table_id first,\n                    -- then the hog_table join per distinct table. The\n                    -- aggregate is a fence the planner cannot move the join"
+  },
+  {
+   "filename": "server/src/main/resources/openapi/hoglake.yaml",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 1,
+   "patch": "@@ -252,7 +252,7 @@ paths:\n       summary: List catalogs\n       description: >\n         Sampler totals describe PostgreSQL catalogs only. Hoglite-routed catalogs\n-        omit table_count, live_rows, live_size_bytes, and oldest_snapshot_time.\n+        omit namespace_count, table_count, live_rows, live_size_bytes, and oldest_snapshot_time.\n       responses:\n         \"200\":\n           description: Catalogs\n@@ -5098,6 +5098,12 @@ components:\n           description: >\n             Live (undropped) tables, from the metrics sampler's last\n             pass. Display number, not a consistency primitive.\n+        namespace_count:\n+          type: integer\n+          format: int64\n+          description: >\n+            Live (undropped) namespaces, from the metrics sampler's last\n+            pass. Display number, not a consistency primitive.\n         live_rows:\n           type: integer\n           format: int64"
+  },
+  {
+   "filename": "server/src/test/kotlin/com/posthog/hoglake/api/CatalogListingAuthModesTest.kt",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 3,
+   "patch": "@@ -48,10 +48,17 @@ class CatalogListingAuthModesTest {\n     private val theirs = CatalogInfo(2, \"theirs\", \"s3://bucket/theirs\", 5, 1)\n     private val totals =\n         mapOf(\n-            lake.name to CatalogTotals(13, 1234, 5678, Instant.parse(\"2026-10-01T00:00:00Z\")),\n-            theirs.name to CatalogTotals(2, 10, 20, Instant.parse(\"2026-10-02T00:00:00Z\")),\n+            lake.name to CatalogTotals(13, 3, 1234, 5678, Instant.parse(\"2026-10-01T00:00:00Z\")),\n+            theirs.name to CatalogTotals(2, 1, 10, 20, Instant.parse(\"2026-10-02T00:00:00Z\")),\n+        )\n+    private val totalFields =\n+        listOf(\n+            \"table_count\",\n+            \"namespace_count\",\n+            \"live_rows\",\n+            \"live_size_bytes\",\n+            \"oldest_snapshot_time\",\n         )\n-    private val totalFields = listOf(\"table_count\", \"live_rows\", \"live_size_bytes\", \"oldest_snapshot_time\")\n \n     /** The `visible` argument of every listing the store was asked for. */\n     private val listings = CopyOnWriteArrayList<Set<String>?>()"
+  },
+  {
+   "filename": "server/src/test/kotlin/com/posthog/hoglake/api/CatalogListingBackendTotalsTest.kt",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 2,
+   "patch": "@@ -85,7 +85,7 @@ class CatalogListingBackendTotalsTest {\n                         check(method.name == \"listCatalogs\") { \"unexpected PostgreSQL operation: ${method.name}\" }\n                         listOf(postgresCatalog)\n                     } as CatalogStore\n-                val sampled = CatalogTotals(13, 1234, 5678, Instant.parse(\"2026-10-01T00:00:00Z\"))\n+                val sampled = CatalogTotals(13, 3, 1234, 5678, Instant.parse(\"2026-10-01T00:00:00Z\"))\n                 val samplesRead = AtomicInteger()\n                 application {\n                     installAuth(\n@@ -118,6 +118,7 @@ class CatalogListingBackendTotalsTest {\n                     val pg = json.readTree(pgResponse.bodyAsText()).single()\n                     assertThat(pg[\"data_path\"].asText()).isEqualTo(postgresCatalog.dataPath)\n                     assertThat(pg[\"table_count\"].asLong()).isEqualTo(sampled.tableCount)\n+                    assertThat(pg[\"namespace_count\"].asLong()).isEqualTo(sampled.namespaceCount)\n                     assertThat(pg[\"live_rows\"].asLong()).isEqualTo(sampled.liveRows)\n                     assertThat(pg[\"live_size_bytes\"].asLong()).isEqualTo(sampled.liveBytes)\n                     assertThat(pg[\"oldest_snapshot_time\"].asText()).isEqualTo(sampled.oldestSnapshotTime.toString())\n@@ -132,7 +133,15 @@ class CatalogListingBackendTotalsTest {\n                 val hoglite = json.readTree(hogliteResponse.bodyAsText()).single()\n                 assertThat(hoglite[\"name\"].asText()).isEqualTo(postgresCatalog.name)\n                 assertThat(hoglite[\"data_path\"].asText()).isEqualTo(\"s3://bucket/hoglite\")\n-                for (field in listOf(\"table_count\", \"live_rows\", \"live_size_bytes\", \"oldest_snapshot_time\")) {\n+                val omittedFields =\n+                    listOf(\n+                        \"table_count\",\n+                        \"namespace_count\",\n+                        \"live_rows\",\n+                        \"live_size_bytes\",\n+                        \"oldest_snapshot_time\",\n+                    )\n+                for (field in omittedFields) {\n                     assertThat(hoglite.has(field)).describedAs(\"hoglite must omit PostgreSQL $field\").isFalse()\n                 }\n                 assertThat(samplesRead.get()).isEqualTo(2)"
+  },
+  {
+   "filename": "server/src/test/kotlin/com/posthog/hoglake/api/InstanceInfoApiTest.kt",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 2,
+   "patch": "@@ -206,17 +206,19 @@ class InstanceInfoApiTest {\n             // rows.\n             val before = body(client.get(\"/v1/catalogs\")).single { it[\"name\"].asText() == cat }\n             assertThat(before.has(\"table_count\")).isFalse()\n+            assertThat(before.has(\"namespace_count\")).isFalse()\n             assertThat(before.has(\"live_rows\")).isFalse()\n             assertThat(before.has(\"live_size_bytes\")).isFalse()\n \n             app.catalogMetrics.sampleOnce()\n \n-            // Sampled, no published generation: the table count is live\n-            // metadata and present; the two file totals are as of a\n+            // Sampled, no published generation: the table and namespace counts\n+            // are live metadata and present; the two file totals are as of a\n             // generation the catalog does not have, so they stay ABSENT\n             // — the sampler does not read the manifest in their place.\n             val unsampled = body(client.get(\"/v1/catalogs\")).single { it[\"name\"].asText() == cat }\n             assertThat(unsampled[\"table_count\"].asLong()).isEqualTo(1)\n+            assertThat(unsampled[\"namespace_count\"].asLong()).isEqualTo(1)\n             assertThat(unsampled.has(\"live_rows\")).isFalse()\n             assertThat(unsampled.has(\"live_size_bytes\")).isFalse()\n \n@@ -225,6 +227,7 @@ class InstanceInfoApiTest {\n \n             val after = body(client.get(\"/v1/catalogs\")).single { it[\"name\"].asText() == cat }\n             assertThat(after[\"table_count\"].asLong()).isEqualTo(1)\n+            assertThat(after[\"namespace_count\"].asLong()).isEqualTo(1)\n             assertThat(after[\"live_rows\"].asLong()).isEqualTo(15)\n             assertThat(after[\"live_size_bytes\"].asLong()).isEqualTo(1_050_624)\n             // The oldest-snapshot time rides the SAME sample: absent\n@@ -286,6 +289,7 @@ class InstanceInfoApiTest {\n             assertThat(fresh[\"live_rows\"].asLong()).isZero()\n             assertThat(fresh[\"live_size_bytes\"].asLong()).isZero()\n             assertThat(fresh[\"table_count\"].asLong()).isZero()\n+            assertThat(fresh[\"namespace_count\"].asLong()).isEqualTo(1)\n         }\n \n     @Test"
+  },
+  {
+   "filename": "webui/src/api/int64.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -43,6 +43,7 @@ const INT64_FIELDS = new Set([\n   \"live_rows\",\n   \"live_size_bytes\",\n   \"table_count\",\n+  \"namespace_count\",\n   \"footer_size\",\n   \"row_id_start\",\n   \"delete_count\","
+  },
+  {
+   "filename": "webui/src/api/types.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -25,6 +25,7 @@ export interface Catalog {\n   // zero — for a catalog it has not covered yet, so the page can tell\n   // \"not sampled\" from \"empty\".\n   table_count?: Int64;\n+  namespace_count?: Int64;\n   live_rows?: Int64;\n   live_size_bytes?: Int64;\n   // Commit time of the oldest retained snapshot, from the same sample as"
+  },
+  {
+   "filename": "webui/src/pages/CatalogsPage.tsx",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 3,
+   "patch": "@@ -16,6 +16,7 @@ import { SortableTh } from \"../components/SortableTh\";\n type SortKey =\n   | \"name\"\n   | \"path\"\n+  | \"namespaces\"\n   | \"tables\"\n   | \"rows\"\n   | \"size\"\n@@ -26,9 +27,10 @@ type SortKey =\n const COMPARATORS: Record<SortKey, ColumnSort<Catalog>> = {\n   name: textColumn((c) => c.name),\n   path: textColumn((c) => c.data_path),\n-  // The three sampler totals are absent — not zero — on a catalog the\n+  // The sampler totals are absent — not zero — on a catalog the\n   // sampler has not reached, so int64Column keeps those rows off the top\n   // of a largest-first sort.\n+  namespaces: int64Column((c) => c.namespace_count),\n   tables: int64Column((c) => c.table_count),\n   rows: int64Column((c) => c.live_rows),\n   size: int64Column((c) => c.live_size_bytes),\n@@ -116,6 +118,13 @@ export function CatalogsPage() {\n                 sort={sort}\n                 onSort={onSort}\n               />\n+              <SortableTh\n+                label=\"namespaces\"\n+                sortKey=\"namespaces\"\n+                sort={sort}\n+                onSort={onSort}\n+                numeric\n+              />\n               <SortableTh\n                 label=\"tables\"\n                 sortKey=\"tables\"\n@@ -162,12 +171,12 @@ export function CatalogsPage() {\n             </tr>\n           </thead>\n           {isPending ? (\n-            <SkeletonRows rows={4} cols={8} />\n+            <SkeletonRows rows={4} cols={9} />\n           ) : (\n             <tbody>\n               {rows.length === 0 && (\n                 <tr>\n-                  <td colSpan={8} className=\"empty\">\n+                  <td colSpan={9} className=\"empty\">\n                     No catalogs yet.\n                   </td>\n                 </tr>\n@@ -182,6 +191,9 @@ export function CatalogsPage() {\n                   <PathCell path={c.data_path} label={`${c.name} data_path`} />\n                   {/* An em dash where the sampler has not reached this\n                       catalog yet: zero would claim it is empty. */}\n+                  <td className=\"num mono\">\n+                    {c.namespace_count === undefined ? \"—\" : formatCount(c.namespace_count)}\n+                  </td>\n                   <td className=\"num mono\">\n                     {c.table_count === undefined ? \"—\" : formatCount(c.table_count)}\n                   </td>"
+  },
+  {
+   "filename": "webui/test/CatalogsPage.test.tsx",
+   "status": "modified",
+   "additions": 48,
+   "deletions": 0,
+   "patch": "@@ -67,6 +67,54 @@ describe(\"catalog totals\", () => {\n     expect(screen.getByText(\"5.0 GiB\")).toBeInTheDocument();\n   });\n \n+  it(\"shows and sorts namespace_count next to tables, with em dash when unsampled\", async () => {\n+    mockFetch((url) =>\n+      url === \"/v1/catalogs\"\n+        ? jsonResponse([\n+            {\n+              name: \"small\",\n+              data_path: \"s3://hog-lake/small\",\n+              head_snapshot_id: \"3\",\n+              schema_version: \"1\",\n+              namespace_count: \"2\",\n+              table_count: \"10\",\n+            },\n+            {\n+              name: \"large\",\n+              data_path: \"s3://hog-lake/large\",\n+              head_snapshot_id: \"4\",\n+              schema_version: \"1\",\n+              namespace_count: \"15\",\n+              table_count: \"412\",\n+            },\n+            {\n+              name: \"unsampled\",\n+              data_path: \"s3://hog-lake/unsampled\",\n+              head_snapshot_id: \"1\",\n+              schema_version: \"1\",\n+            },\n+          ])\n+        : undefined,\n+    );\n+    renderApp(\"/\");\n+    const user = userEvent.setup();\n+\n+    const largeRow = (await screen.findByText(\"large\")).closest(\"tr\")!;\n+    expect(largeRow.textContent).toContain(\"15\");\n+    const unsampledRow = screen.getByText(\"unsampled\").closest(\"tr\")!;\n+    expect(unsampledRow.textContent).toContain(\"—\");\n+\n+    const nsButton = screen.getByRole(\"button\", { name: /^namespaces/ });\n+    await user.click(nsButton);\n+    const names = () =>\n+      screen\n+        .getAllByRole(\"row\")\n+        .slice(1)\n+        .map((r) => r.querySelector(\"td:first-child\")?.textContent ?? \"\")\n+        .filter((t) => t !== \"\");\n+    expect(names()).toEqual([\"large\", \"small\", \"unsampled\"]);\n+  });\n+\n   it(\"renders a row count above 2^53 exactly\", async () => {\n     // Fed as RAW WIRE TEXT with an unquoted number, because the\n     // precision is lost (or kept) in the JSON parse: a fixture holding"
+  },
+  {
+   "filename": "webui/test/fixtures.adversarial.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -184,5 +184,6 @@ export const bigIntCatalogsWireBody =\n   '\"head_snapshot_id\":4211,' +\n   '\"schema_version\":7,' +\n   '\"table_count\":42,' +\n+  '\"namespace_count\":6,' +\n   '\"live_rows\":9007199254740993,' +\n   '\"live_size_bytes\":5368709120}]';"
+  },
+  {
+   "filename": "webui/test/fixtures.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -34,6 +34,7 @@ export const catalogsFixture: Catalog[] = [\n     // Sampled. live_rows is past 2^53 deliberately: it must survive as\n     // an exact string, which is why these keys are in INT64_FIELDS.\n     table_count: \"42\",\n+    namespace_count: \"6\",\n     live_rows: \"9007199254740993\",\n     live_size_bytes: \"5368709120\",\n     // Oldest retained snapshot, from the same sample. An instant, not a"
+  }
+ ],
+ "test_files": [
+  "server/src/test/kotlin/com/posthog/hoglake/api/CatalogListingAuthModesTest.kt",
+  "server/src/test/kotlin/com/posthog/hoglake/api/CatalogListingBackendTotalsTest.kt",
+  "server/src/test/kotlin/com/posthog/hoglake/api/InstanceInfoApiTest.kt",
+  "webui/test/CatalogsPage.test.tsx",
+  "webui/test/fixtures.adversarial.ts",
+  "webui/test/fixtures.ts"
+ ]
+}

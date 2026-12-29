@@ -1,0 +1,54 @@
+{
+ "repo": "passteque/gluetun",
+ "number": 3656,
+ "url": "https://github.com/passteque/gluetun/pull/3656",
+ "title": "fix(dns,vpn): avoid dropping status signal in signalOrSetStatus",
+ "merged_at": "2026-12-29T01:05:21Z",
+ "files": [
+  {
+   "filename": "internal/dns/loop.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 2,
+   "patch": "@@ -9,6 +9,7 @@ import (\n \t\"time\"\n \n \t\"github.com/qdm12/dns/v2/pkg/middlewares/filter/mapfilter\"\n+\t\"github.com/qdm12/dns/v2/pkg/nameserver\"\n \t\"github.com/qdm12/dns/v2/pkg/server\"\n \t\"github.com/qdm12/gluetun/internal/configuration/settings\"\n \t\"github.com/qdm12/gluetun/internal/constants\"\n@@ -40,6 +41,7 @@ type Loop struct {\n \tbackoffTime       time.Duration\n \ttimeNow           func() time.Time\n \ttimeSince         func(time.Time) time.Duration\n+\tsetInternalDNS    func(nameserver.SettingsInternalDNS)\n \tnewServer         func(server.Settings) (dnsServer, error)\n }\n \n@@ -85,6 +87,7 @@ func NewLoop(settings settings.DNS,\n \t\tbackoffTime:    defaultBackoffTime,\n \t\ttimeNow:        time.Now,\n \t\ttimeSince:      time.Since,\n+\t\tsetInternalDNS: nameserver.UseDNSInternally,\n \t\tnewServer: func(serverSettings server.Settings) (dnsServer, error) {\n \t\t\treturn server.New(serverSettings)\n \t\t},\n@@ -107,12 +110,12 @@ func (l *Loop) logAndWait(ctx context.Context, err error) {\n \t}\n }\n \n-func (l *Loop) signalOrSetStatus(status models.LoopStatus) {\n+func (l *Loop) signalOrSetStatus(ctx context.Context, status models.LoopStatus) {\n \tif l.userTrigger {\n \t\tl.userTrigger = false\n \t\tselect {\n \t\tcase l.running <- status:\n-\t\tdefault: // receiver dropped out - avoid deadlock on events routing when shutting down\n+\t\tcase <-ctx.Done():\n \t\t}\n \t} else {\n \t\tl.statusManager.SetStatus(status)"
+  },
+  {
+   "filename": "internal/dns/run.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -37,15 +37,15 @@ func (l *Loop) Run(ctx context.Context, done chan<- struct{}) {\n \t\t\t\t}\n \t\t\t}\n \n-\t\t\tl.signalOrSetStatus(constants.Crashed)\n+\t\t\tl.signalOrSetStatus(ctx, constants.Crashed)\n \t\t\tif ctx.Err() != nil {\n \t\t\t\treturn\n \t\t\t}\n \t\t\tl.logAndWait(ctx, err)\n \t\t}\n \n \t\tl.backoffTime = defaultBackoffTime\n-\t\tl.signalOrSetStatus(constants.Running)\n+\t\tl.signalOrSetStatus(ctx, constants.Running)\n \n \t\tl.userTrigger = false\n "
+  },
+  {
+   "filename": "internal/dns/run_test.go",
+   "status": "added",
+   "additions": 106,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,106 @@\n+package dns\n+\n+import (\n+\t\"context\"\n+\t\"net/netip\"\n+\t\"path/filepath\"\n+\t\"testing\"\n+\n+\t\"github.com/qdm12/dns/v2/pkg/nameserver\"\n+\t\"github.com/qdm12/gluetun/internal/configuration/settings\"\n+\t\"github.com/qdm12/gluetun/internal/constants\"\n+\t\"github.com/qdm12/gluetun/internal/dns/state\"\n+\t\"github.com/qdm12/gluetun/internal/loopstate\"\n+\t\"github.com/qdm12/gluetun/internal/models\"\n+\t\"github.com/stretchr/testify/require\"\n+\t\"go.uber.org/mock/gomock\"\n+)\n+\n+func Test_Loop_Run(t *testing.T) {\n+\tt.Parallel()\n+\n+\tconst plainDNSIterations = 200\n+\n+\ttestCases := map[string]struct {\n+\t\tmakeLogger       func(ctrl *gomock.Controller) Logger\n+\t\tmakeLoop         func(t *testing.T, logger Logger) *Loop\n+\t\tinteractWithLoop func(t *testing.T, loop *Loop)\n+\t}{\n+\t\t\"plain_dns_apply_status_running_repeatedly\": {\n+\t\t\tmakeLogger: func(ctrl *gomock.Controller) Logger {\n+\t\t\t\tplainAddresses := []netip.AddrPort{netip.MustParseAddrPort(\"1.1.1.1:53\")}\n+\t\t\t\tlogger := NewMockLogger(ctrl)\n+\t\t\t\tcalls := make([]any, 0, plainDNSIterations*3-1)\n+\t\t\t\tfor i := range plainDNSIterations {\n+\t\t\t\t\tif i > 0 {\n+\t\t\t\t\t\tcalls = append(calls, logger.EXPECT().Info(\"starting\"))\n+\t\t\t\t\t}\n+\t\t\t\t\tcalls = append(calls,\n+\t\t\t\t\t\tlogger.EXPECT().Infof(\"ready and using plain DNS resolvers: %v\", plainAddresses),\n+\t\t\t\t\t\tlogger.EXPECT().Info(\"stopping\"),\n+\t\t\t\t\t)\n+\t\t\t\t}\n+\t\t\t\tgomock.InOrder(calls...)\n+\t\t\t\treturn logger\n+\t\t\t},\n+\t\t\tmakeLoop: func(t *testing.T, logger Logger) *Loop {\n+\t\t\t\tt.Helper()\n+\n+\t\t\t\tstart := make(chan struct{})\n+\t\t\t\trunning := make(chan models.LoopStatus)\n+\t\t\t\tstop := make(chan struct{})\n+\t\t\t\tstopped := make(chan struct{})\n+\t\t\t\tstatusManager := loopstate.New(constants.Stopped, start, running, stop, stopped)\n+\t\t\t\tdnsSettings := settings.DNS{\n+\t\t\t\t\tServerEnabled:          new(false),\n+\t\t\t\t\tUpstreamPlainAddresses: []netip.AddrPort{netip.MustParseAddrPort(\"1.1.1.1:53\")},\n+\t\t\t\t}\n+\t\t\t\tupdateTicker := (chan<- struct{})(nil)\n+\t\t\t\treturn &Loop{\n+\t\t\t\t\tstatusManager:  statusManager,\n+\t\t\t\t\tstate:          state.New(statusManager, dnsSettings, updateTicker),\n+\t\t\t\t\tresolvConf:     filepath.Join(t.TempDir(), \"resolv.conf\"),\n+\t\t\t\t\tlogger:         logger,\n+\t\t\t\t\tuserTrigger:    true,\n+\t\t\t\t\tstart:          start,\n+\t\t\t\t\trunning:        running,\n+\t\t\t\t\tstop:           stop,\n+\t\t\t\t\tstopped:        stopped,\n+\t\t\t\t\tsetInternalDNS: func(nameserver.SettingsInternalDNS) {},\n+\t\t\t\t}\n+\t\t\t},\n+\t\t\tinteractWithLoop: func(t *testing.T, loop *Loop) {\n+\t\t\t\tt.Helper()\n+\n+\t\t\t\tfor range plainDNSIterations {\n+\t\t\t\t\toutcome, err := loop.ApplyStatus(t.Context(), constants.Running)\n+\t\t\t\t\trequire.NoError(t, err)\n+\t\t\t\t\trequire.Equal(t, \"running\", outcome)\n+\n+\t\t\t\t\toutcome, err = loop.ApplyStatus(t.Context(), constants.Stopped)\n+\t\t\t\t\trequire.NoError(t, err)\n+\t\t\t\t\trequire.Equal(t, \"stopped\", outcome)\n+\t\t\t\t}\n+\t\t\t},\n+\t\t},\n+\t}\n+\n+\tfor name, testCase := range testCases {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\n+\t\t\tctrl := gomock.NewController(t)\n+\t\t\tlogger := testCase.makeLogger(ctrl)\n+\n+\t\t\tloop := testCase.makeLoop(t, logger)\n+\t\t\tctx, cancel := context.WithCancel(t.Context())\n+\t\t\tdone := make(chan struct{})\n+\t\t\tgo loop.Run(ctx, done)\n+\n+\t\t\ttestCase.interactWithLoop(t, loop)\n+\n+\t\t\tcancel()\n+\t\t\t<-done\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/dns/setup.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -45,7 +45,7 @@ func (l *Loop) setupServer(ctx context.Context, settings settings.DNS) (runError\n \tl.dialer.Store(dialer)\n \n \t// use internal DNS server\n-\tnameserver.UseDNSInternally(nameserver.SettingsInternalDNS{\n+\tl.setInternalDNS(nameserver.SettingsInternalDNS{\n \t\tAddrPort: netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), listeningAddr.Port()),\n \t})\n \terr = nameserver.UseDNSSystemWide(nameserver.SettingsSystemDNS{\n@@ -116,7 +116,7 @@ func (l *Loop) startServer(ctx context.Context,\n }\n \n func (l *Loop) usePlainServers(addrPorts []netip.AddrPort) (err error) {\n-\tnameserver.UseDNSInternally(nameserver.SettingsInternalDNS{\n+\tl.setInternalDNS(nameserver.SettingsInternalDNS{\n \t\tAddrPort: addrPorts[0],\n \t})\n \taddresses := make([]netip.Addr, len(addrPorts))"
+  },
+  {
+   "filename": "internal/vpn/helpers.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -34,16 +34,16 @@ func (l *Loop) waitForError(ctx context.Context,\n }\n \n func (l *Loop) crashed(ctx context.Context, err error) {\n-\tl.signalOrSetStatus(constants.Crashed)\n+\tl.signalOrSetStatus(ctx, constants.Crashed)\n \tl.logAndWait(ctx, err)\n }\n \n-func (l *Loop) signalOrSetStatus(status models.LoopStatus) {\n+func (l *Loop) signalOrSetStatus(ctx context.Context, status models.LoopStatus) {\n \tif l.userTrigger {\n \t\tl.userTrigger = false\n \t\tselect {\n \t\tcase l.running <- status:\n-\t\tdefault: // receiver calling ApplyStatus dropped out\n+\t\tcase <-ctx.Done():\n \t\t}\n \t} else {\n \t\tl.statusManager.SetStatus(status)"
+  },
+  {
+   "filename": "internal/vpn/run.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -85,7 +85,7 @@ func (l *Loop) Run(ctx context.Context, done chan<- struct{}) {\n \t\t}\n \n \t\tl.backoffTime = defaultBackoffTime\n-\t\tl.signalOrSetStatus(constants.Running)\n+\t\tl.signalOrSetStatus(ctx, constants.Running)\n \n \t\tstayHere := true\n \t\tfor stayHere {"
+  }
+ ],
+ "test_files": [
+  "internal/dns/run_test.go"
+ ]
+}
