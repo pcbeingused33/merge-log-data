@@ -1,0 +1,62 @@
+{
+ "repo": "falcosecurity/falco-talon",
+ "number": 854,
+ "url": "https://github.com/falcosecurity/falco-talon/pull/854",
+ "title": "fix(notifiers): authenticate the logs sent to Elasticsearch",
+ "merged_at": "2026-12-29T09:30:31Z",
+ "files": [
+  {
+   "filename": "internal/http/client.go",
+   "status": "renamed",
+   "additions": 9,
+   "deletions": 0,
+   "patch": "@@ -109,6 +109,15 @@ func NewClient(httpMethod, contentType, userAgent string, headers map[string]str\n \t}\n }\n \n+// NewClientWithBasicAuth returns the same client as NewClient, with the credentials if both the user and the password are set.\n+func NewClientWithBasicAuth(httpMethod, contentType, userAgent, user, password string, headers map[string]string) Client {\n+\tclient := NewClient(httpMethod, contentType, userAgent, headers)\n+\tif user != \"\" && password != \"\" {\n+\t\tclient.SetBasicAuth(user, password)\n+\t}\n+\treturn client\n+}\n+\n func (c *Client) Request(u string, payload any) error {\n \t// defer + recover to catch panic if output doesn't respond\n \tdefer func() {"
+  },
+  {
+   "filename": "notifiers/elasticsearch/elasticsearch.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 6,
+   "patch": "@@ -7,8 +7,8 @@ import (\n \t\"strings\"\n \t\"time\"\n \n+\t\"github.com/falcosecurity/falco-talon/internal/http\"\n \t\"github.com/falcosecurity/falco-talon/internal/models\"\n-\t\"github.com/falcosecurity/falco-talon/notifiers/http\"\n \t\"github.com/falcosecurity/falco-talon/utils\"\n )\n \n@@ -57,10 +57,7 @@ func (n Notifier) Init(fields map[string]any) error {\n \t\treturn err\n \t}\n \tif parameters.CreateIndexTemplate {\n-\t\tclient := http.NewClient(\"GET\", \"\", \"\", parameters.CustomHeaders)\n-\t\tif parameters.User != \"\" && parameters.Password != \"\" {\n-\t\t\tclient.SetBasicAuth(parameters.User, parameters.Password)\n-\t\t}\n+\t\tclient := http.NewClientWithBasicAuth(\"GET\", \"\", \"\", parameters.User, parameters.Password, parameters.CustomHeaders)\n \t\tif err := client.Request(parameters.URL+indexTemplate, nil); err != nil {\n \t\t\tif err.Error() == \"resource not found\" {\n \t\t\t\tclient.SetHTTPMethod(\"PUT\")\n@@ -98,7 +95,7 @@ func (n Notifier) Parameters() models.Parameters {\n }\n \n func (n Notifier) Run(log utils.LogLine) error {\n-\tclient := http.DefaultClient()\n+\tclient := http.NewClientWithBasicAuth(http.DefaultHTTPMethod, \"\", \"\", parameters.User, parameters.Password, parameters.CustomHeaders)\n \n \tcurrent := time.Now()\n \tvar u string"
+  },
+  {
+   "filename": "notifiers/elasticsearch/elasticsearch_test.go",
+   "status": "modified",
+   "additions": 59,
+   "deletions": 0,
+   "patch": "@@ -1,11 +1,14 @@\n package elasticsearch\n \n import (\n+\t\"encoding/base64\"\n \t\"encoding/json\"\n \t\"net/http\"\n \t\"net/http/httptest\"\n \t\"strings\"\n \t\"testing\"\n+\n+\t\"github.com/falcosecurity/falco-talon/utils\"\n )\n \n func TestExampleOnlyDocumentsElasticsearchNotifier(t *testing.T) {\n@@ -63,3 +66,59 @@ func TestInitCreatesMissingIndexTemplate(t *testing.T) {\n \t\tt.Fatal(\"Init did not create the missing index template\")\n \t}\n }\n+\n+func TestRunSendsCredentialsAndCustomHeaders(t *testing.T) {\n+\tbasicAuth := \"Basic \" + base64.StdEncoding.EncodeToString([]byte(\"elastic:secret\"))\n+\n+\tfor name, tc := range map[string]struct {\n+\t\tfields map[string]any\n+\t\twant   string\n+\t}{\n+\t\t\"no authentication\": {\n+\t\t\tfields: map[string]any{},\n+\t\t\twant:   \"\",\n+\t\t},\n+\t\t\"user and password\": {\n+\t\t\tfields: map[string]any{\"user\": \"elastic\", \"password\": \"secret\"},\n+\t\t\twant:   basicAuth,\n+\t\t},\n+\t\t\"custom headers\": {\n+\t\t\tfields: map[string]any{\"custom_headers\": map[string]any{\"Authorization\": \"ApiKey secret\"}},\n+\t\t\twant:   \"ApiKey secret\",\n+\t\t},\n+\t} {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\tprevious := parameters\n+\t\t\tt.Cleanup(func() { parameters = previous })\n+\n+\t\t\tdocuments := make(chan string, 1)\n+\t\t\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\t\t\tif got := r.Header.Get(\"Authorization\"); got != tc.want {\n+\t\t\t\t\tt.Errorf(\"%s %s: Authorization = %q, want %q\", r.Method, r.URL.Path, got, tc.want)\n+\t\t\t\t\tw.WriteHeader(http.StatusUnauthorized)\n+\t\t\t\t\treturn\n+\t\t\t\t}\n+\t\t\t\tif r.Method == http.MethodPost {\n+\t\t\t\t\tdocuments <- r.URL.Path\n+\t\t\t\t\tw.WriteHeader(http.StatusCreated)\n+\t\t\t\t}\n+\t\t\t}))\n+\t\t\tdefer server.Close()\n+\n+\t\t\ttc.fields[\"url\"] = server.URL\n+\t\t\ttc.fields[\"suffix\"] = \"none\"\n+\t\t\tif err := Register().Init(tc.fields); err != nil {\n+\t\t\t\tt.Fatalf(\"Init: %v\", err)\n+\t\t\t}\n+\t\t\tif err := Register().Run(utils.LogLine{Message: \"test\"}); err != nil {\n+\t\t\t\tt.Fatalf(\"Run: %v\", err)\n+\t\t\t}\n+\t\t\tif len(documents) != 1 {\n+\t\t\t\tt.Fatal(\"Run did not send the document\")\n+\t\t\t}\n+\t\t\tif got, want := <-documents, \"/falco-talon\"+docType; got != want {\n+\t\t\t\tt.Errorf(\"path of the document = %q, want %q\", got, want)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "notifiers/loki/loki.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 6,
+   "patch": "@@ -6,8 +6,8 @@ import (\n \t\"strings\"\n \t\"time\"\n \n+\t\"github.com/falcosecurity/falco-talon/internal/http\"\n \t\"github.com/falcosecurity/falco-talon/internal/models\"\n-\t\"github.com/falcosecurity/falco-talon/notifiers/http\"\n \t\"github.com/falcosecurity/falco-talon/utils\"\n )\n \n@@ -82,11 +82,7 @@ func (n Notifier) Run(log utils.LogLine) error {\n \t\treturn err\n \t}\n \n-\tclient := http.NewClient(\"\", contentType, \"\", parameters.CustomHeaders)\n-\n-\tif parameters.User != \"\" && parameters.APIKey != \"\" {\n-\t\tclient.SetBasicAuth(parameters.User, parameters.APIKey)\n-\t}\n+\tclient := http.NewClientWithBasicAuth(\"\", contentType, \"\", parameters.User, parameters.APIKey, parameters.CustomHeaders)\n \n \tif parameters.Tenant != \"\" {\n \t\tclient.SetHeader(\"X-Scope-OrgID\", parameters.Tenant)"
+  },
+  {
+   "filename": "notifiers/loki/loki_test.go",
+   "status": "modified",
+   "additions": 62,
+   "deletions": 0,
+   "patch": "@@ -1,8 +1,13 @@\n package loki\n \n import (\n+\t\"encoding/base64\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n \t\"strings\"\n \t\"testing\"\n+\n+\t\"github.com/falcosecurity/falco-talon/utils\"\n )\n \n func TestExampleUsesURLSetting(t *testing.T) {\n@@ -13,3 +18,60 @@ func TestExampleUsesURLSetting(t *testing.T) {\n \t\tt.Fatalf(\"expected loki example to stop using host_port setting, got:\\n%s\", Example)\n \t}\n }\n+\n+func TestRunSendsCredentialsAndCustomHeaders(t *testing.T) {\n+\tbasicAuth := \"Basic \" + base64.StdEncoding.EncodeToString([]byte(\"talon:secret\"))\n+\n+\tfor name, tc := range map[string]struct {\n+\t\tfields map[string]any\n+\t\twant   string\n+\t}{\n+\t\t\"no authentication\": {\n+\t\t\tfields: map[string]any{},\n+\t\t\twant:   \"\",\n+\t\t},\n+\t\t\"user without api_key\": {\n+\t\t\tfields: map[string]any{\"user\": \"talon\"},\n+\t\t\twant:   \"\",\n+\t\t},\n+\t\t\"user and api_key\": {\n+\t\t\tfields: map[string]any{\"user\": \"talon\", \"api_key\": \"secret\"},\n+\t\t\twant:   basicAuth,\n+\t\t},\n+\t\t\"custom headers\": {\n+\t\t\tfields: map[string]any{\"custom_headers\": map[string]any{\"Authorization\": \"Bearer secret\"}},\n+\t\t\twant:   \"Bearer secret\",\n+\t\t},\n+\t} {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\tprevious := parameters\n+\t\t\tt.Cleanup(func() { parameters = previous })\n+\n+\t\t\trequests := make(chan http.Header, 1)\n+\t\t\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\t\t\trequests <- r.Header\n+\t\t\t\tw.WriteHeader(http.StatusNoContent)\n+\t\t\t}))\n+\t\t\tdefer server.Close()\n+\n+\t\t\ttc.fields[\"url\"] = server.URL\n+\t\t\ttc.fields[\"tenant\"] = \"team-a\"\n+\t\t\tif err := Register().Init(tc.fields); err != nil {\n+\t\t\t\tt.Fatalf(\"Init: %v\", err)\n+\t\t\t}\n+\t\t\tif err := Register().Run(utils.LogLine{Message: \"test\"}); err != nil {\n+\t\t\t\tt.Fatalf(\"Run: %v\", err)\n+\t\t\t}\n+\t\t\tif len(requests) != 1 {\n+\t\t\t\tt.Fatal(\"Run did not send the log\")\n+\t\t\t}\n+\t\t\theaders := <-requests\n+\t\t\tif got := headers.Get(\"Authorization\"); got != tc.want {\n+\t\t\t\tt.Errorf(\"Authorization = %q, want %q\", got, tc.want)\n+\t\t\t}\n+\t\t\tif got := headers.Get(\"X-Scope-OrgID\"); got != \"team-a\" {\n+\t\t\t\tt.Errorf(\"X-Scope-OrgID = %q, want team-a\", got)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "notifiers/slack/slack.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -5,8 +5,8 @@ import (\n \t\"fmt\"\n \t\"strings\"\n \n+\t\"github.com/falcosecurity/falco-talon/internal/http\"\n \t\"github.com/falcosecurity/falco-talon/internal/models\"\n-\t\"github.com/falcosecurity/falco-talon/notifiers/http\"\n \t\"github.com/falcosecurity/falco-talon/utils\"\n )\n "
+  },
+  {
+   "filename": "notifiers/webhook/webhook.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -3,8 +3,8 @@ package webhook\n import (\n \t\"errors\"\n \n+\t\"github.com/falcosecurity/falco-talon/internal/http\"\n \t\"github.com/falcosecurity/falco-talon/internal/models\"\n-\t\"github.com/falcosecurity/falco-talon/notifiers/http\"\n \t\"github.com/falcosecurity/falco-talon/utils\"\n )\n "
+  }
+ ],
+ "test_files": [
+  "notifiers/elasticsearch/elasticsearch_test.go",
+  "notifiers/loki/loki_test.go"
+ ]
+}

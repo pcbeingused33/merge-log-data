@@ -1,0 +1,41 @@
+{
+ "repo": "mailgun/mailgun-go",
+ "number": 595,
+ "url": "https://github.com/mailgun/mailgun-go/pull/595",
+ "title": "fix: escape login path parameter in credential URLs",
+ "merged_at": "2026-12-29T18:10:29Z",
+ "files": [
+  {
+   "filename": "credentials_integration_test.go",
+   "status": "added",
+   "additions": 79,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,79 @@\n+//go:build integration\n+\n+package mailgun_test\n+\n+import (\n+\t\"os\"\n+\t\"strings\"\n+\t\"testing\"\n+\t\"time\"\n+\n+\t\"github.com/mailgun/mailgun-go/v5\"\n+\t\"github.com/mailgun/mailgun-go/v5/mtypes\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestIntegrationCredentialsCRUD(t *testing.T) {\n+\tmg, err := mailgun.NewMailgunFromEnv()\n+\trequire.NoError(t, err)\n+\n+\tdomain := os.Getenv(\"MG_DOMAIN\")\n+\trequire.NotEmpty(t, domain)\n+\n+\tlistLogins := func(t *testing.T) []string {\n+\t\tt.Helper()\n+\n+\t\tvar page []mtypes.Credential\n+\t\tvar logins []string\n+\t\tit := mg.ListCredentials(domain, nil)\n+\t\tfor it.Next(t.Context(), &page) {\n+\t\t\tfor _, credential := range page {\n+\t\t\t\tlogins = append(logins, credential.Login)\n+\t\t\t}\n+\t\t}\n+\t\trequire.NoError(t, it.Err())\n+\n+\t\treturn logins\n+\t}\n+\n+\tfor name, suffix := range map[string]string{\n+\t\t\"plus\":  \"+tag\",\n+\t\t\"slash\": \"/tag\",\n+\t} {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\t// Arrange\n+\n+\t\t\tctx := t.Context()\n+\t\t\tlogin := strings.ToLower(randomString(8, \"it\")) + suffix + \"@\" + domain\n+\n+\t\t\terr := mg.CreateCredential(ctx, domain, login, randomString(16, \"pw\"))\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tdeleted := false\n+\t\t\tdefer func() {\n+\t\t\t\t// Cleanup\n+\t\t\t\tif !deleted {\n+\t\t\t\t\terr := mg.DeleteCredential(ctx, domain, login)\n+\t\t\t\t\tassert.NoErrorf(t, err, \"cleanup failed, delete credential %q manually\", login)\n+\t\t\t\t}\n+\t\t\t}()\n+\t\t\ttime.Sleep(3 * time.Second)\n+\t\t\trequire.Contains(t, listLogins(t), login)\n+\n+\t\t\t// Act\n+\n+\t\t\terr = mg.ChangeCredentialPassword(ctx, domain, login, randomString(16, \"pw\"))\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\terr = mg.DeleteCredential(ctx, domain, login)\n+\t\t\trequire.NoError(t, err)\n+\t\t\tdeleted = true\n+\t\t\ttime.Sleep(3 * time.Second)\n+\n+\t\t\t// Assert\n+\n+\t\t\tassert.NotContains(t, listLogins(t), login)\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "credentials_test.go",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 0,
+   "patch": "@@ -111,3 +111,29 @@ func TestListCredentialsFields(t *testing.T) {\n \trequire.False(t, creds[1].IsDisabled)\n \trequire.Empty(t, creds[1].DisabledReason)\n }\n+\n+func TestCredentialLoginEscaping(t *testing.T) {\n+\tfor name, login := range map[string]string{\n+\t\t\"all special characters\": \"first last+tag/name?a=1#100%@\" + testDomain,\n+\t\t\"percent\":                \"name%tag@\" + testDomain,\n+\t\t\"percent-encoded slash\":  \"name%2Ftag@\" + testDomain,\n+\t} {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\t// Use a separate mock server, because this test checks the full list of credentials.\n+\t\t\tms := mocks.NewServer()\n+\t\t\tdefer ms.Stop()\n+\n+\t\t\tmg := mailgun.NewMailgun(testKey)\n+\t\t\trequire.NoError(t, mg.SetAPIBase(ms.URL()))\n+\t\t\tctx := t.Context()\n+\n+\t\t\trequire.NoError(t, mg.CreateCredential(ctx, testDomain, login, \"password\"))\n+\t\t\trequire.Equal(t, []string{\"alice\", \"bob\", login}, credentialLogins(t, mg))\n+\n+\t\t\trequire.NoError(t, mg.ChangeCredentialPassword(ctx, testDomain, login, \"newpassword\"))\n+\n+\t\t\trequire.NoError(t, mg.DeleteCredential(ctx, testDomain, login))\n+\t\t\trequire.Equal(t, []string{\"alice\", \"bob\"}, credentialLogins(t, mg))\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "mailgun.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -80,6 +80,7 @@ import (\n \t\"fmt\"\n \t\"iter\"\n \t\"net/http\"\n+\tneturl \"net/url\"\n \t\"os\"\n \t\"strconv\"\n \t\"strings\"\n@@ -480,7 +481,7 @@ func generateV3DomainsApiUrl(m Mailgun, endpoint, domain string) string {\n func generateCredentialsUrl(m Mailgun, domain, login string) string {\n \ttail := \"\"\n \tif login != \"\" {\n-\t\ttail = fmt.Sprintf(\"/%s\", login)\n+\t\ttail = fmt.Sprintf(\"/%s\", neturl.PathEscape(login))\n \t}\n \treturn generateV3DomainsApiUrl(m, fmt.Sprintf(\"credentials%s\", tail), domain)\n }"
+  },
+  {
+   "filename": "mocks/mock_credentials.go",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 2,
+   "patch": "@@ -1,7 +1,9 @@\n package mocks\n \n import (\n+\t\"fmt\"\n \t\"net/http\"\n+\t\"net/url\"\n \t\"time\"\n \n \t\"github.com/go-chi/chi/v5\"\n@@ -112,7 +114,12 @@ func (ms *Server) deleteCredential(w http.ResponseWriter, r *http.Request) {\n \tdefer ms.mutex.Unlock()\n \tms.mutex.Lock()\n \n-\tlogin := chi.URLParam(r, \"login\")\n+\tlogin, err := loginParam(r)\n+\tif err != nil {\n+\t\tmsg := fmt.Sprintf(\"invalid format for parameter 'login': %s\", err)\n+\t\thttp.Error(w, msg, http.StatusBadRequest)\n+\t\treturn\n+\t}\n \tdomain := chi.URLParam(r, \"domain\")\n \n \tfor i, credential := range ms.credentials {\n@@ -137,7 +144,12 @@ func (ms *Server) updateCredential(w http.ResponseWriter, r *http.Request) {\n \tms.mutex.Lock()\n \n \tdomain := chi.URLParam(r, \"domain\")\n-\tlogin := chi.URLParam(r, \"login\")\n+\tlogin, err := loginParam(r)\n+\tif err != nil {\n+\t\tmsg := fmt.Sprintf(\"invalid format for parameter 'login': %s\", err)\n+\t\thttp.Error(w, msg, http.StatusBadRequest)\n+\t\treturn\n+\t}\n \tif err := r.ParseForm(); err != nil {\n \t\tw.WriteHeader(http.StatusInternalServerError)\n \t\tw.Write([]byte(err.Error()))\n@@ -165,3 +177,14 @@ func (ms *Server) updateCredential(w http.ResponseWriter, r *http.Request) {\n \tw.WriteHeader(http.StatusNotFound)\n \ttoJSON(w, map[string]string{\"message\": \"Credentials not found\"})\n }\n+\n+// loginParam returns the decoded login from the request path.\n+// chi matches routes against RawPath when it is set, and against the already decoded Path otherwise.\n+func loginParam(r *http.Request) (string, error) {\n+\tlogin := chi.URLParam(r, \"login\")\n+\tif r.URL.RawPath == \"\" {\n+\t\treturn login, nil\n+\t}\n+\n+\treturn url.PathUnescape(login)\n+}"
+  }
+ ],
+ "test_files": [
+  "credentials_integration_test.go",
+  "credentials_test.go"
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "repo": "bitdriftlabs/capture-sdk",
+ "number": 1456,
+ "url": "https://github.com/bitdriftlabs/capture-sdk/pull/1456",
+ "title": "[Android] Report canceled OkHttp calls as canceled",
+ "merged_at": "2026-12-29T17:17:55Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -55,7 +55,8 @@\n \n **Fixed**\n \n-- Nothing yet!\n+- OkHttp requests canceled with `Call.cancel()`, including the ones canceled by a coroutine, are now\n+  reported with a `canceled` result instead of `failure`.\n \n ### iOS\n "
+  },
+  {
+   "filename": "platform/jvm/capture/src/main/kotlin/io/bitdrift/capture/network/okhttp/CaptureOkHttpEventListener.kt",
+   "status": "modified",
+   "additions": 15,
+   "deletions": 3,
+   "patch": "@@ -443,7 +443,7 @@ internal class CaptureOkHttpEventListener internal constructor(\n                 path = HttpUrlPath(request.url.encodedPath),\n                 query = request.url.query,\n                 result =\n-                    if (isInterruptedException(ioe)) {\n+                    if (isCanceled(call, ioe)) {\n                         HttpResponse.HttpResult.CANCELED\n                     } else {\n                         HttpResponse.HttpResult.FAILURE\n@@ -505,8 +505,20 @@ internal class CaptureOkHttpEventListener internal constructor(\n             protocolName = lastResponse?.protocol?.toString(),\n         )\n \n-    private fun isInterruptedException(e: Throwable): Boolean {\n-        val cause = (if (e.cause == null) e else e.cause) ?: return false\n+    private fun isCanceled(\n+        call: Call,\n+        ioe: IOException,\n+    ): Boolean =\n+        when {\n+            isThreadInterruption(ioe) -> true\n+            // Any other InterruptedIOException is a timeout, including its subclass SocketTimeoutException.\n+            // OkHttp cancels the call on a call timeout, so this must come before `isCanceled()`.\n+            ioe is InterruptedIOException -> false\n+            else -> call.isCanceled()\n+        }\n+\n+    private fun isThreadInterruption(ioe: IOException): Boolean {\n+        val cause = ioe.cause ?: ioe\n         return cause::class == InterruptedIOException::class || cause::class == InterruptedException::class\n     }\n "
+  },
+  {
+   "filename": "platform/jvm/capture/src/test/kotlin/io/bitdrift/capture/network/okhttp/CaptureOkHttpEventListenerFactoryTest.kt",
+   "status": "modified",
+   "additions": 54,
+   "deletions": 0,
+   "patch": "@@ -24,20 +24,25 @@ import io.bitdrift.capture.utils.toStringMap\n import okhttp3.Call\n import okhttp3.EventListener\n import okhttp3.Headers.Companion.toHeaders\n+import okhttp3.Interceptor\n+import okhttp3.OkHttpClient\n import okhttp3.Protocol\n import okhttp3.Request\n import okhttp3.RequestBody.Companion.toRequestBody\n import okhttp3.Response\n import org.assertj.core.api.Assertions.assertThat\n+import org.assertj.core.api.Assertions.assertThatThrownBy\n import org.junit.After\n import org.junit.Before\n import org.junit.Test\n import org.mockito.MockedStatic\n import org.mockito.Mockito\n import java.io.FileNotFoundException\n+import java.io.IOException\n import java.io.InterruptedIOException\n import java.net.InetSocketAddress\n import java.net.Proxy\n+import java.util.concurrent.TimeUnit\n \n class CaptureOkHttpEventListenerFactoryTest {\n     private val endpoint = \"https://api.bitdrift.io/my_path/12345?my_query=my_value\"\n@@ -444,6 +449,35 @@ class CaptureOkHttpEventListenerFactoryTest {\n         assertThat(httpResponseInfo.arrayFields[\"_error_message\"].toString()).isEqualTo(errorMessage)\n     }\n \n+    @Test\n+    fun testCallCanceledByAppIsReportedAsCanceled() {\n+        val httpResponseInfo =\n+            executeFailingCall { chain ->\n+                chain.call().cancel()\n+                chain.proceed(chain.request())\n+            }\n+\n+        assertThat(httpResponseInfo.arrayFields[\"_result\"].toString()).isEqualTo(\"canceled\")\n+        assertThat(httpResponseInfo.arrayFields[\"_error_type\"].toString()).isEqualTo(\"IOException\")\n+        assertThat(httpResponseInfo.arrayFields[\"_error_message\"].toString()).isEqualTo(\"Canceled\")\n+    }\n+\n+    @Test\n+    fun testCallTimeoutIsReportedAsFailure() {\n+        val httpResponseInfo =\n+            executeFailingCall(callTimeoutMs = 50) { chain ->\n+                // OkHttp cancels the call by itself once the timeout is exceeded.\n+                while (!chain.call().isCanceled()) {\n+                    Thread.sleep(5)\n+                }\n+                chain.proceed(chain.request())\n+            }\n+\n+        assertThat(httpResponseInfo.arrayFields[\"_result\"].toString()).isEqualTo(\"failure\")\n+        assertThat(httpResponseInfo.arrayFields[\"_error_type\"].toString()).isEqualTo(\"InterruptedIOException\")\n+        assertThat(httpResponseInfo.arrayFields[\"_error_message\"].toString()).isEqualTo(\"timeout\")\n+    }\n+\n     @Test\n     fun testExtraHeadersSendCustomSpans() {\n         // ARRANGE\n@@ -888,6 +922,26 @@ class CaptureOkHttpEventListenerFactoryTest {\n             .isNotNull()\n     }\n \n+    private fun executeFailingCall(\n+        callTimeoutMs: Long = 0,\n+        interceptor: Interceptor,\n+    ): HttpResponseInfo {\n+        val client =\n+            OkHttpClient\n+                .Builder()\n+                .eventListenerFactory(createListenerFactory())\n+                .callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)\n+                .addInterceptor(interceptor)\n+                .build()\n+        val request = Request.Builder().url(endpoint).build()\n+\n+        assertThatThrownBy { client.newCall(request).execute() }.isInstanceOf(IOException::class.java)\n+\n+        val httpResponseInfoCapture = argumentCaptor<HttpResponseInfo>()\n+        verify(logger).log(httpResponseInfoCapture.capture())\n+        return httpResponseInfoCapture.firstValue\n+    }\n+\n     private fun createListenerFactory(\n         targetEventListenerCreator: EventListener.Factory? = null,\n         logger: ILogger? = this.logger,"
+  }
+ ],
+ "test_files": [
+  "platform/jvm/capture/src/test/kotlin/io/bitdrift/capture/network/okhttp/CaptureOkHttpEventListenerFactoryTest.kt"
+ ]
+}

@@ -3,7 +3,51 @@
  "number": 402,
  "url": "https://github.com/GreptimeTeam/greptimedb-operator/pull/402",
  "state": "open",
- "reviews": [],
- "review_comments": [],
- "comments": []
+ "reviews": [
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-29T15:21:26Z",
+   "body": "LGTM overall — scoping the custom pipeline to the logs pipeline looks correct, and I verified `TestMonitoringPipelines` locally (including `-race`). I left two non-blocking inline comments about existing-cluster remediation and avoiding the process-global `http.DefaultTransport` mutation in tests."
+  },
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-29T15:37:06Z",
+   "body": ""
+  },
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-29T15:54:48Z",
+   "body": "Looks good to me. The custom logs pipeline is now applied in `pipelines()` only to the logs pipeline, so the audit logs pipeline keeps its default audit-aware content. The injectable `httpClient` cleanly replaces the previous `http.DefaultTransport` mutation in tests, and `TestMonitoringPipelines` covers default, empty custom, custom logs, and custom logs with audit logging.\n\nVerified locally with `go test -race ./controllers/greptimedbcluster/deployers/...` and `gofmt` (all clean).\n\nNon-blocking follow-ups:\n- Existing clusters with an already-created audit-logs pipeline will not be repaired by this change; worth mentioning manual remediation in the release notes.\n- Pre-existing (not introduced here): `createPipeline` retries reuse the same consumed `bytes.Buffer`, so a retry may upload an empty body. Can be fixed separately with a retry-path test."
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "member",
+   "path": "controllers/greptimedbcluster/deployers/monitoring.go",
+   "created_at": "2026-12-29T15:21:26Z",
+   "body": "Consider whether an operator upgrade should also repair already-created audit-logs pipelines. As the PR description notes, `CheckAndUpdateStatus` only calls `createPipeline` when `getPipeline` returns empty, so existing clusters with the audit-logs pipeline already created from the custom logs content will remain broken after upgrading. If overwriting existing user-managed pipelines is intentionally avoided, could we at least document the manual remediation step in the PR/release notes?"
+  },
+  {
+   "role": "member",
+   "path": "controllers/greptimedbcluster/deployers/monitoring_test.go",
+   "created_at": "2026-12-29T15:21:26Z",
+   "body": "Mutating `http.DefaultTransport` here is process-global and can race with other tests/goroutines (or later tests using `t.Parallel()`). Consider injecting an `*http.Client`/`http.RoundTripper` into `MonitoringDeployer` or `createPipeline`; `createPipeline` already creates its own client, so a test-only transport field would isolate this cleanly and avoid relying on global HTTP state.\n\nWhy this is risky:\n\n- `http.DefaultTransport` is shared process-wide. During the test window, any HTTP request from another test or background goroutine is intercepted by this fake transport.\n- `createTestPipelines` writes to the `uploaded` map from inside the transport without synchronization. If another test runs in parallel (or code under test spawns goroutines), this can cause a data race / concurrent map write, and different tests can overwrite or restore each other's transport.\n- `t.Cleanup` restores the transport only after the test finishes; it does not protect anything during the test run.\n- It also couples the test to the implementation detail that `createPipeline` uses a client with a nil `Transport` (and therefore falls back to `DefaultTransport`). If production code later configures a custom transport, this test would silently stop intercepting requests and could even make real network calls.\n\nSuggested approach:\n\n- Add an injectable HTTP client to `MonitoringDeployer`, e.g. `httpClient *http.Client`, with a helper that falls back to `&http.Client{Timeout: 5 * time.Second}`.\n- Use that client in `createPipeline`.\n- In tests, construct `MonitoringDeployer{httpClient: &http.Client{Transport: fakeTransport}}` instead of mutating `http.DefaultTransport`.\n\nSomething like:\n\n```go\ntype MonitoringDeployer struct {\n\t*CommonDeployer\n\thttpClient *http.Client\n}\n\nfunc (d *MonitoringDeployer) client() *http.Client {\n\tif d.httpClient != nil {\n\t\treturn d.httpClient\n\t}\n\treturn &http.Client{Timeout: 5 * time.Second}\n}\n```\n\nThen use `hc := d.client()` in `createPipeline`, and inject the fake transport from the test."
+  },
+  {
+   "role": "member",
+   "path": "controllers/greptimedbcluster/deployers/monitoring.go",
+   "created_at": "2026-12-29T15:37:06Z",
+   "body": "There’s no need to worry about this issue."
+  }
+ ],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2026-12-29T15:50:11Z",
+   "body": "Follow-up for review feedback on #402 (`@daviderli614`):\n\n- Added an injectable `httpClient *http.Client` field and `client()` helper to `MonitoringDeployer` (defaulting to `&http.Client{Timeout: 5 * time.Second}`) and used `d.client()` in `createPipeline`.\n- Updated `createTestPipelines` in `monitoring_test.go` to inject the fake `RoundTripper` via `MonitoringDeployer.httpClient` instead of mutating process-global `http.DefaultTransport`.\n\nVerified with `go test -race -v ./controllers/greptimedbcluster/deployers/...` (all passing).\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
 }

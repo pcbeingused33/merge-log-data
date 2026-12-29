@@ -1,0 +1,56 @@
+{
+ "repo": "docker/docker-agent",
+ "number": 5393,
+ "url": "https://github.com/docker/docker-agent/pull/5393",
+ "title": "fix(remote): handle escaped agent names in GetAgentToolCount",
+ "merged_at": "2026-12-29T09:36:27Z",
+ "files": [
+  {
+   "filename": "pkg/runtime/remote/client.go",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 9,
+   "patch": "@@ -100,6 +100,20 @@ func (c *Client) doRequest(ctx context.Context, method, endpoint string, body, r\n \n // doRequestWithTimeout performs an HTTP request with explicit timeout category\n func (c *Client) doRequestWithTimeout(ctx context.Context, method, endpoint string, body, result any, timeoutCategory string) error {\n+\tu := *c.baseURL\n+\t// Keep an endpoint's query string out of the path: path.Join would escape\n+\t// the \"?\" into the path and drop the query.\n+\tendpointPath, endpointQuery, _ := strings.Cut(endpoint, \"?\")\n+\tu.Path = path.Join(u.Path, endpointPath)\n+\tu.RawQuery = endpointQuery\n+\n+\treturn c.doURLWithTimeout(ctx, method, &u, body, result, timeoutCategory)\n+}\n+\n+// doURLWithTimeout performs an HTTP request against an already built URL.\n+// Callers that escape path segments themselves must use it instead of\n+// doRequestWithTimeout, which takes an unescaped endpoint.\n+func (c *Client) doURLWithTimeout(ctx context.Context, method string, u *url.URL, body, result any, timeoutCategory string) error {\n \tvar reqBody io.Reader\n \tif body != nil {\n \t\tjsonBody, err := json.Marshal(body)\n@@ -109,13 +123,6 @@ func (c *Client) doRequestWithTimeout(ctx context.Context, method, endpoint stri\n \t\treqBody = bytes.NewReader(jsonBody)\n \t}\n \n-\tu := *c.baseURL\n-\t// Keep an endpoint's query string out of the path: path.Join would escape\n-\t// the \"?\" into the path and drop the query.\n-\tendpointPath, endpointQuery, _ := strings.Cut(endpoint, \"?\")\n-\tu.Path = path.Join(u.Path, endpointPath)\n-\tu.RawQuery = endpointQuery\n-\n \t// Apply per-request timeout based on category\n \ttimeout := c.timeoutFor(timeoutCategory)\n \tctx, cancel := context.WithTimeout(ctx, timeout)\n@@ -483,8 +490,8 @@ func (c *Client) GetAgentToolCount(ctx context.Context, agentFilename, agentName\n \tvar resp struct {\n \t\tAvailableTools int `json:\"available_tools\"`\n \t}\n-\tendpoint := fmt.Sprintf(\"/api/agents/%s/%s/tools/count\", url.PathEscape(agentFilename), url.PathEscape(agentName))\n-\terr := c.doRequest(ctx, http.MethodGet, endpoint, nil, &resp)\n+\tu := c.baseURL.JoinPath(\"api\", \"agents\", url.PathEscape(agentFilename), url.PathEscape(agentName), \"tools\", \"count\")\n+\terr := c.doURLWithTimeout(ctx, http.MethodGet, u, nil, &resp, \"crud\")\n \tif err != nil {\n \t\treturn 0, err\n \t}"
+  },
+  {
+   "filename": "pkg/runtime/remote/client_test.go",
+   "status": "modified",
+   "additions": 70,
+   "deletions": 0,
+   "patch": "@@ -454,3 +454,73 @@ func TestAgentChoiceReasoningResetWireIdentity(t *testing.T) {\n \trequire.Equal(t, \"root\", reset.AgentName)\n \trequire.Equal(t, \"session\", event.(agentruntime.SessionScoped).GetSessionID())\n }\n+\n+func TestClient_GetAgentToolCount_EscapesPathSegments(t *testing.T) {\n+\tt.Parallel()\n+\n+\ttests := []struct {\n+\t\tname          string\n+\t\tbasePath      string\n+\t\tagentFilename string\n+\t\tagentName     string\n+\t\twantURI       string\n+\t}{\n+\t\t{\n+\t\t\tname:          \"spaces in filename and agent name\",\n+\t\t\tagentFilename: \"my agent.yaml\",\n+\t\t\tagentName:     \"root agent\",\n+\t\t\twantURI:       \"/api/agents/my%20agent.yaml/root%20agent/tools/count\",\n+\t\t},\n+\t\t{\n+\t\t\tname:          \"slash and percent in segments\",\n+\t\t\tagentFilename: \"dir/agent.yaml\",\n+\t\t\tagentName:     \"100%\",\n+\t\t\twantURI:       \"/api/agents/dir%2Fagent.yaml/100%25/tools/count\",\n+\t\t},\n+\t\t{\n+\t\t\tname:          \"base URL with path prefix\",\n+\t\t\tbasePath:      \"/prefix\",\n+\t\t\tagentFilename: \"my agent.yaml\",\n+\t\t\tagentName:     \"root/sub\",\n+\t\t\twantURI:       \"/prefix/api/agents/my%20agent.yaml/root%2Fsub/tools/count\",\n+\t\t},\n+\t}\n+\n+\tfor _, tc := range tests {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tt.Parallel()\n+\n+\t\t\tgotURI := make(chan string, 1)\n+\t\t\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\t\t\tgotURI <- r.RequestURI\n+\t\t\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\t\t\tfmt.Fprint(w, `{\"available_tools\": 7}`)\n+\t\t\t}))\n+\t\t\tt.Cleanup(srv.Close)\n+\n+\t\t\tc := newTestClient(t, srv.URL+tc.basePath)\n+\t\t\tcount, err := c.GetAgentToolCount(t.Context(), tc.agentFilename, tc.agentName)\n+\t\t\trequire.NoError(t, err)\n+\t\t\tassert.Equal(t, 7, count)\n+\t\t\tassert.Equal(t, tc.wantURI, <-gotURI)\n+\t\t})\n+\t}\n+}\n+\n+func TestClient_GetAgent_LiteralPercentInID(t *testing.T) {\n+\tt.Parallel()\n+\n+\tgotURI, gotPath := make(chan string, 1), make(chan string, 1)\n+\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tgotURI <- r.RequestURI\n+\t\tgotPath <- r.URL.Path\n+\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\tfmt.Fprint(w, `{}`)\n+\t}))\n+\tt.Cleanup(srv.Close)\n+\n+\t_, err := newTestClient(t, srv.URL).GetAgent(t.Context(), \"100%\")\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, \"/api/agents/100%25\", <-gotURI)\n+\tassert.Equal(t, \"/api/agents/100%\", <-gotPath)\n+}"
+  },
+  {
+   "filename": "pkg/server/agent_source_errors_test.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 2,
+   "patch": "@@ -48,8 +48,9 @@ func TestAgentSourceHTTPStatus(t *testing.T) {\n \trequire.NoError(t, store.AddSession(t.Context(), sess))\n \tfetchErr := fmt.Errorf(\"load source: %w\", config.ErrSourceFetchFailed)\n \tsm := NewSessionManager(t.Context(), config.Sources{\n-\t\t\"broken\":  &mockSource{name: \"broken\", err: fetchErr},\n-\t\t\"invalid\": &mockSource{name: \"invalid\", err: errors.New(\"invalid configuration\")},\n+\t\t\"broken\":     &mockSource{name: \"broken\", err: fetchErr},\n+\t\t\"broken;dev\": &mockSource{name: \"broken;dev\", err: fetchErr},\n+\t\t\"invalid\":    &mockSource{name: \"invalid\", err: errors.New(\"invalid configuration\")},\n \t}, store, 0, &config.RuntimeConfig{})\n \tsrv := NewWithManager(sm, \"\")\n \n@@ -63,6 +64,9 @@ func TestAgentSourceHTTPStatus(t *testing.T) {\n \t\t{\"tool count unavailable\", http.MethodGet, \"/api/agents/broken/root/tools/count\", http.StatusBadGateway},\n \t\t{\"run missing\", http.MethodPost, \"/api/sessions/\" + sess.ID + \"/agent/missing\", http.StatusNotFound},\n \t\t{\"run unavailable\", http.MethodPost, \"/api/sessions/\" + sess.ID + \"/agent/broken\", http.StatusBadGateway},\n+\t\t{\"config escaped ID\", http.MethodGet, \"/api/agents/broken%3Bdev\", http.StatusBadGateway},\n+\t\t{\"tool count escaped ID\", http.MethodGet, \"/api/agents/broken%3Bdev/root/tools/count\", http.StatusBadGateway},\n+\t\t{\"run escaped ID\", http.MethodPost, \"/api/sessions/\" + sess.ID + \"/agent/broken%3Bdev\", http.StatusBadGateway},\n \t\t{\"config invalid\", http.MethodGet, \"/api/agents/invalid\", http.StatusInternalServerError},\n \t\t{\"tool count invalid\", http.MethodGet, \"/api/agents/invalid/root/tools/count\", http.StatusInternalServerError},\n \t\t{\"run invalid\", http.MethodPost, \"/api/sessions/\" + sess.ID + \"/agent/invalid\", http.StatusInternalServerError},"
+  },
+  {
+   "filename": "pkg/server/agent_tool_count_test.go",
+   "status": "added",
+   "additions": 53,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,53 @@\n+package server\n+\n+import (\n+\t\"net/http/httptest\"\n+\t\"testing\"\n+\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+\n+\t\"github.com/docker/docker-agent/pkg/config\"\n+\t\"github.com/docker/docker-agent/pkg/environment\"\n+\t\"github.com/docker/docker-agent/pkg/runtime/remote\"\n+\t\"github.com/docker/docker-agent/pkg/session\"\n+)\n+\n+const toolCountConfig = `agents:\n+  root:\n+    model: openai/gpt-4o\n+    instruction: test\n+  review;team:\n+    model: openai/gpt-4o\n+    instruction: test\n+    toolsets:\n+      - type: think\n+`\n+\n+func TestGetAgentToolCount_EscapedNames(t *testing.T) {\n+\tt.Parallel()\n+\n+\tsources := config.Sources{}\n+\tfor _, id := range []string{\"my agent\", \"100%\", \"100%25\", \"docker.io/org/agent:dev\"} {\n+\t\tsources[id] = config.NewBytesSource(id, []byte(toolCountConfig))\n+\t}\n+\trunConfig := &config.RuntimeConfig{\n+\t\tEnvProviderOverride: environment.NewMapEnvProvider(map[string]string{\"OPENAI_API_KEY\": \"test\"}),\n+\t}\n+\tsm := NewSessionManager(t.Context(), sources, session.NewInMemorySessionStore(), 0, runConfig)\n+\tsrv := httptest.NewServer(NewWithManager(sm, \"\").e)\n+\tt.Cleanup(srv.Close)\n+\n+\tclient, err := remote.NewClient(srv.URL, remote.WithHTTPClient(newTestHTTPClient(t)))\n+\trequire.NoError(t, err)\n+\n+\tfor id := range sources {\n+\t\tfor agentName, want := range map[string]int{\"root\": 0, \"review;team\": 1} {\n+\t\t\tt.Run(id+\" \"+agentName, func(t *testing.T) {\n+\t\t\t\tcount, err := client.GetAgentToolCount(t.Context(), id, agentName)\n+\t\t\t\trequire.NoError(t, err)\n+\t\t\t\tassert.Equal(t, want, count)\n+\t\t\t})\n+\t\t}\n+\t}\n+}"
+  },
+  {
+   "filename": "pkg/server/security.go",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 0,
+   "patch": "@@ -1,8 +1,11 @@\n package server\n \n import (\n+\t\"fmt\"\n \t\"mime\"\n \t\"net/http\"\n+\t\"net/url\"\n+\t\"slices\"\n \n \t\"github.com/labstack/echo/v4\"\n )\n@@ -33,3 +36,25 @@ func requireJSON(next echo.HandlerFunc) echo.HandlerFunc {\n \t\treturn next(c)\n \t}\n }\n+\n+// decodePathParams gives handlers decoded path parameters however the client\n+// escaped the path. Echo routes on URL.RawPath when it is set, which leaves the\n+// parameters escaped. Otherwise it routes on the already decoded URL.Path, and\n+// decoding again would corrupt values containing a literal \"%\".\n+func decodePathParams(next echo.HandlerFunc) echo.HandlerFunc {\n+\treturn func(c echo.Context) error {\n+\t\tif c.Request().URL.RawPath == \"\" {\n+\t\t\treturn next(c)\n+\t\t}\n+\t\tvalues := slices.Clone(c.ParamValues())\n+\t\tfor i, value := range values {\n+\t\t\tdecoded, err := url.PathUnescape(value)\n+\t\t\tif err != nil {\n+\t\t\t\treturn echo.NewHTTPError(http.StatusBadRequest, fmt.Sprintf(\"invalid path parameter: %v\", err))\n+\t\t\t}\n+\t\t\tvalues[i] = decoded\n+\t\t}\n+\t\tc.SetParamValues(values...)\n+\t\treturn next(c)\n+\t}\n+}"
+  },
+  {
+   "filename": "pkg/server/server.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -90,6 +90,7 @@ func NewWithManager(sm *SessionManager, authToken string, opts ...Option) *Serve\n \tif authToken != \"\" {\n \t\te.Use(BearerTokenMiddleware(authToken))\n \t}\n+\te.Use(decodePathParams)\n \n \ts := &Server{e: e, sm: sm, authToken: authToken, heartbeatInterval: defaultEventsHeartbeatInterval}\n \ts.registerRoutes()"
+  }
+ ],
+ "test_files": [
+  "pkg/runtime/remote/client_test.go",
+  "pkg/server/agent_source_errors_test.go",
+  "pkg/server/agent_tool_count_test.go"
+ ]
+}

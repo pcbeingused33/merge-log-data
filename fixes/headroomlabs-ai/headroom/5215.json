@@ -1,0 +1,26 @@
+{
+ "repo": "headroomlabs-ai/headroom",
+ "number": 5215,
+ "url": "https://github.com/headroomlabs-ai/headroom/pull/5215",
+ "title": "fix(proxy): count Gemini thinking tokens after a CCR continuation",
+ "merged_at": "2026-12-29T16:39:16Z",
+ "files": [
+  {
+   "filename": "headroom/proxy/handlers/gemini.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 1,
+   "patch": "@@ -1170,7 +1170,13 @@ async def api_call_fn(\n                     )\n                     if usage.get(\"promptTokenCount\") is not None:\n                         provider_prompt_tokens = total_input_tokens\n-                    output_tokens = _usage_int(usage.get(\"candidatesTokenCount\"), output_tokens)\n+                    if (\n+                        usage.get(\"candidatesTokenCount\") is not None\n+                        or usage.get(\"thoughtsTokenCount\") is not None\n+                    ):\n+                        output_tokens = gemini_output_tokens(\n+                            usage\n+                        )  # includes thinking tokens (2.5-family)\n                     cache_read_tokens = _usage_int(\n                         usage.get(\"cachedContentTokenCount\"), cache_read_tokens\n                     )"
+  },
+  {
+   "filename": "tests/test_gemini_ccr_continuation_usage.py",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 0,
+   "patch": "@@ -118,6 +118,32 @@ async def test_ccr_continuation_present_null_usage_does_not_502(gemini_request)\n     # The pre-continuation count (100) survives as the fallback.\n     assert handler.outcomes[0].optimized_tokens == 100\n     assert handler.outcomes[0].cache_read_tokens == 0\n+    assert handler.outcomes[0].output_tokens == 5\n+\n+\n+class _ThinkingContinuationHandler(_CcrHandler):\n+    \"\"\"Continuation from a thinking model: thoughts are billed as a separate bucket.\"\"\"\n+\n+    async def handle_response(self, resp_json, contents, native_fns, api_call_fn, provider):  # noqa: ANN001, ANN201\n+        return {\n+            \"candidates\": [{\"content\": {\"parts\": [{\"text\": \"resolved\"}]}}],\n+            \"usageMetadata\": {\n+                \"promptTokenCount\": 100,\n+                \"candidatesTokenCount\": 10,\n+                \"thoughtsTokenCount\": 500,\n+                \"totalTokenCount\": 610,\n+            },\n+        }\n+\n+\n+@pytest.mark.asyncio\n+async def test_ccr_continuation_output_tokens_include_thinking(gemini_request) -> None:\n+    handler = _Handler()\n+    handler.ccr_response_handler = _ThinkingContinuationHandler()\n+    response = await handler.handle_gemini_generate_content(gemini_request, \"gemini-pro\")\n+\n+    assert response.status_code == 200\n+    assert handler.outcomes[0].output_tokens == 510\n \n \n class _NoUsageResponse:"
+  }
+ ],
+ "test_files": [
+  "tests/test_gemini_ccr_continuation_usage.py"
+ ]
+}

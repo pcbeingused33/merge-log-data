@@ -1,0 +1,34 @@
+{
+ "repo": "google/adk-java",
+ "number": 2030,
+ "url": "https://github.com/google/adk-java/pull/2030",
+ "title": "fix(langchain4j): keep the model text next to tool calls",
+ "merged_at": "2026-12-29T13:06:32Z",
+ "files": [
+  {
+   "filename": "integrations/langchain4j/src/main/java/com/google/adk/models/langchain4j/LangChain4j.java",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 7,
+   "patch": "@@ -238,13 +238,12 @@ public void onCompleteResponse(ChatResponse chatResponse) {\n                         LlmResponse.Builder response;\n                         try {\n                           AiMessage aiMessage = chatResponse.aiMessage();\n-                          List<Part> parts = new ArrayList<>();\n-                          if (aiMessage.text() != null && !aiMessage.text().isEmpty()) {\n-                            parts.add(Part.fromText(aiMessage.text()));\n-                          }\n-                          if (aiMessage.hasToolExecutionRequests()) {\n-                            parts.addAll(toParts(aiMessage));\n-                          }\n+                          // A streamed turn with no calls and an empty text has no parts.\n+                          List<Part> parts =\n+                              aiMessage.hasToolExecutionRequests()\n+                                      || (aiMessage.text() != null && !aiMessage.text().isEmpty())\n+                                  ? toParts(aiMessage)\n+                                  : List.of();\n                           response =\n                               LlmResponse.builder()\n                                   .content(Content.builder().role(\"model\").parts(parts).build());\n@@ -763,6 +762,10 @@ private Optional<GenerateContentResponseUsageMetadata> usageMetadata(\n   private List<Part> toParts(AiMessage aiMessage) {\n     if (aiMessage.hasToolExecutionRequests()) {\n       List<Part> parts = new ArrayList<>();\n+      String text = aiMessage.text();\n+      if (text != null && !text.isEmpty()) {\n+        parts.add(Part.fromText(text));\n+      }\n       aiMessage\n           .toolExecutionRequests()\n           .forEach("
+  },
+  {
+   "filename": "integrations/langchain4j/src/test/java/com/google/adk/models/langchain4j/LangChain4jIntegrationTest.java",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 11,
+   "patch": "@@ -127,17 +127,12 @@ void testSingleAgentWithTools() {\n     Event eventThree = events.get(2);\n \n     // assert the first event is a function call\n-    assertTrue(eventOne.content().isPresent());\n-    Content contentOne = eventOne.content().get();\n-    assertTrue(contentOne.parts().isPresent());\n-    List<Part> partsOne = contentOne.parts().get();\n-    assertEquals(1, partsOne.size());\n-    Optional<FunctionCall> functionCall = partsOne.get(0).functionCall();\n-    assertTrue(functionCall.isPresent());\n-    assertTrue(functionCall.get().name().isPresent());\n-    assertEquals(\"getWeather\", functionCall.get().name().get());\n-    assertTrue(functionCall.get().args().isPresent());\n-    assertTrue(functionCall.get().args().get().containsKey(\"city\"));\n+    assertEquals(1, eventOne.functionCalls().size());\n+    FunctionCall functionCall = eventOne.functionCalls().get(0);\n+    assertTrue(functionCall.name().isPresent());\n+    assertEquals(\"getWeather\", functionCall.name().get());\n+    assertTrue(functionCall.args().isPresent());\n+    assertTrue(functionCall.args().get().containsKey(\"city\"));\n \n     // assert the second event is a function response\n     assertTrue(eventTwo.content().isPresent());"
+  },
+  {
+   "filename": "integrations/langchain4j/src/test/java/com/google/adk/models/langchain4j/LangChain4jTest.java",
+   "status": "modified",
+   "additions": 45,
+   "deletions": 0,
+   "patch": "@@ -457,6 +457,22 @@ void testGenerateContentWithStreamingChatModel_endsAnEmptyTurnWithAResponse() {\n     assertThat(responses.get(0).content().orElseThrow().parts().orElseThrow()).isEmpty();\n   }\n \n+  @Test\n+  @DisplayName(\"Should end a streamed turn with empty text and no calls with an empty response\")\n+  void testGenerateContentWithStreamingChatModel_endsAnEmptyTextTurnWithAResponse() {\n+    final StreamedTurn turn = startStreamedTurn();\n+\n+    turn.handler()\n+        .onCompleteResponse(\n+            ChatResponse.builder().aiMessage(AiMessage.builder().text(\"\").build()).build());\n+\n+    turn.subscriber().assertComplete();\n+    final List<LlmResponse> responses = turn.subscriber().values();\n+    assertThat(responses).hasSize(1);\n+    assertThat(responses.get(0).partial()).isEmpty();\n+    assertThat(responses.get(0).content().orElseThrow().parts().orElseThrow()).isEmpty();\n+  }\n+\n   @Test\n   @DisplayName(\"Should end a streamed turn with an error when its calls can't be read\")\n   void testGenerateContentWithStreamingChatModel_endsWithAnErrorForUnreadableCallArguments() {\n@@ -548,6 +564,35 @@ void testGenerateContentWithStreamingChatModel_endsWithTextAndCallsInOneResponse\n         .containsExactly(Optional.of(\"c1\"), Optional.of(\"c2\"));\n   }\n \n+  @Test\n+  @DisplayName(\"Should keep the text of a non-streamed turn that also has calls\")\n+  void testGenerateContentWithChatModel_keepsTheTextNextToCalls() {\n+    final AiMessage aiMessage =\n+        AiMessage.builder()\n+            .text(\"Let me check.\")\n+            .toolExecutionRequests(\n+                List.of(\n+                    ToolExecutionRequest.builder()\n+                        .id(\"c1\")\n+                        .name(\"getWeather\")\n+                        .arguments(\"{\\\"city\\\":\\\"Paris\\\"}\")\n+                        .build()))\n+            .build();\n+    when(chatModel.chat(any(ChatRequest.class)))\n+        .thenReturn(ChatResponse.builder().aiMessage(aiMessage).build());\n+    final LlmRequest llmRequest =\n+        LlmRequest.builder()\n+            .contents(List.of(Content.fromParts(Part.fromText(\"What's the weather in Paris?\"))))\n+            .build();\n+\n+    final LlmResponse response = langChain4j.generateContent(llmRequest, false).blockingFirst();\n+\n+    final List<Part> parts = response.content().orElseThrow().parts().orElseThrow();\n+    assertThat(parts).hasSize(2);\n+    assertThat(parts.get(0).text()).hasValue(\"Let me check.\");\n+    assertThat(parts.get(1).functionCall().orElseThrow().id()).hasValue(\"c1\");\n+  }\n+\n   @Test\n   @DisplayName(\"Should pass configuration options to LangChain4j\")\n   void testGenerateContentWithConfigOptions() {"
+  }
+ ],
+ "test_files": [
+  "integrations/langchain4j/src/test/java/com/google/adk/models/langchain4j/LangChain4jIntegrationTest.java",
+  "integrations/langchain4j/src/test/java/com/google/adk/models/langchain4j/LangChain4jTest.java"
+ ]
+}

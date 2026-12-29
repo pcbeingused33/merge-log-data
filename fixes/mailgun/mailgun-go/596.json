@@ -1,0 +1,48 @@
+{
+ "repo": "mailgun/mailgun-go",
+ "number": 596,
+ "url": "https://github.com/mailgun/mailgun-go/pull/596",
+ "title": "fix(tags): use the documented tag endpoint in GetTag and DeleteTag",
+ "merged_at": "2026-12-29T18:13:36Z",
+ "files": [
+  {
+   "filename": "mailgun.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -113,6 +113,7 @@ const (\n \tmetricsEndpoint      = \"analytics/metrics\"\n \tdomainsEndpoint      = \"domains\"\n \tdkimEndpoint         = \"dkim/keys\"\n+\ttagEndpoint          = \"tag\"\n \ttagsEndpoint         = \"tags\"\n \teventsEndpoint       = \"events\"\n \tunsubscribesEndpoint = \"unsubscribes\""
+  },
+  {
+   "filename": "mocks/mock_tags.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 4,
+   "patch": "@@ -11,8 +11,8 @@ import (\n \n func (ms *Server) addTagsRoutes(r chi.Router) {\n \tr.Get(\"/{domain}/tags\", ms.listTags)\n-\tr.Get(\"/{domain}/tags/{tag}\", ms.getTags)\n-\tr.Delete(\"/{domain}/tags/{tag}\", ms.deleteTags)\n+\tr.Get(\"/{domain}/tag\", ms.getTags)\n+\tr.Delete(\"/{domain}/tag\", ms.deleteTags)\n \tr.Put(\"/{domain}/tags/{tag}\", ms.createUpdateTags)\n \n \ttenMinutesBefore := time.Now().Add(-10 * time.Minute)\n@@ -95,7 +95,7 @@ func (ms *Server) getTags(w http.ResponseWriter, r *http.Request) {\n \tdefer ms.mutex.Unlock()\n \tms.mutex.Lock()\n \tfor _, tag := range ms.tags {\n-\t\tif tag.Value == chi.URLParam(r, \"tag\") {\n+\t\tif tag.Value == r.URL.Query().Get(\"tag\") {\n \t\t\ttoJSON(w, tag)\n \t\t\treturn\n \t\t}\n@@ -139,7 +139,7 @@ func (ms *Server) deleteTags(w http.ResponseWriter, r *http.Request) {\n \tms.mutex.Lock()\n \n \tfor i, existingTag := range ms.tags {\n-\t\tif existingTag.Value == chi.URLParam(r, \"tag\") {\n+\t\tif existingTag.Value == r.URL.Query().Get(\"tag\") {\n \t\t\tms.tags = append(ms.tags[:i], ms.tags[i+1:len(ms.tags)]...)\n \t\t}\n \t}"
+  },
+  {
+   "filename": "tags.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 2,
+   "patch": "@@ -19,14 +19,16 @@ type ListTagOptions struct {\n \n // DeleteTag removes all counters for a particular tag, including the tag itself.\n func (mg *Client) DeleteTag(ctx context.Context, domain, tag string) error {\n-\tr := newHTTPRequest(generateApiV3UrlWithDomain(mg, tagsEndpoint, domain) + \"/\" + url.QueryEscape(tag))\n+\tr := newHTTPRequest(generateApiV3UrlWithDomain(mg, tagEndpoint, domain))\n+\tr.addParameter(\"tag\", tag)\n \t_, err := mg.c.makeDeleteRequest(ctx, r)\n \treturn err\n }\n \n // GetTag retrieves metadata about the tag from the api\n func (mg *Client) GetTag(ctx context.Context, domain, tag string) (mtypes.Tag, error) {\n-\tr := newHTTPRequest(generateApiV3UrlWithDomain(mg, tagsEndpoint, domain) + \"/\" + url.QueryEscape(tag))\n+\tr := newHTTPRequest(generateApiV3UrlWithDomain(mg, tagEndpoint, domain))\n+\tr.addParameter(\"tag\", tag)\n \tvar tagItem mtypes.Tag\n \terr := mg.c.getResponseFromJSON(ctx, r, &tagItem)\n \treturn tagItem, err"
+  },
+  {
+   "filename": "tags_integration_test.go",
+   "status": "added",
+   "additions": 82,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,82 @@\n+//go:build integration\n+\n+package mailgun_test\n+\n+import (\n+\t\"context\"\n+\t\"fmt\"\n+\t\"net/http\"\n+\t\"os\"\n+\t\"strings\"\n+\t\"testing\"\n+\t\"time\"\n+\n+\t\"github.com/mailgun/mailgun-go/v5\"\n+\t\"github.com/stretchr/testify/assert\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+func TestIntegrationTagsSpecialCharacters(t *testing.T) {\n+\t// Arrange\n+\n+\tmg, err := mailgun.NewMailgunFromEnv()\n+\trequire.NoError(t, err)\n+\n+\tdomain := os.Getenv(\"MG_DOMAIN\")\n+\trequire.NotEmpty(t, domain)\n+\n+\tctx := t.Context()\n+\tsuffix := strings.ToLower(randomString(8, \"\"))\n+\tnames := []string{\"weekly+digest-\" + suffix, \"weekly digest-\" + suffix}\n+\n+\tmsg := mailgun.NewMessage(domain, \"test@\"+domain, exampleSubject, exampleText, \"test@\"+domain)\n+\tmsg.EnableTestMode()\n+\trequire.NoError(t, msg.AddTag(names...))\n+\n+\t_, err = mg.Send(ctx, msg)\n+\trequire.NoError(t, err)\n+\n+\tfor _, name := range names {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\tdeleted := false\n+\t\t\tdefer func() {\n+\t\t\t\t// Cleanup\n+\t\t\t\tif !deleted {\n+\t\t\t\t\t_ = mg.DeleteTag(ctx, domain, name)\n+\t\t\t\t}\n+\t\t\t}()\n+\n+\t\t\trequire.NoError(t, waitForDomainTag(ctx, mg, domain, name))\n+\n+\t\t\t// Act & Assert\n+\n+\t\t\ttag, err := mg.GetTag(ctx, domain, name)\n+\t\t\trequire.NoError(t, err)\n+\t\t\tassert.Equal(t, name, tag.Value)\n+\n+\t\t\terr = mg.DeleteTag(ctx, domain, name)\n+\t\t\trequire.NoError(t, err)\n+\t\t\tdeleted = true\n+\n+\t\t\trequire.Eventually(t, func() bool {\n+\t\t\t\t_, getErr := mg.GetTag(ctx, domain, name)\n+\t\t\t\treturn getErr != nil && mailgun.GetStatusFromErr(getErr) == http.StatusNotFound\n+\t\t\t}, 10*time.Second, time.Second)\n+\t\t})\n+\t}\n+}\n+\n+func waitForDomainTag(ctx context.Context, mg mailgun.Mailgun, domain, tag string) error {\n+\tfor range 6 {\n+\t\t_, err := mg.GetTag(ctx, domain, tag)\n+\t\tif err == nil {\n+\t\t\treturn nil\n+\t\t}\n+\t\tif mailgun.GetStatusFromErr(err) != http.StatusNotFound {\n+\t\t\treturn err\n+\t\t}\n+\t\ttime.Sleep(2 * time.Second)\n+\t}\n+\n+\treturn fmt.Errorf(\"waited too long for tag %q to show up\", tag)\n+}"
+  },
+  {
+   "filename": "tags_test.go",
+   "status": "modified",
+   "additions": 25,
+   "deletions": 0,
+   "patch": "@@ -3,6 +3,7 @@ package mailgun_test\n import (\n \t\"context\"\n \t\"fmt\"\n+\t\"net/http\"\n \t\"testing\"\n \t\"time\"\n \n@@ -103,3 +104,27 @@ func TestDeleteTag(t *testing.T) {\n \n \trequire.NoError(t, mg.DeleteTag(ctx, testDomain, \"newsletter\"))\n }\n+\n+func TestTagWithSpecialCharacters(t *testing.T) {\n+\tmg := mailgun.NewMailgun(testKey)\n+\trequire.NoError(t, mg.SetAPIBase(server.URL()))\n+\tctx := t.Context()\n+\tmsg := mailgun.NewMessage(testDomain, fromUser, exampleSubject, exampleText, \"test@example.com\")\n+\tnames := []string{\"weekly+digest\", \"weekly digest\"}\n+\trequire.NoError(t, msg.AddTag(names...))\n+\t_, err := mg.Send(ctx, msg)\n+\trequire.NoError(t, err)\n+\n+\tfor _, name := range names {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\ttag, err := mg.GetTag(ctx, testDomain, name)\n+\t\t\trequire.NoError(t, err)\n+\t\t\tassert.Equal(t, name, tag.Value)\n+\n+\t\t\trequire.NoError(t, mg.DeleteTag(ctx, testDomain, name))\n+\t\t\t_, err = mg.GetTag(ctx, testDomain, name)\n+\t\t\trequire.Error(t, err)\n+\t\t\tassert.Equal(t, http.StatusNotFound, mailgun.GetStatusFromErr(err))\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "tags_integration_test.go",
+  "tags_test.go"
+ ]
+}

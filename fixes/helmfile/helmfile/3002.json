@@ -1,0 +1,33 @@
+{
+ "repo": "helmfile/helmfile",
+ "number": 3002,
+ "url": "https://github.com/helmfile/helmfile/pull/3002",
+ "title": "fix: release the lock when a reinstall fails to uninstall",
+ "merged_at": "2026-12-29T08:17:57Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -31,6 +31,7 @@\n - Fix go-getter remote sources without an `@` selector, e.g. `git::https://git.company.org/helmfiles/global/azure.yaml?ref=master`, failing to download because the host and the path were joined without a `/` (#2973)\n - Fix the `exec` and `envExec` template functions failing with `broken pipe` when the command exits without reading all of its piped input (more than 64 KiB), even when the command succeeded, and hiding the command's own error when it failed or was not found (#2997)\n - Fix a release without an exact version getting the version of another repository's chart of the same name from `helmfile.lock`, e.g. `oci/a/app` and `oci/b/app`, which are both recorded as `app`. The entry of the chart's own repository is now used; when the lock file has none, e.g. because the repository URL changed, entries that belong to another release's chart are skipped unless they are locked at exactly the version the release asks for, and the usual `no resolved dependency found …` error is reported (#3003)\n+- Fix `helmfile sync` and `helmfile apply` hanging until interrupted when a release with `updateStrategy: reinstallIfForbidden` failed to uninstall, or its `preuninstall`/`postuninstall` hook failed: the run's result mutex was never released, so every later release blocked forever. The remaining releases are now processed and the failure is reported (#3002)\n \n ### Dependencies\n "
+  },
+  {
+   "filename": "pkg/state/state.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 3,
+   "patch": "@@ -1560,18 +1560,22 @@ func (st *HelmState) performSyncOrReinstallOfRelease(affectedReleases *AffectedR\n \t\trelease.DeleteWait = &deleteWaitFlag\n \t\targs = st.appendDeleteWaitFlags(args, release)\n \t\tdeletionFlags := st.appendConnectionFlags(args, release)\n+\t\tvar relErr *ReleaseError\n \t\tm.Lock()\n \t\tif _, err := st.triggerReleaseEvent(\"preuninstall\", nil, release, \"sync\", context.Ctx); err != nil {\n \t\t\taffectedReleases.Failed = append(affectedReleases.Failed, release)\n-\t\t\treturn newReleaseFailedError(release, err)\n+\t\t\trelErr = newReleaseFailedError(release, err)\n \t\t} else if err := helm.DeleteRelease(context, release.Name, deletionFlags...); err != nil {\n \t\t\taffectedReleases.Failed = append(affectedReleases.Failed, release)\n-\t\t\treturn newReleaseFailedError(release, err)\n+\t\t\trelErr = newReleaseFailedError(release, err)\n \t\t} else if _, err := st.triggerReleaseEvent(\"postuninstall\", nil, release, \"sync\", context.Ctx); err != nil {\n \t\t\taffectedReleases.Failed = append(affectedReleases.Failed, release)\n-\t\t\treturn newReleaseFailedError(release, err)\n+\t\t\trelErr = newReleaseFailedError(release, err)\n \t\t}\n \t\tm.Unlock()\n+\t\tif relErr != nil {\n+\t\t\treturn relErr\n+\t\t}\n \t}\n \tif err := st.withChartOperationLock(release, chart, func() error {\n \t\treturn helm.SyncRelease(context, release.Name, chart, release.Namespace, flags...)"
+  },
+  {
+   "filename": "pkg/state/state_test.go",
+   "status": "modified",
+   "additions": 58,
+   "deletions": 0,
+   "patch": "@@ -11,6 +11,7 @@ import (\n \t\"strings\"\n \t\"sync\"\n \t\"testing\"\n+\t\"time\"\n \n \t\"github.com/Masterminds/semver/v3\"\n \t\"github.com/helmfile/vals\"\n@@ -3021,6 +3022,63 @@ func TestHelmState_SyncReleasesAffectedReleasesWithReinstallIfForbidden(t *testi\n \t}\n }\n \n+func TestHelmState_SyncReleasesContinuesAfterFailedReinstall(t *testing.T) {\n+\t// The hook command does not exist, so the hook fails when its event fires.\n+\tfailingHook := func(evt string) []event.Hook {\n+\t\treturn []event.Hook{{Events: []string{evt}, Command: \"no-such-hook-command\"}}\n+\t}\n+\n+\ttests := []struct {\n+\t\tname    string\n+\t\trelease ReleaseSpec\n+\t}{\n+\t\t{\n+\t\t\tname:    \"uninstall fails\",\n+\t\t\trelease: ReleaseSpec{Name: \"a-forbidden-error\"},\n+\t\t},\n+\t\t{\n+\t\t\tname:    \"preuninstall hook fails\",\n+\t\t\trelease: ReleaseSpec{Name: \"a-forbidden\", Hooks: failingHook(\"preuninstall\")},\n+\t\t},\n+\t\t{\n+\t\t\tname:    \"postuninstall hook fails\",\n+\t\t\trelease: ReleaseSpec{Name: \"a-forbidden\", Hooks: failingHook(\"postuninstall\")},\n+\t\t},\n+\t}\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\ttt.release.Chart = \"foo\"\n+\t\t\ttt.release.UpdateStrategy = UpdateStrategyReinstallIfForbidden\n+\t\t\tstate := &HelmState{\n+\t\t\t\tReleases:       []ReleaseSpec{tt.release, {Name: \"b\", Chart: \"foo\"}},\n+\t\t\t\tlogger:         logger,\n+\t\t\t\tfs:             filesystem.DefaultFileSystem(),\n+\t\t\t\tvalsRuntime:    valsRuntime,\n+\t\t\t\tRenderedValues: map[string]any{},\n+\t\t\t}\n+\t\t\t// The release already exists, so its upgrade is forbidden.\n+\t\t\thelm := &exectest.Helm{Releases: []exectest.Release{{Name: tt.release.Name}}}\n+\n+\t\t\taffectedReleases := AffectedReleases{}\n+\t\t\tdone := make(chan []error, 1)\n+\t\t\tgo func() {\n+\t\t\t\tdone <- state.SyncReleases(&affectedReleases, helm, []string{}, 1)\n+\t\t\t}()\n+\n+\t\t\tselect {\n+\t\t\tcase errs := <-done:\n+\t\t\t\trequire.Len(t, errs, 1)\n+\t\t\t\trequire.ErrorContains(t, errs[0], \"failed processing release \"+tt.release.Name)\n+\t\t\tcase <-time.After(10 * time.Second):\n+\t\t\t\tt.Fatal(\"SyncReleases() did not return after a failed reinstall\")\n+\t\t\t}\n+\t\t\tassert.True(t, testEq(affectedReleases.Failed, []*exectest.Release{{Name: tt.release.Name}}), \"failed: %v\", affectedReleases.Failed)\n+\t\t\tassert.True(t, testEq(affectedReleases.Upgraded, []*exectest.Release{{Name: \"b\"}}), \"upgraded: %v\", affectedReleases.Upgraded)\n+\t\t\tassert.Empty(t, affectedReleases.Reinstalled)\n+\t\t})\n+\t}\n+}\n+\n func testEq(a []*ReleaseSpec, b []*exectest.Release) bool {\n \t// If one is nil, the other must also be nil.\n \tif (a == nil) != (b == nil) {"
+  }
+ ],
+ "test_files": [
+  "pkg/state/state_test.go"
+ ]
+}
