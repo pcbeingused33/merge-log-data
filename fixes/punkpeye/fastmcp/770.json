@@ -1,0 +1,41 @@
+{
+ "repo": "punkpeye/fastmcp",
+ "number": 770,
+ "url": "https://github.com/punkpeye/fastmcp/pull/770",
+ "title": "fix: handle malformed percent-encoding in local JSON Pointer $refs",
+ "merged_at": "2026-12-29T20:08:02Z",
+ "files": [
+  {
+   "filename": "src/FastMCP.input-schema.test.ts",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -1347,3 +1347,16 @@ test.each([\n     expect(schema.additionalProperties).toBe(false);\n   },\n );\n+\n+test(\"does not throw URIError when an intersection references a schema id containing an unescaped percent sign\", async () => {\n+  const shared = z.object({ a: z.string() }).meta({ id: \"100%\" });\n+  const schema = await listInputSchema(\n+    z.object({\n+      combined: z.intersection(shared, z.object({ b: z.string() })),\n+    }),\n+  );\n+\n+  expect(schema.additionalProperties).toBe(false);\n+  expect(schema.properties?.combined).toBeDefined();\n+  expect(acceptsArguments(schema, { combined: { a: \"x\", b: \"y\" } })).toBe(true);\n+});"
+  },
+  {
+   "filename": "src/openapi/routes.test.ts",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -251,6 +251,27 @@ describe(\"extractRoutes structural $ref chains\", () => {\n       { $ref: \"#/components/__proto__/toString\" },\n     ]);\n   });\n+\n+  test(\"does not throw URIError when a structural $ref pointer has malformed percent-encoding\", () => {\n+    const document = {\n+      components: {},\n+      openapi: \"3.1.0\",\n+      paths: {\n+        \"/percent\": {\n+          get: {\n+            operationId: \"percentCheck\",\n+            parameters: [{ $ref: \"#/components/parameters/100%\" }],\n+            responses: { \"200\": { description: \"OK\" } },\n+          },\n+        },\n+      },\n+    } as unknown as BundledOpenApiDocument;\n+\n+    const [route] = extractRoutes(document);\n+    expect(route.parameters).toEqual([\n+      { $ref: \"#/components/parameters/100%\" },\n+    ]);\n+  });\n });\n \n test(\"an operation header parameter overrides a path-level one whatever the casing\", () => {"
+  },
+  {
+   "filename": "src/openapi/routes.ts",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 6,
+   "patch": "@@ -103,12 +103,17 @@ function lookupPointer(\n   // swagger-parser synthesizes these pointers as URI fragments (e.g. a path\n   // like \"/pets/{petId}\" becomes \"~1pets~1%7BpetId%7D\"), so each segment\n   // needs its \"~1\"/\"~0\" escapes undone *and* percent-decoding, in that order.\n-  const segments = pointer\n-    .slice(2)\n-    .split(\"/\")\n-    .map((segment) =>\n-      decodeURIComponent(segment.replaceAll(\"~1\", \"/\").replaceAll(\"~0\", \"~\")),\n-    );\n+  let segments: string[];\n+  try {\n+    segments = pointer\n+      .slice(2)\n+      .split(\"/\")\n+      .map((segment) =>\n+        decodeURIComponent(segment.replaceAll(\"~1\", \"/\").replaceAll(\"~0\", \"~\")),\n+      );\n+  } catch {\n+    return undefined;\n+  }\n \n   let node: unknown = document;\n "
+  },
+  {
+   "filename": "src/strictInputSchema.ts",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 1,
+   "patch": "@@ -136,7 +136,16 @@ export function zodInputSchema(\n       const reference = result.$ref;\n       let name = operands.get(reference);\n       if (!name) {\n-        const path = decodeURIComponent(reference.slice(1)).split(\"/\").slice(1);\n+        let decoded: string;\n+        try {\n+          decoded = decodeURIComponent(reference.slice(1));\n+        } catch {\n+          // A pointer with malformed percent-encoding (e.g. `#/$defs/100%`)\n+          // cannot be URI-decoded; fall back to the raw fragment so the\n+          // referenced operand can still be cloned as open.\n+          decoded = reference.slice(1);\n+        }\n+        const path = decoded.split(\"/\").slice(1);\n         const referenced = path.reduce<unknown>(\n           (node, key) =>\n             node && typeof node === \"object\""
+  }
+ ],
+ "test_files": [
+  "src/FastMCP.input-schema.test.ts",
+  "src/openapi/routes.test.ts"
+ ]
+}

@@ -1,0 +1,48 @@
+{
+ "repo": "invoke-ai/InvokeAI",
+ "number": 10641,
+ "url": "https://github.com/invoke-ai/InvokeAI/pull/10641",
+ "title": "fix(workflow): show seed modes for seeds without a maximum",
+ "merged_at": "2026-12-30T04:26:47Z",
+ "files": [
+  {
+   "filename": "invokeai/frontend/web/src/features/workflow/core/buildGraph.test.ts",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -575,6 +575,11 @@ describe('seed inputs', () => {\n     // The title is what a user edits; the name and range are what the backend declared.\n     expect(isSeedInputField(seed({ title: 'Noise seed' }))).toBe(true);\n   });\n+\n+  it('recognises a seed that declares no upper bound, but not one with a tighter bound', () => {\n+    expect(isSeedInputField(seed({ maximum: null, minimum: null }))).toBe(true);\n+    expect(isSeedInputField(seed({ maximum: 100 }))).toBe(false);\n+  });\n });\n \n describe('integer Literal enum values in the compiled graph', () => {"
+  },
+  {
+   "filename": "invokeai/frontend/web/src/features/workflow/core/buildGraph.ts",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -384,13 +384,14 @@ export const compileProjectGraph = (\n   };\n };\n \n-/** Seed modes need a template-declared scalar seed with the full range. */\n+/** Seed modes need a template-declared scalar seed that allows the full range. */\n export const isSeedInputField = (template: FieldInputTemplate): boolean =>\n   template.name === 'seed' &&\n   template.type.name === 'IntegerField' &&\n   template.type.cardinality === 'SINGLE' &&\n   // The modes walk 0…SEED_MAX in steps of one, so a tighter range or step keeps its plain control.\n-  template.maximum === SEED_MAX &&\n+  // An omitted bound is unbounded: most denoise nodes declare none.\n+  (template.maximum ?? SEED_MAX) === SEED_MAX &&\n   ((template.minimum ?? null) === null || (template.minimum ?? 0) <= 0) &&\n   (template.exclusiveMinimum ?? null) === null &&\n   (template.exclusiveMaximum ?? null) === null &&"
+  },
+  {
+   "filename": "invokeai/frontend/web/src/features/workflow/ui/linear/FormBuilderTab.tsx",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 2,
+   "patch": "@@ -303,9 +303,10 @@ const ShuffleToggleAction = ({\n }) => {\n   const { t } = useTranslation();\n   const { editGraph } = useProjectGraphCommands();\n-  const { template } = useNodeFieldBinding(element, projectGraph);\n+  const { fieldState, template } = useNodeFieldBinding(element, projectGraph);\n \n-  if (!template || !isShuffleableField(template) || isSeedInputField(template)) {\n+  // Limits set on the form can leave a seed without seed modes, so that check needs the narrowed template.\n+  if (!template || !isShuffleableField(template) || !fieldState || isSeedInputField(fieldState.template)) {\n     return null;\n   }\n "
+  },
+  {
+   "filename": "invokeai/frontend/web/src/features/workflow/ui/linear/NodeFieldSettingsPopover.tsx",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -320,7 +320,8 @@ export const NodeFieldSettingsPopover = ({\n     return { max: formatBound(highest), min: formatBound(lowest), step: formatBound(template.multipleOf) };\n   }, [template]);\n \n-  if (!template || !hasNodeFieldFormSettings(template) || isSeedInputField(template)) {\n+  // Judged by stored settings, not the narrowed template: the popover must stay open while its maximum is cleared.\n+  if (!template || !hasNodeFieldFormSettings(template) || (isSeedInputField(template) && !formSettings)) {\n     return null;\n   }\n "
+  },
+  {
+   "filename": "invokeai/frontend/web/src/features/workflow/ui/linear/WorkflowLinearPanel.browser.test.tsx",
+   "status": "modified",
+   "additions": 45,
+   "deletions": 2,
+   "patch": "@@ -20,7 +20,10 @@ import { FormBuilderTab } from './FormBuilderTab';\n import { LinearFormView } from './LinearFormView';\n import { PanelModeToggle } from './WorkflowLinearPanel';\n \n-const TEST_PROJECT_PORT = { getSnapshot: () => ({ id: 'project-1' }), subscribe: () => () => undefined };\n+const TEST_PROJECT_PORT = {\n+  getSnapshot: () => ({ id: 'project-1', workflowValues: {} }),\n+  subscribe: () => () => undefined,\n+};\n \n (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;\n \n@@ -66,6 +69,7 @@ const entryTemplate: InvocationTemplate = {\n   inputs: {\n     prompt: entryInput('prompt', 'Prompt', 'StringField'),\n     scale: entryInput('scale', 'Scale', 'FloatField', false),\n+    seed: entryInput('seed', 'Seed', 'IntegerField', false),\n     sizes: {\n       ...entryInput('sizes', 'Sizes', 'IntegerField'),\n       minimum: 1,\n@@ -713,7 +717,7 @@ describe('Form builder field settings', () => {\n     host.remove();\n   });\n \n-  const renderBuilder = async (fieldName = 'steps') => {\n+  const renderBuilder = async (fieldName = 'steps', settings?: Record<string, unknown>) => {\n     const node = buildInvocationNode(entryTemplate, { x: 0, y: 0 });\n     let latest = projectGraphReducer(createProjectGraph('form-settings-test'), { node, type: 'addNode' });\n \n@@ -722,6 +726,12 @@ describe('Form builder field settings', () => {\n       type: 'exposeField',\n     });\n \n+    const field = Object.values(latest.form.elements).find((candidate) => candidate.type === 'node-field');\n+\n+    if (field && settings) {\n+      latest = projectGraphReducer(latest, { elementId: field.id, settings, type: 'setNodeFieldSettings' });\n+    }\n+\n     const Harness = () => {\n       const [projectGraph, setProjectGraph] = useState(latest);\n       const editGraph = useCallback((action: ProjectGraphAction) => {\n@@ -884,6 +894,39 @@ describe('Form builder field settings', () => {\n     expect(shuffleButton()).not.toBeNull();\n   });\n \n+  it('offers the settings and shuffle controls of a seed only when the form limits it', async () => {\n+    const control = (key: 'fieldSettings' | 'showShuffle') =>\n+      host.querySelector(`[aria-label=\"${i18n.t(`widgets.workflow.formBuilder.${key}`)}\"]`);\n+\n+    await renderBuilder('seed');\n+    expect(control('fieldSettings')).toBeNull();\n+    expect(control('showShuffle')).toBeNull();\n+\n+    const { storedSettings } = await renderBuilder('seed', {\n+      component: 'number-input',\n+      max: 100,\n+      min: 0,\n+      type: 'integer-field-config',\n+    });\n+\n+    expect(control('showShuffle')).not.toBeNull();\n+    await userEvent.click(control('fieldSettings')!);\n+\n+    const maxInput = () =>\n+      document.querySelector<HTMLInputElement>(\n+        `input[aria-label=\"${i18n.t('widgets.workflow.formBuilder.maximum')}\"]`\n+      )!;\n+\n+    // Without its maximum the field has seed modes, which shuffle by themselves; the open popover must survive that.\n+    await userEvent.fill(maxInput(), '');\n+    expect(storedSettings()).not.toHaveProperty('max');\n+    expect(control('showShuffle')).toBeNull();\n+\n+    await userEvent.fill(maxInput(), '50');\n+    expect(storedSettings()).toMatchObject({ max: 50 });\n+    expect(control('showShuffle')).not.toBeNull();\n+  });\n+\n   it('authors dropdown options and offers exactly those on the form', async () => {\n     const { storedSettings } = await renderBuilder('prompt');\n     const formBuilder = (key: string, index?: number) => i18n.t(`widgets.workflow.formBuilder.${key}`, { index });"
+  }
+ ],
+ "test_files": [
+  "invokeai/frontend/web/src/features/workflow/core/buildGraph.test.ts",
+  "invokeai/frontend/web/src/features/workflow/ui/linear/WorkflowLinearPanel.browser.test.tsx"
+ ]
+}

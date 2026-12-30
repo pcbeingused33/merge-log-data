@@ -1,0 +1,33 @@
+{
+ "repo": "callstack/agent-device",
+ "number": 6175,
+ "url": "https://github.com/callstack/agent-device/pull/6175",
+ "title": "fix(capture-kit): stop Android nearby scan at other network entries",
+ "merged_at": "2026-12-30T06:06:57Z",
+ "files": [
+  {
+   "filename": "packages/capture-kit/src/network-traffic-android.test.ts",
+   "status": "modified",
+   "additions": 44,
+   "deletions": 0,
+   "patch": "@@ -35,3 +35,47 @@ test('preserves Android adjacent packet enrichment', () => {\n     line: 7,\n   });\n });\n+\n+const url = 'https://api.example.com/profile';\n+const pending = `--> GET ${url}`;\n+const failed = `POST ${url}/login status=500 duration=90`;\n+const json = JSON.stringify({ method: 'POST', url: `${url}/login`, status: 500, duration: 90 });\n+\n+function readRequest(request: string, ...lines: string[]) {\n+  const { dump } = readRecentNetworkTrafficFromText(lines.join('\\n'), {\n+    path: '/sessions/one/app.log',\n+    exists: true,\n+    backend: 'android',\n+    maxEntries: 5,\n+    include: 'summary',\n+    maxPayloadChars: 2048,\n+    maxScanLines: 100,\n+  });\n+  const entry = dump.entries.find((item) => item.raw === request);\n+  assert.ok(entry);\n+  return entry;\n+}\n+\n+test.each([\n+  [failed, pending],\n+  [pending, failed],\n+  [json, pending],\n+  [pending, json],\n+])('takes no status from a neighbour: %s / %s', (...lines) => {\n+  const entry = readRequest(pending, ...lines);\n+  assert.equal(entry.status, undefined);\n+  assert.equal(entry.durationMs, undefined);\n+});\n+\n+test.each([\n+  [pending, `Response: ${url} headers: {\"a\":\"b\"} status=200 duration=12`],\n+  [pending, `<-- GET ${url} {\"ok\":true} status=200 duration=12`],\n+  [`${pending}?header=1`, `<-- GET ${url}?header=1 status=200 duration=12`],\n+  [`${pending}?body=1`, `<-- GET ${url}?body=1 status=200 duration=12`],\n+  [pending, `--> GET ${url}/other`, `<-- GET ${url} status=200 duration=12`],\n+  [pending, '', 'status=200 duration=12'],\n+])('keeps its own status: %s / %s', (request, ...lines) => {\n+  const entry = readRequest(request, request, ...lines);\n+  assert.equal(entry.status, 200);\n+  assert.equal(entry.durationMs, 12);\n+});"
+  },
+  {
+   "filename": "packages/capture-kit/src/network-traffic-android.ts",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -8,8 +8,12 @@ export function enrichNetworkEntryFromAndroidLines(\n   result: NetworkEntry,\n   lines: readonly string[],\n   lineIndex: number,\n+  readUrl: (line: string) => string | undefined,\n ): void {\n-  const nearby = collectNearbyLines(lines, lineIndex, NEARBY_LINE_RADIUS);\n+  const nearby = collectNearbyLines(lines, lineIndex, NEARBY_LINE_RADIUS).filter((line) => {\n+    const url = readUrl(line);\n+    return url === undefined || url === result.url;\n+  });\n   const packetId =\n     result.packetId ??\n     nearby"
+  },
+  {
+   "filename": "packages/capture-kit/src/network-traffic.ts",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -458,7 +458,11 @@ function parseNetworkLine(\n     raw: line,\n     line: lineNumber,\n   };\n-  if (backend === 'android') enrichNetworkEntryFromAndroidLines(result, lines, lineIndex);\n+  if (backend === 'android') {\n+    enrichNetworkEntryFromAndroidLines(result, lines, lineIndex, (text) =>\n+      parseNetworkUrl(text, parseEmbeddedNetworkJson(text)),\n+    );\n+  }\n   applyNetworkProjection(result, line, maybeJson, include, shown);\n   if (shown) {\n     collectShownValues(result, shown);"
+  }
+ ],
+ "test_files": [
+  "packages/capture-kit/src/network-traffic-android.test.ts"
+ ]
+}

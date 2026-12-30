@@ -1,0 +1,48 @@
+{
+ "repo": "Automattic/wordpress-activitypub",
+ "number": 4318,
+ "url": "https://github.com/Automattic/wordpress-activitypub/pull/4318",
+ "title": "Fix followers-only quote policy for posts published as the blog",
+ "merged_at": "2026-12-29T21:54:46Z",
+ "files": [
+  {
+   "filename": ".github/changelog/fix-quote-policy-blog-followers",
+   "status": "added",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,4 @@\n+Significance: patch\n+Type: fixed\n+\n+Fix quotes limited to followers being declined for followers of the blog when posts are published as the blog."
+  },
+  {
+   "filename": "includes/handler/class-quote-request.php",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -97,7 +97,7 @@ public static function handle_quote_request( $activity, $user_ids, $activity_obj\n \t\t\t\tbreak;\n \t\t\tcase ACTIVITYPUB_INTERACTION_POLICY_FOLLOWERS:\n \t\t\t\t$follower = Remote_Actors::get_by_uri( object_to_id( $activity['actor'] ) );\n-\t\t\t\t$state    = ! \\is_wp_error( $follower ) && Followers::follows( $follower->ID, $user_id );\n+\t\t\t\t$state    = ! \\is_wp_error( $follower ) && Followers::follows( $follower->ID, $owner );\n \t\t\t\tbreak;\n \t\t\tcase ACTIVITYPUB_INTERACTION_POLICY_ANYONE:\n \t\t\tdefault:"
+  },
+  {
+   "filename": "includes/transformer/class-post.php",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -1362,7 +1362,7 @@ private function get_quote_policy() {\n \n \t\tswitch ( $policy ) {\n \t\t\tcase ACTIVITYPUB_INTERACTION_POLICY_FOLLOWERS:\n-\t\t\t\treturn array( 'automaticApproval' => get_rest_url_by_path( \\sprintf( 'actors/%d/followers', $this->item->post_author ) ) );\n+\t\t\t\treturn array( 'automaticApproval' => $this->get_actor_object()->get_followers() );\n \n \t\t\tcase ACTIVITYPUB_INTERACTION_POLICY_ME:\n \t\t\t\treturn array( 'automaticApproval' => $this->get_self_interaction_policy() );"
+  },
+  {
+   "filename": "tests/phpunit/tests/includes/handler/class-test-quote-request.php",
+   "status": "modified",
+   "additions": 50,
+   "deletions": 0,
+   "patch": "@@ -651,6 +651,56 @@ public function test_handle_quote_request_policies( $policy, $setup_callback, $e\n \t\t}\n \t}\n \n+\t/**\n+\t * In blog mode the followers of a post are the followers of the blog, not of its author.\n+\t *\n+\t * @dataProvider blog_followers_policy_data\n+\t * @covers ::handle_quote_request\n+\t *\n+\t * @param bool   $follows_blog Whether the requesting actor follows the blog.\n+\t * @param string $expected     The expected response type.\n+\t */\n+\tpublic function test_handle_quote_request_followers_policy_in_blog_mode( $follows_blog, $expected ) {\n+\t\t\\update_option( 'activitypub_actor_mode', ACTIVITYPUB_BLOG_MODE );\n+\t\t\\update_post_meta( self::$post_id, 'activitypub_interaction_policy_quote', ACTIVITYPUB_INTERACTION_POLICY_FOLLOWERS );\n+\n+\t\t$activity = $this->create_quote_request_activity();\n+\t\t$metadata = static function () use ( $activity ) {\n+\t\t\treturn array(\n+\t\t\t\t'id'                => $activity['actor'],\n+\t\t\t\t'type'              => 'Person',\n+\t\t\t\t'preferredUsername' => 'follower',\n+\t\t\t\t'inbox'             => 'https://remote.example.com/inbox/remote_user',\n+\t\t\t);\n+\t\t};\n+\t\t\\add_filter( 'pre_get_remote_metadata_by_actor', $metadata );\n+\n+\t\t// The control case follows the author instead, so the requesting actor is known in both cases.\n+\t\t$this->assertIsInt( Followers::add( $follows_blog ? Actors::BLOG_USER_ID : self::$user_id, $activity['actor'] ) );\n+\n+\t\tQuote_Request::handle_quote_request( $activity, Actors::BLOG_USER_ID );\n+\n+\t\t\\remove_filter( 'pre_get_remote_metadata_by_actor', $metadata );\n+\t\t\\delete_option( 'activitypub_actor_mode' );\n+\n+\t\t$outbox = $this->get_quote_responses();\n+\t\t$this->assertCount( 1, $outbox );\n+\t\t$this->assertSame( $expected, \\json_decode( $outbox[0]->post_content, true )['type'] );\n+\t\t$this->assertSame( Actors::BLOG_USER_ID, (int) $outbox[0]->post_author );\n+\t}\n+\n+\t/**\n+\t * Data provider for the followers policy in blog mode.\n+\t *\n+\t * @return array[] Whether the actor follows the blog, and the expected response type.\n+\t */\n+\tpublic function blog_followers_policy_data() {\n+\t\treturn array(\n+\t\t\t'follows the blog'        => array( true, 'Accept' ),\n+\t\t\t'follows only the author' => array( false, 'Reject' ),\n+\t\t);\n+\t}\n+\n \t/**\n \t * Test handling of blocked QuoteRequest activities.\n \t *"
+  },
+  {
+   "filename": "tests/phpunit/tests/includes/transformer/class-test-post.php",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 0,
+   "patch": "@@ -8,6 +8,7 @@\n namespace Activitypub\\Tests\\Transformer;\n \n use Activitypub\\Activity\\Base_Object;\n+use Activitypub\\Collection\\Actors;\n use Activitypub\\Post_Types;\n use Activitypub\\Tests\\Equal_Html;\n use Activitypub\\Transformer\\Post;\n@@ -1581,6 +1582,36 @@ public function test_get_interaction_policy_followers() {\n \t\t$this->assertStringContainsString( '/followers', $policy['canQuote']['automaticApproval'], 'Followers permission should point to followers collection.' );\n \t}\n \n+\t/**\n+\t * The 'followers' permission points to the followers of the actor the post is attributed to.\n+\t *\n+\t * @covers ::get_interaction_policy\n+\t */\n+\tpublic function test_get_interaction_policy_followers_actor_modes() {\n+\t\t$user_id = self::factory()->user->create( array( 'role' => 'author' ) );\n+\t\t$post_id = self::factory()->post->create( array( 'post_author' => $user_id ) );\n+\t\t\\update_post_meta( $post_id, 'activitypub_interaction_policy_quote', ACTIVITYPUB_INTERACTION_POLICY_FOLLOWERS );\n+\n+\t\t$actor_ids = array(\n+\t\t\tACTIVITYPUB_ACTOR_MODE          => $user_id,\n+\t\t\tACTIVITYPUB_BLOG_MODE           => Actors::BLOG_USER_ID,\n+\t\t\tACTIVITYPUB_ACTOR_AND_BLOG_MODE => $user_id,\n+\t\t);\n+\n+\t\tforeach ( $actor_ids as $mode => $actor_id ) {\n+\t\t\t\\update_option( 'activitypub_actor_mode', $mode );\n+\t\t\t$policy = ( new Post( \\get_post( $post_id ) ) )->get_interaction_policy();\n+\n+\t\t\t$this->assertSame(\n+\t\t\t\tActors::get_by_id( $actor_id )->get_followers(),\n+\t\t\t\t$policy['canQuote']['automaticApproval'],\n+\t\t\t\t'Wrong followers collection for mode ' . $mode\n+\t\t\t);\n+\t\t}\n+\n+\t\t\\delete_option( 'activitypub_actor_mode' );\n+\t}\n+\n \t/**\n \t * Test policy generation for the 'me' permission across actor modes.\n \t *"
+  }
+ ],
+ "test_files": [
+  "tests/phpunit/tests/includes/handler/class-test-quote-request.php",
+  "tests/phpunit/tests/includes/transformer/class-test-post.php"
+ ]
+}
