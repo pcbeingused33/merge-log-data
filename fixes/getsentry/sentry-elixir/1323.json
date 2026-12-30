@@ -1,0 +1,26 @@
+{
+ "repo": "getsentry/sentry-elixir",
+ "number": 1323,
+ "url": "https://github.com/getsentry/sentry-elixir/pull/1323",
+ "title": "fix(quantum): drop zero seconds field from extended schedules",
+ "merged_at": "2026-12-30T10:46:50Z",
+ "files": [
+  {
+   "filename": "lib/sentry/integrations/quantum/cron.ex",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 2,
+   "patch": "@@ -92,11 +92,30 @@ defmodule Sentry.Integrations.Quantum.Cron do\n \n   defp schedule_opts(job) when is_struct(job, Quantum.Job) do\n     case apply(Crontab.CronExpression.Composer, :compose, [job.schedule]) do\n-      \"@reboot\" -> nil\n-      cron_expr -> [type: :crontab, value: drop_any_year(cron_expr)]\n+      \"@reboot\" ->\n+        nil\n+\n+      cron_expr ->\n+        value = cron_expr |> drop_any_year() |> drop_zero_second(job.schedule)\n+        [type: :crontab, value: value]\n     end\n   end\n \n+  # Extended expressions start with a seconds field. A zero seconds field can be dropped\n+  # without changing the schedule.\n+  defp drop_zero_second(\"0 \" <> rest, %{extended: true, second: [0]}), do: rest\n+\n+  defp drop_zero_second(cron_expr, %{extended: true}) do\n+    LoggerUtils.warning(\"\"\"\n+    Sentry only accepts 5-field crontab schedules, but Quantum job schedule \\\n+    #{inspect(cron_expr)} has a non-zero seconds field.\\\n+    \"\"\")\n+\n+    cron_expr\n+  end\n+\n+  defp drop_zero_second(cron_expr, _schedule), do: cron_expr\n+\n   # Composed expressions end with a year field, but Sentry only accepts 5-field crontabs.\n   # A restricted year is kept, as dropping it would change the schedule.\n   defp drop_any_year(cron_expr), do: String.replace_suffix(cron_expr, \" *\", \"\")"
+  },
+  {
+   "filename": "test/sentry/integrations/quantum/cron_test.exs",
+   "status": "modified",
+   "additions": 51,
+   "deletions": 0,
+   "patch": "@@ -184,6 +184,57 @@ defmodule Sentry.Integrations.Quantum.CronTest do\n     )\n   end\n \n+  test \"drops a zero seconds field from extended schedules\", %{ref: ref} do\n+    span_ref = make_ref()\n+\n+    :telemetry.execute([:quantum, :job, :start], %{}, %{\n+      job:\n+        Scheduler.new_job(\n+          name: :test_job,\n+          schedule: Crontab.CronExpression.Parser.parse!(\"0 30 2 * * *\", true)\n+        ),\n+      telemetry_span_context: span_ref\n+    })\n+\n+    [check_in_body] = SentryTest.collect_sentry_check_ins(ref, 1)\n+\n+    assert_sentry_report(check_in_body,\n+      monitor_config: %{\n+        \"schedule\" => %{\"type\" => \"crontab\", \"value\" => \"30 2 * * *\"},\n+        \"timezone\" => \"Etc/UTC\"\n+      }\n+    )\n+  end\n+\n+  test \"logs a warning for extended schedules with a non-zero seconds field\", %{ref: ref} do\n+    span_ref = make_ref()\n+\n+    log =\n+      capture_log([metadata: [:domain]], fn ->\n+        :telemetry.execute([:quantum, :job, :start], %{}, %{\n+          job:\n+            Scheduler.new_job(\n+              name: :test_job,\n+              schedule: Crontab.CronExpression.Parser.parse!(\"30 0 2 * * *\", true)\n+            ),\n+          telemetry_span_context: span_ref\n+        })\n+      end)\n+\n+    assert log =~ \"[warning]\"\n+    assert log =~ \"non-zero seconds field\"\n+    assert log =~ ~r/domain=(\\w+\\.)*sentry/\n+\n+    [check_in_body] = SentryTest.collect_sentry_check_ins(ref, 1)\n+\n+    assert_sentry_report(check_in_body,\n+      monitor_config: %{\n+        \"schedule\" => %{\"type\" => \"crontab\", \"value\" => \"30 0 2 * * *\"},\n+        \"timezone\" => \"Etc/UTC\"\n+      }\n+    )\n+  end\n+\n   for {job_name, expected_slug} <- [\n         {:some_job, \"quantum-some-job\"},\n         {MyApp.MyJob, \"quantum-my-app-my-job\"}"
+  }
+ ],
+ "test_files": [
+  "test/sentry/integrations/quantum/cron_test.exs"
+ ]
+}

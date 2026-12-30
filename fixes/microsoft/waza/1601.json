@@ -1,0 +1,55 @@
+{
+ "repo": "microsoft/waza",
+ "number": 1601,
+ "url": "https://github.com/microsoft/waza/pull/1601",
+ "title": "fix(spec): say that missing config trials and timeout are required",
+ "merged_at": "2026-12-30T12:22:42Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -293,6 +293,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n   earlier attempt created at the same commit while no extension release\n   exists, instead of failing on the existing tag\n   ([#1447](https://github.com/microsoft/waza/issues/1447)).\n+- An eval that omits `config.trials_per_task` or `config.timeout_seconds` now\n+  fails with an error saying the field is required, and the eval YAML guide and\n+  schema reference no longer list defaults for them (#1471).\n - Windows telemetry settings updates wait when another process is releasing\n   the settings lock, without masking permission errors ([#1612](https://github.com/microsoft/waza/issues/1612)).\n - Lifecycle shutdown drains queued events within their individual write"
+  },
+  {
+   "filename": "cmd/waza/usage_error_privacy_test.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -68,7 +68,7 @@ func TestUsageTelemetry_SeededSecretsStayLocal(t *testing.T) {\n \trequire.NoError(t, err)\n \trequire.Equal(t, models.PromptGraderParameters{Prompt: privacyseed.Values[8]}, decoded.Graders[0].Parameters)\n \t_, err = models.ParseEvalSpec([]byte(valid), invalid)\n-\trequire.ErrorContains(t, err, \"trials_per_task must be at least 1\")\n+\trequire.ErrorContains(t, err, \"config.trials_per_task is required\")\n \trequire.NoError(t, os.WriteFile(invalid, []byte(valid), 0o600))\n \n \tfor name, tc := range map[string]struct {"
+  },
+  {
+   "filename": "internal/models/spec.go",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 4,
+   "patch": "@@ -751,18 +751,28 @@ func (s *EvalSpec) Validate() error {\n \t\t\treturn err\n \t\t}\n \t}\n-\tif s.Config.TrialsPerTask < 1 {\n-\t\treturn fmt.Errorf(\"trials_per_task must be at least 1, got %d\", s.Config.TrialsPerTask)\n+\tif err := validateRequiredPositiveConfig(\"trials_per_task\", s.Config.TrialsPerTask); err != nil {\n+\t\treturn err\n \t}\n-\tif s.Config.TimeoutSec < 1 {\n-\t\treturn fmt.Errorf(\"timeout_seconds must be at least 1, got %d\", s.Config.TimeoutSec)\n+\tif err := validateRequiredPositiveConfig(\"timeout_seconds\", s.Config.TimeoutSec); err != nil {\n+\t\treturn err\n \t}\n \tif s.Config.FirstEventTimeoutSec < 0 {\n \t\treturn fmt.Errorf(\"first_event_timeout_seconds must not be negative, got %d\", s.Config.FirstEventTimeoutSec)\n \t}\n \treturn nil\n }\n \n+func validateRequiredPositiveConfig(field string, value int) error {\n+\tif value == 0 {\n+\t\treturn fmt.Errorf(\"config.%s is required and must be at least 1\", field)\n+\t}\n+\tif value < 0 {\n+\t\treturn fmt.Errorf(\"%s must be at least 1, got %d\", field, value)\n+\t}\n+\treturn nil\n+}\n+\n // validateEvalRuntimeConfiguration applies configuration validations that are\n // independent of schema version and scenario-specific admission.\n func validateEvalRuntimeConfiguration(config Config) error {"
+  },
+  {
+   "filename": "internal/models/spec_test.go",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 0,
+   "patch": "@@ -12,6 +12,29 @@ import (\n \t\"testing\"\n )\n \n+func TestEvalSpec_Validate_RequiredConfigFields(t *testing.T) {\n+\tfor name, tc := range map[string]struct {\n+\t\ttrials, timeout int\n+\t\twant            string\n+\t}{\n+\t\t\"missing trials_per_task\":  {0, 60, \"config.trials_per_task is required and must be at least 1\"},\n+\t\t\"missing timeout_seconds\":  {1, 0, \"config.timeout_seconds is required and must be at least 1\"},\n+\t\t\"negative trials_per_task\": {-1, 60, \"trials_per_task must be at least 1, got -1\"},\n+\t\t\"negative timeout_seconds\": {1, -1, \"timeout_seconds must be at least 1, got -1\"},\n+\t} {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\tspec := &EvalSpec{\n+\t\t\t\tSpecIdentity: SpecIdentity{Name: \"b\"},\n+\t\t\t\tConfig:       Config{TrialsPerTask: tc.trials, TimeoutSec: tc.timeout},\n+\t\t\t}\n+\t\t\terr := spec.Validate()\n+\t\t\tif err == nil || err.Error() != tc.want {\n+\t\t\t\tt.Errorf(\"got error %v, want %q\", err, tc.want)\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n func TestEvalSpec_Validate_FirstEventTimeout(t *testing.T) {\n \tmk := func(sec int) *EvalSpec {\n \t\treturn &EvalSpec{"
+  },
+  {
+   "filename": "site/src/content/docs/guides/eval-yaml.mdx",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -448,8 +448,8 @@ config:\n \n | Field               | Type      | Default           | Description                                                 |\n | ------------------- | --------- | ----------------- | ----------------------------------------------------------- |\n-| `trials_per_task`   | int       | 1                 | Number of times each task runs (for statistical analysis)   |\n-| `timeout_seconds`   | int       | 300               | Task timeout in seconds                                     |\n+| `trials_per_task`   | int       | _required_        | Number of times each task runs (for statistical analysis)   |\n+| `timeout_seconds`   | int       | _required_        | Task timeout in seconds                                     |\n | `first_event_timeout_seconds` | int | 0 (off)      | Abort a run that produces no first event within N seconds (session-start hang); 0 disables |\n | `parallel`          | bool      | false             | Run tasks concurrently                                      |\n | `workers`           | int       | 0                 | Number of parallel workers; 0 auto-sizes                    |"
+  },
+  {
+   "filename": "site/src/content/docs/reference/schema.mdx",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -501,7 +501,7 @@ inspect the selected Git revision, or materialize or inspect its worktree;\n ### trials_per_task\n \n **Type:** integer  \n-**Default:** 1\n+**Required:** yes (at least 1)\n \n How many times each task is run. Use > 1 for statistical confidence.\n \n@@ -513,7 +513,7 @@ config:\n ### timeout_seconds\n \n **Type:** integer  \n-**Default:** 300\n+**Required:** yes (at least 1)\n \n Maximum seconds per task before timeout.\n "
+  }
+ ],
+ "test_files": [
+  "cmd/waza/usage_error_privacy_test.go",
+  "internal/models/spec_test.go"
+ ]
+}

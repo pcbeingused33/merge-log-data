@@ -1,0 +1,33 @@
+{
+ "repo": "graphistry/pygraphistry",
+ "number": 3334,
+ "url": "https://github.com/graphistry/pygraphistry/pull/3334",
+ "title": "fix(layout): avoid column collision when merging bounding_box in circle_layout",
+ "merged_at": "2026-12-30T16:25:27Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -14,6 +14,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm\n \n ### Fixed\n \n+- **`circle_layout(partition_by=..., bounding_box=...)` with colliding column names**: avoid `KeyError` when `g._nodes` already has `cx`/`cy`/`w`/`h` columns and `ValueError` when `partition_by` is one of `cx`/`cy`/`w`/`h` or `bounding_box` has an index named `partition_key`.\n+\n - **`layout_graphviz()` on nodes that already have `x`/`y`** (#3330): positions from an earlier layout are now replaced. Before, for example, `g.layout_igraph('fr').layout_graphviz('dot')` returned `x_x`, `y_x`, `x_y`, `y_y` and no `x`/`y`, so bound positions pointed at missing columns.\n \n - **GraphBLAS `square_clustering` and `bethe_hessian_matrix` count each node pair once**: repeated or two-way edges were summed into a weight of 2 or more, and self-loops gave `square_clustering` values such as `-1.0` or `4.0`. Both now match the same simple graph."
+  },
+  {
+   "filename": "graphistry/layout/circle.py",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 7,
+   "patch": "@@ -249,23 +249,35 @@ def circle_layout(\n \n             assert isinstance(bounding_box, cons), f'Invalid bounding box type, expected {cons}, got {type(bounding_box)}'\n \n-            bounding_box_keyed = bounding_box.rename(columns={'partition_key': partition_by})\n-            missing_bounding_box_columns = [col for col in ['cx', 'cy', 'w', 'h'] if col not in bounding_box_keyed.columns]\n-            if partition_by not in bounding_box_keyed.columns:\n+            if 'partition_key' in bounding_box.columns:\n+                bbox_key_col: Optional[str] = 'partition_key'\n+            elif partition_by not in ('cx', 'cy', 'w', 'h') and partition_by in bounding_box.columns:\n+                bbox_key_col = partition_by\n+            else:\n+                bbox_key_col = None\n+            missing_bounding_box_columns = [col for col in ['cx', 'cy', 'w', 'h'] if col not in bounding_box.columns]\n+            if bbox_key_col is None:\n                 missing_bounding_box_columns = ['partition_key'] + missing_bounding_box_columns\n             if len(missing_bounding_box_columns) > 0:\n                 raise ValueError(f'bounding_box frame is missing columns {missing_bounding_box_columns}; expected partition_key, cx, cy, w, h')\n+            assert bbox_key_col is not None\n \n-            key_col = bounding_box_keyed[partition_by]\n+            key_col = bounding_box[bbox_key_col]\n             duplicated_keys = key_col[key_col.duplicated()]\n             if len(duplicated_keys) > 0:\n                 raise ValueError(f'bounding_box has duplicate partition_key values: {sorted(set(series_to_pylist(duplicated_keys)), key=str)}')\n \n-            nodes_with_partitions = g._nodes.merge(\n+            bounding_box_keyed = bounding_box[[bbox_key_col, 'cx', 'cy', 'w', 'h']].rename(\n+                columns={bbox_key_col: 'partition_key'}\n+            ).reset_index(drop=True)\n+\n+            nodes_with_partitions = g._nodes[[partition_by]].rename(\n+                columns={partition_by: 'partition_key'}\n+            ).reset_index(drop=True).merge(\n                 bounding_box_keyed,\n                 how='left',\n-                on=partition_columns\n-            ).sort_values(by=partition_columns).reset_index(drop=True)\n+                on='partition_key'\n+            ).sort_values(by='partition_key').reset_index(drop=True)\n \n             node_centers_x = nodes_with_partitions['cx']  # (num_nodes,)\n             node_centers_y = nodes_with_partitions['cy']  # (num_nodes,)"
+  },
+  {
+   "filename": "graphistry/tests/layout/test_circle_entry_guards.py",
+   "status": "modified",
+   "additions": 46,
+   "deletions": 0,
+   "patch": "@@ -73,6 +73,52 @@ def test_unique_bounding_box_partition_keys_still_work() -> None:\n     assert not g._nodes['x'].isna().any()\n \n \n+def test_partitioned_bounding_box_with_colliding_node_columns() -> None:\n+    baseline = _partitioned_graph().circle_layout(partition_by='p', bounding_box=BOUNDING_BOX_AB)\n+    colliding_nodes = PARTITIONED_NODES.assign(\n+        cx=[999., 998., 997., 996.],\n+        cy=[-1., -2., -3., -4.],\n+        w=[50., 51., 52., 53.],\n+        h=[60., 61., 62., 63.],\n+    )\n+    g = (\n+        graphistry\n+        .edges(PARTITIONED_EDGES, 's', 'd')\n+        .nodes(colliding_nodes, 'id')\n+        .circle_layout(partition_by='p', bounding_box=BOUNDING_BOX_AB)\n+    )\n+    assert len(g._nodes) == 4\n+    pd.testing.assert_series_equal(g._nodes['x'], baseline._nodes['x'])\n+    pd.testing.assert_series_equal(g._nodes['y'], baseline._nodes['y'])\n+    for col in ('cx', 'cy', 'w', 'h'):\n+        pd.testing.assert_series_equal(g._nodes[col], colliding_nodes[col])\n+\n+\n+@pytest.mark.parametrize('partition_col', ['cx', 'cy', 'w', 'h'])\n+def test_partitioned_bounding_box_with_colliding_partition_by(partition_col: str) -> None:\n+    baseline = _partitioned_graph().circle_layout(partition_by='p', bounding_box=BOUNDING_BOX_AB)\n+    nodes = PARTITIONED_NODES.rename(columns={'p': partition_col})\n+    g = (\n+        graphistry\n+        .edges(PARTITIONED_EDGES, 's', 'd')\n+        .nodes(nodes, 'id')\n+        .circle_layout(partition_by=partition_col, bounding_box=BOUNDING_BOX_AB)\n+    )\n+    assert len(g._nodes) == 4\n+    pd.testing.assert_series_equal(g._nodes['x'], baseline._nodes['x'])\n+    pd.testing.assert_series_equal(g._nodes['y'], baseline._nodes['y'])\n+    pd.testing.assert_series_equal(g._nodes[partition_col], nodes[partition_col])\n+\n+\n+def test_partitioned_bounding_box_with_colliding_index_name() -> None:\n+    baseline = _partitioned_graph().circle_layout(partition_by='p', bounding_box=BOUNDING_BOX_AB)\n+    bb = BOUNDING_BOX_AB.set_index('partition_key', drop=False)\n+    g = _partitioned_graph().circle_layout(partition_by='p', bounding_box=bb)\n+    assert len(g._nodes) == 4\n+    pd.testing.assert_series_equal(g._nodes['x'], baseline._nodes['x'])\n+    pd.testing.assert_series_equal(g._nodes['y'], baseline._nodes['y'])\n+\n+\n def test_duplicate_bounding_box_partition_keys_of_mixed_sortability_still_name_the_keys() -> None:\n     bb = pd.DataFrame({\n         'partition_key': ['a', 'a', 1, 1],"
+  }
+ ],
+ "test_files": [
+  "graphistry/tests/layout/test_circle_entry_guards.py"
+ ]
+}

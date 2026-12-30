@@ -1,0 +1,37 @@
+{
+ "repo": "falcosecurity/falco-talon",
+ "number": 873,
+ "url": "https://github.com/falcosecurity/falco-talon/pull/873",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2026-12-30T17:32:40Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "member",
+   "created_at": "2026-12-30T16:28:11Z",
+   "body": "Thanks for the fix — the status code handling is correct. AWS documents it explicitly in the `Invoke` API reference: `RequestResponse` returns 200, `Event` returns 202, `DryRun` returns 204. So successful asynchronous invocations were indeed reported as `failure`, and the three-value check is the right scope.\n\nOne request on the test seam before I LGTM this. I'd rather avoid a mutable package-level `getLambdaClient` variable: it lives in the production binary purely for test purposes, and swapping it in `t.Cleanup` makes the package unsafe to run with `t.Parallel()` later on. Since `Run` has a value receiver, an unexported field on `Actionner` gives you the same seam without any global state:\n\n```go\ntype Actionner struct {\n\tinvoker lambdaInvoker // nil in production, set in tests\n}\n\nfunc (a Actionner) Run(event *events.Event, action *rules.Action) (utils.LogLine, *models.Data, error) {\n\tlambdaClient := a.invoker\n\tif lambdaClient == nil {\n\t\tlambdaClient = aws.GetLambdaClient()\n\t}\n\t// ...\n}\n```\n\nThe test then becomes `Actionner{invoker: mock}.Run(event, action)` instead of `(Actionner{}).Run(event, action)`, and the `origGetLambdaClient` save/restore dance goes away. `Register()` and the registration in `actionners/actionners.go` stay untouched, and the zero value still resolves to the real client in production.\n\nPlease keep this strictly local to `actionners/aws/lambda` — no need to touch `internal/aws/client` or the other actionners here. We'll do a follow-up PR to apply the same pattern consistently across the AWS/GCP actionners, outputs and notifiers, so this one stays a focused bug fix.\n\nAlso worth noting for a separate issue, not something to address in this PR: `FunctionError` is still ignored. As the same AWS doc puts it, \"the status code in the API response doesn't reflect function errors\" — a `RequestResponse` invocation whose function throws returns 200 with `X-Amz-Function-Error` set, and we currently report it as `success`.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-30T16:50:49Z",
+   "body": "Done — replaced the package-level `getLambdaClient` variable with an unexported `invoker lambdaInvoker` field on `Actionner` (falling back to `aws.GetLambdaClient()` when `nil`) and updated `TestActionnerRunStatusCodes` to pass `Actionner{invoker: mock}` directly. Kept strictly local to `actionners/aws/lambda`.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "none",
+   "created_at": "2026-12-30T17:32:45Z",
+   "body": "[APPROVALNOTIFIER] This PR is **APPROVED**\n\nThis pull-request has been approved by: *<a href=\"https://github.com/falcosecurity/falco-talon/pull/873#pullrequestreview-6563977930\" title=\"Approved\">Issif</a>*, *<a href=\"https://github.com/falcosecurity/falco-talon/pull/873#\" title=\"Author self-approved\">pcbeingused33</a>*\n\nThe full list of commands accepted by this bot can be found [here](https://prow.falco.org/command-help?repo=falcosecurity%2Ffalco-talon).\n\nThe pull request process is described [here](https://git.k8s.io/community/contributors/guide/owners.md#the-code-review-process)\n\n<details >\nNeeds approval from an approver in each of these files:\n\n- ~~[OWNERS](https://github.com/falcosecurity/falco-talon/blob/main/OWNERS)~~ [Issif]\n\nApprovers can indicate their approval by writing `/approve` in a comment\nApprovers can cancel approval by writing `/approve cancel` in a comment\n</details>\n<!-- META={\"approvers\":[]} -->"
+  },
+  {
+   "role": "none",
+   "created_at": "2026-12-30T17:32:47Z",
+   "body": "LGTM label has been added.  <details>Git tree hash: 5d87278395f3101cf90712994d14d8422f881165</details>"
+  }
+ ]
+}

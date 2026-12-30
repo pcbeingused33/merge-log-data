@@ -1,0 +1,26 @@
+{
+ "repo": "docker/docker-agent",
+ "number": 5496,
+ "url": "https://github.com/docker/docker-agent/pull/5496",
+ "title": "fix(remote): escape agent, prompt and toolset names in request paths",
+ "merged_at": "2026-12-30T13:42:07Z",
+ "files": [
+  {
+   "filename": "pkg/runtime/remote/client.go",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 10,
+   "patch": "@@ -179,7 +179,8 @@ func (c *Client) GetAgents(ctx context.Context) ([]api.Agent, error) {\n // GetAgent retrieves an agent by ID\n func (c *Client) GetAgent(ctx context.Context, id string) (*latest.Config, error) {\n \tvar config latest.Config\n-\terr := c.doRequest(ctx, http.MethodGet, \"/api/agents/\"+id, nil, &config)\n+\tu := c.baseURL.JoinPath(\"api\", \"agents\", url.PathEscape(id))\n+\terr := c.doURLWithTimeout(ctx, http.MethodGet, u, nil, &config, \"crud\")\n \treturn &config, err\n }\n \n@@ -331,19 +332,16 @@ func (c *Client) RunAgentWithAgentName(ctx context.Context, sessionID, agent, ag\n }\n \n func (c *Client) runAgentWithAgentName(ctx context.Context, sessionID, agent, agentName string, messages []api.Message, model string) (<-chan agentruntime.Event, error) {\n-\tendpoint := \"/api/sessions/\" + sessionID + \"/agent/\" + agent\n+\tu := c.baseURL.JoinPath(\"api\", \"sessions\", url.PathEscape(sessionID), \"agent\", url.PathEscape(agent))\n \tif agentName != \"\" {\n-\t\tendpoint += \"/\" + agentName\n+\t\tu = u.JoinPath(url.PathEscape(agentName))\n \t}\n \n \tjsonBody, err := json.Marshal(api.RunAgentRequest{Messages: messages, Model: model})\n \tif err != nil {\n \t\treturn nil, fmt.Errorf(\"marshaling messages: %w\", err)\n \t}\n \n-\tu := *c.baseURL\n-\tu.Path = path.Join(u.Path, endpoint)\n-\n \treq, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(jsonBody))\n \tif err != nil {\n \t\treturn nil, fmt.Errorf(\"creating request: %w\", err)\n@@ -731,11 +729,11 @@ func (c *Client) GetSessionMCPPrompts(ctx context.Context, sessionID string) (ma\n \n // ExecuteSessionMCPPrompt executes an MCP prompt in a session.\n func (c *Client) ExecuteSessionMCPPrompt(ctx context.Context, sessionID, promptName string, args map[string]string) (string, error) {\n-\tendpoint := fmt.Sprintf(\"/api/sessions/%s/mcp/prompts/%s/execute\", sessionID, promptName)\n+\tu := c.baseURL.JoinPath(\"api\", \"sessions\", url.PathEscape(sessionID), \"mcp\", \"prompts\", url.PathEscape(promptName), \"execute\")\n \tvar result struct {\n \t\tResult string `json:\"result\"`\n \t}\n-\terr := c.doRequest(ctx, http.MethodPost, endpoint, args, &result)\n+\terr := c.doURLWithTimeout(ctx, http.MethodPost, u, args, &result, \"crud\")\n \treturn result.Result, err\n }\n \n@@ -763,8 +761,8 @@ func (c *Client) GetSessionToolsets(ctx context.Context, sessionID string) ([]ma\n \n // RestartSessionToolset restarts a toolset in a session.\n func (c *Client) RestartSessionToolset(ctx context.Context, sessionID, toolsetName string) error {\n-\tendpoint := fmt.Sprintf(\"/api/sessions/%s/toolsets/%s/restart\", sessionID, toolsetName)\n-\treturn c.doRequest(ctx, http.MethodPost, endpoint, nil, nil)\n+\tu := c.baseURL.JoinPath(\"api\", \"sessions\", url.PathEscape(sessionID), \"toolsets\", url.PathEscape(toolsetName), \"restart\")\n+\treturn c.doURLWithTimeout(ctx, http.MethodPost, u, nil, nil, \"crud\")\n }\n \n // PauseSession pauses a session."
+  },
+  {
+   "filename": "pkg/runtime/remote/client_test.go",
+   "status": "modified",
+   "additions": 36,
+   "deletions": 0,
+   "patch": "@@ -524,3 +524,39 @@ func TestClient_GetAgent_LiteralPercentInID(t *testing.T) {\n \tassert.Equal(t, \"/api/agents/100%25\", <-gotURI)\n \tassert.Equal(t, \"/api/agents/100%\", <-gotPath)\n }\n+\n+func TestClient_EscapesPathSegments(t *testing.T) {\n+\tt.Parallel()\n+\n+\turis := make(chan string, 1)\n+\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\turis <- r.RequestURI\n+\t\tfmt.Fprint(w, `{}`)\n+\t}))\n+\tt.Cleanup(srv.Close)\n+\tc := newTestClient(t, srv.URL+\"/prefix\")\n+\n+\t_, err := c.GetAgent(t.Context(), \"dir/100%?.yaml\")\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, \"/prefix/api/agents/dir%2F100%25%3F.yaml\", <-uris)\n+\n+\tevents, err := c.RunAgent(t.Context(), \"s\", \"dir/team.yaml\", nil, \"\")\n+\trequire.NoError(t, err)\n+\tfor range events {\n+\t}\n+\tassert.Equal(t, \"/prefix/api/sessions/s/agent/dir%2Fteam.yaml\", <-uris)\n+\n+\tevents, err = c.RunAgentWithAgentName(t.Context(), \"s\", \"dir/team.yaml\", \"root/sub\", nil, \"\")\n+\trequire.NoError(t, err)\n+\tfor range events {\n+\t}\n+\tassert.Equal(t, \"/prefix/api/sessions/s/agent/dir%2Fteam.yaml/root%2Fsub\", <-uris)\n+\n+\t_, err = c.ExecuteSessionMCPPrompt(t.Context(), \"s\", \"review/a?\", nil)\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, \"/prefix/api/sessions/s/mcp/prompts/review%2Fa%3F/execute\", <-uris)\n+\n+\terr = c.RestartSessionToolset(t.Context(), \"s\", \"org/tools?\")\n+\trequire.NoError(t, err)\n+\tassert.Equal(t, \"/prefix/api/sessions/s/toolsets/org%2Ftools%3F/restart\", <-uris)\n+}"
+  }
+ ],
+ "test_files": [
+  "pkg/runtime/remote/client_test.go"
+ ]
+}

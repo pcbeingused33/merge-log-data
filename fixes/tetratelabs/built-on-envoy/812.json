@@ -1,0 +1,47 @@
+{
+ "repo": "tetratelabs/built-on-envoy",
+ "number": 812,
+ "url": "https://github.com/tetratelabs/built-on-envoy/pull/812",
+ "title": "fix(bedrock-guardrails): use configured timeout for initial HttpCallout",
+ "merged_at": "2026-12-30T12:16:29Z",
+ "files": [
+  {
+   "filename": "extensions/composer/bedrock-guardrails/config.schema.json",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -41,7 +41,7 @@\n     },\n     \"bedrock_timeoutms\": {\n       \"type\": \"integer\",\n-      \"description\": \"API request timeout in milliseconds. Defaults to 20000 (20 seconds).\",\n+      \"description\": \"API request timeout in milliseconds. Defaults to 10000 (10 seconds).\",\n       \"minimum\": 0\n     }\n   }"
+  },
+  {
+   "filename": "extensions/composer/bedrock-guardrails/plugin.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -114,7 +114,7 @@ func (f *bedrockGuardrailsHTTPFilter) processRequestbody() bool {\n \t\tf.config.Cluster,\n \t\tcalloutHeaders,\n \t\tcalloutBody,\n-\t\t1000*20, // 20sec default\n+\t\tf.config.TimeoutMs,\n \t\t&applyGuardrailCallback{\n \t\t\tcfg:    f.config,\n \t\t\thandle: f.handle,"
+  },
+  {
+   "filename": "extensions/composer/bedrock-guardrails/plugin_test.go",
+   "status": "modified",
+   "additions": 58,
+   "deletions": 1,
+   "patch": "@@ -484,14 +484,15 @@ func TestOnRequestBody_ValidBody_CalloutSuccess(t *testing.T) {\n \t\t\"bedrock-cluster\",\n \t\tgomock.Any(), // headers\n \t\tgomock.Any(), // body\n-\t\tuint64(1000*20),\n+\t\tuint64(1000*10),\n \t\tgomock.Any(), // callback\n \t).Return(shared.HttpCalloutInitSuccess, uint64(1)).Times(1)\n \n \tcfg := &bedrockGuardrailsConfig{\n \t\tCluster:         \"bedrock-cluster\",\n \t\tBedrockEndpoint: \"bedrock.us-east-1.amazonaws.com\",\n \t\tBedrockAPIKey:   \"my-api-key\",\n+\t\tTimeoutMs:       1000 * 10,\n \t\tBedrockGuardrails: []bedrockGuardrail{\n \t\t\t{Identifier: \"g1\", Version: \"1\"},\n \t\t},\n@@ -638,6 +639,62 @@ func TestOnRequestBody_MultipleGuardrails_FirstTriggered(t *testing.T) {\n \trequire.Equal(t, \"/guardrail/first-guardrail/version/1/apply\", headerValue(capturedHeaders, \":path\"))\n }\n \n+func TestOnRequestBody_UsesConfiguredTimeout(t *testing.T) {\n+\ttests := []struct {\n+\t\tname            string\n+\t\tconfigJSON      string\n+\t\texpectedTimeout uint64\n+\t}{\n+\t\t{\n+\t\t\tname:            \"custom bedrock_timeoutms\",\n+\t\t\tconfigJSON:      `{\"bedrock_cluster\":\"bedrock-cluster\",\"bedrock_endpoint\":\"bedrock.us-east-1.amazonaws.com\",\"bedrock_api_key\":\"my-api-key\",\"bedrock_timeoutms\":5000,\"bedrock_guardrails\":[{\"identifier\":\"g1\",\"version\":\"1\"}]}`,\n+\t\t\texpectedTimeout: 5000,\n+\t\t},\n+\t\t{\n+\t\t\tname:            \"default timeout when omitted\",\n+\t\t\tconfigJSON:      `{\"bedrock_cluster\":\"bedrock-cluster\",\"bedrock_endpoint\":\"bedrock.us-east-1.amazonaws.com\",\"bedrock_api_key\":\"my-api-key\",\"bedrock_guardrails\":[{\"identifier\":\"g1\",\"version\":\"1\"}]}`,\n+\t\t\texpectedTimeout: 10000,\n+\t\t},\n+\t}\n+\n+\tfor _, tc := range tests {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tctrl := gomock.NewController(t)\n+\t\t\tdefer ctrl.Finish()\n+\t\t\tmockHandle := mocks.NewMockHttpFilterHandle(ctrl)\n+\t\t\tmockHandle.EXPECT().Log(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()\n+\n+\t\t\tcfg, err := parseConfig([]byte(tc.configJSON))\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tbodyBytes := []byte(`{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"model\":\"gpt-4\"}`)\n+\t\t\tfakeBuffer := fake.NewFakeBodyBuffer(bodyBytes)\n+\t\t\tmockHandle.EXPECT().BufferedRequestBody().Return(fakeBuffer).AnyTimes()\n+\t\t\tmockHandle.EXPECT().ReceivedRequestBody().Return(fakeBuffer).AnyTimes()\n+\t\t\tmockHandle.EXPECT().ReceivedBufferedRequestBody().Return(true).Times(1)\n+\n+\t\t\tfakeHeaders := fake.NewFakeHeaderMap(map[string][]string{})\n+\t\t\tmockHandle.EXPECT().RequestHeaders().Return(fakeHeaders).AnyTimes()\n+\n+\t\t\tmockHandle.EXPECT().HttpCallout(\n+\t\t\t\t\"bedrock-cluster\",\n+\t\t\t\tgomock.Any(),\n+\t\t\t\tgomock.Any(),\n+\t\t\t\ttc.expectedTimeout,\n+\t\t\t\tgomock.Any(),\n+\t\t\t).Return(shared.HttpCalloutInitSuccess, uint64(1)).Times(1)\n+\n+\t\t\tfilter := &bedrockGuardrailsHTTPFilter{\n+\t\t\t\thandle: mockHandle,\n+\t\t\t\tconfig: cfg,\n+\t\t\t}\n+\n+\t\t\tresult := filter.OnRequestBody(fake.NewFakeBodyBuffer(bodyBytes), true)\n+\t\t\trequire.Equal(t, shared.BodyStatusStopAndBuffer, result)\n+\t\t})\n+\t}\n+}\n+\n func toUnsafeEnvoyBufferHeaders(headers [][2]string) [][2]shared.UnsafeEnvoyBuffer {\n \tunsafeHeaders := make([][2]shared.UnsafeEnvoyBuffer, len(headers))\n \tfor i, h := range headers {"
+  },
+  {
+   "filename": "ui/schemas/bedrock-guardrails.json",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -41,7 +41,7 @@\n     },\n     \"bedrock_timeoutms\": {\n       \"type\": \"integer\",\n-      \"description\": \"API request timeout in milliseconds. Defaults to 20000 (20 seconds).\",\n+      \"description\": \"API request timeout in milliseconds. Defaults to 10000 (10 seconds).\",\n       \"minimum\": 0\n     }\n   }"
+  },
+  {
+   "filename": "website/src/pages/docs/reference/extensions.mdx",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -294,7 +294,7 @@ Guardrail version to apply.\n \n ### bedrock_timeoutms\n \n-API request timeout in milliseconds. Defaults to 20000 (20 seconds).\n+API request timeout in milliseconds. Defaults to 10000 (10 seconds).\n \n | | |\n |---|---|"
+  }
+ ],
+ "test_files": [
+  "extensions/composer/bedrock-guardrails/plugin_test.go"
+ ]
+}

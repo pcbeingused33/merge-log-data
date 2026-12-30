@@ -1,0 +1,40 @@
+{
+ "repo": "ggml-org/llama.vscode",
+ "number": 324,
+ "url": "https://github.com/ggml-org/llama.vscode/pull/324",
+ "title": "feat: add top_k and top_p settings for code completion",
+ "merged_at": "2026-12-30T10:08:28Z",
+ "files": [
+  {
+   "filename": "package.json",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -1300,6 +1300,16 @@\n           \"default\": 128,\n           \"description\": \"max number of tokens to predict\"\n         },\n+        \"llama-vscode.top_k\": {\n+          \"type\": \"number\",\n+          \"default\": 40,\n+          \"description\": \"top-k sampling for code completion (FIM) - only the k most probable tokens are considered. Not sent if use_openai_endpoint is enabled\"\n+        },\n+        \"llama-vscode.top_p\": {\n+          \"type\": \"number\",\n+          \"default\": 0.99,\n+          \"description\": \"top-p sampling for code completion (FIM) - only the most probable tokens with cumulative probability up to p are considered\"\n+        },\n         \"llama-vscode.t_max_prompt_ms\": {\n           \"type\": \"number\",\n           \"default\": 500,"
+  },
+  {
+   "filename": "src/configuration.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -40,6 +40,8 @@ export class Configuration {\n     n_prefix = 256;\n     n_suffix = 64;\n     n_predict = 128;\n+    top_k = 40;\n+    top_p = 0.99;\n     t_max_prompt_ms = 500;\n     t_max_predict_ms = 2500;\n     show_info = true;\n@@ -238,6 +240,8 @@ export class Configuration {\n         this.n_prefix = Number(config.get<number>(\"n_prefix\"));\n         this.n_suffix = Number(config.get<number>(\"n_suffix\"));\n         this.n_predict = Number(config.get<number>(\"n_predict\"));\n+        this.top_k = Number(config.get<number>(\"top_k\"));\n+        this.top_p = Number(config.get<number>(\"top_p\"));\n         this.rag_chunk_max_chars = Number(config.get<number>(\"rag_chunk_max_chars\"));\n         this.rag_ignore_file = String(config.get<string>(\"rag_ignore_file\"));\n         this.t_max_prompt_ms = Number(config.get<number>(\"t_max_prompt_ms\"));"
+  },
+  {
+   "filename": "src/llama-server.ts",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 3,
+   "patch": "@@ -277,8 +277,6 @@ export class LlamaServer {\n         | { key: string; expiresAt: number; limits: ResolvedModelTokenLimits }\n         | undefined;\n     private readonly defaultRequestParams = {\n-        top_k: 40,\n-        top_p: 0.99,\n         stream: false,\n         samplers: [\"top_k\", \"top_p\", \"infill\"],\n         cache_prompt: true,\n@@ -317,7 +315,7 @@ export class LlamaServer {\n             prompt: additional_context + this. app.prompts.replacePlaceholders(this.app.configuration.openai_prompt_template, replacements),\n             max_tokens: this.app.configuration.n_predict,\n             temperature: 0.1,\n-            top_p: this.defaultRequestParams.top_p,\n+            top_p: this.app.configuration.top_p,\n             stream: this.defaultRequestParams.stream,\n         });\n \n@@ -364,6 +362,8 @@ export class LlamaServer {\n             prompt,\n             n_predict: this.app.configuration.n_predict,\n             n_cmpl: this.app.configuration.max_parallel_completions,\n+            top_k: this.app.configuration.top_k,\n+            top_p: this.app.configuration.top_p,\n             ...this.defaultRequestParams,\n             ...(nindent && { n_indent: nindent }),\n             t_max_prompt_ms: this.app.configuration.t_max_prompt_ms,"
+  },
+  {
+   "filename": "src/test/suite/fim-sampling-params.test.ts",
+   "status": "added",
+   "additions": 60,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,60 @@\n+/// <reference types=\"mocha\" />\n+import * as assert from 'assert';\n+import axios from 'axios';\n+import { suite, test, teardown } from 'mocha';\n+import type { Application } from '../../application';\n+import { LlamaServer } from '../../llama-server';\n+\n+suite('FIM sampling settings', () => {\n+    const originalPost = axios.post;\n+\n+    teardown(() => {\n+        axios.post = originalPost;\n+    });\n+\n+    const createServer = (configuration: object) => new LlamaServer({\n+        configuration: {\n+            ai_model: '',\n+            endpoint: 'http://localhost:9931',\n+            lora_completion: '',\n+            n_prefix: 256,\n+            n_suffix: 64,\n+            n_predict: 128,\n+            use_openai_endpoint: false,\n+            ...configuration,\n+        },\n+        getComplModel: () => undefined,\n+        logger: { addEventLog() {} },\n+        prompts: { replacePlaceholders: () => 'prompt' },\n+    } as unknown as Application);\n+\n+    test('sends the configured top_k and top_p to /infill', async () => {\n+        let body: any;\n+        axios.post = (async (_url: string, data: unknown) => {\n+            body = data;\n+            return { status: 200, data: { content: 'x' } };\n+        }) as typeof axios.post;\n+\n+        await createServer({ top_k: 20, top_p: 0.95 }).getFIMCompletion('', '', '', [], 0);\n+\n+        assert.strictEqual(body.top_k, 20);\n+        assert.strictEqual(body.top_p, 0.95);\n+        assert.deepStrictEqual(body.samplers, ['top_k', 'top_p', 'infill']);\n+    });\n+\n+    test('sends the configured top_p to an OpenAI compatible endpoint', async () => {\n+        let body: any;\n+        const create = async (data: unknown) => {\n+            body = data;\n+            return { choices: [{ text: 'x' }] };\n+        };\n+\n+        await createServer({\n+            use_openai_endpoint: true,\n+            openai_client: { completions: { create } },\n+            top_p: 0.95,\n+        }).getFIMCompletion('', '', '', [], 0);\n+\n+        assert.strictEqual(body.top_p, 0.95);\n+    });\n+});"
+  }
+ ],
+ "test_files": [
+  "src/test/suite/fim-sampling-params.test.ts"
+ ]
+}

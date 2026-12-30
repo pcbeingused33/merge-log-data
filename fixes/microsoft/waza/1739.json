@@ -1,0 +1,26 @@
+{
+ "repo": "microsoft/waza",
+ "number": 1739,
+ "url": "https://github.com/microsoft/waza/pull/1739",
+ "title": "fix(dataset): strip leading UTF-8 BOM when reading CSV files",
+ "merged_at": "2026-12-30T19:05:05Z",
+ "files": [
+  {
+   "filename": "internal/dataset/csv.go",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 1,
+   "patch": "@@ -1,6 +1,8 @@\n package dataset\n \n import (\n+\t\"bufio\"\n+\t\"bytes\"\n \t\"encoding/csv\"\n \t\"errors\"\n \t\"fmt\"\n@@ -42,7 +44,13 @@ func readCSVAt(root *os.Root, path string) (rows []Row, err error) {\n }\n \n func readCSV(input io.Reader, path string) ([]Row, error) {\n-\treader := csv.NewReader(input)\n+\t// Strip a leading UTF-8 BOM (e.g. from Excel CSV exports) so it does\n+\t// not corrupt the first column header.\n+\tbuffered := bufio.NewReader(input)\n+\tif b, err := buffered.Peek(3); err == nil && bytes.Equal(b, []byte{0xef, 0xbb, 0xbf}) {\n+\t\t_, _ = buffered.Discard(3)\n+\t}\n+\treader := csv.NewReader(buffered)\n \trecords, err := reader.ReadAll()\n \tif err != nil {\n \t\treturn nil, fmt.Errorf(\"csv: parse %s: %w\", path, err)"
+  },
+  {
+   "filename": "internal/dataset/csv_test.go",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -4,7 +4,9 @@ import (\n \t\"os\"\n \t\"path/filepath\"\n \t\"testing\"\n+\t\"time\"\n \n+\t\"github.com/microsoft/waza/internal/models\"\n \t\"github.com/stretchr/testify/assert\"\n \t\"github.com/stretchr/testify/require\"\n )\n@@ -87,6 +89,31 @@ func TestLoadCSV_HappyPathValues(t *testing.T) {\n \tassert.Equal(t, \"gpt-5.2-codex\", rows[1][\"model\"])\n }\n \n+func TestLoadCSV_UTF8BOM(t *testing.T) {\n+\tdir := t.TempDir()\n+\tpath := writeCSV(t, dir, \"data.csv\", \"\\xef\\xbb\\xbfid,name,prompt\\n1,auth-fix,Fix the auth bug\\n2,db-migration,Refactor DB logic\\n\")\n+\n+\trows, err := LoadCSV(path)\n+\trequire.NoError(t, err)\n+\trequire.Len(t, rows, 2)\n+\n+\tassert.Equal(t, \"1\", rows[0][\"id\"])\n+\tassert.Equal(t, \"auth-fix\", rows[0][\"name\"])\n+\tassert.Equal(t, \"Fix the auth bug\", rows[0][\"prompt\"])\n+\tassert.NotContains(t, rows[0], \"\\ufeffid\")\n+\n+\tranged, err := LoadCSVRange(path, 2, 2)\n+\trequire.NoError(t, err)\n+\trequire.Len(t, ranged, 1)\n+\tassert.Equal(t, \"2\", ranged[0][\"id\"])\n+\tassert.Equal(t, \"db-migration\", ranged[0][\"name\"])\n+\n+\ttasks, err := LoadTasks(&models.EvalSpec{TasksFrom: \"data.csv\"}, dir, time.Unix(0, 0))\n+\trequire.NoError(t, err)\n+\trequire.Len(t, tasks, 2)\n+\tassert.Equal(t, \"1\", tasks[0].TestID)\n+}\n+\n func TestLoadCSV_MissingFile(t *testing.T) {\n \t_, err := LoadCSV(\"/nonexistent/path/data.csv\")\n \trequire.Error(t, err)"
+  }
+ ],
+ "test_files": [
+  "internal/dataset/csv_test.go"
+ ]
+}

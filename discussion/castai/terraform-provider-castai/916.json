@@ -1,0 +1,59 @@
+{
+ "repo": "castai/terraform-provider-castai",
+ "number": 916,
+ "url": "https://github.com/castai/terraform-provider-castai/pull/916",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2026-12-30T12:24:48Z",
+   "body": "📊 **Review Score:** 78/100 *(overall code quality — 0 lowest, 100 highest)*\n⏱️ **Estimated effort to review:** 2/5 *(1 = trivial, 5 = very complex)*\n\n🧪 **Tests:** yes — Added `Test_suppressAnomalyDetectionDefaultValueDiff` with 8 subtests that exercise the full diff path via `resource.Diff`, covering block removal, default/non-default `cpu_pressure`, and explicit zero thresholds. A few branches (empty `anomaly_detection` in state, mixed default/non-default thresholds, removal of `cpu_pressure` while the parent block is kept) remain untested.\n\n📝 Found **6** issue(s). See inline comments for details."
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "bot",
+   "path": "castai/resource_workload_scaling_policy.go",
+   "created_at": "2026-12-30T12:24:48Z",
+   "body": "⚠️⚠️ **Error Handling**\n\nThe errors from `d.GetChange` are discarded (`oldCPUPressure, _ := ...`) and the type assertions `oldCPUPressure.([]any)` / `oldIMS.([]any)` ignore the `ok` result. If `GetChange` fails (e.g. after a schema path rename) or the state value is not a `[]interface{}` (e.g. if `cpu_pressure` or `infinite_memory_scaling` is ever switched to `TypeSet`), both lengths silently become `0` and the function can fall into the wrong branch, reintroducing the perpetual drift this PR fixes with no diagnostic.\n\n**💡 Suggestion:** Check the assertion result explicitly: `cpuPressureList, ok := oldCPUPressure.([]interface{})` and handle `!ok` (log it, or fall back to a documented default), and do not silently drop the error returned by `d.GetChange`."
+  },
+  {
+   "role": "bot",
+   "path": "castai/resource_workload_scaling_policy.go",
+   "created_at": "2026-12-30T12:24:48Z",
+   "body": "⚠️🏗️ **Design**\n\nThe dispatch relies on hard-coded, SDK-generated attribute keys: `cpuPressurePath` embeds a literal `0` index (`<anomaly_detection>.0.cpu_pressure`) and the match is `k == cpuPressurePath+\".#\" || strings.HasPrefix(k, cpuPressurePath+\".0.\")`. If `MaxItems` for `cpu_pressure` is raised, or the block is moved/renamed in the schema, the prefix check silently stops matching and the suppression breaks. Keys such as `anomaly_detection.0.infinite_memory_scaling.#` are not handled here at all and fall through to `oldValue == newValue`, which returns `false` for a removal.\n\n**💡 Suggestion:** Match on parsed path components instead of a literal `.0.` prefix (e.g. split `k` on `.` and check the field names), and add focused tests that call `suppressAnomalyDetectionDefaultValueDiff` directly with the exact keys the SDK passes so the expected key contract is documented and protected."
+  },
+  {
+   "role": "bot",
+   "path": "castai/resource_workload_scaling_policy.go",
+   "created_at": "2026-12-30T12:24:48Z",
+   "body": "⚠️🏗️ **Design**\n\n`hasDefaultCPUPressure` reads values with `d.Get`, which prefers the pending diff/config over the prior state, while the block-presence check correctly uses `d.GetChange` (old state value). Inside a `DiffSuppressFunc` the diff is still being assembled, so `d.Get` results depend on which nested keys were already diffed. It only behaves correctly today because the config is empty in the branches that call it; if the SDK ever records the nested removal diffs before evaluating `anomaly_detection.#`, `d.Get` would return `0` and suppression would stop working.\n\n**💡 Suggestion:** Read the API/state values explicitly via the old value of `d.GetChange` (as already done for `oldCPUPressure`) and turn the helper into a pure function, e.g. `hasDefaultCPUPressure(cpuStallThreshold, minPressuredPodPct interface{}) bool`, so the data source is explicit and order-independent."
+  },
+  {
+   "role": "bot",
+   "path": "castai/resource_workload_scaling_policy.go",
+   "created_at": "2026-12-30T12:24:48Z",
+   "body": "ℹ️🐛 **Bug**\n\nWhen the state contains an `anomaly_detection` object with neither `cpu_pressure` nor `infinite_memory_scaling` (an empty settings object is still stored as `anomaly_detection.# = 1`), this branch returns `false`, so a config that omits the block will always show a removal diff even though the state holds only default/empty values. This contradicts the comment that API-default values should be suppressed.\n\n**💡 Suggestion:** Consider returning `true` when both `cpuPressureList` and `imsList` are empty, and add a test case for that state shape to lock in the intended behavior."
+  },
+  {
+   "role": "bot",
+   "path": "castai/resource_workload_scaling_policy.go",
+   "created_at": "2026-12-30T12:24:48Z",
+   "body": "ℹ️🔧 **Maintainability**\n\n`isEmpty(newValue)` is now load-bearing for count keys: when the block is removed, `anomaly_detection.#` has the new value `\"0\"`, so the fix only works if `isEmpty` treats `\"0\"` as empty. The same predicate also makes an explicitly configured `0` threshold look like a removed attribute, which is only correct because `hasDefaultCPUPressure` then compares against the non-zero defaults.\n\n**💡 Suggestion:** Make the condition explicit (e.g. a helper such as `isUnsetOrZero(newValue)`) and add a comment explaining why `\"0\"` must be treated as empty for `.#` keys, including the interaction with explicit zero thresholds."
+  },
+  {
+   "role": "bot",
+   "path": "castai/resource_workload_scaling_policy_test.go",
+   "created_at": "2026-12-30T12:24:48Z",
+   "body": "ℹ️🧪 **Testing**\n\nSeveral branches of the new function are not covered: state with `anomaly_detection` present but holding neither sub-block (the `len(cpuPressureList) == 0 && len(imsList) == 0` branch), mixed CPU pressure values where only one threshold equals the default (where `hasDefaultCPUPressure` returns `false`), and a config that keeps `anomaly_detection` while removing a non-default `cpu_pressure`. Additionally, asserting `len(diff.Attributes) > 0` couples the tests to unrelated schema/default changes.\n\n**💡 Suggestion:** Add subtests for the uncovered branches and assert on the specific attribute keys (e.g. `diff.Attributes[\"anomaly_detection.#\"]`) instead of relying on the total diff length."
+  }
+ ],
+ "comments": [
+  {
+   "role": "bot",
+   "created_at": "2026-12-30T12:22:59Z",
+   "body": "### Kimchi Code Review\n\n| Property | Value |\n|----------|-------|\n| Commit | `47764df` |\n| Trigger | Pull request opened |\n| Author | @pcbeingused33 |\n| Files changed | 2 |\n| Review status | Completed |\n| Comments | 6 (3 info, 3 warning) |\n| Duration | 112s |\n\n#### Summary\n\n📊 **Review Score:** 78/100 *(overall code quality — 0 lowest, 100 highest)*\n⏱️ **Estimated effort to review:** 2/5 *(1 = trivial, 5 = very complex)*\n\n🧪 **Tests:** yes — Added `Test_suppressAnomalyDetectionDefaultValueDiff` with 8 subtests that exercise the full diff path via `resource.Diff`, covering block removal, default/non-default `cpu_pressure`, and explicit zero thresholds. A few branches (empty `anomaly_detection` in state, mixed default/non-default thresholds, removal of `cpu_pressure` while the parent block is kept) remain untested.\n\n📝 Found **6** issue(s). See inline comments for details.\n\n<details>\n<summary>What to expect</summary>\n\nKimchi will analyze the changes in this pull request and post:\n- A **summary** of the overall changes\n- **Inline comments** on specific lines with findings categorized by issue type\n\nThe review typically completes within a few minutes. This comment will be updated once the review is ready.\n\n</details>\n\n<details>\n<summary>Interact with Kimchi</summary>\n\n- **`@getkimchi review`** — re-trigger a full review on the latest commit\n- **`@getkimchi summary`** — regenerate the PR summary\n- **`@getkimchi ignore`** — skip this PR (no review will be posted)\n- **Reply to any inline comment** to ask follow-up questions or request clarification\n\n</details>\n\n<details>\n<summary>Configuration</summary>\n\nReviews are configured by your organization admin.\nReview instructions, excluded directories, and severity thresholds can be adjusted per repository in the [Kimchi dashboard](https://app.kimchi.dev/code-reviewer).\n\n</details>\n\n---\n*Powered by [Kimchi](https://kimchi.dev) — AI-powered code review by CAST AI*\n<!-- castai-code-review:1514a413-7a89-4bea-a34d-f47d8f9727f7 -->\n"
+  }
+ ]
+}
