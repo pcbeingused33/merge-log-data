@@ -1,0 +1,33 @@
+{
+ "repo": "BlockRunAI/blockrun-llm-ts",
+ "number": 162,
+ "url": "https://github.com/BlockRunAI/blockrun-llm-ts/pull/162",
+ "title": "fix(sse): flush buffered SSE frame and receipt event on stream EOF",
+ "merged_at": "2026-12-30T22:35:40Z",
+ "files": [
+  {
+   "filename": "src/sse.ts",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 4,
+   "patch": "@@ -43,14 +43,18 @@ export async function* readSseFrames<T>(\n   try {\n     while (true) {\n       const { done, value } = await reader.read();\n-      if (done) break;\n+      if (done) {\n+        buffer += decoder.decode();\n+      } else {\n+        buffer += decoder.decode(value, { stream: true });\n+      }\n \n-      buffer += decoder.decode(value, { stream: true });\n       const lines = buffer.split(\"\\n\");\n       // The last element is whatever came after the final newline — a partial\n       // frame the next read completes. Yielding it would emit half a JSON\n-      // object as malformed and lose the whole frame.\n-      buffer = lines.pop() || \"\";\n+      // object as malformed and lose the whole frame. At EOF, flush it so a\n+      // final frame without a trailing newline is not dropped.\n+      buffer = done ? \"\" : lines.pop() || \"\";\n \n       for (const line of lines) {\n         const trimmed = line.trim();\n@@ -71,6 +75,8 @@ export async function* readSseFrames<T>(\n         if (failure) throw failure;\n         yield frame as T;\n       }\n+\n+      if (done) break;\n     }\n   } finally {\n     reader.releaseLock();"
+  },
+  {
+   "filename": "src/stream-receipt.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -88,7 +88,10 @@ export async function readReceiptEvent(body: ReadableStream<Uint8Array>): Promis\n   try {\n     for (;;) {\n       const { done, value } = await reader.read();\n-      if (done) return undefined;\n+      if (done) {\n+        const rest = pending + decoder.decode();\n+        return rest && isReceiptBlock(rest) ? parseReceiptBlock(rest) : undefined;\n+      }\n       pending += decoder.decode(value, { stream: true });\n       for (let match = EVENT_END.exec(pending); match; match = EVENT_END.exec(pending)) {\n         const end = match.index + match[0].length;"
+  },
+  {
+   "filename": "test/unit/sse-eof-flush.test.ts",
+   "status": "added",
+   "additions": 103,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,103 @@\n+import { describe, expect, it } from \"vitest\";\n+import { readSseFrames } from \"../../src/sse\";\n+import { readReceiptEvent } from \"../../src/stream-receipt\";\n+import { StreamError } from \"../../src/types\";\n+\n+function sseResponse(body: string | Uint8Array[]): Response {\n+  if (typeof body === \"string\") {\n+    return new Response(body, { status: 200, headers: { \"content-type\": \"text/event-stream\" } });\n+  }\n+  const stream = new ReadableStream<Uint8Array>({\n+    start(controller) {\n+      for (const chunk of body) controller.enqueue(chunk);\n+      controller.close();\n+    },\n+  });\n+  return new Response(stream, { status: 200, headers: { \"content-type\": \"text/event-stream\" } });\n+}\n+\n+function streamFrom(body: string): ReadableStream<Uint8Array> {\n+  const bytes = new TextEncoder().encode(body);\n+  return new ReadableStream<Uint8Array>({\n+    start(controller) {\n+      controller.enqueue(bytes);\n+      controller.close();\n+    },\n+  });\n+}\n+\n+describe(\"readSseFrames EOF flush\", () => {\n+  it(\"yields the final data frame when the stream ends without a trailing newline\", async () => {\n+    const first = { id: \"1\", choices: [{ delta: { content: \"hello\" } }] };\n+    const last = { id: \"2\", choices: [{ delta: { content: \" world\" } }] };\n+    const res = sseResponse(`data: ${JSON.stringify(first)}\\n\\ndata: ${JSON.stringify(last)}`);\n+\n+    const frames: unknown[] = [];\n+    for await (const frame of readSseFrames(res, () => new Error(\"missing\"))) {\n+      frames.push(frame);\n+    }\n+\n+    expect(frames).toEqual([first, last]);\n+  });\n+\n+  it(\"throws StreamError when a failure frame arrives at EOF without a trailing newline\", async () => {\n+    const failureFrame = {\n+      id: \"err-1\",\n+      model: \"error\",\n+      error: { message: \"upstream failed\", type: \"server_error\", param: null, code: \"upstream_error\" },\n+      choices: [{ index: 0, delta: { content: \"[Error: upstream failed]\" }, finish_reason: \"stop\" }],\n+    };\n+    const res = sseResponse(`data: ${JSON.stringify(failureFrame)}`);\n+\n+    const consume = async () => {\n+      for await (const _ of readSseFrames(res, () => new Error(\"missing\"))) {\n+        // should throw\n+      }\n+    };\n+\n+    await expect(consume()).rejects.toThrow(StreamError);\n+  });\n+\n+  it(\"flushes trailing multi-byte UTF-8 sequences split across chunks at EOF\", async () => {\n+    const payload = `data: ${JSON.stringify({ text: \"café 🚀\" })}`;\n+    const bytes = new TextEncoder().encode(payload);\n+    const splitAt = bytes.length - 4; // split inside the 4-byte emoji\n+    const res = sseResponse([bytes.slice(0, splitAt), bytes.slice(splitAt)]);\n+\n+    const frames: Array<{ text: string }> = [];\n+    for await (const frame of readSseFrames<{ text: string }>(res, () => new Error(\"missing\"))) {\n+      frames.push(frame);\n+    }\n+\n+    expect(frames).toEqual([{ text: \"café 🚀\" }]);\n+  });\n+\n+  it(\"skips a malformed final line without throwing\", async () => {\n+    const first = { id: \"1\" };\n+    const res = sseResponse(`data: ${JSON.stringify(first)}\\n\\ndata: {truncated`);\n+\n+    const frames: unknown[] = [];\n+    for await (const frame of readSseFrames(res, () => new Error(\"missing\"))) {\n+      frames.push(frame);\n+    }\n+\n+    expect(frames).toEqual([first]);\n+  });\n+});\n+\n+describe(\"readReceiptEvent EOF flush\", () => {\n+  it(\"parses a trailing payment-response event when the stream ends without a blank line\", async () => {\n+    const body =\n+      `data: {\"id\":\"1\"}\\n\\n` +\n+      `event: payment-response\\n` +\n+      `data: {\"type\":\"payment_response\",\"status\":\"charged\",\"payment_response\":\"abc123\"}`;\n+\n+    const receipt = await readReceiptEvent(streamFrom(body));\n+    expect(receipt).toEqual({ status: \"charged\", paymentResponse: \"abc123\" });\n+  });\n+\n+  it(\"returns undefined when the stream ends without a receipt event\", async () => {\n+    const receipt = await readReceiptEvent(streamFrom(`data: {\"id\":\"1\"}`));\n+    expect(receipt).toBeUndefined();\n+  });\n+});"
+  }
+ ],
+ "test_files": [
+  "test/unit/sse-eof-flush.test.ts"
+ ]
+}

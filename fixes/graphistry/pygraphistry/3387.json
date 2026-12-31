@@ -1,0 +1,70 @@
+{
+ "repo": "graphistry/pygraphistry",
+ "number": 3387,
+ "url": "https://github.com/graphistry/pygraphistry/pull/3387",
+ "title": "fix(gfql): complete GfqlIndexRegistry.is_empty()/without() and add frame memo mutation tests",
+ "merged_at": "2026-12-30T21:53:24Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -24,6 +24,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm\n \n ### Fixed\n \n+- **GFQL `GfqlIndexRegistry.is_empty()` and `without(\"node_type_segment\")`** (#3382): `is_empty()` now accounts for `degrees`, `categories`, `endpoint_rows`, and `temporal_text` sidecars, and `without(\"node_type_segment\")` clears `node_type_segments` instead of acting as a no-op. Also clarified the bound-frame immutability/recovery contract in `nan_clean.py` and `node_dtypes_memo.py` with stateful in-place mutation and recovery tests.\n+\n - **GFQL two-star grouped count alias collisions** (#3147): projecting a grouped node property under an alias matching an edge attribute, edge endpoint, or internal temporary column (such as `MATCH (p {kind:'P'})-[:LIKES]->(i {kind:'I'}), (p)-[:IN]->(c {kind:'C'}) RETURN count(p) AS n, c.city AS type ORDER BY type ASC`) no longer reads edge values or raises column-collision errors on pandas, Polars eager, or Polars `LazyFrame`.\n \n - **GFQL Polars GPU nanosecond timestamp traversals** (#3160): equality and range filters on `Datetime(\"ns\")` columns in `polars-gpu` traversals—such as `g.gfql([n(), e_forward({\"time\": \"2026-01-01T12:30:01.123\"}), n()], engine=\"polars-gpu\")` or `g.gfql(\"MATCH (a)-[r {time: '2026-01-01T12:30:01.123'}]->(b) RETURN r.eid\", engine=\"polars-gpu\")`—no longer drop matching rows."
+  },
+  {
+   "filename": "bin/ci/ci_comment_density_baseline.json",
+   "status": "modified",
+   "additions": 0,
+   "deletions": 1,
+   "patch": "@@ -60,7 +60,6 @@\n       \"graphistry/compute/gfql/lazy/engine/polars/dtypes.py\": 3,\n       \"graphistry/compute/gfql/lazy/engine/polars/hop_eager.py\": 18,\n       \"graphistry/compute/gfql/lazy/engine/polars/lowering_context.py\": 2,\n-      \"graphistry/compute/gfql/lazy/engine/polars/nan_clean.py\": 1,\n       \"graphistry/compute/gfql/lazy/engine/polars/pattern_apply.py\": 9,\n       \"graphistry/compute/gfql/lazy/engine/polars/predicates.py\": 18,\n       \"graphistry/compute/gfql/lazy/engine/polars/projection.py\": 4,"
+  },
+  {
+   "filename": "graphistry/compute/gfql/index/registry.py",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 1,
+   "patch": "@@ -525,6 +525,8 @@ def get_node_prop_valid(\n     def without(self, kind: IndexKind) -> \"GfqlIndexRegistry\":\n         if kind in (NODE_PROP, EDGE_PROP):\n             return self.without_property(\"nodes\" if kind == NODE_PROP else \"edges\")\n+        if kind == NODE_TYPE_SEGMENT:\n+            return self.without_node_segments()\n         new = dict(self.indexes)\n         new.pop(kind, None)\n         typed = (\n@@ -637,7 +639,18 @@ def kinds(self) -> Tuple[IndexKind, ...]:\n         return cast(Tuple[IndexKind, ...], tuple(sorted(self.indexes.keys())))\n \n     def is_empty(self) -> bool:\n-        return not self.indexes and not self.typed_adjacencies and not self.node_props and not self.edge_props and not self.col_stats and not self.node_type_segments\n+        return (\n+            not self.indexes\n+            and not self.typed_adjacencies\n+            and not self.node_type_segments\n+            and not self.node_props\n+            and not self.edge_props\n+            and not self.col_stats\n+            and not self.degrees\n+            and not self.categories\n+            and not self.endpoint_rows\n+            and not self.temporal_text\n+        )\n \n     def get_valid(self, kind: IndexKind, df: DataFrameT, cols: Tuple[str, ...], engine: Engine) -> Optional[Union[AdjacencyIndex, NodeIdIndex]]:\n         \"\"\"Return the index for ``kind`` only if its fingerprint still matches the"
+  },
+  {
+   "filename": "graphistry/compute/gfql/lazy/engine/polars/nan_clean.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 3,
+   "patch": "@@ -16,9 +16,7 @@\n     from .dtypes import PolarsFrame\n \n \n-# Ids of polars frames already verified NaN-free (or produced NaN-free by cleaning).\n-# Bound frames are treated as IMMUTABLE: after mutating one in place, rebind\n-# (g.nodes(df)/g.edges(df)) or call gfql_clear_caches().\n+# NaN-free frame ids; bound frames are IMMUTABLE — bind df.clone() or call gfql_clear_caches() after in-place edits.\n _nan_free_frame_id_cache: Set[int] = set()\n \n "
+  },
+  {
+   "filename": "graphistry/compute/gfql/node_dtypes_memo.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 1,
+   "patch": "@@ -1,4 +1,10 @@\n-\"\"\"Per-frame memo for node dtype reads: the pushdown string-content gate is read once per node frame.\"\"\"\n+\"\"\"Per-frame memo for node dtype reads: the pushdown string-content gate is read once per node frame.\n+\n+Bound node frames are treated as IMMUTABLE: the memo keys on ``(id(nodes), engine)`` plus a\n+``(length, columns)`` fingerprint, so same-shape in-place mutations (such as turning an all-string\n+object column into mixed string/int) keep the cached verdict until a fresh copy is bound\n+(``g.nodes(df.copy())``) or ``gfql_clear_caches()`` / ``clear_node_dtypes_memo()`` is called.\n+\"\"\"\n \n import weakref\n from collections import OrderedDict"
+  },
+  {
+   "filename": "graphistry/tests/compute/gfql/index/test_index.py",
+   "status": "modified",
+   "additions": 88,
+   "deletions": 0,
+   "patch": "@@ -2545,3 +2545,91 @@ def test_index_edge_only_membership_declines_unrepresentable_id(engine, node_typ\n         return_as_wave_front=False,\n     )\n     assert result is None\n+\n+\n+def test_registry_is_empty_covers_all_sidecars():\n+    import numpy as np\n+    from graphistry.Engine import Engine\n+    from graphistry.compute.gfql.index.registry import (\n+        CategoryIndex,\n+        DegreeFact,\n+        EMPTY_REGISTRY,\n+        EndpointRowsFact,\n+        NodePropIndex,\n+        TemporalTextFact,\n+    )\n+\n+    assert EMPTY_REGISTRY.is_empty() is True\n+\n+    cat = CategoryIndex(\n+        role=\"nodes\", column=\"kind\", codes=np.array([0], dtype=np.int32),\n+        value_codes={\"a\": 0}, backend=\"numpy\", engine=Engine.PANDAS,\n+    )\n+    reg_cat = EMPTY_REGISTRY.with_category(cat)\n+    assert reg_cat.is_empty() is False\n+    assert reg_cat.without_categories().is_empty() is True\n+\n+    ep = EndpointRowsFact(\n+        src_col=\"s\", dst_col=\"d\", node_col=\"id\",\n+        src_rows=np.array([0], dtype=np.int64), dst_rows=np.array([0], dtype=np.int64),\n+        backend=\"numpy\", engine=Engine.PANDAS,\n+    )\n+    reg_ep = EMPTY_REGISTRY.with_endpoint_rows(ep)\n+    assert reg_ep.is_empty() is False\n+    assert reg_ep.without_endpoint_rows().is_empty() is True\n+\n+    tt = TemporalTextFact(role=\"nodes\", verdicts={\"t\": False}, engine=Engine.PANDAS)\n+    reg_tt = EMPTY_REGISTRY.with_temporal_text(tt)\n+    assert reg_tt.is_empty() is False\n+    assert reg_tt.without_temporal_text().is_empty() is True\n+\n+    deg = DegreeFact(\n+        src_col=\"s\", dst_col=\"d\",\n+        indeg=np.array([0, 1], dtype=np.int64), outdeg=np.array([1, 0], dtype=np.int64),\n+        lo=0, hi=1, backend=\"numpy\", engine=Engine.PANDAS,\n+    )\n+    reg_deg = EMPTY_REGISTRY.with_degrees(deg)\n+    assert reg_deg.is_empty() is False\n+    assert reg_deg.without_degrees().is_empty() is True\n+\n+    seg = NodePropIndex(\n+        key_col=\"type\", keys_sorted=np.array([], dtype=np.int64),\n+        group_offsets=np.array([0], dtype=np.int64),\n+        row_positions=np.array([0], dtype=np.int64),\n+        backend=\"numpy\", engine=Engine.PANDAS,\n+    )\n+    reg_seg = EMPTY_REGISTRY.with_node_segment(\"type\", \"Person\", seg)\n+    assert reg_seg.is_empty() is False\n+    assert reg_seg.without(\"node_type_segment\").is_empty() is True\n+\n+\n+def test_registry_without_node_type_segment_clears_segments():\n+    import numpy as np\n+    from graphistry.Engine import Engine\n+    from graphistry.compute.gfql.index.registry import (\n+        EMPTY_REGISTRY,\n+        NODE_ID,\n+        NODE_TYPE_SEGMENT,\n+        NodeIdIndex,\n+        NodePropIndex,\n+    )\n+\n+    seg = NodePropIndex(\n+        key_col=\"type\", keys_sorted=np.array([], dtype=np.int64),\n+        group_offsets=np.array([0], dtype=np.int64),\n+        row_positions=np.array([0], dtype=np.int64),\n+        backend=\"numpy\", engine=Engine.PANDAS,\n+    )\n+    node_id = NodeIdIndex(\n+        key_col=\"id\", keys_sorted=np.array([0], dtype=np.int64),\n+        row_positions=np.array([0], dtype=np.int64),\n+        backend=\"numpy\", engine=Engine.PANDAS,\n+    )\n+    reg = EMPTY_REGISTRY.with_index(NODE_ID, node_id).with_node_segment(\"type\", \"Person\", seg)\n+    assert (\"type\", \"Person\") in reg.node_type_segments\n+\n+    cleared = reg.without(NODE_TYPE_SEGMENT)\n+    assert cleared.node_type_segments == {}\n+    assert cleared.has(NODE_ID) is True\n+    assert cleared.is_empty() is False\n+    assert cleared.without(NODE_ID).is_empty() is True"
+  },
+  {
+   "filename": "graphistry/tests/compute/gfql/test_node_dtypes_memo_2029.py",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -80,6 +80,34 @@ def test_engines_have_separate_entries_and_clear_caches_empties_the_memo(monkeyp\n     assert calls[\"n\"] > before\n \n \n+def test_same_shape_in_place_object_mutation_and_recovery():\n+    \"\"\"Same-shape in-place mutation of an object column from all-strings to mixed\n+    string/int keeps (id, shape, columns), so rebinding the same object stays stale\n+    until a fresh copy is bound or gfql_clear_caches() is called.\"\"\"\n+    nodes = pd.DataFrame({\n+        \"id\": range(10),\n+        \"name\": pd.Series([f\"n{i}\" for i in range(10)], dtype=object),\n+    })\n+    g = graphistry.nodes(nodes, \"id\")\n+    first = fbd._read_node_dtypes(g, \"pandas\")\n+    assert \"name\" in first\n+\n+    g._nodes.loc[0, \"name\"] = 42  # same-shape in-place mutation: all-strings -> mixed\n+\n+    # Negative: same object (even rebound) hits the memo and keeps stale verdict\n+    rebound_same = g.nodes(g._nodes, \"id\")\n+    assert \"name\" in fbd._read_node_dtypes(g, \"pandas\")\n+    assert \"name\" in fbd._read_node_dtypes(rebound_same, \"pandas\")\n+\n+    # Recovery 1: binding a fresh copy misses the memo and rescans\n+    rebound_copy = g.nodes(g._nodes.copy(), \"id\")\n+    assert \"name\" not in fbd._read_node_dtypes(rebound_copy, \"pandas\")\n+\n+    # Recovery 2: gfql_clear_caches() flushes the memo so the mutated frame rescans\n+    gfql_clear_caches()\n+    assert \"name\" not in fbd._read_node_dtypes(g, \"pandas\")\n+\n+\n def test_string_queries_hit_the_memo_end_to_end(monkeypatch):\n     g = _graph()\n     calls = _count_scans(monkeypatch)"
+  },
+  {
+   "filename": "graphistry/tests/compute/gfql/test_polars_nan_clean.py",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -73,3 +73,36 @@ def test_lazyframe_keeps_unconditional_rewrite():\n     out = _pl_nan_to_null(lf)\n     assert isinstance(out, pl.LazyFrame)\n     assert out.collect().get_column(\"w\").null_count() == 1\n+\n+\n+def test_same_shape_in_place_mutation_and_recovery():\n+    \"\"\"Same-shape in-place mutation keeps id(df), so rebinding the same object\n+    stays stale until a fresh clone is bound or gfql_clear_caches() is called.\"\"\"\n+    import graphistry\n+    from graphistry.compute.gfql_unified import gfql_clear_caches\n+\n+    df = pl.DataFrame({\"id\": [1, 2, 3], \"w\": [1.0, 2.0, 3.0]})\n+    g = graphistry.nodes(df, \"id\")\n+    assert _pl_nan_to_null(df) is df\n+    assert id(df) in _nan_free_frame_id_cache\n+\n+    df.replace_column(1, pl.Series(\"w\", [1.0, float(\"nan\"), 3.0]))\n+\n+    # Negative: rebinding the same mutated object keeps id(df) -> stale verdict\n+    rebound_same = g.nodes(df, \"id\")\n+    stale = _pl_nan_to_null(rebound_same._nodes)\n+    assert stale is df\n+    assert bool(stale.get_column(\"w\").is_nan().any())\n+    assert stale.get_column(\"w\").null_count() == 0\n+\n+    # Recovery 1: binding a fresh copy misses the id cache and cleans NaN -> null\n+    rebound_copy = g.nodes(df.clone(), \"id\")\n+    cleaned_copy = _pl_nan_to_null(rebound_copy._nodes)\n+    assert cleaned_copy.get_column(\"w\").null_count() == 1\n+    assert not bool(cleaned_copy.get_column(\"w\").is_nan().any())\n+\n+    # Recovery 2: gfql_clear_caches() evicts the stale verdict for the mutated frame\n+    gfql_clear_caches()\n+    cleaned_after_clear = _pl_nan_to_null(df)\n+    assert cleaned_after_clear.get_column(\"w\").null_count() == 1\n+    assert not bool(cleaned_after_clear.get_column(\"w\").is_nan().any())"
+  }
+ ],
+ "test_files": [
+  "graphistry/tests/compute/gfql/index/test_index.py",
+  "graphistry/tests/compute/gfql/test_node_dtypes_memo_2029.py",
+  "graphistry/tests/compute/gfql/test_polars_nan_clean.py"
+ ]
+}

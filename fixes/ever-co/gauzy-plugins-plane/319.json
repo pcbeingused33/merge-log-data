@@ -1,0 +1,26 @@
+{
+ "repo": "ever-co/gauzy-plugins-plane",
+ "number": 319,
+ "url": "https://github.com/ever-co/gauzy-plugins-plane/pull/319",
+ "title": "fix(pages): scope the default category to the tenant and organization",
+ "merged_at": "2026-12-31T00:01:44Z",
+ "files": [
+  {
+   "filename": "packages/plugin-plane/src/modules/pages/pages.service.spec.ts",
+   "status": "added",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,40 @@\n+import { currentTenantId, getCurrentOrganizationSlug } from '../../config/credentials';\n+import { PagesService } from './pages.service';\n+\n+jest.mock('uuid', () => ({ v4: jest.fn() }));\n+jest.mock('../../config/credentials', () => ({\n+\tcurrentTenantId: jest.fn(),\n+\tgetCurrentOrganizationSlug: jest.fn()\n+}));\n+\n+describe('PagesService default category', () => {\n+\tit.each(['existing', 'created'])('reuses the %s category only within its tenant and organization', async (source) => {\n+\t\tconst service = Object.create(PagesService.prototype);\n+\t\tObject.defineProperty(service, 'logger', { value: { log: jest.fn(), error: jest.fn() } });\n+\t\tconst lookups: string[] = [];\n+\t\tservice.apiFetch = async ({ method, query, body }) => {\n+\t\t\tconst id = currentTenantId() + '/' + getCurrentOrganizationSlug();\n+\t\t\tif (method === 'POST') {\n+\t\t\t\texpect(body.organizationId).toBe(getCurrentOrganizationSlug());\n+\t\t\t\treturn { data: { id } };\n+\t\t\t}\n+\t\t\tlookups.push(JSON.parse(new URLSearchParams(query).get('data')).findInput.organizationId);\n+\t\t\treturn { data: { items: source === 'existing' ? [{ name: 'Pages', id }] : [] } };\n+\t\t};\n+\n+\t\tasync function category(tenant: string, org: string) {\n+\t\t\tjest.mocked(currentTenantId).mockReturnValue(tenant);\n+\t\t\tjest.mocked(getCurrentOrganizationSlug).mockReturnValue(org);\n+\t\t\treturn service.getOrCreateDefaultCategory();\n+\t\t}\n+\n+\t\texpect(await category(source, 'a')).toBe(source + '/a');\n+\t\texpect(await category(source, 'b')).toBe(source + '/b');\n+\t\texpect(await category(source + '-other', 'a')).toBe(source + '-other/a');\n+\t\texpect(await category(source, 'a')).toBe(source + '/a');\n+\t\texpect(lookups).toEqual(['a', 'b', 'a']);\n+\t\tawait category(source, '');\n+\t\tawait category(source, '');\n+\t\texpect(lookups).toHaveLength(5);\n+\t});\n+});"
+  },
+  {
+   "filename": "packages/plugin-plane/src/modules/pages/pages.service.ts",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 9,
+   "patch": "@@ -17,7 +17,7 @@ import { CreatePageDTO, UpdatePageDTO } from './dto';\n @Injectable()\n export class PagesService extends ApiFetchService {\n \t/** In-memory cache for the default HelpCenter category ID */\n-\tprivate static defaultCategoryId: string | null = null;\n+\tprivate static readonly defaultCategoryIds = new Map<string, string>();\n \n \tconstructor(private readonly _serverFetchService: ApiFetchService) {\n \t\tsuper(_serverFetchService['_httpService']);\n@@ -78,21 +78,24 @@ export class PagesService extends ApiFetchService {\n \n \t/**\n \t * Get or lazily create a default \"Pages\" HelpCenter category.\n-\t * The ID is cached as a static property for the process lifetime.\n+\t * Cache the ID only when both tenant and organization are known.\n \t * On restart, the existing category is found via GET and re-cached.\n \t */\n \tprivate async getOrCreateDefaultCategory(): Promise<string> {\n-\t\t// Return from cache if available\n-\t\tif (PagesService.defaultCategoryId) {\n-\t\t\treturn PagesService.defaultCategoryId;\n+\t\tconst tenantId = currentTenantId();\n+\t\tconst organizationId = getCurrentOrganizationSlug();\n+\t\tconst key = tenantId && organizationId ? `${tenantId}:${organizationId}` : null;\n+\t\tconst cached = key && PagesService.defaultCategoryIds.get(key);\n+\t\tif (cached) {\n+\t\t\treturn cached;\n \t\t}\n \n \t\ttry {\n \t\t\t// Search for an existing \"Pages\" category in Gauzy\n \t\t\tconst query = qs.stringify({\n \t\t\t\tdata: JSON.stringify({\n \t\t\t\t\trelations: [],\n-\t\t\t\t\tfindInput: { name: 'Pages' }\n+\t\t\t\t\tfindInput: { name: 'Pages', organizationId: organizationId || undefined }\n \t\t\t\t})\n \t\t\t});\n \t\t\tconst response = await this.apiFetch({\n@@ -105,7 +108,7 @@ export class PagesService extends ApiFetchService {\n \t\t\tconst existing = items.find((c: any) => c.name === 'Pages');\n \n \t\t\tif (existing) {\n-\t\t\t\tPagesService.defaultCategoryId = existing.id;\n+\t\t\t\tif (key) PagesService.defaultCategoryIds.set(key, existing.id);\n \t\t\t\tthis.logger.log(`Found existing default Pages category: ${existing.id}`);\n \t\t\t\treturn existing.id;\n \t\t\t}\n@@ -122,11 +125,11 @@ export class PagesService extends ApiFetchService {\n \t\t\t\t\tlanguage: 'en',\n \t\t\t\t\tcolor: '#3F76FF',\n \t\t\t\t\tindex: 0,\n-\t\t\t\t\torganizationId: getCurrentOrganizationSlug()\n+\t\t\t\t\torganizationId\n \t\t\t\t}\n \t\t\t});\n \n-\t\t\tPagesService.defaultCategoryId = created.data.id;\n+\t\t\tif (key) PagesService.defaultCategoryIds.set(key, created.data.id);\n \t\t\tthis.logger.log(`Created default Pages category: ${created.data.id}`);\n \t\t\treturn created.data.id;\n \t\t} catch (error) {"
+  }
+ ],
+ "test_files": [
+  "packages/plugin-plane/src/modules/pages/pages.service.spec.ts"
+ ]
+}

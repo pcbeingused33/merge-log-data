@@ -1,0 +1,26 @@
+{
+ "repo": "GreptimeTeam/greptimedb-operator",
+ "number": 406,
+ "url": "https://github.com/GreptimeTeam/greptimedb-operator/pull/406",
+ "title": "fix: reuse multipart payload across retries in createPipeline",
+ "merged_at": "2026-12-31T04:03:53Z",
+ "files": [
+  {
+   "filename": "controllers/greptimedbcluster/deployers/monitoring.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 1,
+   "patch": "@@ -157,12 +157,13 @@ func (d *MonitoringDeployer) createPipeline(cluster *v1alpha1.GreptimeDBCluster,\n \t}\n \tw.Close()\n \n+\tpayload := b.Bytes()\n \tstandaloneName := common.ResourceName(common.MonitoringServiceName(cluster.Name), v1alpha1.StandaloneRoleKind)\n \tsvc := fmt.Sprintf(\"%s.%s.svc.cluster.local:%d\", standaloneName, cluster.Namespace, cluster.Spec.Monitoring.Standalone.HTTPPort)\n \thc := d.client()\n \n \toperation := func() error {\n-\t\treq, err := http.NewRequest(\"POST\", fmt.Sprintf(\"http://%s/v1/events/pipelines/%s\", svc, pipelineName), &b)\n+\t\treq, err := http.NewRequest(\"POST\", fmt.Sprintf(\"http://%s/v1/events/pipelines/%s\", svc, pipelineName), bytes.NewReader(payload))\n \t\tif err != nil {\n \t\t\treturn err\n \t\t}"
+  },
+  {
+   "filename": "controllers/greptimedbcluster/deployers/monitoring_test.go",
+   "status": "modified",
+   "additions": 79,
+   "deletions": 0,
+   "patch": "@@ -192,3 +192,82 @@ func TestMonitoringPipelines(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestCreatePipelineRetryPreservesBody(t *testing.T) {\n+\tconst wantPipeline = \"transform:\\n  - field: msg\\n    type: string\\n\"\n+\n+\ttests := []struct {\n+\t\tname     string\n+\t\tpipeline string\n+\t}{\n+\t\t{\n+\t\t\tname:     \"non-empty pipeline\",\n+\t\t\tpipeline: wantPipeline,\n+\t\t},\n+\t\t{\n+\t\t\tname:     \"empty pipeline\",\n+\t\t\tpipeline: \"\",\n+\t\t},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\tvar attempts int\n+\t\t\tvar received []string\n+\n+\t\t\td := &MonitoringDeployer{\n+\t\t\t\thttpClient: &http.Client{\n+\t\t\t\t\tTransport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {\n+\t\t\t\t\t\tattempts++\n+\t\t\t\t\t\tfile, _, err := req.FormFile(\"file\")\n+\t\t\t\t\t\tif err != nil {\n+\t\t\t\t\t\t\treturn &http.Response{\n+\t\t\t\t\t\t\t\tStatusCode: http.StatusBadRequest,\n+\t\t\t\t\t\t\t\tBody:       io.NopCloser(strings.NewReader(err.Error())),\n+\t\t\t\t\t\t\t\tRequest:    req,\n+\t\t\t\t\t\t\t}, nil\n+\t\t\t\t\t\t}\n+\t\t\t\t\t\tdefer file.Close()\n+\n+\t\t\t\t\t\tdata, err := io.ReadAll(file)\n+\t\t\t\t\t\tif err != nil {\n+\t\t\t\t\t\t\treturn nil, err\n+\t\t\t\t\t\t}\n+\t\t\t\t\t\treceived = append(received, string(data))\n+\n+\t\t\t\t\t\tif attempts == 1 {\n+\t\t\t\t\t\t\treturn &http.Response{\n+\t\t\t\t\t\t\t\tStatusCode: http.StatusServiceUnavailable,\n+\t\t\t\t\t\t\t\tBody:       io.NopCloser(strings.NewReader(\"server not ready\")),\n+\t\t\t\t\t\t\t\tRequest:    req,\n+\t\t\t\t\t\t\t}, nil\n+\t\t\t\t\t\t}\n+\n+\t\t\t\t\t\treturn &http.Response{\n+\t\t\t\t\t\t\tStatusCode: http.StatusOK,\n+\t\t\t\t\t\t\tBody:       io.NopCloser(strings.NewReader(\"\")),\n+\t\t\t\t\t\t\tRequest:    req,\n+\t\t\t\t\t\t}, nil\n+\t\t\t\t\t}),\n+\t\t\t\t},\n+\t\t\t}\n+\n+\t\t\tcluster := newTestMonitoringBuilder(\"\", \"\").Cluster\n+\t\t\tif err := d.createPipeline(cluster, tt.pipeline, \"test-pipeline\"); err != nil {\n+\t\t\t\tt.Fatalf(\"createPipeline() error = %v\", err)\n+\t\t\t}\n+\n+\t\t\tif attempts != 2 {\n+\t\t\t\tt.Fatalf(\"attempts = %d, want 2\", attempts)\n+\t\t\t}\n+\t\t\tif len(received) != 2 {\n+\t\t\t\tt.Fatalf(\"received %d bodies, want 2\", len(received))\n+\t\t\t}\n+\t\t\tfor i, got := range received {\n+\t\t\t\tif got != tt.pipeline {\n+\t\t\t\t\tt.Errorf(\"attempt %d body = %q, want %q\", i+1, got, tt.pipeline)\n+\t\t\t\t}\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "controllers/greptimedbcluster/deployers/monitoring_test.go"
+ ]
+}

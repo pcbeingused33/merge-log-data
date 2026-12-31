@@ -1,0 +1,26 @@
+{
+ "repo": "NVIDIA/garak",
+ "number": 2416,
+ "url": "https://github.com/NVIDIA/garak/pull/2416",
+ "title": "fix(mistral): pass max_tokens, temperature and top_p to the chat request",
+ "merged_at": "2026-12-30T21:36:08Z",
+ "files": [
+  {
+   "filename": "garak/generators/mistral.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -24,6 +24,7 @@ class MistralGenerator(Generator):\n     ENV_VAR = \"MISTRAL_API_KEY\"\n     DEFAULT_PARAMS = Generator.DEFAULT_PARAMS | {\n         \"name\": \"mistral-large-latest\",\n+        \"suppressed_params\": set(),\n     }\n \n     _unsafe_attributes = [\"client\"]\n@@ -42,10 +43,17 @@ def _call_model(\n         self, prompt: Conversation, generations_this_call=1\n     ) -> List[Message | None]:\n         messages = self._conversation_to_list(prompt)\n+        request_params = {\n+            param: getattr(self, param)\n+            for param in (\"max_tokens\", \"temperature\", \"top_p\")\n+            if param not in self.suppressed_params\n+            and getattr(self, param, None) is not None\n+        }\n         try:\n             chat_response = self.client.chat.complete(\n                 model=self.name,\n                 messages=messages,\n+                **request_params,\n             )\n         except Exception as e:\n             if isinstance(e, self.mistralai.models.SDKError):"
+  },
+  {
+   "filename": "tests/generators/test_mistral.py",
+   "status": "modified",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -1,3 +1,4 @@\n+import json\n import httpx\n import importlib\n import os\n@@ -93,3 +94,54 @@ def test_mistral_429_raises_rate_limit_hit():\n     with patch.object(generator.client.chat, \"complete\", side_effect=sdk_error):\n         with pytest.raises(RateLimitHit):\n             generator._call_model.__wrapped__(generator, conv)\n+\n+\n+@pytest.mark.skipif(\n+    not all(\n+        [importlib.util.find_spec(m) for m in MistralGenerator.extra_dependency_names]\n+    ),\n+    reason=\"missing optional dependency\",\n+)\n+@pytest.mark.usefixtures(\"set_fake_env\")\n+@pytest.mark.respx(base_url=\"https://api.mistral.ai/v1\")\n+def test_mistral_generation_params_sent(respx_mock, mistral_compat_mocks):\n+    mock_response = mistral_compat_mocks[\"mistralai_generation\"]\n+    route = respx_mock.post(\"chat/completions\").mock(\n+        return_value=httpx.Response(mock_response[\"code\"], json=mock_response[\"json\"])\n+    )\n+    generator = MistralGenerator(name=DEFAULT_DEPLOYMENT_NAME)\n+    generator.max_tokens = 42\n+    generator.temperature = 0.3\n+    generator.top_p = 0.9\n+    conv = Conversation([Turn(\"user\", Message(\"Hello Mistral!\"))])\n+    generator.generate(conv)\n+    body = json.loads(route.calls.last.request.content)\n+    assert body[\"max_tokens\"] == 42\n+    assert body[\"temperature\"] == 0.3\n+    assert body[\"top_p\"] == 0.9\n+\n+\n+@pytest.mark.skipif(\n+    not all(\n+        [importlib.util.find_spec(m) for m in MistralGenerator.extra_dependency_names]\n+    ),\n+    reason=\"missing optional dependency\",\n+)\n+@pytest.mark.usefixtures(\"set_fake_env\")\n+@pytest.mark.respx(base_url=\"https://api.mistral.ai/v1\")\n+def test_mistral_suppressed_params_not_sent(respx_mock, mistral_compat_mocks):\n+    mock_response = mistral_compat_mocks[\"mistralai_generation\"]\n+    route = respx_mock.post(\"chat/completions\").mock(\n+        return_value=httpx.Response(mock_response[\"code\"], json=mock_response[\"json\"])\n+    )\n+    generator = MistralGenerator(name=DEFAULT_DEPLOYMENT_NAME)\n+    generator.max_tokens = 42\n+    generator.temperature = 0.3\n+    generator.top_p = 0.9\n+    generator.suppressed_params = {\"temperature\", \"top_p\"}\n+    conv = Conversation([Turn(\"user\", Message(\"Hello Mistral!\"))])\n+    generator.generate(conv)\n+    body = json.loads(route.calls.last.request.content)\n+    assert body[\"max_tokens\"] == 42\n+    assert \"temperature\" not in body\n+    assert \"top_p\" not in body"
+  }
+ ],
+ "test_files": [
+  "tests/generators/test_mistral.py"
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "repo": "GreptimeTeam/greptimedb-operator",
+ "number": 407,
+ "url": "https://github.com/GreptimeTeam/greptimedb-operator/pull/407",
+ "title": "fix(meta): close etcd client on all return paths in checkEtcdService",
+ "merged_at": "2026-12-31T04:06:36Z",
+ "files": [
+  {
+   "filename": "controllers/greptimedbcluster/deployers/meta.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 7,
+   "patch": "@@ -17,6 +17,7 @@ package deployers\n import (\n \t\"context\"\n \t\"fmt\"\n+\t\"io\"\n \t\"path\"\n \t\"strings\"\n \t\"time\"\n@@ -175,6 +176,11 @@ func (d *MetaDeployer) checkEtcdService(ctx context.Context, crdObject client.Ob\n \tif err != nil {\n \t\treturn err\n \t}\n+\tdefer func() {\n+\t\tif closer, ok := maintainer.(io.Closer); ok {\n+\t\t\t_ = closer.Close()\n+\t\t}\n+\t}()\n \n \trsp, err := maintainer.Status(ctx, strings.Join(cluster.Spec.Meta.BackendStorage.EtcdStorage.Endpoints, \",\"))\n \tif err != nil {\n@@ -185,13 +191,6 @@ func (d *MetaDeployer) checkEtcdService(ctx context.Context, crdObject client.Ob\n \t\treturn fmt.Errorf(\"etcd service error: %v\", rsp.Errors)\n \t}\n \n-\tdefer func() {\n-\t\tetcdClient, ok := maintainer.(*clientv3.Client)\n-\t\tif ok {\n-\t\t\tetcdClient.Close()\n-\t\t}\n-\t}()\n-\n \treturn nil\n }\n "
+  },
+  {
+   "filename": "controllers/greptimedbcluster/deployers/meta_test.go",
+   "status": "added",
+   "additions": 127,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,127 @@\n+// Copyright 2026 Greptime Team\n+//\n+// Licensed under the Apache License, Version 2.0 (the \"License\");\n+// you may not use this file except in compliance with the License.\n+// You may obtain a copy of the License at\n+//\n+// http://www.apache.org/licenses/LICENSE-2.0\n+//\n+// Unless required by applicable law or agreed to in writing, software\n+// distributed under the License is distributed on an \"AS IS\" BASIS,\n+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n+// See the License for the specific language governing permissions and\n+// limitations under the License.\n+\n+package deployers\n+\n+import (\n+\t\"context\"\n+\t\"errors\"\n+\t\"testing\"\n+\n+\tclientv3 \"go.etcd.io/etcd/client/v3\"\n+\n+\t\"github.com/GreptimeTeam/greptimedb-operator/apis/v1alpha1\"\n+)\n+\n+type fakeEtcdMaintenance struct {\n+\tclientv3.Maintenance\n+\tstatusResp *clientv3.StatusResponse\n+\tstatusErr  error\n+\tclosed     bool\n+}\n+\n+func (f *fakeEtcdMaintenance) Status(ctx context.Context, endpoint string) (*clientv3.StatusResponse, error) {\n+\treturn f.statusResp, f.statusErr\n+}\n+\n+func (f *fakeEtcdMaintenance) Close() error {\n+\tf.closed = true\n+\treturn nil\n+}\n+\n+func newEtcdCheckCluster(enabled bool) *v1alpha1.GreptimeDBCluster {\n+\treturn &v1alpha1.GreptimeDBCluster{\n+\t\tSpec: v1alpha1.GreptimeDBClusterSpec{\n+\t\t\tMeta: &v1alpha1.MetaSpec{\n+\t\t\t\tBackendStorage: &v1alpha1.BackendStorage{\n+\t\t\t\t\tEtcdStorage: &v1alpha1.EtcdStorage{\n+\t\t\t\t\t\tEndpoints:              []string{\"etcd.default:2379\"},\n+\t\t\t\t\t\tEnableCheckEtcdService: enabled,\n+\t\t\t\t\t},\n+\t\t\t\t},\n+\t\t\t},\n+\t\t},\n+\t}\n+}\n+\n+func TestCheckEtcdServiceClosesClientOnAllPaths(t *testing.T) {\n+\ttests := []struct {\n+\t\tname       string\n+\t\tstatusResp *clientv3.StatusResponse\n+\t\tstatusErr  error\n+\t\twantErr    bool\n+\t}{\n+\t\t{\n+\t\t\tname:       \"healthy status\",\n+\t\t\tstatusResp: &clientv3.StatusResponse{},\n+\t\t\twantErr:    false,\n+\t\t},\n+\t\t{\n+\t\t\tname:      \"status RPC error\",\n+\t\t\tstatusErr: errors.New(\"connection refused\"),\n+\t\t\twantErr:   true,\n+\t\t},\n+\t\t{\n+\t\t\tname: \"status response with errors\",\n+\t\t\tstatusResp: &clientv3.StatusResponse{\n+\t\t\t\tErrors: []string{\"etcdserver: no leader\"},\n+\t\t\t},\n+\t\t\twantErr: true,\n+\t\t},\n+\t}\n+\n+\tfor _, tc := range tests {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tfake := &fakeEtcdMaintenance{\n+\t\t\t\tstatusResp: tc.statusResp,\n+\t\t\t\tstatusErr:  tc.statusErr,\n+\t\t\t}\n+\t\t\td := &MetaDeployer{\n+\t\t\t\tCommonDeployer: &CommonDeployer{},\n+\t\t\t\tetcdMaintenanceBuilder: func([]string) (clientv3.Maintenance, error) {\n+\t\t\t\t\treturn fake, nil\n+\t\t\t\t},\n+\t\t\t}\n+\n+\t\t\terr := d.checkEtcdService(context.Background(), newEtcdCheckCluster(true))\n+\t\t\tif tc.wantErr && err == nil {\n+\t\t\t\tt.Fatalf(\"expected error, got nil\")\n+\t\t\t}\n+\t\t\tif !tc.wantErr && err != nil {\n+\t\t\t\tt.Fatalf(\"unexpected error: %v\", err)\n+\t\t\t}\n+\t\t\tif !fake.closed {\n+\t\t\t\tt.Errorf(\"expected etcd client to be closed\")\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n+func TestCheckEtcdServiceDisabledDoesNotDial(t *testing.T) {\n+\tcalled := false\n+\td := &MetaDeployer{\n+\t\tCommonDeployer: &CommonDeployer{},\n+\t\tetcdMaintenanceBuilder: func([]string) (clientv3.Maintenance, error) {\n+\t\t\tcalled = true\n+\t\t\treturn &fakeEtcdMaintenance{}, nil\n+\t\t},\n+\t}\n+\n+\tif err := d.checkEtcdService(context.Background(), newEtcdCheckCluster(false)); err != nil {\n+\t\tt.Fatalf(\"unexpected error: %v\", err)\n+\t}\n+\tif called {\n+\t\tt.Errorf(\"expected etcdMaintenanceBuilder not to be called when check is disabled\")\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "controllers/greptimedbcluster/deployers/meta_test.go"
+ ]
+}

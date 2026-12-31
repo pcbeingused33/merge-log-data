@@ -1,0 +1,54 @@
+{
+ "repo": "microsoft/waza",
+ "number": 1599,
+ "url": "https://github.com/microsoft/waza/pull/1599",
+ "title": "fix(tokens): fail compare when a given git ref cannot be resolved",
+ "merged_at": "2026-12-30T19:58:02Z",
+ "files": [
+  {
+   "filename": ".github/complexity-baseline.json",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -974,7 +974,7 @@\n     {\n       \"file\": \"cmd/waza/tokens/compare.go\",\n       \"function\": \"runCompare\",\n-      \"complexity\": 31\n+      \"complexity\": 29\n     },\n     {\n       \"file\": \"cmd/waza/tokens/count.go\","
+  },
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -335,6 +335,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n   and summary request, so reloading the dashboard shows new results without a\n   restart. If a rescan fails, the last good snapshot is served and a warning is\n   logged (#1546).\n+- `waza tokens compare` now fails when a ref passed on the command line cannot\n+  be resolved, instead of treating it as an empty baseline that let\n+  `--threshold` and `--strict` gates pass (#1469).\n \n ## [0.42.9] - 2026-12-19\n "
+  },
+  {
+   "filename": "README.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -1721,6 +1721,7 @@ Compare markdown token counts between git refs.\n With no arguments, compares HEAD to the working tree.\n With one ref, compares that ref to the working tree.\n With two refs, compares the first ref to the second.\n+A ref you pass that cannot be resolved (for example a typo, or a branch missing from a shallow CI checkout) is an error.\n \n | Flag | Description |\n |------|-------------|"
+  },
+  {
+   "filename": "cmd/waza/tokens/compare.go",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 18,
+   "patch": "@@ -32,6 +32,7 @@ func newCompareCmd() *cobra.Command {\n With no arguments, compares HEAD to the working tree.\n With one ref, compares that ref to the working tree.\n With two refs, compares the first ref to the second.\n+A ref given on the command line that cannot be resolved is an error.\n \n Use --skills to restrict comparison to SKILL.md files under configured skill\n roots (skills/, .github/skills/, and paths.skills from .waza.yaml). In skills\n@@ -133,21 +134,10 @@ func runCompare(cmd *cobra.Command, args []string) error {\n \t\treturn &sentinelError{sentinel: errCompareNotGit, err: errors.New(\"not a git repository; compare command requires git\")}\n \t}\n \n-\tvar baseRef, headRef string\n-\tswitch len(args) {\n-\tcase 0:\n-\t\tif skillsOnly {\n-\t\t\tbaseRef = resolveSkillsBaseRef(rootDir)\n-\t\t} else {\n-\t\t\tbaseRef = \"HEAD\"\n-\t\t}\n-\t\theadRef = git.WorkingTreeRef\n-\tcase 1:\n-\t\tbaseRef = args[0]\n-\t\theadRef = git.WorkingTreeRef\n-\tdefault:\n-\t\tbaseRef = args[0]\n-\t\theadRef = args[1]\n+\tbaseRef, headRef, err := resolveCompareRefs(rootDir, skillsOnly, args)\n+\tif err != nil {\n+\t\tcmd.SilenceUsage = true\n+\t\treturn err\n \t}\n \n \tvar comparisons []fileComparison\n@@ -219,6 +209,30 @@ func runCompare(cmd *cobra.Command, args []string) error {\n \treturn nil\n }\n \n+// resolveCompareRefs validates caller-supplied git refs and resolves the base\n+// and head refs for comparison. An unresolved ref would otherwise be read as\n+// an empty baseline, marking every file as added and letting --threshold and\n+// --strict gates pass.\n+func resolveCompareRefs(rootDir string, skillsOnly bool, args []string) (string, string, error) {\n+\tfor _, ref := range args {\n+\t\tif ref != git.WorkingTreeRef && !git.RefExists(rootDir, ref+\"^{tree}\") {\n+\t\t\treturn \"\", \"\", fmt.Errorf(\"cannot resolve git ref %q (check the name; a shallow clone may need it fetched)\", ref)\n+\t\t}\n+\t}\n+\n+\tswitch len(args) {\n+\tcase 0:\n+\t\tif skillsOnly {\n+\t\t\treturn resolveSkillsBaseRef(rootDir), git.WorkingTreeRef, nil\n+\t\t}\n+\t\treturn \"HEAD\", git.WorkingTreeRef, nil\n+\tcase 1:\n+\t\treturn args[0], git.WorkingTreeRef, nil\n+\tdefault:\n+\t\treturn args[0], args[1], nil\n+\t}\n+}\n+\n // resolveSkillsBaseRef returns the default base ref for --skills mode.\n // Prefers origin/main, falls back to main.\n func resolveSkillsBaseRef(rootDir string) string {\n@@ -251,9 +265,9 @@ func buildFailureError(summary comparisonSummary, threshold float64) error {\n }\n \n // listRefFiles returns the set of markdown files present at a git ref.\n-// If the ref cannot be resolved or the listing fails for any reason, an\n-// empty set is returned so that the comparison can proceed gracefully\n-// (matching the former TypeScript implementation's behavior).\n+// If the listing fails, an empty set is returned. Refs given on the command\n+// line are checked by the caller, so this only covers default refs such as\n+// HEAD in a repository without commits.\n func listRefFiles(dir, ref string) map[string]bool {\n \tfiles := make(map[string]bool)\n \tlist, err := git.GetFilesFromRef(dir, ref)"
+  },
+  {
+   "filename": "cmd/waza/tokens/compare_test.go",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 30,
+   "patch": "@@ -395,47 +395,39 @@ func TestCompare_Subdirectory(t *testing.T) {\n \trequire.NotContains(t, output, \"🆕\", \"no files should show as added since all exist at HEAD\")\n }\n \n-// TestCompare_InvalidRef verifies that an invalid/nonexistent ref does not cause\n-// a hard error. The TypeScript implementation catches all git errors and returns\n-// empty results; the Go implementation should behave the same way.\n+// TestCompare_InvalidRef verifies that a ref which cannot be resolved is an\n+// error. Treating it as an empty baseline would mark every file as added and\n+// let --threshold and --strict gates pass without comparing anything.\n func TestCompare_InvalidRef(t *testing.T) {\n \tdir := initRepo(t)\n \n \trequire.NoError(t, os.WriteFile(filepath.Join(dir, \"README.md\"), []byte(\"# Hello\"), 0o644))\n \tcommit(t, dir, \"initial\")\n \n-\tt.Run(\"nonexistent base ref\", func(t *testing.T) {\n-\t\tout := new(bytes.Buffer)\n-\t\tcmd := newCompareCmd()\n-\t\tcmd.SetOut(out)\n-\t\tcmd.SetArgs([]string{\"nonexistent-ref\", \"main\"})\n-\n-\t\t// Should succeed, treating all files in main as added\n-\t\trequire.NoError(t, cmd.Execute())\n-\t\trequire.Contains(t, out.String(), \"README.md\")\n-\t\trequire.Contains(t, out.String(), \"🆕\")\n-\t})\n-\n-\tt.Run(\"nonexistent head ref\", func(t *testing.T) {\n-\t\tout := new(bytes.Buffer)\n-\t\tcmd := newCompareCmd()\n-\t\tcmd.SetOut(out)\n-\t\tcmd.SetArgs([]string{\"main\", \"nonexistent-ref\"})\n+\tfor name, args := range map[string][]string{\n+\t\t\"nonexistent base ref\":           {\"nonexistent-ref\"},\n+\t\t\"nonexistent head ref\":           {\"main\", \"nonexistent-ref\"},\n+\t\t\"nonexistent ref with threshold\": {\"nonexistent-ref\", \"--threshold\", \"10\", \"--format\", \"json\"},\n+\t\t\"nonexistent ref with skills\":    {\"nonexistent-ref\", \"--skills\", \"--strict\"},\n+\t} {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\tout := new(bytes.Buffer)\n+\t\t\tcmd := newCompareCmd()\n+\t\t\tcmd.SetOut(out)\n+\t\t\tcmd.SetErr(new(bytes.Buffer))\n+\t\t\tcmd.SetArgs(args)\n \n-\t\t// Should succeed, treating all files in main as removed\n-\t\trequire.NoError(t, cmd.Execute())\n-\t\trequire.Contains(t, out.String(), \"README.md\")\n-\t\trequire.Contains(t, out.String(), \"🗑️\")\n-\t})\n+\t\t\trequire.ErrorContains(t, cmd.Execute(), `cannot resolve git ref \"nonexistent-ref\"`)\n+\t\t\trequire.Empty(t, out.String())\n+\t\t})\n+\t}\n \n-\tt.Run(\"both refs nonexistent\", func(t *testing.T) {\n-\t\tout := new(bytes.Buffer)\n+\tt.Run(\"explicit working tree ref\", func(t *testing.T) {\n \t\tcmd := newCompareCmd()\n-\t\tcmd.SetOut(out)\n-\t\tcmd.SetArgs([]string{\"bad-ref-1\", \"bad-ref-2\"})\n+\t\tcmd.SetOut(new(bytes.Buffer))\n+\t\tcmd.SetArgs([]string{\"main\", \"WORKING\"})\n \n \t\trequire.NoError(t, cmd.Execute())\n-\t\trequire.Equal(t, \"No changes detected.\\n\", out.String())\n \t})\n }\n "
+  },
+  {
+   "filename": "site/src/content/docs/reference/cli.mdx",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -1692,6 +1692,9 @@ waza tokens compare main --skills --threshold 10 --strict --format json\n **Flags:** `--format table|json`, `--show-unchanged`, `--strict`, `--skills`,\n `--threshold <percent>`\n \n+A ref you pass that cannot be resolved (for example a typo, or a branch missing\n+from a shallow CI checkout) is an error.\n+\n Without `--skills`, compares all markdown files. With `--skills`, restricts\n comparison to `SKILL.md` files under configured skill roots (`skills/`,\n `.github/skills/`, APM `.apm/skills/` outputs, and `paths.skills` from"
+  }
+ ],
+ "test_files": [
+  "cmd/waza/tokens/compare_test.go"
+ ]
+}

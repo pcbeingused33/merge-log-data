@@ -1,0 +1,33 @@
+{
+ "repo": "bagisto/bagisto",
+ "number": 11737,
+ "url": "https://github.com/bagisto/bagisto/pull/11737",
+ "title": "fix: compare the minimum order amount with the cart in the base currency",
+ "merged_at": "2026-12-31T06:06:43Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -6,6 +6,8 @@ This changelog consists of the bug & security fixes and new features being inclu\n \n - The Last Month, Last 3 Months and Last 6 Months date ranges in the reports, the dashboard and the datagrid filters now cover the right months on the 29th, 30th and 31st too.\n \n+- The minimum order amount is now compared with the cart in the base currency it is set in, and the cart page shows it converted to the shopper's currency.\n+\n - The top selling products of the dashboard and the reports now list a product once with all of its sales, also when it was sold at several prices, in several currencies or under several names.\n \n - The purchase funnel now counts every guest cart without an email as a visitor of its own, instead of all of them together as one, so its purchase rate is no longer too high."
+  },
+  {
+   "filename": "packages/Webkul/Checkout/src/Cart.php",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 5,
+   "patch": "@@ -841,22 +841,22 @@ public function requiresSignInToCheckout(): bool\n     }\n \n     /**\n-     * The cart amount the minimum-order rule is measured against.\n+     * The cart amount the minimum-order rule is measured against, in the base currency.\n      */\n     public function getOrderAmount(): float\n     {\n         if (! $this->cart instanceof Contracts\\Cart) {\n             return 0.0;\n         }\n \n-        $minimumOrderAmount = $this->cart->sub_total;\n+        $minimumOrderAmount = $this->cart->base_sub_total;\n \n         if (core()->getConfigData('sales.order_settings.minimum_order.include_discount_amount')) {\n-            return $minimumOrderAmount - $this->cart->discount_amount;\n+            return $minimumOrderAmount - $this->cart->base_discount_amount;\n         }\n \n         if (core()->getConfigData('sales.order_settings.minimum_order.include_tax_to_amount')) {\n-            $minimumOrderAmount += $this->cart->tax_total;\n+            $minimumOrderAmount += $this->cart->base_tax_total;\n         }\n \n         return $minimumOrderAmount;\n@@ -1295,7 +1295,7 @@ protected function minimumOrderAmountError(): array\n         return [\n             'error_code' => 'MINIMUM_ORDER_AMOUNT',\n             'message' => $description ?: trans('shop::app.checkout.cart.minimum-order-message'),\n-            'amount' => core()->formatPrice($configuredMinimum ?: $this->getOrderAmount()),\n+            'amount' => core()->currency($configuredMinimum ?: $this->getOrderAmount()),\n         ];\n     }\n "
+  },
+  {
+   "filename": "packages/Webkul/Checkout/tests/Feature/MinimumOrderAmountTest.php",
+   "status": "modified",
+   "additions": 75,
+   "deletions": 0,
+   "patch": "@@ -2,6 +2,8 @@\n \n use Webkul\\Checkout\\Facades\\Cart;\n use Webkul\\Checkout\\Models\\Cart as CartModel;\n+use Webkul\\Core\\Models\\Currency;\n+use Webkul\\Core\\Models\\CurrencyExchangeRate;\n \n /**\n  * A cart totalling 100.00 with 10.00 of tax and a 5.00 discount, under the two minimum-order flags.\n@@ -31,6 +33,42 @@ function cartUnderMinimumOrderFlags(bool $includeTax, bool $includeDiscount): Ca\n     return $cart;\n }\n \n+/**\n+ * A cart of the given base subtotal under a minimum of 50, with 5.00 of tax and a 5.00 discount in\n+ * the base currency, for a shopper browsing in a currency worth the given rate.\n+ */\n+function cartInShopperCurrency(float $rate, float $baseSubTotal): CartModel\n+{\n+    test()->setConfig([\n+        'sales.order_settings.minimum_order.enable' => 1,\n+        'sales.order_settings.minimum_order.minimum_order_amount' => 50,\n+    ]);\n+\n+    $currency = Currency::factory()->create();\n+\n+    CurrencyExchangeRate::factory()->create([\n+        'target_currency' => $currency->id,\n+        'rate' => $rate,\n+    ]);\n+\n+    core()->getCurrentChannel()->currencies()->attach($currency->id);\n+\n+    core()->setCurrentCurrency($currency->code);\n+\n+    $cart = CartModel::factory()->create([\n+        'sub_total' => $baseSubTotal * $rate,\n+        'base_sub_total' => $baseSubTotal,\n+        'tax_total' => 5 * $rate,\n+        'base_tax_total' => 5,\n+        'discount_amount' => 5 * $rate,\n+        'base_discount_amount' => 5,\n+    ]);\n+\n+    Cart::setCart($cart);\n+\n+    return $cart;\n+}\n+\n // ============================================================================\n // The Amount The Minimum Order Rule Is Measured Against\n // ============================================================================\n@@ -103,3 +141,40 @@ function cartUnderMinimumOrderFlags(bool $includeTax, bool $includeDiscount): Ca\n \n     expect(Cart::getErrors()['message'])->toBe('Spend a little more.');\n });\n+\n+// ============================================================================\n+// A Shopper Browsing In Another Currency\n+// ============================================================================\n+\n+it('should compare the cart with the minimum in the base currency', function (\n+    float $rate,\n+    float $baseSubTotal,\n+    bool $clears\n+): void {\n+    cartInShopperCurrency($rate, $baseSubTotal);\n+\n+    expect(Cart::haveMinimumOrderAmount())->toBe($clears);\n+})->with([\n+    'higher rate: 10 in the base currency is shown as 830' => [83.0, 10.0, false],\n+    'lower rate: 60 in the base currency is shown as 48' => [0.8, 60.0, true],\n+]);\n+\n+it('should measure the tax and the discount in the base currency too', function (\n+    string $flag,\n+    float $expected\n+): void {\n+    cartInShopperCurrency(2, 50);\n+\n+    $this->setConfig('sales.order_settings.minimum_order.'.$flag, 1);\n+\n+    expect(Cart::getOrderAmount())->toBePrice($expected);\n+})->with([\n+    'tax included' => ['include_tax_to_amount', 55.0],\n+    'discount included' => ['include_discount_amount', 45.0],\n+]);\n+\n+it('should tell the shopper the minimum in the currency they browse in', function (): void {\n+    cartInShopperCurrency(2, 10);\n+\n+    expect(Cart::getErrors()['amount'])->toBe(core()->formatPrice(100));\n+});"
+  }
+ ],
+ "test_files": [
+  "packages/Webkul/Checkout/tests/Feature/MinimumOrderAmountTest.php"
+ ]
+}

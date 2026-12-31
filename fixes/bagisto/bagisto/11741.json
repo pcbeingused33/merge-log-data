@@ -1,0 +1,40 @@
+{
+ "repo": "bagisto/bagisto",
+ "number": 11741,
+ "url": "https://github.com/bagisto/bagisto/pull/11741",
+ "title": "fix: keep bundle options and event ticket names when copying a product",
+ "merged_at": "2026-12-31T06:07:45Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -8,6 +8,8 @@ This changelog consists of the bug & security fixes and new features being inclu\n \n - The minimum order amount is now compared with the cart in the base currency it is set in, and the cart page shows it converted to the shopper's currency.\n \n+- Copying a bundle product now also copies the names and the products of its options, and copying an event booking product the names and descriptions of its tickets.\n+\n - The top selling products of the dashboard and the reports now list a product once with all of its sales, also when it was sold at several prices, in several currencies or under several names.\n \n - The purchase funnel now counts every guest cart without an email as a visitor of its own, instead of all of them together as one, so its purchase rate is no longer too high."
+  },
+  {
+   "filename": "packages/Webkul/Admin/tests/Feature/Catalog/Products/ProductTest.php",
+   "status": "modified",
+   "additions": 82,
+   "deletions": 0,
+   "patch": "@@ -485,6 +485,88 @@ function useElasticSearchAdminGrid(): void\n         ->and($copiedBooking->default_slot->slots)->toBe($bookingProduct->default_slot->slots);\n });\n \n+it('should copy the names and descriptions of the tickets of an event booking product', function (): void {\n+    $product = $this->createSimpleProduct();\n+\n+    Product::query()->where('id', $product->id)->update(['type' => 'booking']);\n+\n+    $product->refresh();\n+\n+    $bookingProduct = BookingProduct::query()->create([\n+        'type' => 'event',\n+        'qty' => 5,\n+        'product_id' => $product->id,\n+    ]);\n+\n+    $ticket = $bookingProduct->event_tickets()->create([\n+        'price' => 25,\n+        'qty' => 10,\n+        'en' => ['name' => 'Front Row', 'description' => 'Next to the stage'],\n+    ]);\n+\n+    $ticket->translateOrNew('fr')->fill(['name' => 'Premier rang', 'description' => 'Devant la scène']);\n+\n+    $ticket->save();\n+\n+    $this->loginAsAdmin();\n+\n+    postJson(route('admin.catalog.products.copy', $product->id))->assertOk();\n+\n+    $copiedBooking = Product::query()->latest('id')->first()->booking_products()->first();\n+\n+    expect($copiedBooking->event_tickets)->toHaveCount(1);\n+\n+    $copiedTicket = $copiedBooking->event_tickets->first();\n+\n+    expect($copiedTicket->qty)->toBe(10)\n+        ->and($copiedTicket->translate('en')?->name)->toBe('Front Row')\n+        ->and($copiedTicket->translate('en')?->description)->toBe('Next to the stage')\n+        ->and($copiedTicket->translate('fr')?->name)->toBe('Premier rang')\n+        ->and($copiedTicket->translate('fr')?->description)->toBe('Devant la scène');\n+});\n+\n+it('should copy the names and products of the options of a bundle product', function (): void {\n+    $product = $this->createBundleProduct();\n+\n+    $option = $product->bundle_options->first();\n+\n+    $option->translateOrNew('fr')->label = 'Choisir une option';\n+\n+    $option->save();\n+\n+    $this->loginAsAdmin();\n+\n+    postJson(route('admin.catalog.products.copy', $product->id))->assertOk();\n+\n+    $copiedProduct = Product::query()->latest('id')->first();\n+\n+    expect($copiedProduct->bundle_options)->toHaveCount(1);\n+\n+    $copiedOption = $copiedProduct->bundle_options->first();\n+\n+    $columns = ['product_id', 'qty', 'sort_order', 'is_default'];\n+\n+    expect($copiedOption->id)->not->toBe($option->id)\n+        ->and($copiedOption->translate('en')?->label)->toBe('Select Option')\n+        ->and($copiedOption->translate('fr')?->label)->toBe('Choisir une option')\n+        ->and($copiedOption->bundle_option_products()->orderBy('sort_order')->get($columns)->toArray())\n+        ->toBe($option->bundle_option_products()->orderBy('sort_order')->get($columns)->toArray())\n+        ->and($option->bundle_option_products()->count())->toBe(2);\n+});\n+\n+it('should copy a bundle product whose option has no products', function (): void {\n+    $product = $this->createBundleProduct([]);\n+\n+    $this->loginAsAdmin();\n+\n+    postJson(route('admin.catalog.products.copy', $product->id))->assertOk();\n+\n+    $copiedProduct = Product::query()->latest('id')->first();\n+\n+    expect($copiedProduct->bundle_options)->toHaveCount(1)\n+        ->and($copiedProduct->bundle_options->first()->bundle_option_products)->toHaveCount(0);\n+});\n+\n // ============================================================================\n // Destroy\n // ============================================================================"
+  },
+  {
+   "filename": "packages/Webkul/Product/src/Type/Booking.php",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -746,7 +746,7 @@ protected function copyBookingSlots($bookingProduct, $copiedBookingProduct): voi\n         }\n \n         foreach ($bookingProduct->event_tickets as $eventTicket) {\n-            $copiedBookingProduct->event_tickets()->save($eventTicket->replicate());\n+            $copiedBookingProduct->event_tickets()->save($eventTicket->replicateWithTranslations());\n         }\n     }\n }"
+  },
+  {
+   "filename": "packages/Webkul/Product/src/Type/Bundle.php",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 1,
+   "patch": "@@ -597,7 +597,13 @@ protected function copyRelationships($product)\n         }\n \n         foreach ($this->product->bundle_options as $bundleOption) {\n-            $product->bundle_options()->save($bundleOption->replicate());\n+            $copiedBundleOption = $bundleOption->replicateWithTranslations();\n+\n+            $product->bundle_options()->save($copiedBundleOption);\n+\n+            foreach ($bundleOption->bundle_option_products as $bundleOptionProduct) {\n+                $copiedBundleOption->bundle_option_products()->save($bundleOptionProduct->replicate());\n+            }\n         }\n     }\n }"
+  }
+ ],
+ "test_files": [
+  "packages/Webkul/Admin/tests/Feature/Catalog/Products/ProductTest.php"
+ ]
+}

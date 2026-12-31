@@ -1,0 +1,33 @@
+{
+ "repo": "BlockRunAI/blockrun-llm-ts",
+ "number": 164,
+ "url": "https://github.com/BlockRunAI/blockrun-llm-ts/pull/164",
+ "title": "fix(anthropic): keep abort signal attached while the response body streams",
+ "merged_at": "2026-12-30T22:40:20Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -9,6 +9,9 @@\n   instead of dropping them. The exported `OpenAIChatCompletionChoice`,\n   `OpenAIChatCompletionChunk` and `ChatMessage` types declare `refusal` as an\n   optional field.\n+- `AnthropicClient`: `stream.abort()` and a per-request `signal` now cancel the\n+  underlying request after the response headers have arrived, so an aborted\n+  stream no longer stays open.\n \n ## [4.10.1] - 2026-12-13\n "
+  },
+  {
+   "filename": "src/anthropic-compat.ts",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 4,
+   "patch": "@@ -79,10 +79,11 @@ export class AnthropicClient {\n \n     try {\n       const mergedInit = { ...init, signal: controller.signal };\n-      if (this.apiAuth) return await this.apiAuth.fetch(input, mergedInit, false);\n-      let response = await gatewayFetch(input, mergedInit);\n+      let response = this.apiAuth\n+        ? await this.apiAuth.fetch(input, mergedInit, false)\n+        : await gatewayFetch(input, mergedInit);\n \n-      if (response.status === 402) {\n+      if (!this.apiAuth && response.status === 402) {\n         let paymentHeader = response.headers.get('payment-required');\n \n         if (!paymentHeader) {\n@@ -146,9 +147,13 @@ export class AnthropicClient {\n         }\n       }\n \n+      // The abort listener stays on: the body is still being read, and this is\n+      // how stream.abort() and the caller's signal reach it.\n       return response;\n-    } finally {\n+    } catch (error) {\n       callerSignal?.removeEventListener('abort', onAbort);\n+      throw error;\n+    } finally {\n       clearTimeout(timeoutId);\n     }\n   }"
+  },
+  {
+   "filename": "test/unit/anthropic-stream-abort.test.ts",
+   "status": "added",
+   "additions": 50,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,50 @@\n+// The abort listener used to be removed once the response headers arrived, so\n+// stream.abort() never reached the underlying fetch and the SSE body stayed\n+// open. Only `fetch` is faked; signing is the real EVM signer.\n+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';\n+import { AnthropicClient } from '../../src/anthropic-compat';\n+import { TEST_PRIVATE_KEY, buildPaymentRequiredResponse } from '../helpers/testHelpers';\n+\n+let fetchSignal: AbortSignal | undefined;\n+\n+beforeEach(() => {\n+  vi.stubEnv('BLOCKRUN_API_KEY', '');\n+  fetchSignal = undefined;\n+  vi.stubGlobal('fetch', vi.fn(async (_input: unknown, init?: RequestInit) => {\n+    if (!new Headers(init?.headers).get('PAYMENT-SIGNATURE')) {\n+      return new Response('{}', { status: 402, headers: { 'payment-required': buildPaymentRequiredResponse() } });\n+    }\n+    fetchSignal = init?.signal ?? undefined;\n+    // A stream that stays open until the request is aborted, like a real SSE body.\n+    const body = new ReadableStream({\n+      start(controller) {\n+        controller.enqueue(new TextEncoder().encode('event: ping\\ndata: {\"type\":\"ping\"}\\n\\n'));\n+        fetchSignal?.addEventListener('abort', () => controller.error(fetchSignal?.reason), { once: true });\n+      },\n+    });\n+    return new Response(body, { headers: { 'content-type': 'text/event-stream' } });\n+  }));\n+});\n+afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });\n+\n+const params = { model: 'anthropic/claude-sonnet-4.6', max_tokens: 16, messages: [{ role: 'user' as const, content: 'hi' }] };\n+\n+describe('AnthropicClient: aborting after the headers arrive', () => {\n+  it('stream.abort() aborts the underlying request', async () => {\n+    const client = new AnthropicClient({ privateKey: TEST_PRIVATE_KEY });\n+    const stream = client.messages.stream(params);\n+    const done = stream.done().catch(() => {});\n+    await stream.withResponse();\n+    stream.abort();\n+    expect(fetchSignal?.aborted).toBe(true);\n+    await done;\n+  });\n+\n+  it('a caller signal aborted mid-stream aborts the underlying request', async () => {\n+    const client = new AnthropicClient({ privateKey: TEST_PRIVATE_KEY });\n+    const caller = new AbortController();\n+    await client.messages.create({ ...params, stream: true }, { signal: caller.signal });\n+    caller.abort();\n+    expect(fetchSignal?.aborted).toBe(true);\n+  });\n+});"
+  }
+ ],
+ "test_files": [
+  "test/unit/anthropic-stream-abort.test.ts"
+ ]
+}

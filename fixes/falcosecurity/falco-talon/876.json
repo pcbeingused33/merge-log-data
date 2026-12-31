@@ -1,0 +1,26 @@
+{
+ "repo": "falcosecurity/falco-talon",
+ "number": 876,
+ "url": "https://github.com/falcosecurity/falco-talon/pull/876",
+ "title": "fix(actionners/kubernetes/terminate): return error on ReplicaSet check failures",
+ "merged_at": "2026-12-31T00:13:30Z",
+ "files": [
+  {
+   "filename": "actionners/kubernetes/terminate/terminate.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 5,
+   "patch": "@@ -168,7 +168,7 @@ func (a Actionner) Run(event *events.Event, action *rules.Action) (utils.LogLine\n \t\t\t\tObjects: objects,\n \t\t\t\tStatus:  utils.FailureStr,\n \t\t\t\tError:   err2.Error(),\n-\t\t\t}, nil, nil\n+\t\t\t}, nil, err2\n \t\t}\n \t\tif parameters.MinHealthyReplicas != \"\" {\n \t\t\treplicaSet, err2 := client.GetReplicaSet(replicaSetName, pod.Namespace)\n@@ -177,15 +177,15 @@ func (a Actionner) Run(event *events.Event, action *rules.Action) (utils.LogLine\n \t\t\t\t\tObjects: objects,\n \t\t\t\t\tStatus:  utils.FailureStr,\n \t\t\t\t\tError:   err2.Error(),\n-\t\t\t\t}, nil, nil\n+\t\t\t\t}, nil, err2\n \t\t\t}\n \t\t\tminHealthyReplicasValue, kind, err2 := helpers.ParseMinHealthyReplicas(parameters.MinHealthyReplicas)\n \t\t\tif err2 != nil {\n \t\t\t\treturn utils.LogLine{\n \t\t\t\t\tObjects: objects,\n \t\t\t\t\tStatus:  utils.FailureStr,\n \t\t\t\t\tError:   err2.Error(),\n-\t\t\t\t}, nil, nil\n+\t\t\t\t}, nil, err2\n \t\t\t}\n \t\t\tswitch kind {\n \t\t\tcase \"absolut\":\n@@ -195,7 +195,7 @@ func (a Actionner) Run(event *events.Event, action *rules.Action) (utils.LogLine\n \t\t\t\t\t\tObjects: objects,\n \t\t\t\t\t\tStatus:  utils.FailureStr,\n \t\t\t\t\t\tError:   err2.Error(),\n-\t\t\t\t\t}, nil, nil\n+\t\t\t\t\t}, nil, err2\n \t\t\t\t}\n \t\t\t\tif healthyReplicasCount < minHealthyReplicasValue {\n \t\t\t\t\treturn utils.LogLine{\n@@ -211,7 +211,7 @@ func (a Actionner) Run(event *events.Event, action *rules.Action) (utils.LogLine\n \t\t\t\t\t\tObjects: objects,\n \t\t\t\t\t\tStatus:  utils.FailureStr,\n \t\t\t\t\t\tError:   err2.Error(),\n-\t\t\t\t\t}, nil, nil\n+\t\t\t\t\t}, nil, err2\n \t\t\t\t}\n \t\t\t\tif healthyReplicasPercent < minHealthyReplicasValue {\n \t\t\t\t\treturn utils.LogLine{"
+  },
+  {
+   "filename": "actionners/kubernetes/terminate/terminate_test.go",
+   "status": "modified",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -21,6 +21,7 @@ import (\n \t\"github.com/falcosecurity/falco-talon/internal/events\"\n \tk8sClient \"github.com/falcosecurity/falco-talon/internal/kubernetes/client\"\n \t\"github.com/falcosecurity/falco-talon/internal/rules\"\n+\t\"github.com/falcosecurity/falco-talon/utils\"\n )\n \n // newAPIServer serves one pod of a ReplicaSet and counts the pods that are removed\n@@ -117,3 +118,54 @@ func TestRunRespectsMinHealthyReplicas(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestRunReturnsErrorOnReplicaSetCheckFailure(t *testing.T) {\n+\tevent := &events.Event{OutputFields: map[string]any{\"k8s.pod.name\": \"web-abc-1\", \"k8s.ns.name\": \"shop\"}}\n+\n+\tt.Run(\"replicaset lookup error\", func(t *testing.T) {\n+\t\tpod := corev1.Pod{\n+\t\t\tTypeMeta: metav1.TypeMeta{APIVersion: \"v1\", Kind: \"Pod\"},\n+\t\t\tObjectMeta: metav1.ObjectMeta{\n+\t\t\t\tName: \"web-abc-1\", Namespace: \"shop\",\n+\t\t\t\tOwnerReferences: []metav1.OwnerReference{{APIVersion: \"apps/v1\", Kind: \"ReplicaSet\", Name: \"web-abc\"}},\n+\t\t\t},\n+\t\t}\n+\t\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\t\tif r.Method == http.MethodGet && r.URL.Path == \"/api/v1/namespaces/shop/pods/web-abc-1\" {\n+\t\t\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n+\t\t\t\t_ = json.NewEncoder(w).Encode(pod)\n+\t\t\t\treturn\n+\t\t\t}\n+\t\t\thttp.Error(w, `{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"replicasets.apps \\\"web-abc\\\" not found\",\"reason\":\"NotFound\",\"code\":404}`, http.StatusNotFound)\n+\t\t}))\n+\t\tt.Cleanup(server.Close)\n+\t\tsetClient(t, server.URL)\n+\n+\t\taction := &rules.Action{Parameters: map[string]any{\"min_healthy_replicas\": \"50%\"}}\n+\t\tlogLine, _, err := Register().Run(event, action)\n+\t\tif err == nil {\n+\t\t\tt.Fatalf(\"expected non-nil error when ReplicaSet lookup fails, got nil (logLine.Status=%q, logLine.Error=%q)\", logLine.Status, logLine.Error)\n+\t\t}\n+\t\tif logLine.Status != utils.FailureStr {\n+\t\t\tt.Fatalf(\"expected status %q, got %q\", utils.FailureStr, logLine.Status)\n+\t\t}\n+\t})\n+\n+\tt.Run(\"invalid min_healthy_replicas\", func(t *testing.T) {\n+\t\tvar removed atomic.Int32\n+\t\tdesired := int32(3)\n+\t\tsetClient(t, newAPIServer(t, &desired, 3, &removed).URL)\n+\n+\t\taction := &rules.Action{Parameters: map[string]any{\"min_healthy_replicas\": \"invalid\"}}\n+\t\tlogLine, _, err := Register().Run(event, action)\n+\t\tif err == nil {\n+\t\t\tt.Fatalf(\"expected non-nil error for invalid min_healthy_replicas, got nil (logLine.Status=%q, logLine.Error=%q)\", logLine.Status, logLine.Error)\n+\t\t}\n+\t\tif logLine.Status != utils.FailureStr {\n+\t\t\tt.Fatalf(\"expected status %q, got %q\", utils.FailureStr, logLine.Status)\n+\t\t}\n+\t\tif got := removed.Load(); got != 0 {\n+\t\t\tt.Fatalf(\"expected 0 deleted pods, got %d\", got)\n+\t\t}\n+\t})\n+}"
+  }
+ ],
+ "test_files": [
+  "actionners/kubernetes/terminate/terminate_test.go"
+ ]
+}
