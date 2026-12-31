@@ -3,13 +3,44 @@
  "number": 2848,
  "url": "https://github.com/versity/versitygw/pull/2848",
  "state": "open",
- "reviews": [],
- "review_comments": [],
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-31T10:57:52Z",
+   "body": "Please add integration tests, since this changes what clients see:\n\n- `tests/integration/UploadPartCopy.go`: store object `dir`, copy from `<bucket>/dir/k3`, expect `NoSuchKey`.\n- `tests/integration/versioning.go`: the same in a versioned bucket without `versionId`, expect `NoSuchKey`.\n- Register both in `group-tests.go`.\n\nHeads-up: this conflicts with #2810, which replaces the `stat` + open with a single open. In a trial merge of the two, the `dir/child` subtest fails, because the source is already open when the parent is replaced."
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "backend/posix/posix.go",
+   "created_at": "2026-12-31T10:56:41Z",
+   "body": "In a versioned bucket, a missing source with no `versionId` still answers `NoSuchVersion`, so `dir/k3` doesn't get the `NoSuchKey` that #2831 expects. AWS answers `NoSuchKey` here; `NoSuchVersion` is only for requests that name a version.\n\n```suggestion\n\t\tif p.versioningEnabled() && vEnabled && srcVersionId != \"\" {\n```\n\nPlease also change the assertion at `copy_object_checksum_test.go:734` to expect `NoSuchKey`. `CopyObject` has the same condition (`posix.go:9103`); fixing it here too would be welcome."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/posix.go",
+   "created_at": "2026-12-31T10:56:54Z",
+   "body": "A source that changes after the `stat` can still return 500 in two ways:\n\n- Please use `IsEntryGone(err)` here, as `GetObject` does on its open. It also covers `ESTALE`, which a shared filesystem can return when another gateway removes the file or its directory.\n- Directory-object sources aren't covered: if the parent becomes a file before the `isDirObject` call (line 5503), the request fails with `get dir etag: ... not a directory`. Please map `IsEntryGone(err)` to `NoSuchKey` at that call site too."
+  },
+  {
+   "role": "contributor",
+   "path": "backend/posix/copy_object_checksum_test.go",
+   "created_at": "2026-12-31T10:57:17Z",
+   "body": "This test isn't about checksums; please move it to a more fitting file. It also only runs with xattr metadata: please run the static cases over `metaModes(t)`, as the neighbouring tests do (the race hook can stay xattr-only). Note that sidecar answers `NoSuchVersion` for the explicit `versionId` case, which is what AWS does."
+  }
+ ],
  "comments": [
   {
    "role": "collaborator",
    "created_at": "2026-12-30T08:52:07Z",
    "body": "This won't automatically run in continuous integration without approval. A member of the Versity organization must allow it."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-31T11:44:03Z",
+   "body": "Thanks for the thorough review, @niksis02! Addressed all points:\n\n- **Versioned bucket without `versionId`**: gated `NoSuchVersion` on `srcVersionId != \"\"` in both `UploadPartCopy` and `CopyObject`, so missing/blocked sources without a `versionId` return `NoSuchKey` matching AWS.\n- **Race handling**: switched the `os.Open` check to `IsEntryGone(err)` and mapped `IsEntryGone(err)` to `NoSuchKey` on `isDirObject` in `UploadPartCopy` (and `CopyObject`).\n- **Unit tests**: moved `TestUploadPartCopyMissingSource` out of `copy_object_checksum_test.go` into `backend/posix/upload_part_copy_test.go`, running the static cases (including `CopyObject` and `sidecar`'s `NoSuchVersion` for explicit `versionId`) over `metaModes(t)`, and added a race subtest for a directory-object source whose parent is replaced before `isDirObject`.\n- **Integration tests**: added `UploadPartCopy_source_parent_is_object` (`tests/integration/UploadPartCopy.go`) and `Versioning_UploadPartCopy_source_parent_is_object` (`tests/integration/versioning.go`), registered in `tests/integration/group-tests.go`.\n- **Heads-up on #2810**: noted — once #2810 lands we can drop or adjust the `dir/child` post-stat open race subtest if the single-open path supersedes it.\n\nThis comment was drafted with AI assistance.\n"
   }
  ]
 }

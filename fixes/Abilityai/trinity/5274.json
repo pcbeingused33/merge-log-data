@@ -1,0 +1,26 @@
+{
+ "repo": "Abilityai/trinity",
+ "number": 5274,
+ "url": "https://github.com/Abilityai/trinity/pull/5274",
+ "title": "fix(pull): a failed --resume is not stored as an auth failure",
+ "merged_at": "2026-12-31T18:58:25Z",
+ "files": [
+  {
+   "filename": "src/backend/services/pull_coordination_service.py",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -584,6 +584,14 @@ def _context_used(metadata: Dict[str, Any], tokens: Optional[int]) -> Optional[i\n _SWITCH_FAILURE_KINDS = {\"billing\": \"rate_limit\", \"auth\": \"auth\"}\n \n \n+def _is_resume_not_found(error_text: str) -> bool:\n+    \"\"\"True for the CLI's \"session file is gone\" answer (#5265). Lazy import:\n+    session_turn_service pulls in the docker and database layers.\"\"\"\n+    from services.session_turn_service import is_resume_not_found\n+\n+    return is_resume_not_found(error_text)\n+\n+\n def _switch_failure_kind(\n     error_code: Optional[str], error_text: str = \"\"\n ) -> Optional[str]:\n@@ -614,6 +622,9 @@ def _switch_failure_kind(\n     # whose turn this is\" (a 503) as `auth`.\n     if is_turn_check_unavailable(error_text):\n         return None\n+    # #5265: a missing --resume session file is not a credential fault either.\n+    if _is_resume_not_found(error_text):\n+        return None\n     return _SWITCH_FAILURE_KINDS.get((error_code or \"\").strip().lower())\n \n \n@@ -638,6 +649,11 @@ def _recode_credential_independent_auth(error_code: str, error_text: str) -> str\n         return \"agent_error\"\n     if is_turn_check_unavailable(error_text):\n         return \"turn_check_unavailable\"\n+    # #5265: the agent server answers a failed --resume 503 (non-zero exit, zero\n+    # tokens), which the worker labels `auth`. The cold retry in\n+    # session_turn_service handles it; no credential changes it.\n+    if _is_resume_not_found(error_text):\n+        return \"agent_error\"\n     return error_code\n \n "
+  },
+  {
+   "filename": "tests/unit/test_5265_resume_not_found_not_auth.py",
+   "status": "added",
+   "additions": 34,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,34 @@\n+\"\"\"#5265 — a pulled turn whose --resume session file is gone is not an auth failure.\"\"\"\n+\n+from __future__ import annotations\n+\n+import sys\n+from pathlib import Path\n+\n+import pytest\n+\n+if str(Path(__file__).resolve().parent) not in sys.path:\n+    sys.path.insert(0, str(Path(__file__).resolve().parent))\n+\n+from services import pull_coordination_service as pcs\n+\n+pytestmark = pytest.mark.unit\n+\n+_TEXT = \"Execution failed: No conversation found with session ID: c9025a21-0000\"\n+\n+\n+def test_resume_not_found_is_recoded_from_auth():\n+    assert pcs._recode_credential_independent_auth(\"auth\", _TEXT) == \"agent_error\"\n+    assert (\n+        pcs._recode_credential_independent_auth(\"auth\", f\"[auth] {_TEXT}\")\n+        == \"agent_error\"\n+    )\n+\n+\n+def test_resume_not_found_never_switches_subscription():\n+    assert pcs._switch_failure_kind(\"auth\", _TEXT) is None\n+\n+\n+def test_real_auth_failure_is_untouched():\n+    assert pcs._recode_credential_independent_auth(\"auth\", \"token expired\") == \"auth\"\n+    assert pcs._switch_failure_kind(\"auth\", \"token expired\") == \"auth\""
+  }
+ ],
+ "test_files": [
+  "tests/unit/test_5265_resume_not_found_not_auth.py"
+ ]
+}

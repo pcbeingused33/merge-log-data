@@ -27,6 +27,18 @@
    "state": "COMMENTED",
    "submitted_at": "2026-12-29T21:39:49Z",
    "body": "Four should-fix issues remain: two inline and two in the threads below. The stream-counter and rejected-steer retry issues are addressed.\n\nPrior threads:\n- [should-fix] [#5091098603](https://github.com/docker/docker-agent/pull/5324#discussion_r5091098603): A pending startup dialog stops the local queue from draining, but recurring recalls still bypass its cap. The injector acknowledges them before the page accepts them, so the scheduler keeps firing rather than retrying the same delivery. Bound the backlog without silently dropping recalls.\n- [should-fix] [#5091098729](https://github.com/docker/docker-agent/pull/5324#discussion_r5091098729): `BudgetExceededEvent` clears `working` before `StreamStopped`. A recall in that gap takes the idle shortcut, replaces the operation, and causes the old stop event to be ignored before it can finalize the transcript. Queue the recall while the page still owns the previous stream."
+  },
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-31T16:50:04Z",
+   "body": "Two blocking recall-delivery issues remain: late completions from a retired session can exhaust the new session’s recall slots, and background-job completions are dropped when the backlog fills."
+  },
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-31T18:06:42Z",
+   "body": "Two blocking issues remain in the retry path: it can deliver a retired job’s output to the new conversation and append duplicate messages after a persistence error."
   }
  ],
  "review_comments": [
@@ -77,6 +89,30 @@
    "path": "pkg/tui/page/chat/queue_test.go",
    "created_at": "2026-12-29T21:39:49Z",
    "body": "[should-fix] The required `lint` job flagged this branch with `gocritic`’s `nestingReduce` check. Skip nil commands with `if sub == nil { continue }`, then run the command and keep the existing assertions."
+  },
+  {
+   "role": "collaborator",
+   "path": "pkg/app/app.go",
+   "created_at": "2026-12-31T16:50:04Z",
+   "body": "[blocking] After `/new`, a background job from the old conversation can finish on the reused runtime. `backgroundjobs.go:288` preserves the old event generation via `context.WithoutCancel`, but this reserves a slot in the new generation. The event hub then discards the stale `SendMsg` (`pkg/app/event_hub.go:262`) without calling `ReleaseRecall`. Five late completions can therefore make every subsequent recall in the new conversation fail until another reset. Tie slot reservation to the same generation used for event delivery, and add a regression test that finishes old jobs after a session reset and verifies that a current recall still gets through."
+  },
+  {
+   "role": "collaborator",
+   "path": "pkg/app/app.go",
+   "created_at": "2026-12-31T16:50:04Z",
+   "body": "[blocking] The scheduler retries this error, but the background-job monitor calls `Recall` only once and logs the error before returning (`pkg/tools/builtin/backgroundjobs/backgroundjobs.go:338`). If six recall-enabled jobs finish after the root loop stops and before the lean TUI drains any recalls, the sixth completion is lost permanently, even after capacity frees up. Keep the backlog bounded, but retain rejected job completions for retry. Please cover a job completion rejected at capacity and delivered once a slot opens."
+  },
+  {
+   "role": "collaborator",
+   "path": "pkg/tools/builtin/backgroundjobs/backgroundjobs.go",
+   "created_at": "2026-12-31T18:06:42Z",
+   "body": "[blocking] A completion rejected by the full backlog can still be retried after `/new`. If the replacement conversation has started a turn by then, `stream_control.go:129` sends the retry straight to the reused runtime’s steer queue, bypassing `App.InjectRecall` and its generation check. The replacement turn can then consume the old job’s output. Check that the recall still belongs to the current conversation before either delivery path, and cover a rejected completion retried after the replacement turn starts."
+  },
+  {
+   "role": "collaborator",
+   "path": "pkg/tools/builtin/backgroundjobs/backgroundjobs.go",
+   "created_at": "2026-12-31T18:06:42Z",
+   "body": "[blocking] Not every recall error means the message was rejected before delivery. In a headless session, `session_manager.go:1487` appends the recall to the live transcript before calling `UpdateSession`. If that write fails, this loop retries the same completion and appends it again, even if the next write succeeds. Retry only errors known to occur before acceptance, or make recall submission idempotent. Please cover a metadata write failure followed by recovery and verify that the transcript contains only one copy."
   }
  ],
  "comments": [
@@ -104,6 +140,16 @@
    "role": "author",
    "created_at": "2026-12-29T22:20:41Z",
    "body": "All four items from the review are addressed:\n\n- **Overflow recalls (`pkg/tui/page/chat/submission.go`):** `handleSendMsg` queues recalls in the local queue for a root turn, even when the user queue cap is reached, instead of steering them into the runtime queue. Replaced `TestRecallFlow_QueueFull_Steers` with `TestRecallFlow_QueueFull_QueuesForRootTurn`, verifying the recall runs as its own root turn in both send modes.\n- **`gocritic` `nestingReduce` (`pkg/tui/page/chat/queue_test.go`):** removed the nested `if sub != nil` block along with the obsolete steer-rejection subtest.\n- **Bounded recall backlog (`pkg/app/app.go`, `pkg/app/event_generation.go`, `pkg/server/session_manager.go`, `pkg/server/attachment.go`, `cmd/root/run_listen.go`, `pkg/tui/page/chat/queue.go`, `pkg/leantui/events.go`, `pkg/leantui/update.go`):** added an error-returning recall injection path (`RecallInjector`/`RegisterRecallInjector` in `pkg/server` + `App.InjectRecall` in `pkg/app`, wired in `cmd/root/run_listen.go` without breaking existing exported signatures) backed by a bounded non-blocking slot reservation (`MaxQueuedRecalls`) that returns `ErrRecallQueueFull` when full so the scheduler can retry instead of dropping recalls, resets slots on `RetireEvents`, and releases slots when processed or cleared in `chatPage` and `leantui`, while keeping the `maxQueuedRecalls` cap in `queue.go`. Covered by `TestRecallFlow_QueueCap_BoundsBacklog`, `TestApp_InjectRecall_BoundsBacklogAndReleases`, `TestApp_RetireEvents_ResetsRecallSlots`, `TestRecallSession_KeepsRecallProvenance`, `TestInjectedRecallKeepsProvenance`, and `TestQueuedRecallReleasedOnInterruptAndReset`.\n- **Recalls after `BudgetExceededEvent` before `StreamStopped` (`pkg/tui/page/chat/submission.go`):** `handleSendMsg` now queues recalls before the `!p.run.isWorking()` idle shortcut whenever `p.run.hasCancel() || p.stream.isActive()` indicates an unfinished stream, preventing the recall from cancelling/replacing the stream before its completion runs, covered by `TestRecallFlow_AfterBudgetExceeded_BeforeStreamStopped_QueuesForNextTurn`.\n\nVerified with `go test -race -count=1 ./pkg/app/... ./pkg/server/... ./pkg/tui/page/chat/... ./pkg/leantui/...` — green.\n\nThis comment was prepared with AI assistance (Gemini).\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-31T17:13:50Z",
+   "body": "Both blocking recall-delivery issues are addressed:\n\n- **Event-generation-scoped recall slots (`pkg/app/app.go`, `pkg/app/events.go`):** `InjectRecall` now checks `ctx`'s event generation against the hub's current generation before reserving a slot, discarding recalls from retired generations without consuming current-generation capacity, and pins the emitted `SendMsg` to the reserved generation. `RetireEvents` passes the new generation to `resetRecallSlots` so stale slots and late releases cannot affect the new conversation. Covered by `TestApp_InjectRecall_RetiredGenerationDoesNotConsumeCurrentSlots`.\n- **Retrying rejected background-job recalls (`pkg/tools/builtin/backgroundjobs/backgroundjobs.go`):** `monitorJob` now closes `job.done` as soon as the process exits and retries failed `rt.Recall` deliveries until capacity opens up (or the context / `ToolSet.Stop` cancels it), instead of dropping completions after a single attempt. Covered by `TestBackgroundJobsTool_RunBackgroundJobRecallRetriesWhenFull`.\n- **Lint formatting (`pkg/app/app.go`):** aligned the recall fields on `App` to clear the `lint` job failure.\n\n**Before**\n```\n--- FAIL: TestApp_InjectRecall_RetiredGenerationDoesNotConsumeCurrentSlots (0.00s)\n    app_test.go:868:\n        \tError:      \tReceived unexpected error:\n        \t            \trecall queue is full\n```\n\n**After**\n```\nok  \tgithub.com/docker/docker-agent/pkg/app\t1.130s\nok  \tgithub.com/docker/docker-agent/pkg/app/export\t1.047s\nok  \tgithub.com/docker/docker-agent/pkg/app/transcript\t1.039s\nok  \tgithub.com/docker/docker-agent/pkg/tools/builtin/backgroundjobs\t4.922s\n```\n\nVerified with `go test -race -count=1 ./pkg/app/... ./pkg/tools/builtin/backgroundjobs/...`.\n\nThis comment was prepared with AI assistance (Gemini).\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-31T18:53:34Z",
+   "body": "Both items from the review are addressed:\n\n- **Conversation generation check before either recall path (`pkg/runtime/runtime.go`, `pkg/runtime/stream_control.go`, `pkg/runtime/loop.go`, `pkg/runtime/tool_dispatch.go`, `pkg/runtime/agent_delegation.go`, `pkg/runtime/background_runtime.go`, `pkg/app/events.go`):** `LocalRuntime` now tracks a `recallGeneration` counter incremented by `RetireRecalls()` (called from `App.RetireEvents()` on `/new` and session replacement), which also purges any recalls already buffered in `steerQueue` under `recallMu.Lock()`. Tool recall handles capture the generation at `runStream` start, background task runtimes capture `parentRecallGen` in `withParent`, and `recallForGeneration` synchronizes the generation check and steer path under `recallMu.RLock()` (releasing before invoking the idle handler). Added `TestRetireRecalls_DropsRejectedRetryAfterReplacementTurnStarts`, `TestRetireRecalls_PurgesQueuedRecallsFromSteerQueue`, `TestBackgroundTaskRecallsDroppedWhenParentRetiresBeforeHandOver`, and `TestApp_RetireEvents_RetiresRuntimeRecalls`.\n- **Metadata write failure rollback (`pkg/session/session.go`, `pkg/server/session_manager.go`):** `SessionManager.recallSession` now rolls back the appended recall message via `Session.TruncateMessages` if `UpdateSession` fails, so retrying after recovery leaves only a single copy in the transcript. Added `TestRecallSession_MetadataWriteFailureAndRecoveryHasSingleCopy`.\n\nRan `go test -race -count=1 -run 'TestRetireRecalls|TestRecall|TestBackgroundTaskRecalls|TestApp_InjectRecall|TestApp_RetireEvents|TestBackgroundJobs' ./pkg/runtime ./pkg/server ./pkg/app ./pkg/tools/builtin/backgroundjobs` — all green.\n\nThis comment was prepared with AI assistance (Gemini).\n"
   }
  ]
 }

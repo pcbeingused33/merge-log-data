@@ -1,0 +1,40 @@
+{
+ "repo": "mui/base-ui",
+ "number": 6771,
+ "url": "https://github.com/mui/base-ui/pull/6771",
+ "title": "[radio] Keep group labels from overriding individual radio names",
+ "merged_at": "2026-12-31T08:00:27Z",
+ "files": [
+  {
+   "filename": "packages/react/src/radio-group/RadioGroup.test.tsx",
+   "status": "modified",
+   "additions": 35,
+   "deletions": 0,
+   "patch": "@@ -1599,6 +1599,41 @@ describe('<RadioGroup />', () => {\n         fireEvent.click(screen.getByText('Banana'));\n         expect(changeSpy.mock.results.at(-1)?.value).toBe('banana');\n       });\n+\n+      it.each([{ nativeButton: false }, { nativeButton: true }])(\n+        'gives each radio in a shared Field.Root its own name and control id (nativeButton=$nativeButton)',\n+        async ({ nativeButton }) => {\n+          await render(\n+            <Field.Root name=\"apples\">\n+              <Field.Label>Apples</Field.Label>\n+              <RadioGroup>\n+                {['Fuji', 'Gala'].map((name) => (\n+                  <label key={name}>\n+                    <Radio.Root\n+                      value={name}\n+                      nativeButton={nativeButton}\n+                      render={nativeButton ? <button /> : undefined}\n+                    />\n+                    {name}\n+                  </label>\n+                ))}\n+              </RadioGroup>\n+            </Field.Root>,\n+          );\n+\n+          expect(screen.getByRole('radiogroup')).toHaveAccessibleName('Apples');\n+          expect(screen.getByText('Apples')).not.toHaveAttribute('for');\n+\n+          const radios = screen.getAllByRole('radio');\n+          expect(radios[0]).toHaveAccessibleName('Fuji');\n+          expect(radios[1]).toHaveAccessibleName('Gala');\n+\n+          const controls = nativeButton ? radios : document.querySelectorAll('input[type=\"radio\"]');\n+          expect(controls[0].id).not.toBe('');\n+          expect(controls[1].id).not.toBe('');\n+          expect(controls[0].id).not.toBe(controls[1].id);\n+        },\n+      );\n     });\n \n     describe('Field.Description', () => {"
+  },
+  {
+   "filename": "packages/react/src/radio-group/RadioGroup.tsx",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 1,
+   "patch": "@@ -16,6 +16,7 @@ import { isEligibleInput } from '../field/root/useFieldValidation';\n import { useFieldsetRootContext } from '../fieldset/root/FieldsetRootContext';\n import { useFormContext } from '../internals/form-context/FormContext';\n import { useLabelableContext } from '../internals/labelable-provider/LabelableContext';\n+import { useLabelableId } from '../internals/labelable-provider/useLabelableId';\n import { useValueChanged } from '../internals/useValueChanged';\n import { RadioGroupContext } from './RadioGroupContext';\n import type { BaseUIChangeEventDetails } from '../internals/createBaseUIEventDetails';\n@@ -59,10 +60,14 @@ export const RadioGroup = React.forwardRef(function RadioGroup<Value>(\n     setFilled,\n     validityData,\n   } = useFieldRootContext();\n-  const { labelId } = useLabelableContext();\n+  const { labelId, registerControlId } = useLabelableContext();\n   const { clearErrors, elementRef } = useFormContext();\n   const fieldsetContext = useFieldsetRootContext(true);\n \n+  // The group is the field's control and takes its name from `aria-labelledby`, so `Field.Label`\n+  // must not point `htmlFor` at one arbitrary radio inside the group.\n+  useLabelableId({ id: null });\n+\n   const disabled = fieldDisabled || disabledProp;\n   const name = fieldName ?? nameProp;\n \n@@ -194,6 +199,7 @@ export const RadioGroup = React.forwardRef(function RadioGroup<Value>(\n       validation,\n       name,\n       readOnly,\n+      registerControlId,\n       registerInputRef,\n       required,\n       setCheckedValue,\n@@ -207,6 +213,7 @@ export const RadioGroup = React.forwardRef(function RadioGroup<Value>(\n       validation,\n       name,\n       readOnly,\n+      registerControlId,\n       registerInputRef,\n       required,\n       setCheckedValue,"
+  },
+  {
+   "filename": "packages/react/src/radio-group/RadioGroupContext.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -3,6 +3,7 @@ import * as React from 'react';\n import type { UseFieldValidationReturnValue } from '../field/root/useFieldValidation';\n import type { BaseUIChangeEventDetails } from '../internals/createBaseUIEventDetails';\n import type { BaseUIEventReasons } from '../internals/reasons';\n+import type { LabelableContext } from '../internals/labelable-provider/LabelableContext';\n \n export interface RadioGroupContext<Value> {\n   disabled: boolean | undefined;\n@@ -19,6 +20,11 @@ export interface RadioGroupContext<Value> {\n   setTouched: React.Dispatch<React.SetStateAction<boolean>>;\n   validation?: UseFieldValidationReturnValue | undefined;\n   registerInputRef: (element: HTMLInputElement | null) => void;\n+  /**\n+   * `registerControlId` of the labelable scope the group renders in. A radio seeing the same\n+   * function shares that scope, so the group, not the radio, is the field's control.\n+   */\n+  registerControlId: LabelableContext['registerControlId'];\n }\n \n export const RadioGroupContext = React.createContext<RadioGroupContext<any> | undefined>(undefined);"
+  },
+  {
+   "filename": "packages/react/src/radio/root/RadioRoot.tsx",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 3,
+   "patch": "@@ -76,7 +76,7 @@ export const RadioRoot = React.forwardRef(function RadioRoot<Value>(\n     disabled: fieldDisabled,\n   } = useFieldRootContext();\n   const fieldItemContext = useFieldItemContext();\n-  const { labelId, getDescriptionProps } = useLabelableContext();\n+  const { labelId, registerControlId, getDescriptionProps } = useLabelableContext();\n \n   const disabled = fieldDisabled || fieldItemContext.disabled || disabledGroup || disabledProp;\n   const readOnly = readOnlyGroup || readOnlyProp;\n@@ -114,11 +114,16 @@ export const RadioRoot = React.forwardRef(function RadioRoot<Value>(\n   }, [syncTabStop, checked, disabled]);\n \n   const id = useBaseUiId();\n-  const inputId = useLabelableId({ id: idProp });\n+  // A `RadioGroup` is the field's control and takes its name from `aria-labelledby`, so the\n+  // radios sharing its labelable scope must not claim the field's control id: they would all\n+  // render that one id and collide. A `Field.Item` opens a scope the radio does own.\n+  const ownsControlId = groupContext?.registerControlId !== registerControlId;\n+  // `|| undefined` rather than `??`: an empty `id` falls back to the scope's control id.\n+  const inputId = useLabelableId({ id: idProp || undefined, enabled: ownsControlId });\n   const hiddenInputId = nativeButton ? undefined : inputId;\n   const ariaLabelledBy = useAriaLabelledBy(\n     ariaLabelledByProp,\n-    labelId,\n+    ownsControlId ? labelId : undefined,\n     inputRef,\n     !nativeButton,\n     hiddenInputId,"
+  }
+ ],
+ "test_files": [
+  "packages/react/src/radio-group/RadioGroup.test.tsx"
+ ]
+}

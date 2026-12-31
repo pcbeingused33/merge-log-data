@@ -3,13 +3,38 @@
  "number": 2847,
  "url": "https://github.com/versity/versitygw/pull/2847",
  "state": "open",
- "reviews": [],
- "review_comments": [],
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2026-12-31T10:55:36Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "backend/azure/copy.go",
+   "created_at": "2026-12-31T10:55:11Z",
+   "body": " This opens a window where a concurrent write loses its Object Lock. `SetMetadata` is unconditional and runs after the copy has already published the destination. A `PutObject` with retention on the same key (through this or another gateway) that lands in between returns 200, then has its retention, legal hold and user metadata wiped, and can be deleted without bypass. A `PutObjectLegalHold` in that window is lost the same way. I reproduced it by adding a delay after `waitForCopy`; `main` keeps the new object's lock.\n\nCan we avoid inheriting instead of clearing afterwards? When the set is empty, send an internal placeholder with the copy (e.g. `Vgwnometadata`) and add it to `keyTags.Table()` so reads hide it. The destination is then written correctly in one request, with no half-done state if a second call fails. It also lets `clearMetadata` go, which fixes the same window in the COPY path."
+  },
+  {
+   "role": "contributor",
+   "path": "tests/integration/CopyObject.go",
+   "created_at": "2026-12-31T10:55:29Z",
+   "body": "This only covers user metadata, but the worst part of the bug is the inherited lock and redirect. Please add `REPLACE` tests for these, ideally separate from the default content type test:\n\n- a source with legal hold, GOVERNANCE retention and a website redirect on a `withLock()` bucket, copied with no new metadata: the destination has none of them\n- the same source, with only a legal hold requested on the copy: the destination has the legal hold and no retention\n\nAzure on `main` gets both wrong. `cleanupLockedObjects` can handle the teardown."
+  }
+ ],
  "comments": [
   {
    "role": "collaborator",
    "created_at": "2026-12-29T23:57:07Z",
    "body": "This won't automatically run in continuous integration without approval. A member of the Versity organization must allow it."
+  },
+  {
+   "role": "author",
+   "created_at": "2026-12-31T11:30:44Z",
+   "body": "Updated to address both review comments:\n\n- Replaced the post-copy `SetMetadata` cleanup with an internal `Vgwnometadata` placeholder key (added to `keyTags.Table()` so reads hide it, and stripped by `deleteUncopiedMetadata`) when `REPLACE` or `COPY` filtering leaves the metadata map empty. This removes `clearMetadata` and avoids the concurrent Object Lock race on both paths.\n- Added `CopyObject_replace_metadata_clears_lock_and_redirect` in `tests/integration/CopyObject.go` (and registered it in `tests/integration/group-tests.go`) covering a locked source object with legal hold, `GOVERNANCE` retention, and website redirect copied with `REPLACE` both with no new metadata and with only a legal hold requested.\n- Updated `TestServerSideCopyMetadata` to verify no post-copy `SetMetadata` call is made and that `parseAndFilterAzMetadata` hides the placeholder.\n\n**Before** (on `main` / previous commit):\n```\nunexpected post-copy SetMetadata call\n```\n**After** (with this change):\n```\nPASS\nok  \tgithub.com/versity/versitygw/backend/azure\t0.195s\n```\n\n\nThis comment was drafted with Claude Code.\n"
   }
  ]
 }

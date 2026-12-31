@@ -1,0 +1,26 @@
+{
+ "repo": "frain-dev/convoy",
+ "number": 2930,
+ "url": "https://github.com/frain-dev/convoy/pull/2930",
+ "title": "fix(controlplane): return an error when an event can't be queued",
+ "merged_at": "2026-12-31T16:46:49Z",
+ "files": [
+  {
+   "filename": "api/handlers/event.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -138,6 +138,8 @@ func (h *Handler) CreateEndpointEvent(w http.ResponseWriter, r *http.Request) {\n \terr = h.A.Queue.Write(r.Context(), convoy.CreateEventProcessor, convoy.CreateEventQueue, job)\n \tif err != nil {\n \t\th.A.Logger.ErrorContext(r.Context(), fmt.Sprintf(\"Error occurred sending new event to the queue %s\", err))\n+\t\t_ = render.Render(w, r, util.NewErrorResponse(\"failed to queue event\", http.StatusInternalServerError))\n+\t\treturn\n \t}\n \n \t_ = render.Render(w, r, util.NewServerResponse(\"Event queued successfully\", models.NewEventQueuedResponse(id, newMessage.EventType, newMessage.IdempotencyKey), http.StatusCreated))"
+  },
+  {
+   "filename": "api/public_integration_test.go",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 0,
+   "patch": "@@ -3,6 +3,7 @@ package api\n import (\n \t\"context\"\n \t\"encoding/json\"\n+\t\"errors\"\n \t\"fmt\"\n \t\"math/rand\"\n \t\"net/http\"\n@@ -909,6 +910,14 @@ func (q *recordingQueuer) Options() convoyqueue.QueueOptions {\n \treturn q.opts\n }\n \n+type failingQueuer struct {\n+\tconvoyqueue.Queuer\n+}\n+\n+func (q failingQueuer) Write(context.Context, convoy.TaskName, convoy.QueueName, *convoyqueue.Job) error {\n+\treturn errors.New(\"queue unreachable\")\n+}\n+\n type transformationsDisabledLicenser struct {\n \tlicense.Licenser\n }\n@@ -1124,6 +1133,28 @@ func (s *PublicEventIntegrationTestSuite) Test_CreateEndpointEvent_RejectsAppIDW\n \trequire.Empty(s.T(), recorder.jobs)\n }\n \n+func (s *PublicEventIntegrationTestSuite) Test_CreateEndpointEvent_QueueWriteFails() {\n+\tendpointID := ulid.Make().String()\n+\t_, err := testdb.SeedEndpoint(s.ConvoyApp.A.DB, s.DefaultProject, endpointID, \"\", \"\", false, datastore.ActiveEndpointStatus)\n+\trequire.NoError(s.T(), err)\n+\n+\toriginalQueue := s.ConvoyApp.A.Queue\n+\ts.ConvoyApp.A.Queue = failingQueuer{originalQueue}\n+\tdefer func() { s.ConvoyApp.A.Queue = originalQueue }()\n+\n+\tbody := serialize(`{\"endpoint_id\": \"%s\", \"event_type\":\"*\", \"data\":{\"level\":\"test\"}}`, endpointID)\n+\turl := fmt.Sprintf(\"/api/v1/projects/%s/events\", s.DefaultProject.UID)\n+\treq := createRequest(http.MethodPost, url, s.APIKey, body)\n+\tw := httptest.NewRecorder()\n+\n+\t// Act.\n+\ts.Router.ServeHTTP(w, req)\n+\n+\t// Assert.\n+\trequire.Equal(s.T(), http.StatusInternalServerError, w.Code)\n+\trequire.Contains(s.T(), w.Body.String(), \"failed to queue event\")\n+}\n+\n func (s *PublicEventIntegrationTestSuite) Test_CreateEndpointEvent_UsesAPIKeyProjectWhenURLProjectDiffers() {\n \totherProject, err := testdb.SeedProject(s.ConvoyApp.A.DB, ulid.Make().String(), \"url-project-\"+ulid.Make().String(), s.DefaultProject.OrganisationID, datastore.OutgoingProject, &datastore.DefaultProjectConfig)\n \trequire.NoError(s.T(), err)"
+  }
+ ],
+ "test_files": [
+  "api/public_integration_test.go"
+ ]
+}

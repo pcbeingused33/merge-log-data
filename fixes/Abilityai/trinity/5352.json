@@ -1,0 +1,19 @@
+{
+ "repo": "Abilityai/trinity",
+ "number": 5352,
+ "url": "https://github.com/Abilityai/trinity/pull/5352",
+ "title": "test(db): keep test_4175 no-users test from registering enterprise providers",
+ "merged_at": "2026-12-31T18:58:42Z",
+ "files": [
+  {
+   "filename": "tests/unit/test_4175_sqlite_to_postgres.py",
+   "status": "modified",
+   "additions": 37,
+   "deletions": 1,
+   "patch": "@@ -41,9 +41,10 @@ def _build_head(path: Path) -> None:\n \n \n class TestPrepareSnapshot:\n-    def test_live_file_is_untouched_and_pending_migration_runs(self, tool, tmp_path: Path) -> None:\n+    def test_live_file_is_untouched_and_pending_migration_runs(self, tool, tmp_path: Path, monkeypatch) -> None:\n         source = tmp_path / \"trinity.db\"\n         _build_head(source)\n+        monkeypatch.setattr(tool, \"_module_available\", lambda name: False)\n         conn = sqlite3.connect(source)\n         last = conn.execute(\"SELECT name FROM schema_migrations ORDER BY rowid DESC LIMIT 1\").fetchone()[0]\n         conn.execute(\"DELETE FROM schema_migrations WHERE name = ?\", (last,))\n@@ -200,12 +201,47 @@ def test_source_without_users_is_named_before_postgres_is_touched(tool, tmp_path\n     _build_head(source)\n     monkeypatch.setenv(\"TRINITY_DB_PATH\", str(source))\n     monkeypatch.setenv(\"DATABASE_URL\", \"postgresql://u:p@nothing-listens-here:5432/t\")\n+    monkeypatch.setattr(tool, \"_module_available\", lambda name: False)\n     with pytest.raises(SystemExit) as exc:\n         tool.main()\n     assert exc.value.code == tool.EXIT_USAGE\n     assert \"no users\" in capsys.readouterr().err\n \n \n+def test_source_without_users_does_not_register_enterprise_providers(\n+    tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys\n+) -> None:\n+    \"\"\"Regression guard (#5324): the no-users test must not leak enterprise providers.\"\"\"\n+    from services import turn_tier_service\n+\n+    real_find_spec = importlib.util.find_spec\n+    monkeypatch.setattr(\n+        importlib.util,\n+        \"find_spec\",\n+        lambda name, package=None: object() if name == \"enterprise.backend\" else real_find_spec(name, package),\n+    )\n+\n+    def fake_register(app):\n+        turn_tier_service.register_person_tier_provider(lambda p, a: \"owner\")\n+        turn_tier_service.register_seat_reach_provider(lambda p, a: None)\n+\n+    monkeypatch.setitem(\n+        sys.modules,\n+        \"enterprise.backend\",\n+        SimpleNamespace(register_enterprise=fake_register, _FAILED=[]),\n+    )\n+    monkeypatch.setattr(turn_tier_service, \"_person_tier_provider\", None)\n+    monkeypatch.setattr(turn_tier_service, \"_seat_reach_provider\", None)\n+    if hasattr(turn_tier_service, \"_run_step_provider\"):\n+        monkeypatch.setattr(turn_tier_service, \"_run_step_provider\", None)\n+\n+    test_source_without_users_is_named_before_postgres_is_touched(tool, tmp_path, monkeypatch, capsys)\n+\n+    assert turn_tier_service._person_tier_provider is None\n+    assert turn_tier_service._seat_reach_provider is None\n+    assert getattr(turn_tier_service, \"_run_step_provider\", None) is None\n+\n+\n def test_env_py_survives_percent_in_password(monkeypatch: pytest.MonkeyPatch, capsys) -> None:\n     \"\"\"Executes migrations/env.py through Alembic's offline mode.\"\"\"\n     from alembic import command"
+  }
+ ],
+ "test_files": [
+  "tests/unit/test_4175_sqlite_to_postgres.py"
+ ]
+}

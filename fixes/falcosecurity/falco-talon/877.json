@@ -1,0 +1,26 @@
+{
+ "repo": "falcosecurity/falco-talon",
+ "number": 877,
+ "url": "https://github.com/falcosecurity/falco-talon/pull/877",
+ "title": "fix(actionners): decode consumed events with UseNumber to preserve large numbers",
+ "merged_at": "2026-12-31T11:17:32Z",
+ "files": [
+  {
+   "filename": "actionners/actionners.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -1,6 +1,7 @@\n package actionners\n \n import (\n+\t\"bytes\"\n \t\"context\"\n \t\"encoding/json\"\n \t\"fmt\"\n@@ -487,7 +488,9 @@ func handleEvent(config *configuration.Configuration, m nats.MessageWithContext)\n \te := m.Data\n \tectx := m.Ctx\n \tvar event *events.Event\n-\terr := json.Unmarshal(e, &event)\n+\td := json.NewDecoder(bytes.NewReader(e))\n+\td.UseNumber()\n+\terr := d.Decode(&event)\n \tif err != nil {\n \t\treturn\n \t}"
+  },
+  {
+   "filename": "actionners/actionners_test.go",
+   "status": "modified",
+   "additions": 110,
+   "deletions": 0,
+   "patch": "@@ -2,12 +2,16 @@ package actionners\n \n import (\n \t\"context\"\n+\t\"fmt\"\n+\t\"os\"\n+\t\"path/filepath\"\n \t\"strings\"\n \t\"testing\"\n \n \t\"github.com/falcosecurity/falco-talon/configuration\"\n \t\"github.com/falcosecurity/falco-talon/internal/events\"\n \t\"github.com/falcosecurity/falco-talon/internal/models\"\n+\t\"github.com/falcosecurity/falco-talon/internal/nats\"\n \t\"github.com/falcosecurity/falco-talon/internal/otlp/metrics\"\n \t\"github.com/falcosecurity/falco-talon/internal/otlp/traces\"\n \t\"github.com/falcosecurity/falco-talon/internal/rules\"\n@@ -82,3 +86,109 @@ func TestRunActionReturnsOutputCheckErrors(t *testing.T) {\n \t\tt.Fatalf(\"expected missing destination error, got %v\", err)\n \t}\n }\n+\n+type captureEventActionnerStub struct {\n+\treceived *events.Event\n+}\n+\n+func (a *captureEventActionnerStub) Init() error { return nil }\n+\n+func (a *captureEventActionnerStub) Run(event *events.Event, _ *rules.Action) (utils.LogLine, *models.Data, error) {\n+\ta.received = event\n+\treturn utils.LogLine{Status: utils.SuccessStr}, nil, nil\n+}\n+\n+func (a *captureEventActionnerStub) CheckParameters(_ *rules.Action) error { return nil }\n+\n+func (a *captureEventActionnerStub) Checks(_ *events.Event, _ *rules.Action) error { return nil }\n+\n+func (a *captureEventActionnerStub) Information() models.Information {\n+\treturn models.Information{\n+\t\tName:     \"capture\",\n+\t\tFullName: \"tests:capture\",\n+\t\tCategory: \"tests\",\n+\t}\n+}\n+\n+func (a *captureEventActionnerStub) Parameters() models.Parameters { return nil }\n+\n+func TestHandleEventPreservesLargeOutputFieldNumbers(t *testing.T) {\n+\tconfiguration.CreateConfiguration(\"\")\n+\tmetrics.Init()\n+\tshutdown, err := traces.SetupOTelSDK(context.Background())\n+\tif err != nil {\n+\t\tt.Fatalf(\"setup traces: %v\", err)\n+\t}\n+\tt.Cleanup(func() {\n+\t\t_ = shutdown(context.Background())\n+\t})\n+\n+\tstub := &captureEventActionnerStub{}\n+\tpreviousEnabled := enabledActionners\n+\tpreviousDefault := defaultActionners\n+\tenabledActionners = &Actionners{stub}\n+\tdefaultActionners = &Actionners{stub}\n+\tt.Cleanup(func() {\n+\t\tenabledActionners = previousEnabled\n+\t\tdefaultActionners = previousDefault\n+\t})\n+\n+\trulesFile := filepath.Join(t.TempDir(), \"rules.yaml\")\n+\trulesYAML := `\n+- action: Capture event\n+  actionner: tests:capture\n+- rule: Match large UID\n+  match:\n+    rules:\n+      - Large UID alert\n+    output_fields:\n+      - user.uid=1000680000\n+  actions:\n+    - action: Capture event\n+`\n+\tif err := os.WriteFile(rulesFile, []byte(rulesYAML), 0o600); err != nil {\n+\t\tt.Fatalf(\"write rules: %v\", err)\n+\t}\n+\tif rules.ParseRules([]string{rulesFile}) == nil {\n+\t\tt.Fatal(\"failed to parse test rules\")\n+\t}\n+\n+\t// Null and empty payloads should be ignored without panicking.\n+\thandleEvent(configuration.GetConfiguration(), nats.MessageWithContext{\n+\t\tCtx:  context.Background(),\n+\t\tData: []byte(\"null\"),\n+\t})\n+\thandleEvent(configuration.GetConfiguration(), nats.MessageWithContext{\n+\t\tCtx:  context.Background(),\n+\t\tData: []byte(\"{}\"),\n+\t})\n+\tif stub.received != nil {\n+\t\tt.Fatalf(\"expected no match for null/empty payloads, got %+v\", stub.received)\n+\t}\n+\n+\tpayload := []byte(`{\n+\t\t\"rule\": \"Large UID alert\",\n+\t\t\"priority\": \"Warning\",\n+\t\t\"source\": \"syscall\",\n+\t\t\"output\": \"test output\",\n+\t\t\"output_fields\": {\n+\t\t\t\"user.uid\": 1000680000,\n+\t\t\t\"proc.pid\": 1234567,\n+\t\t\t\"evt.time\": 1766945163123456789\n+\t\t}\n+\t}`)\n+\thandleEvent(configuration.GetConfiguration(), nats.MessageWithContext{\n+\t\tCtx:  context.Background(),\n+\t\tData: payload,\n+\t})\n+\n+\tif stub.received == nil {\n+\t\tt.Fatal(\"expected rule matching user.uid=1000680000 to trigger, but actionner was not called\")\n+\t}\n+\tif got := fmt.Sprintf(\"%v\", stub.received.OutputFields[\"proc.pid\"]); got != \"1234567\" {\n+\t\tt.Fatalf(\"expected proc.pid=1234567, got %q\", got)\n+\t}\n+\tif got := fmt.Sprintf(\"%v\", stub.received.OutputFields[\"evt.time\"]); got != \"1766945163123456789\" {\n+\t\tt.Fatalf(\"expected evt.time=1766945163123456789, got %q\", got)\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "actionners/actionners_test.go"
+ ]
+}
