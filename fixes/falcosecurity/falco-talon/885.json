@@ -1,0 +1,26 @@
+{
+ "repo": "falcosecurity/falco-talon",
+ "number": 885,
+ "url": "https://github.com/falcosecurity/falco-talon/pull/885",
+ "title": "fix(notifiers): count failed deliveries as notifications and isolate errors",
+ "merged_at": "2026-12-31T21:56:30Z",
+ "files": [
+  {
+   "filename": "notifiers/notifiers.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 6,
+   "patch": "@@ -124,18 +124,18 @@ func Notify(actx context.Context, rule *rules.Rule, action *rules.Action, event\n \t\tenabledNotifiers[i] = true\n \t}\n \n-\tlogN := utils.LogLine{\n+\tbase := utils.LogLine{\n \t\tMessage:   \"notification\",\n \t\tRule:      rule.GetName(),\n \t\tAction:    action.GetName(),\n \t\tActionner: action.GetActionner(),\n \t\tTraceID:   event.TraceID,\n \t}\n \n-\tlogN.Stage = \"action\"\n+\tbase.Stage = \"action\"\n \tif log.OutputTarget != \"\" {\n-\t\tlogN.OutputTarget = log.OutputTarget\n-\t\tlogN.Stage = \"output\"\n+\t\tbase.OutputTarget = log.OutputTarget\n+\t\tbase.Stage = \"output\"\n \t}\n \n \tobj := make(map[string]string, len(log.Objects))\n@@ -146,6 +146,7 @@ func Notify(actx context.Context, rule *rules.Rule, action *rules.Action, event\n \n \tfor i := range enabledNotifiers {\n \t\tif n := ListDefaultNotifiers().FindNotifier(i); n != nil {\n+\t\t\tlogN := base\n \t\t\tlogN.Notifier = i\n \t\t\ttracer := traces.GetTracer()\n \t\t\t_, span := tracer.Start(actx, \"notification\",\n@@ -158,13 +159,12 @@ func Notify(actx context.Context, rule *rules.Rule, action *rules.Action, event\n \t\t\t\tlogN.Status = utils.FailureStr\n \t\t\t\tlogN.Error = err.Error()\n \t\t\t\tutils.PrintLog(utils.ErrorStr, logN)\n-\t\t\t\tmetrics.IncreaseCounter(log)\n \t\t\t} else {\n \t\t\t\tspan.SetStatus(codes.Ok, \"notification successfully sent\")\n \t\t\t\tlogN.Status = utils.SuccessStr\n \t\t\t\tutils.PrintLog(utils.InfoStr, logN)\n-\t\t\t\tmetrics.IncreaseCounter(logN)\n \t\t\t}\n+\t\t\tmetrics.IncreaseCounter(logN)\n \t\t\tspan.End()\n \t\t}\n \t}"
+  },
+  {
+   "filename": "notifiers/notifiers_test.go",
+   "status": "added",
+   "additions": 77,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,77 @@\n+package notifiers\n+\n+import (\n+\t\"context\"\n+\t\"errors\"\n+\t\"testing\"\n+\n+\t\"github.com/prometheus/client_golang/prometheus\"\n+\n+\t\"github.com/falcosecurity/falco-talon/configuration\"\n+\t\"github.com/falcosecurity/falco-talon/internal/events\"\n+\t\"github.com/falcosecurity/falco-talon/internal/models\"\n+\t\"github.com/falcosecurity/falco-talon/internal/otlp/metrics\"\n+\t\"github.com/falcosecurity/falco-talon/internal/otlp/traces\"\n+\t\"github.com/falcosecurity/falco-talon/internal/rules\"\n+\t\"github.com/falcosecurity/falco-talon/utils\"\n+)\n+\n+type failingNotifier struct {\n+\tNotifier\n+}\n+\n+func (failingNotifier) Information() models.Information {\n+\treturn models.Information{Name: \"failing\"}\n+}\n+\n+func (failingNotifier) Run(utils.LogLine) error {\n+\treturn errors.New(\"delivery failed\")\n+}\n+\n+func TestNotifyCountsFailures(t *testing.T) {\n+\tconfiguration.CreateConfiguration(\"\")\n+\tregistry := prometheus.NewRegistry()\n+\tprevious := prometheus.DefaultRegisterer\n+\tprometheus.DefaultRegisterer = registry\n+\tt.Cleanup(func() { prometheus.DefaultRegisterer = previous })\n+\tmetrics.Init()\n+\tshutdown, err := traces.SetupOTelSDK(context.Background())\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tt.Cleanup(func() { _ = shutdown(context.Background()) })\n+\n+\toriginal := defaultNotifiers\n+\tdefaultNotifiers = &Notifiers{failingNotifier{}}\n+\tt.Cleanup(func() { defaultNotifiers = original })\n+\trule := &rules.Rule{Notifiers: []string{\"failing\"}}\n+\tfor _, log := range []utils.LogLine{\n+\t\t{Message: \"action\", Status: utils.SuccessStr},\n+\t\t{Message: \"output\", OutputTarget: \"file\", Status: utils.SuccessStr},\n+\t} {\n+\t\tNotify(t.Context(), rule, &rules.Action{}, &events.Event{}, log)\n+\t}\n+\n+\tfamilies, err := registry.Gather()\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tvar failures float64\n+\tfor _, family := range families {\n+\t\tswitch family.GetName() {\n+\t\tcase \"falcosecurity_falco_talon_actions_total\", \"falcosecurity_falco_talon_outputs_total\":\n+\t\t\tt.Errorf(\"Notify incremented %s\", family.GetName())\n+\t\tcase \"falcosecurity_falco_talon_notifications_total\":\n+\t\t\tfor _, sample := range family.GetMetric() {\n+\t\t\t\tfor _, label := range sample.GetLabel() {\n+\t\t\t\t\tif label.GetName() == \"status\" && label.GetValue() == utils.FailureStr {\n+\t\t\t\t\t\tfailures += sample.GetCounter().GetValue()\n+\t\t\t\t\t}\n+\t\t\t\t}\n+\t\t\t}\n+\t\t}\n+\t}\n+\tif failures != 2 {\n+\t\tt.Errorf(\"failed notifications = %v, want 2\", failures)\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "notifiers/notifiers_test.go"
+ ]
+}

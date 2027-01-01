@@ -1,0 +1,33 @@
+{
+ "repo": "ardanlabs/malina",
+ "number": 44,
+ "url": "https://github.com/ardanlabs/malina/pull/44",
+ "title": "fix(sd): send the current native name for PredictionFlow",
+ "merged_at": "2026-12-31T19:59:13Z",
+ "files": [
+  {
+   "filename": "pkg/sd/api.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -155,8 +155,12 @@ func PredictionName(value Prediction) (string, error) {\n \treturn enumName(int32(value), predictionNames, true)\n }\n \n-// ParsePrediction converts a stable-diffusion.cpp prediction name.\n+// ParsePrediction converts a stable-diffusion.cpp prediction name. The former\n+// name sd3_flow is accepted as an alias of flow.\n func ParsePrediction(value string) (Prediction, error) {\n+\tif value == \"sd3_flow\" {\n+\t\tvalue = \"flow\"\n+\t}\n \tresult, err := parseEnum(value, predictionNames)\n \treturn Prediction(result), err\n }"
+  },
+  {
+   "filename": "pkg/sd/enum.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -8,7 +8,7 @@ import (\n const rngNames = \"std_default,cuda,cpu\"\n const sampleNames = \"euler,euler_a,heun,dpm2,dpm++2s_a,dpm++2m,dpm++2mv2,ipndm,ipndm_v,lcm,ddim_trailing,tcd,res_multistep,res_2s,er_sde,euler_cfg_pp,euler_a_cfg_pp,euler_ge,dpm++2m_sde,dpm++2m_sde_bt,lms\"\n const schedulerNames = \"discrete,karras,exponential,ays,gits,sgm_uniform,simple,smoothstep,kl_optimal,lcm,bong_tangent,ltx2,logit_normal,flux2,flux,beta,llada_image\"\n-const predictionNames = \"eps,v,edm_v,sd3_flow,flux_flow,sefi_flow,minit2i_flow,sensenova_u1_flow,flux3_flow,h3_av_flow,ming_image_flow\"\n+const predictionNames = \"eps,v,edm_v,flow,flux_flow,sefi_flow,minit2i_flow,sensenova_u1_flow,flux3_flow,h3_av_flow,ming_image_flow\"\n const previewNames = \"none,proj,tae,vae\"\n const loraNames = \"auto,merge,forward\"\n const hiresNames = \"none,latent,latent_nearest,latent_nearest_exact,latent_antialiased,latent_bicubic,latent_bicubic_antialiased,lanczos,nearest,model\""
+  },
+  {
+   "filename": "pkg/sd/options_test.go",
+   "status": "modified",
+   "additions": 49,
+   "deletions": 0,
+   "patch": "@@ -61,6 +61,12 @@ func TestEnumAdapters(t *testing.T) {\n \t\t\tt.Errorf(\"LoRA alias %q: got %v, %v, want %v\", tc.name, got, err, tc.want)\n \t\t}\n \t}\n+\tfor _, name := range []string{\"flow\", \"sd3_flow\"} {\n+\t\tgot, err := ParsePrediction(name)\n+\t\tif err != nil || got != PredictionFlow {\n+\t\t\tt.Errorf(\"prediction %q: got %v, %v, want %v\", name, got, err, PredictionFlow)\n+\t\t}\n+\t}\n }\n \n func TestOptionFieldKeysAgainstNative(t *testing.T) {\n@@ -89,6 +95,49 @@ func TestOptionFieldKeysAgainstNative(t *testing.T) {\n \t}\n }\n \n+// Every value of an enum must have a name the pinned library accepts.\n+// TestOptionFieldKeysAgainstNative only sends one value per field.\n+func TestEnumNamesAgainstNative(t *testing.T) {\n+\ttestSetup(t)\n+\tfor _, tc := range []struct {\n+\t\tpurpose string\n+\t\tkey     string\n+\t\tfirst   int32\n+\t\tlast    int32\n+\t\tvalue   func(int32) any\n+\t}{\n+\t\t{\"ctx\", \"wtype\", 0, int32(SDTypeCount), func(v int32) any { return SDType(v) }},\n+\t\t{\"ctx\", \"rng_type\", 0, int32(RngTypeCount), func(v int32) any { return RngType(v) }},\n+\t\t{\"ctx\", \"sampler_rng_type\", 0, int32(RngTypeCount), func(v int32) any { return RngType(v) }},\n+\t\t{\"ctx\", \"prediction\", 0, int32(PredictionCount), func(v int32) any { return Prediction(v) }},\n+\t\t{\"ctx\", \"lora_apply_mode\", 0, int32(LoraApplyModeCount) - 1, func(v int32) any { return LoraApplyMode(v) }},\n+\t\t{\"ctx\", \"vae_format\", int32(SDVaeFormatAuto), int32(SDVaeFormatCount) - 1, func(v int32) any { return SDVaeFormat(v) }},\n+\t\t{\"img_gen\", \"sample.method\", 0, int32(SampleMethodCount), func(v int32) any { return SampleMethod(v) }},\n+\t\t{\"img_gen\", \"sample.scheduler\", 0, int32(SchedulerCount), func(v int32) any { return Scheduler(v) }},\n+\t\t{\"img_gen\", \"control_type\", 0, int32(ControlTypeCount) - 1, func(v int32) any { return ControlType(v) }},\n+\t\t{\"img_gen\", \"cache.mode\", 0, int32(CacheSpectrum), func(v int32) any { return CacheMode(v) }},\n+\t\t{\"img_gen\", \"hires.upscaler\", 0, int32(HiresUpscalerCount) - 1, func(v int32) any { return HiresUpscaler(v) }},\n+\t} {\n+\t\tt.Run(tc.key, func(t *testing.T) {\n+\t\t\to, err := newOptions(tc.purpose)\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatal(err)\n+\t\t\t}\n+\t\t\tdefer o.free()\n+\t\t\tfor i := tc.first; i <= tc.last; i++ {\n+\t\t\t\tname, _, err := enumOption(tc.value(i))\n+\t\t\t\tif err != nil {\n+\t\t\t\t\tt.Errorf(\"value %d: %v\", i, err)\n+\t\t\t\t\tcontinue\n+\t\t\t\t}\n+\t\t\t\tif err := o.set(tc.key, name); err != nil {\n+\t\t\t\t\tt.Errorf(\"value %d (%q): %v\", i, name, err)\n+\t\t\t\t}\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n // Force every compatibility field through its actual typed setter. This catches\n // missing/incorrect key mappings, rather than merely asserting a local name table.\n func changeOptionFields(v reflect.Value) {"
+  }
+ ],
+ "test_files": [
+  "pkg/sd/options_test.go"
+ ]
+}

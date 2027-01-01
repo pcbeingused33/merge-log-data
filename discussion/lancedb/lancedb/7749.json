@@ -1,0 +1,29 @@
+{
+ "repo": "lancedb/lancedb",
+ "number": 7749,
+ "url": "https://github.com/lancedb/lancedb/pull/7749",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2027-01-01T06:35:51Z",
+   "body": "## Claude Code Review\n\nThis pull request is from a fork — automated review is disabled. A repository maintainer can comment `@claude review` to run a one-time review."
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2027-01-01T06:52:15Z",
+   "body": "❌ **Gate recommendation: request changes.**\n\nNormalizing pandas missing values before Arrow fixes the silent date corruption, and all 172 targeted regressions passed against a freshly built extension. Please prune clean vector subtrees and move the new normalization into worker preparation: ordinary rows containing a pandas `Timestamp` currently incur a large ingestion slowdown and stall concurrent operations on the event loop.\n\nThis addresses the same row-ingestion bug as [#7524](https://github.com/lancedb/lancedb/issues/7524) and overlaps the open fix in [#7525](https://github.com/lancedb/lancedb/pull/7525). The separate Function-output year-1 corruption is already tracked by [#7526](https://github.com/lancedb/lancedb/issues/7526) and [#7527](https://github.com/lancedb/lancedb/pull/7527), so that repair can remain separate.\n\n**Documentation:** Please describe the new null behavior and rejection for non-nullable columns in [Prepare the input](https://github.com/lancedb/lancedb/blob/bf300cc01f98cac0ef90032a08523c054e2eb09d/docs/web/ingestion/insert.mdx#L44-L66), including how downstream Python, Rust, TypeScript and Java readers should handle null dates. Existing stored year-1 dates remain unchanged."
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "bot",
+   "path": "python/python/lancedb/table.py",
+   "created_at": "2027-01-01T06:52:15Z",
+   "body": "An ordinary `pd.Timestamp` makes the batch-wide `_is_arrow_ready` check fail, after which this cleaner recursively visits every float in unrelated vector lists, even when the batch contains no `NaT` or `NA`. Appending 2,000 rows with 768-dimensional vectors took a median **0.453 s versus 0.103 s** with only this new cleaner disabled. The 10,000-row reproduction below stalled the event loop for **3.905 s versus 0.241 s**.\n\n[`_prepare_add_data`](https://github.com/lancedb/lancedb/blob/bf300cc01f98cac0ef90032a08523c054e2eb09d/python/python/lancedb/table.py#L2568-L2570) invokes this synchronously on the event loop, so this also delays unrelated operations sharing that loop. The cost repeats on every append and grows with all vector components. Please prune known-clean subtrees or columns and run the normalization in the existing preparation worker. Cover clean vectors beside a `Timestamp` and event-loop responsiveness in the regression tests.\n\n<details><summary>Reproducer</summary>\n\nRun with this checkout's Python environment. Both cases use the same freshly built development extension; the second disables only the newly added cleaner. Neither input contains a missing value.\n\n```python\nimport asyncio\nfrom time import perf_counter\nfrom unittest.mock import patch\nimport lancedb\nimport lancedb.table as tm\nimport pandas as pd\nimport pyarrow as pa\n\nasync def main():\n    db = await lancedb.connect_async('memory://')\n    rows = [{'at': pd.Timestamp('2024-01-02'), 'vector': [0.25] * 768}\n            for _ in range(10000)]\n    schema = pa.schema([('at', pa.timestamp('us')),\n                        ('vector', pa.list_(pa.float32(), 768))])\n    original = tm._replace_pandas_nulls\n    for name, cleaner in [('head', original), ('without_cleaner', lambda data: data)]:\n        table = await db.create_table(name, schema=schema)\n        gaps = []\n        async def probe():\n            last = perf_counter()\n            while True:\n                await asyncio.sleep(0.005)\n                now = perf_counter()\n                gaps.append(now - last)\n                last = now\n        task = asyncio.create_task(probe())\n        await asyncio.sleep(0.015)\n        with patch.object(tm, '_replace_pandas_nulls', cleaner):\n            start = perf_counter()\n            await table.add(rows)\n            elapsed = perf_counter() - start\n        await asyncio.sleep(0.015)\n        task.cancel()\n        await asyncio.gather(task, return_exceptions=True)\n        assert await table.count_rows() == len(rows)\n        print(name, 'write_seconds=', round(elapsed, 3),\n              'event_loop_gap_seconds=', round(max(gaps), 3))\n\nasyncio.run(main())\n```\n\nObserved output:\n\n```text\nhead write_seconds= 6.526 event_loop_gap_seconds= 3.905\nwithout_cleaner write_seconds= 0.874 event_loop_gap_seconds= 0.241\n```\n\n</details>"
+  }
+ ],
+ "comments": []
+}
