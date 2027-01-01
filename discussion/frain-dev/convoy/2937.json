@@ -1,0 +1,52 @@
+{
+ "repo": "frain-dev/convoy",
+ "number": 2937,
+ "url": "https://github.com/frain-dev/convoy/pull/2937",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2027-01-01T18:32:17Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "collaborator",
+   "created_at": "2027-01-01T15:20:06Z",
+   "body": "Thanks for following up on this! Could we also cover these related cases so we can close this out in one PR?\n\n- [Webhook ingestion](https://github.com/frain-dev/convoy/blob/500c5633e897f8c63c5ec3fed5c6b929fa42ec8e/api/ingest.go#L260-L264) still returns `400` on queue failure.\n- [Batch replay](https://github.com/frain-dev/convoy/blob/500c5633e897f8c63c5ec3fed5c6b929fa42ec8e/services/batch_replay_event.go#L86-L108) and [force resend](https://github.com/frain-dev/convoy/blob/500c5633e897f8c63c5ec3fed5c6b929fa42ec8e/services/force_resend_event_delivery.go#L34-L45) still return `200` when every enqueue fails.\n- [Delivery retries](https://github.com/frain-dev/convoy/blob/500c5633e897f8c63c5ec3fed5c6b929fa42ec8e/services/retry_event_delivery.go#L73-L101) mark deliveries as scheduled before enqueueing succeeds.\n- [Secret expiration](https://github.com/frain-dev/convoy/blob/500c5633e897f8c63c5ec3fed5c6b929fa42ec8e/services/expire_secret.go#L70-L75) logs the queue failure and continues.\n\nCould we add regression tests for these too, while preserving partial batch success?\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2027-01-01T16:13:19Z",
+   "body": "@mekilis All five are in this PR now, each with a regression test:\n\n- Webhook ingestion returns `500` when the event can't be queued.\n- Batch replay and force resend return `500` when nothing was queued and at least one queue write failed. If any job was queued, the response is still the `X successful, Y failed` summary with a `200` (batch replay keeps its `409` when a later page can't be loaded). Batches that only skip items, such as inactive endpoints, also keep the summary.\n- Delivery retries put the previous status back when the queue write fails. The status update stays before the write because the worker skips deliveries still marked `Success`, so a force resend picked up before the update would be dropped.\n- Secret expiration returns `500` and leaves the secrets unchanged.\n\nThe ingestion test replaces the skipped `Test_IngestEvent_WriteToQueueFailed`. It gets a `400` without the change and passes with it, along with the rest of the ingest suite.\n\nResending an invite and sending the verification email still return `400` when the email can't be queued. They are left out since they aren't event or delivery paths, but can be added here if you want.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2027-01-01T16:25:43Z",
+   "body": "Thanks for covering all five. Two remaining cases before we close this out.\n\n- Could we make the [delivery status restoration](https://github.com/frain-dev/convoy/blob/b3d48494272a4ccb0ce966d2001f39d1386d315f/services/retry_event_delivery.go#L111-L114) conditional so it doesn't overwrite a newer worker update?\n- When [enqueueing a batch retry fails](https://github.com/frain-dev/convoy/blob/b3d48494272a4ccb0ce966d2001f39d1386d315f/services/batch_retry_event_delivery.go#L78-L82), the [pending record](https://github.com/frain-dev/convoy/blob/b3d48494272a4ccb0ce966d2001f39d1386d315f/services/batch_retry_event_delivery.go#L48-L60) [still counts as active](https://github.com/frain-dev/convoy/blob/b3d48494272a4ccb0ce966d2001f39d1386d315f/internal/batch_retries/impl.go#L188-L193) and blocks subsequent retries. Could we mark it failed?\n\nCould we add regression tests for both?\n"
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2027-01-01T16:31:38Z",
+   "body": "Yes, please include [resending invites](https://github.com/frain-dev/convoy/blob/b3d48494272a4ccb0ce966d2001f39d1386d315f/services/resend_invite.go#L47-L50) and [resending verification emails](https://github.com/frain-dev/convoy/blob/b3d48494272a4ccb0ce966d2001f39d1386d315f/services/resend_user_email_verification.go#L178-L194) too, with regression tests. Let’s keep queue failure responses consistent across the API and close this out in one PR."
+  },
+  {
+   "role": "author",
+   "created_at": "2027-01-01T17:00:22Z",
+   "body": "@mekilis Both cases and the two email endpoints are in this PR now, each with a regression test:\n\n- The delivery status is only restored while it is still `Scheduled`, checked in the same `UPDATE`, so a newer worker update is kept.\n- A batch retry that can't be queued is marked as failed and no longer blocks the next one. This only applies while the record is still pending, so if the job did reach the queue, the worker's progress is kept.\n- Resending an invite or a verification email returns `500` when the email can't be queued. Registration and changing the account email send the same verification email, so they return `500` too.\n\nTwo email paths stay as they are: creating an invite still succeeds, since the invite exists and can be resent, and forgot password keeps its generic `200` so it doesn't reveal which accounts exist.\n\nOne limit: the restore checks the status only. If two force resends of the same delivery overlap and one can't be queued, it can still undo the `Scheduled` set by the other.\n\nThe two database tests pass against a local Postgres 16 server, used in place of the test container. The generated code for the two new queries matches the output of sqlc v1.30.0.\n\nThis comment was drafted with Claude Code.\n"
+  },
+  {
+   "role": "collaborator",
+   "created_at": "2027-01-01T17:56:32Z",
+   "body": "Thanks for addressing all the feedback and adding the regression tests. Really appreciate the thoroughness here.\n\nFor the remaining concurrency issue, let's make the initial transition to `Scheduled` conditional.\n\n```sql\nUPDATE convoy.event_deliveries\nSET status = 'Scheduled', updated_at = NOW()\nWHERE project_id = @project_id\n  AND id = @id\n  AND status = @previous_status\n  AND deleted_at IS NULL\nRETURNING updated_at;\n```\n\nOnly enqueue if the update returns a row. If enqueueing fails, use the returned timestamp to guard the rollback.\n\n```sql\nUPDATE convoy.event_deliveries\nSET status = @previous_status, updated_at = NOW()\nWHERE project_id = @project_id\n  AND id = @id\n  AND status = 'Scheduled'\n  AND updated_at = @scheduled_at\n  AND deleted_at IS NULL;\n```\n\nKeep the existing stale-day tracking in both queries. This should handle overlapping resends without a schema change. Please include a concurrent regression test covering this scenario too.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2027-01-01T18:15:43Z",
+   "body": "@mekilis Both updates are conditional now, as you described:\n\n- A resend moves the delivery to `Scheduled` only while it still has the status that was read, and the job is queued only if that update returns a row.\n- If queueing fails, the rollback needs the `updated_at` returned by that update, so it can't undo a newer resend or a worker update.\n\nBoth queries keep the stale-day tracking.\n\nA request that loses the race queues nothing. A single retry gets a `400`, like a retry of a delivery that is already scheduled, and a force resend counts that delivery as failed in the summary.\n\nRegression tests, against a real database:\n\n- Eight concurrent resends of one delivery: exactly one schedules it, and its rollback restores the previous status.\n- A resend whose queue write fails after a newer resend has scheduled the delivery: the newer `Scheduled` is kept.\n- Both queries flag a past day as stale.\n\nThe first two fail if the matching condition is removed from the SQL. The `internal/event_deliveries` tests pass against a local Postgres 16 server, used in place of the test container. The query code was generated with sqlc v1.30.0.\n\nThis comment was drafted with Claude Code.\n"
+  }
+ ]
+}

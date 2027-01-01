@@ -1,0 +1,68 @@
+{
+ "repo": "GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK",
+ "number": 1297,
+ "url": "https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK/pull/1297",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2027-01-01T14:05:50Z",
+   "body": "LGTM at `5112bca72153` — verified `isort` and `pyink` formatting, `1,019` judge/AI-ML unit tests, behavioral base-fail and mutation checks on `BatchEvaluator._BATCH_EVALUATION_QUERY`, exact transcript expression parity with `evaluators._AI_GENERATE_JUDGE_BATCH_QUERY_TEMPLATE`, and credential/HITL stripping (`adk_request_credential`, `hitl_credential`, `HITL_CREDENTIAL_REQUEST`, `TOOL_PAUSED`, `STATE_DELTA`) with zero leakage across NULL/scalar/non-object JSON edge cases.\n\nOptional non-blocking follow-up note: `LLM_ERROR` is still excluded from `BatchEvaluator`'s `event_type IN (...)` filter (matching `main`), so a session failing solely on a model/quota error won't surface that error line to the judge — worth considering in a separate follow-up if needed."
+  },
+  {
+   "role": "collaborator",
+   "state": "COMMENTED",
+   "submitted_at": "2027-01-01T14:17:09Z",
+   "body": "One minor non-blocking test-coverage note at `2e900d7ae1` (verified pure merge of `5112bca721` onto `a813346568`, identical diff; existing approval stands):\n\n- **Pin outer `FROM session_traces` wiring (`tests/test_judge_transcript.py:359-373`, `src/bigquery_agent_analytics/ai_ml_integration.py:1803`)**: `test_batch_evaluator_transcript_has_a_total_limit` extracts and runs the `session_traces AS (SELECT ... FROM full_traces)` CTE in isolation. The production query at `ai_ml_integration.py:1803` does select `FROM session_traces`, so this works as intended, but changing line `1803` to `FROM full_traces` would bypass the 200,000-char cap without failing `tests/test_judge_transcript.py`. Optional follow-up: assert that the outer `AI.GENERATE(...) AS gen` subquery selects `FROM session_traces` (note the sibling `test_bigquery_judge_transcript_has_a_total_limit` shares the same CTE-only pattern).\n"
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2027-01-01T15:01:40Z",
+   "body": "Looks good at `0e93bf3f04` — this cleanly closes the outer-query wiring gap from the previous review.\n\n**Verified:**\n- Only `tests/test_judge_transcript.py` changed (`+16/-8`, `0` production file changes from `2e900d7ae1`).\n- `_total_limit_sql` (`tests/test_judge_transcript.py:359-370`) fails as expected when replacing `FROM session_traces` with `FROM full_traces` in `BatchEvaluator` (`src/bigquery_agent_analytics/ai_ml_integration.py:1803`) or either `LLMAsJudge` template (`src/bigquery_agent_analytics/evaluators.py:588`, `:759`), whereas the previous revision passed.\n- `isort --check-only`, `pyink --check`, and `pytest` pass (`41` passed in `tests/test_judge_transcript.py`, `221` passed including `tests/test_ai_ml_integration.py`).\n\n**Optional nit (non-blocking):**\n- `tests/test_judge_transcript.py:361-370`: standalone `from full_traces` already fails closed (`[] != [\"session_traces\"]`), but `re.findall(r\"FROM (\\w+_traces)\", query[cte.end() :])` would still accept an outer query that also references `full_traces` via `JOIN` or comma-join alongside `FROM session_traces` (or a `-- FROM session_traces` comment above a lowercase `from full_traces`), and `cte.end()` raises `AttributeError` rather than `AssertionError` if `cte` is `None`. Also, the non-greedy `SELECT.*?FROM full_traces\\s*\\)` would truncate at an inner `)` if `session_traces` ever wrapped a `FROM full_traces` subquery. Fine as-is for the current static templates.\n"
+  },
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2027-01-01T16:39:29Z",
+   "body": "Thanks for adding the tool calls, results and replies to the BatchEvaluator transcript. There's one regression to fix before this goes in.\n\n**A single event without a session ID discards the whole batch.** In `src/bigquery_agent_analytics/ai_ml_integration.py:1758-1773`, the `full_traces` filter now includes `LLM_RESPONSE`, `AGENT_RESPONSE`, `A2A_INTERACTION` and `TOOL_ERROR`, but doesn't exclude rows where `session_id` is null. The standalone logger can write such rows, and the schema allows them. At line 1917, `row.get(\"session_id\", \"unknown\")` returns `None` for that group, the result validation fails, and `BatchEvaluator` returns `[]`, losing the evaluations for every valid session after inference has already run.\n\nTo fix it, add `AND session_id IS NOT NULL` to the `full_traces` source filter at line 1758, before grouping, limiting and inference, as the behaviour-anomaly query in the same file does. Please add a regression test with a valid session and a null-session event for each of those event types.\n\nA couple of minor notes that don't need to hold this up: A2A messages whose reply text is only in `attributes.a2a_metadata` still show up as empty lines via `src/bigquery_agent_analytics/evaluators.py:505`, and a transcript longer than 200,000 characters can lose its final reply."
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2027-01-01T17:59:43Z",
+   "body": "Looks good at `24cd47676c` — adding `AND session_id IS NOT NULL` in `full_traces` (`src/bigquery_agent_analytics/ai_ml_integration.py:1761`) filters out `NULL`-session events before `GROUP BY session_id`, `HAVING LENGTH(trace_text) > 10`, `LIMIT @limit`, and `AI.GENERATE`, matching `AnomalyDetector._DETECT_BEHAVIOR_ANOMALIES_QUERY` (`ai_ml_integration.py:1223`) and preventing a single `NULL`-session row from triggering a Pydantic `ValidationError` that drops the whole batch.\n\n**Verified:**\n- `isort --check --diff` and `pyink --check --diff --config pyproject.toml` pass on both touched Python files.\n- `2,393` passed across `23` affected test files (including all `45` tests in `tests/test_judge_transcript.py` and `180` in `tests/test_ai_ml_integration.py`).\n- All `4` parametrized `test_batch_evaluator_skips_events_without_a_session` cases fail on `2b8925ac7b07` with the expected `ValidationError` (`[] == ['s1']`), and `CHANGELOG.md:311-313` matches the runtime behavior.\n\n**Optional non-blocking notes:**\n- `tests/test_judge_transcript.py:365-378`: adding `assert where is not None` gives an explicit assertion if the query shape changes later.\n- `src/bigquery_agent_analytics/ai_ml_integration.py:1918`: `row.get(\"session_id\") or \"unknown\"` would match `detect_behavior_anomalies` (`:1691`) if a non-SQL caller ever passes `{\"session_id\": None}` directly.\n\nUpdating the branch with `main` next and approving the workflow runs once they appear.\n"
+  },
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2027-01-01T18:42:38Z",
+   "body": "Thanks, the filter for events without a session ID fixes the previous problem. There's another regression to fix before this goes in.\n\n**BatchEvaluator returns no scores for tables without an attributes column.** At `src/bigquery_agent_analytics/ai_ml_integration.py:1752`, the query now uses `_JUDGE_EVENT_TEXT_SQL`, which reads `attributes` (`src/bigquery_agent_analytics/evaluators.py:491`). Users can create a table with the documented `payload_column_denylist=[\"attributes\"]` while keeping `content`. On those tables the query previously returned scores; now it fails because the column doesn't exist, and the error handler returns an empty list.\n\nTo fix this, detect whether the `attributes` column is missing and, if so, render the SQL without that reference. Keep the credential checks, and show only the tool name when the available data can't rule out a credential request. Please add a test in `tests/test_judge_transcript.py` covering tables both with and without the column."
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2027-01-01T19:38:14Z",
+   "body": "Looks good at `4ac4e8598bf1` — inspecting the table schema via a 0-byte dry run on `BadRequest` avoids brittle error-string matching, handles wildcard `table_id`s, keeps the retry strictly bounded to one attempt, and fails closed across all `TOOL_*` events when `attributes` is absent while preserving the credential checks (`HITL_CREDENTIAL_REQUEST*`, `adk_request_credential`). Verified both primary and no-`attributes` queries against GoogleSQL with native `JSON` columns, confirmed `1,124` targeted AI-ML/evaluator tests pass, `isort`/`pyink` are clean, and the new regression test fails cleanly on `a4d3146b4aa2`.\n\nTwo optional non-blocking follow-up notes (no change required to land):\n- **Reused `QueryJobConfig` on retry (`src/bigquery_agent_analytics/ai_ml_integration.py:1901-1940`)**: Passing the same `job_config` instance to both the primary query and the fallback retry causes `LabeledBigQueryClient` (which mutates `job_config.labels` in place on the first call) to emit a `Caller set reserved SDK label keys ...` warning on the retry. Building a fresh `QueryJobConfig` per attempt avoids that warning.\n- **Defensive `_has_attributes` checks (`src/bigquery_agent_analytics/ai_ml_integration.py:1885`)**: Guarding `if job.schema is None: return True` (since `QueryJob.schema` is `Optional[List[SchemaField]]`) and comparing `column.name.lower() == \"attributes\"` avoids a `TypeError` masking the original `BadRequest` when schema metadata is absent and handles uppercase `ATTRIBUTES` columns cleanly.\n- *(Nit)*: `SELECT *` in the dry run checks fine-grained policy tags on unread columns like `user_id` if any exist, and asserting the dry-run `WHERE timestamp >` filter and `sdk_feature == \"ai-ml\"` label in `_events_table_client` would pin both contracts in tests.\n"
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2027-01-01T14:27:55Z",
+   "body": "Added in 0e93bf3f04. Both total-limit tests now also check that the rest of the query reads `session_traces`, so this covers `BatchEvaluator` and the two `LLMAsJudge` templates.\n\nChanging that `FROM` to `full_traces` in any of the three queries now fails its test; before, all three changes passed. The commit only touches `tests/test_judge_transcript.py`.\n\n`LLM_ERROR` is unchanged here, as you suggested.\n\n_This reply was drafted with AI assistance (Claude)._\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2027-01-01T17:02:24Z",
+   "body": "Fixed in 24cd47676c. `full_traces` now has `AND session_id IS NOT NULL` in its source filter, before the grouping, the limit and the model call.\n\nThe new test runs that filter on a session and a null-session event, once each for `LLM_RESPONSE`, `AGENT_RESPONSE`, `A2A_INTERACTION` and `TOOL_ERROR`, and passes the remaining sessions to `BatchEvaluator`. Without the fix, all four cases return `[]`; with it, they return the valid session. The filter runs in SQLite, not on real BigQuery.\n\nThe `LLMAsJudge` queries have the same gap on `main`. There, a null-session group makes both BigQuery judges fail validation after they have run, and `Client.evaluate` falls back to the Gemini API. I left that out of this PR and can send it separately if you'd like.\n\nThe two minor notes are unchanged here.\n\n_This reply was drafted with AI assistance (Claude)._\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2027-01-01T19:12:06Z",
+   "body": "Fixed in 4ac4e8598b. `BatchEvaluator` now scores sessions on tables without the `attributes` column.\n\nWhen BigQuery rejects the query, a dry run reads the table's schema. If `attributes` is missing, the query runs again without that reference; otherwise the error is handled as before. Tables that have the column get the same query as before, with no extra request. I used a dry run so that it also covers a wildcard `table_id`.\n\nWithout the column the pause kind is unknown, so every tool event (`TOOL_STARTING`, `TOOL_COMPLETED`, `TOOL_ERROR`, `TOOL_PAUSED`) shows only the tool's name, without arguments, result or error. The checks on the credential event types and on `adk_request_credential` are unchanged.\n\nThe `LLMAsJudge` queries use the same expression and are unchanged: they already read `attributes` to pick the final answer before #1288.\n\nThe new test in `tests/test_judge_transcript.py` covers tables with and without the column, and checks that no credential reaches the transcript in either. Without the fix, the case without the column returns `[]`. The transcript SQL runs in SQLite with a mocked BigQuery client, not on real BigQuery.\n\n_This reply was drafted with AI assistance (Claude)._\n"
+  }
+ ]
+}

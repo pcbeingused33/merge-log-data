@@ -1,0 +1,26 @@
+{
+ "repo": "ever-co/gauzy-plugins-plane",
+ "number": 322,
+ "url": "https://github.com/ever-co/gauzy-plugins-plane/pull/322",
+ "title": "fix(favorites): return the project of favorite cycles and views",
+ "merged_at": "2027-01-01T14:03:10Z",
+ "files": [
+  {
+   "filename": "packages/plugin-plane/src/modules/user-favorites/user-favorites.service.project-id.spec.ts",
+   "status": "added",
+   "additions": 103,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,103 @@\n+import {\n+\tBaseEntityEnum,\n+\tFavoriteEntityTypeEnum\n+} from '@ever-gauzy/plugin-integration-plane-models';\n+import { CyclesService } from '../cycles/cycles.service';\n+import { ProjectModuleService } from '../project-module/project-module.service';\n+import { IssueViewService } from '../views/view.service';\n+import { UserFavoritesService } from './user-favorites.service';\n+\n+jest.mock('uuid', () => ({ v4: () => '00000000-0000-4000-8000-000000000000' }));\n+jest.mock('../../config/credentials', () => ({\n+\t...jest.requireActual('../../config/credentials'),\n+\tcurrentEmployeeId: () => 'employee',\n+\tcurrentTenantId: () => 'tenant',\n+\tgetCurrentOrganizationSlug: () => 'organization',\n+\tgetCurrentTenantId: () => 'tenant'\n+}));\n+\n+const PROJECT_ID = '11111111-1111-4111-8111-111111111111';\n+\n+/** Gauzy stand-in: every entity comes back as the stored row, with its project in the `projectId` column. */\n+function setup(entity: BaseEntityEnum, row: Record<string, any>) {\n+\tconst withGauzy = (prototype: object, path: string, data: any): any => {\n+\t\tconst service = Object.create(prototype);\n+\t\tservice.path = path;\n+\t\tservice.apiFetch = async () => ({ data });\n+\t\tObject.defineProperty(service, 'logger', {\n+\t\t\tvalue: { error: () => undefined }\n+\t\t});\n+\t\treturn service;\n+\t};\n+\tconst service = withGauzy(UserFavoritesService.prototype, '/favorite', {\n+\t\titems: [{ id: 'favorite', entity, entityId: row.id }],\n+\t\ttotal: 1\n+\t});\n+\tservice._cycleService = withGauzy(\n+\t\tCyclesService.prototype,\n+\t\t'/organization-sprint',\n+\t\trow\n+\t);\n+\tservice._issueViewService = withGauzy(\n+\t\tIssueViewService.prototype,\n+\t\t'/task-views',\n+\t\trow\n+\t);\n+\tservice._projectModuleService = withGauzy(\n+\t\tProjectModuleService.prototype,\n+\t\t'/organization-project-modules',\n+\t\trow\n+\t);\n+\tservice._projectService = { getProject: async () => row };\n+\treturn service as UserFavoritesService;\n+}\n+\n+describe('UserFavoritesService.findEmployeeFavorites', () => {\n+\tit.each([\n+\t\t[FavoriteEntityTypeEnum.CYCLE, BaseEntityEnum.OrganizationSprint],\n+\t\t[FavoriteEntityTypeEnum.VIEW, BaseEntityEnum.TaskView],\n+\t\t[\n+\t\t\tFavoriteEntityTypeEnum.MODULE,\n+\t\t\tBaseEntityEnum.OrganizationProjectModule\n+\t\t]\n+\t])('returns the project of a favorite %s', async (type, entity) => {\n+\t\tconst service = setup(entity, {\n+\t\t\tid: 'entity',\n+\t\t\tname: 'Entity',\n+\t\t\tprojectId: PROJECT_ID\n+\t\t});\n+\n+\t\tconst [favorite] = await service.findEmployeeFavorites();\n+\n+\t\texpect(favorite).toMatchObject({\n+\t\t\tentity_type: type,\n+\t\t\tentity_identifier: 'entity',\n+\t\t\tentity_data: { name: 'Entity', project_id: PROJECT_ID },\n+\t\t\tproject_id: PROJECT_ID\n+\t\t});\n+\t});\n+\n+\tit('uses the id of a favorite project as its project', async () => {\n+\t\tconst service = setup(BaseEntityEnum.OrganizationProject, {\n+\t\t\tid: PROJECT_ID,\n+\t\t\tname: 'Project'\n+\t\t});\n+\n+\t\tconst [favorite] = await service.findEmployeeFavorites();\n+\n+\t\texpect(favorite.project_id).toBe(PROJECT_ID);\n+\t});\n+\n+\tit('keeps a workspace view without a project', async () => {\n+\t\tconst service = setup(BaseEntityEnum.TaskView, {\n+\t\t\tid: 'entity',\n+\t\t\tname: 'Workspace view',\n+\t\t\tprojectId: null\n+\t\t});\n+\n+\t\tconst [favorite] = await service.findEmployeeFavorites();\n+\n+\t\texpect(favorite.project_id).toBeNull();\n+\t\texpect(favorite.entity_data.project_id).toBeNull();\n+\t});\n+});"
+  },
+  {
+   "filename": "packages/plugin-plane/src/modules/user-favorites/user-favorites.service.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 1,
+   "patch": "@@ -178,10 +178,13 @@ export class UserFavoritesService extends ApiFetchService {\n \t\t\t\t\t}\n \t\t\t\t\treturn favoriteTransformer(favorite, {\n \t\t\t\t\t\t...entityData,\n+\t\t\t\t\t\t// Cycles and views are raw Gauzy entities, modules are already transformed\n \t\t\t\t\t\tprojectId:\n \t\t\t\t\t\t\tentityType === FavoriteEntityTypeEnum.PROJECT\n \t\t\t\t\t\t\t\t? entityData.id\n-\t\t\t\t\t\t\t\t: entityData?.project_id || null\n+\t\t\t\t\t\t\t\t: entityData?.project_id ||\n+\t\t\t\t\t\t\t\t\tentityData?.projectId ||\n+\t\t\t\t\t\t\t\t\tnull\n \t\t\t\t\t});\n \t\t\t\t})\n \t\t\t);"
+  }
+ ],
+ "test_files": [
+  "packages/plugin-plane/src/modules/user-favorites/user-favorites.service.project-id.spec.ts"
+ ]
+}

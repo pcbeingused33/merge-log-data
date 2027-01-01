@@ -1,0 +1,33 @@
+{
+ "repo": "ever-co/gauzy-plugins-plane",
+ "number": 320,
+ "url": "https://github.com/ever-co/gauzy-plugins-plane/pull/320",
+ "title": "fix(plugin-plane): return user mention objects and avatar URLs in entitySearch",
+ "merged_at": "2027-01-01T10:28:08Z",
+ "files": [
+  {
+   "filename": "packages/plugin-plane/src/modules/project/project.service.ts",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 2,
+   "patch": "@@ -226,7 +226,11 @@ export class ProjectService extends ApiFetchService {\n \t * @returns - A promise that resolves after getting the project\n \t * @memberof ProjectService\n \t */\n-\tasync getProject(id: ID, relations?: string[]): Promise<IProject> {\n+\tasync getProject(\n+\t\tid: ID,\n+\t\trelations?: string[],\n+\t\tmemberReturnType: 'ids' | 'objects' = 'ids'\n+\t): Promise<IProject> {\n \t\ttry {\n \t\t\t// ever-gauzy fork: the `tasks` relation was only loaded to count them (`total_issues`), and loading every\n \t\t\t// task of a big project is expensive, so count them instead\n@@ -256,7 +260,8 @@ export class ProjectService extends ApiFetchService {\n \n \t\t\tconst response = getProjectsResponse(\n \t\t\t\t[project],\n-\t\t\t\tfavoriteIds\n+\t\t\t\tfavoriteIds,\n+\t\t\t\tmemberReturnType\n \t\t\t)[0] as IProject;\n \n \t\t\tif (totalIssues !== undefined) {"
+  },
+  {
+   "filename": "packages/plugin-plane/src/modules/workspace/workspace.service.entity-search.spec.ts",
+   "status": "added",
+   "additions": 139,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,139 @@\n+/// <reference types=\"jest\" />\n+jest.mock('uuid', () => ({\n+\tv4: () => '00000000-0000-4000-8000-000000000000',\n+\tvalidate: () => true\n+}));\n+import 'reflect-metadata';\n+import { ProjectService } from '../project/project.service';\n+import { WorkspaceService } from './workspace.service';\n+\n+describe('WorkspaceService.entitySearch', () => {\n+\tconst rawProject = {\n+\t\tid: 'proj-1',\n+\t\tname: 'Project 1',\n+\t\torganizationId: 'org-1',\n+\t\tmembers: [\n+\t\t\t{\n+\t\t\t\temployeeId: 'emp-1',\n+\t\t\t\temployee: {\n+\t\t\t\t\tfullName: 'Alice Doe',\n+\t\t\t\t\tuser: { imageUrl: 'https://cdn.example.com/alice.png' }\n+\t\t\t\t}\n+\t\t\t},\n+\t\t\t{\n+\t\t\t\temployeeId: 'emp-2',\n+\t\t\t\temployee: {\n+\t\t\t\t\tfullName: 'Bob Smith',\n+\t\t\t\t\tuser: {}\n+\t\t\t\t}\n+\t\t\t}\n+\t\t]\n+\t};\n+\n+\tfunction createServices(projects = [rawProject]) {\n+\t\tconst projectService = Object.create(\n+\t\t\tProjectService.prototype\n+\t\t) as ProjectService;\n+\t\tObject.defineProperty(projectService, 'logger', {\n+\t\t\tvalue: { error: () => undefined, warn: () => undefined }\n+\t\t});\n+\t\tObject.assign(projectService, {\n+\t\t\tgetExternalProject: jest.fn(async (id: string) =>\n+\t\t\t\tprojects.find((p) => p.id === id)\n+\t\t\t),\n+\t\t\tgetExternalProjects: jest.fn(async () => projects),\n+\t\t\t_userFavoriteService: {\n+\t\t\t\tfindEmployeeFavoriteEntityIds: jest.fn(async () => [])\n+\t\t\t}\n+\t\t});\n+\n+\t\tconst workspaceService = Object.create(\n+\t\t\tWorkspaceService.prototype\n+\t\t) as WorkspaceService;\n+\t\tObject.assign(workspaceService, {\n+\t\t\t_projectService: projectService,\n+\t\t\thandleApiError: (err: unknown) => {\n+\t\t\t\tthrow err;\n+\t\t\t}\n+\t\t});\n+\n+\t\treturn { workspaceService, projectService };\n+\t}\n+\n+\tit('returns user_mention objects with avatar URLs when project_id is provided', async () => {\n+\t\tconst { workspaceService } = createServices();\n+\n+\t\tconst result = await workspaceService.entitySearch({\n+\t\t\tproject_id: 'proj-1',\n+\t\t\tquery_type: 'user_mention'\n+\t\t} as any);\n+\n+\t\texpect(result).toEqual({\n+\t\t\tuser_mention: [\n+\t\t\t\t{\n+\t\t\t\t\tmember__display_name: 'Alice Doe',\n+\t\t\t\t\tmember__id: 'emp-1',\n+\t\t\t\t\tmember__avatar_url: 'https://cdn.example.com/alice.png'\n+\t\t\t\t},\n+\t\t\t\t{\n+\t\t\t\t\tmember__display_name: 'Bob Smith',\n+\t\t\t\t\tmember__id: 'emp-2',\n+\t\t\t\t\tmember__avatar_url: null\n+\t\t\t\t}\n+\t\t\t]\n+\t\t});\n+\t});\n+\n+\tit('preserves member__avatar_url when searching without project_id', async () => {\n+\t\tconst { workspaceService } = createServices();\n+\n+\t\tconst result = await workspaceService.entitySearch({\n+\t\t\tquery_type: 'user_mention'\n+\t\t} as any);\n+\n+\t\texpect(result).toEqual({\n+\t\t\tuser_mention: [\n+\t\t\t\t{\n+\t\t\t\t\tmember__display_name: 'Alice Doe',\n+\t\t\t\t\tmember__id: 'emp-1',\n+\t\t\t\t\tmember__avatar_url: 'https://cdn.example.com/alice.png'\n+\t\t\t\t},\n+\t\t\t\t{\n+\t\t\t\t\tmember__display_name: 'Bob Smith',\n+\t\t\t\t\tmember__id: 'emp-2',\n+\t\t\t\t\tmember__avatar_url: null\n+\t\t\t\t}\n+\t\t\t]\n+\t\t});\n+\t});\n+\n+\tit('keeps ProjectService.getProject defaulting to member IDs when memberReturnType is omitted', async () => {\n+\t\tconst { projectService } = createServices();\n+\n+\t\tconst project = await projectService.getProject('proj-1', [\n+\t\t\t'members.employee.user'\n+\t\t]);\n+\n+\t\texpect(project.members).toEqual(['emp-1', 'emp-2']);\n+\t});\n+\n+\tit('returns empty user_mention when project has no members or query_type is not user_mention', async () => {\n+\t\tconst { workspaceService } = createServices([\n+\t\t\t{ ...rawProject, members: [] }\n+\t\t]);\n+\n+\t\texpect(\n+\t\t\tawait workspaceService.entitySearch({\n+\t\t\t\tproject_id: 'proj-1',\n+\t\t\t\tquery_type: 'user_mention'\n+\t\t\t} as any)\n+\t\t).toEqual({ user_mention: [] });\n+\n+\t\texpect(\n+\t\t\tawait workspaceService.entitySearch({\n+\t\t\t\tproject_id: 'proj-1',\n+\t\t\t\tquery_type: 'other'\n+\t\t\t} as any)\n+\t\t).toEqual({ user_mention: [] });\n+\t});\n+});"
+  },
+  {
+   "filename": "packages/plugin-plane/src/modules/workspace/workspace.service.ts",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 3,
+   "patch": "@@ -1575,7 +1575,8 @@ export class WorkspaceService extends ApiFetchService {\n \t\t\t\tif (isNotEmpty(project_id)) {\n \t\t\t\t\tconst project = await this._projectService.getProject(\n \t\t\t\t\t\tproject_id!,\n-\t\t\t\t\t\t['members.employee.user']\n+\t\t\t\t\t\t['members.employee.user'],\n+\t\t\t\t\t\t'objects'\n \t\t\t\t\t);\n \t\t\t\t\tmembers = project.members || [];\n \t\t\t\t} else {\n@@ -1599,11 +1600,11 @@ export class WorkspaceService extends ApiFetchService {\n \t\t\t\t\t\t({\n \t\t\t\t\t\t\tmember__display_name,\n \t\t\t\t\t\t\tmember__id,\n-\t\t\t\t\t\t\tmember__avatar\n+\t\t\t\t\t\t\tmember__avatar_url\n \t\t\t\t\t\t}) => ({\n \t\t\t\t\t\t\tmember__display_name,\n \t\t\t\t\t\t\tmember__id,\n-\t\t\t\t\t\t\tmember__avatar_url: member__avatar\n+\t\t\t\t\t\t\tmember__avatar_url\n \t\t\t\t\t\t})\n \t\t\t\t\t)\n \t\t\t};"
+  }
+ ],
+ "test_files": [
+  "packages/plugin-plane/src/modules/workspace/workspace.service.entity-search.spec.ts"
+ ]
+}

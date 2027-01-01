@@ -1,0 +1,40 @@
+{
+ "repo": "GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK",
+ "number": 1298,
+ "url": "https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK/pull/1298",
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2027-01-01T14:30:17Z",
+   "body": "LGTM at `a21c498f8298` — verified `isort` and `pyink` formatting across all touched Python files, `355` targeted tests + sibling feedback/insights/evaluator suites, GoogleSQL validity and `NULL` ordering across all 10 modified queries (`BatchEvaluator`, `BigFramesEvaluator`, `feedback`, and `insights`), behavioral base-fail assertions against `a81334656893`, and mutation checks across every added `ORDER BY` / tiebreaker clause.\n\nOptional non-blocking follow-up note: the 5 ungrouped `USER_MESSAGE_RECEIVED` queries in `src/bigquery_agent_analytics/feedback.py` (`:106`, `:150`, `:212`, `:380`, `:419`) still tie if two rows share the same `(timestamp, session_id)` (or `session_id IS NULL`) at `@trace_limit`, which could split paired `drift_detection` jobs; appending `, question` (`ORDER BY timestamp DESC, session_id, question`) would break that tie cleanly in a follow-up."
+  },
+  {
+   "role": "collaborator",
+   "state": "COMMENTED",
+   "submitted_at": "2027-01-01T15:16:50Z",
+   "body": "Two minor non-blocking test-hardening follow-ups at `79538ac4c3` (deduplicated against the existing approval at this commit; no blocking issues found — all 10 modified queries are valid GoogleSQL, `isort`/`pyink` pass, `361 passed, 4 skipped` on the 4 touched test files, `4,494 passed, 6 skipped` across 49 related test files, `13/13` new/updated checks fail on base, and `41/45` targeted SQL mutations are killed):\n\n1. **P2 (non-blocking) — Tighten `ORDER BY` assertions in `tests/test_bigframes_evaluator.py` (`:563-564`, `:1013-1014`, `:1063`):**\n   - `test_evaluate_query_filters_days_and_uses_content_fallbacks` (`:563-564`) and `test_extract_facets_orders_and_does_not_limit_explicit_ids` (`:1063`) use substring `in` checks (`\"ORDER BY MAX(timestamp) DESC, session_id\" in query` and `\"LIMIT 12\" in query`), which let `session_id DESC` (3 of the 4 surviving mutants) and `LIMIT` placed before `ORDER BY` pass.\n   - `test_extract_facets_no_session_ids` (`:1013-1014`) exercises the `session_ids=None` branch that actually appends `LIMIT {max_sessions}`, but does not assert `ORDER BY` or `LIMIT` (so omitting `ORDER BY` when `session_ids is None` survives).\n   - **Optional fix:**\n     - `:563-564`: `assert query.endswith(\"ORDER BY MAX(timestamp) DESC, session_id LIMIT 12\")`\n     - `:1014`: `assert call_args.endswith(\"ORDER BY MAX(timestamp) DESC, session_id LIMIT 25\")`\n     - `:1063`: `assert query.rstrip().endswith(\"ORDER BY MAX(timestamp) DESC, session_id\")`\n\n2. **nit — `tests/test_sdk_feedback.py:209, 215`:**\n   - `production.split(\"FROM (\", 1)` at `:209` raises `ValueError` instead of `AssertionError` if the subquery is ever removed (adding `assert \"FROM (\" in production` gives a clearer failure).\n   - `sqlite3.connect(\":memory:\", check_same_thread=False)` at `:215` is not wrapped in `contextlib.closing` / `try...finally`.\n"
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2027-01-01T16:43:16Z",
+   "body": "Looks good on `375721e98cf4` — the follow-up items are cleanly addressed:\n\n- **Tiebreaker (`358c91c2`):** `ORDER BY timestamp DESC, session_id, question` is applied across all five `USER_MESSAGE_RECEIVED` queries in `src/bigquery_agent_analytics/feedback.py` (`:106`, `:150`, `:212`, `:384`, `:423`), matching the updated `CHANGELOG.md` wording. Each subquery mixes `FROM` columns (`timestamp`, `session_id`) with the `SELECT` alias `question` (`JSON_EXTRACT_SCALAR(content, '$.text_summary')`, evaluated once in the projection), keeping the `@trace_limit` output multiset deterministic and keeping `LIMIT @trace_limit` inside the `AI.EMBED` subquery.\n- **Test tightening (`358c91c2`, `375721e9`):** `tests/test_sdk_feedback.py` wraps the SQLite connection in `contextlib.closing`, asserts `FROM (` in the `production` CTE, and adds a same-session tied row (`s3`, `\"tie, same session\"`, timestamp `2`); `tests/test_bigframes_evaluator.py` tightens `:563` and `:1065` and adds `:1014-1016` as `endswith(...)` assertions. No assertions were weakened.\n- **Verification:** `isort --check` and `pyink --check` exit `0`; `361` passed (`4` skipped without optional `bigframes`) across the four modified test files (`2,896` passed combined across 33 affected test files); `6` tests fail against `82cb656da6b3` and `14` against `6fad6642b1ef`.\n"
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2027-01-01T18:39:42Z",
+   "body": "Looks good to me. The queries now consistently read the most recent questions and sessions, and the tie-breakers make those selections repeatable.\n\nA couple of minor notes, neither of which needs to hold this up: the examples shown for a semantic category can still vary between runs because the outer grouping queries in `feedback.py` don't order their results, and `new_questions` now keeps the oldest spelling of a question that differs only in capitalization. Using `setdefault` there would keep the newest one. It would also be worth running the embedding queries on real BigQuery before release."
+  }
+ ],
+ "review_comments": [],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2027-01-01T16:13:04Z",
+   "body": "All three notes are in, as two commits on top of `82cb656`:\n\n- `358c91c`: the five `USER_MESSAGE_RECEIVED` queries now end in `ORDER BY timestamp DESC, session_id, question`. It is here rather than in a follow-up because it is the same clause. The SQLite drift test has a new pair of questions that share a timestamp and session. The same commit asserts that the subquery is there before splitting on it, and closes the SQLite connection with `contextlib.closing`.\n- `375721e`: the three BigFrames tests check the end of the query with `endswith`, and `test_extract_facets_no_session_ids` now covers `ORDER BY` and `LIMIT 25`.\n\nChecked against four mutations: `session_id DESC` in each BigFrames query, `LIMIT` before `ORDER BY` in `evaluate_sessions`, and no `ORDER BY` when `session_ids` is `None`. The old BigFrames tests passed with each of them, and the new ones fail.\n\nThe production change is only the extra `question` key. As before, the queries have not been run on real BigQuery.\n\n_This reply was drafted with AI assistance (Claude)._\n"
+  }
+ ]
+}

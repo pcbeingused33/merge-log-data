@@ -1,0 +1,48 @@
+{
+ "repo": "symfony/webpack-encore",
+ "number": 1591,
+ "url": "https://github.com/symfony/webpack-encore/pull/1591",
+ "title": "Fix query strings with dots breaking file extension detection",
+ "merged_at": "2027-01-01T16:09:38Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -3,6 +3,7 @@\n ## 7.3.0\n \n - Add support for `webpack-cli` ^8.0.0 (requires `webpack` ^5.112.0, and `webpack-dev-server` ^6.2.0 if you use the dev server)\n+- Fix file extensions not being recognized when the query string of `configureFilenames()` contains a dot\n \n ## 7.2.1\n "
+  },
+  {
+   "filename": "lib/webpack/delete-unused-entries-js-plugin.ts",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 2,
+   "patch": "@@ -29,7 +29,8 @@ export default class DeleteUnusedEntriesJSPlugin {\n \n                 // look for main files to delete first\n                 for (const filename of Array.from(chunk.files)) {\n-                    if (/\\.js?(\\?[^.]*)?$/.test(filename)) {\n+                    const filenameWithoutQuery = filename.split('?')[0]!;\n+                    if (/\\.js$/.test(filenameWithoutQuery)) {\n                         removedFiles.push(filename);\n                         // remove the output file\n                         compilation.deleteAsset(filename);\n@@ -38,9 +39,14 @@ export default class DeleteUnusedEntriesJSPlugin {\n                     }\n                 }\n \n+                const expectedSourceMaps = new Set(\n+                    removedFiles.map((name) => `${name.split('?')[0]}.map`)\n+                );\n+\n                 // then also look in auxiliary files for source maps\n                 for (const filename of Array.from(chunk.auxiliaryFiles)) {\n-                    if (removedFiles.map((name) => `${name}.map`).includes(`${filename}`)) {\n+                    const filenameWithoutQuery = filename.split('?')[0]!;\n+                    if (expectedSourceMaps.has(filenameWithoutQuery)) {\n                         removedFiles.push(filename);\n                         // remove the output file\n                         compilation.deleteAsset(filename);"
+  },
+  {
+   "filename": "lib/webpack/entry-points-plugin.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -24,7 +24,7 @@ interface EntryPointsManifest {\n  * Return the file extension from a filename, without the leading dot and without the query string (if any).\n  */\n function getFileExtension(filename: string): string {\n-    return path.extname(filename).slice(1).split('?')[0]!;\n+    return path.extname(filename.split('?')[0]!).slice(1);\n }\n \n export class EntryPointsPlugin {"
+  },
+  {
+   "filename": "test/webpack/delete-unused-entries-js-plugin.js",
+   "status": "added",
+   "additions": 84,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,84 @@\n+/*\n+ * This file is part of the Symfony Webpack Encore package.\n+ *\n+ * (c) Fabien Potencier <fabien@symfony.com>\n+ *\n+ * For the full copyright and license information, please view the LICENSE\n+ * file that was distributed with this source code.\n+ */\n+\n+import { describe, it, expect, vi } from 'vitest';\n+\n+import DeleteUnusedEntriesJSPlugin from '../../lib/webpack/delete-unused-entries-js-plugin.ts';\n+\n+function runPlugin(entriesToDelete, chunks) {\n+    const plugin = new DeleteUnusedEntriesJSPlugin(entriesToDelete);\n+    const deletedAssets = [];\n+\n+    const compilation = {\n+        chunks,\n+        deleteAsset: vi.fn((filename) => {\n+            deletedAssets.push(filename);\n+        }),\n+        hooks: {\n+            additionalAssets: {\n+                tap: (_name, cb) => cb(),\n+            },\n+        },\n+    };\n+\n+    const compiler = {\n+        hooks: {\n+            compilation: {\n+                tap: (_name, cb) => cb(compilation),\n+            },\n+        },\n+    };\n+\n+    plugin.apply(compiler);\n+\n+    return deletedAssets;\n+}\n+\n+describe('DeleteUnusedEntriesJSPlugin', function () {\n+    it('deletes unused JS files for style entries without query strings', function () {\n+        const chunk = {\n+            name: 'styles',\n+            files: new Set(['styles.js', 'styles.css']),\n+            auxiliaryFiles: new Set(['styles.js.map', 'styles.css.map']),\n+        };\n+\n+        const deletedAssets = runPlugin(['styles'], [chunk]);\n+\n+        expect(deletedAssets).toEqual(['styles.js', 'styles.js.map']);\n+        expect(Array.from(chunk.files)).toEqual(['styles.css']);\n+        expect(Array.from(chunk.auxiliaryFiles)).toEqual(['styles.css.map']);\n+    });\n+\n+    it('deletes unused JS files and source maps when query strings contain dots', function () {\n+        const chunk = {\n+            name: 'styles',\n+            files: new Set(['styles.js?v=1.2.3', 'styles.css?v=1.2.3']),\n+            auxiliaryFiles: new Set(['styles.js.map?v=1.2.3', 'styles.css.map?v=1.2.3']),\n+        };\n+\n+        const deletedAssets = runPlugin(['styles'], [chunk]);\n+\n+        expect(deletedAssets).toEqual(['styles.js?v=1.2.3', 'styles.js.map?v=1.2.3']);\n+        expect(Array.from(chunk.files)).toEqual(['styles.css?v=1.2.3']);\n+        expect(Array.from(chunk.auxiliaryFiles)).toEqual(['styles.css.map?v=1.2.3']);\n+    });\n+\n+    it('does not treat a CSS file with .js in its query string as a JS file', function () {\n+        const chunk = {\n+            name: 'styles',\n+            files: new Set(['styles.js?v=1.2.3', 'styles.css?ref=foo.js']),\n+            auxiliaryFiles: new Set(),\n+        };\n+\n+        const deletedAssets = runPlugin(['styles'], [chunk]);\n+\n+        expect(deletedAssets).toEqual(['styles.js?v=1.2.3']);\n+        expect(Array.from(chunk.files)).toEqual(['styles.css?ref=foo.js']);\n+    });\n+});"
+  },
+  {
+   "filename": "test/webpack/entry-points-plugin.js",
+   "status": "added",
+   "additions": 107,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,107 @@\n+/*\n+ * This file is part of the Symfony Webpack Encore package.\n+ *\n+ * (c) Fabien Potencier <fabien@symfony.com>\n+ *\n+ * For the full copyright and license information, please view the LICENSE\n+ * file that was distributed with this source code.\n+ */\n+\n+import fs from 'fs';\n+import os from 'os';\n+import path from 'path';\n+\n+import { describe, it, expect, afterEach } from 'vitest';\n+\n+import { EntryPointsPlugin } from '../../lib/webpack/entry-points-plugin.ts';\n+\n+describe('EntryPointsPlugin', function () {\n+    let tmpDir;\n+\n+    afterEach(function () {\n+        if (tmpDir) {\n+            fs.rmSync(tmpDir, { recursive: true, force: true });\n+            tmpDir = undefined;\n+        }\n+    });\n+\n+    function runPlugin(entrypoints, { publicPath = '/build', integrityAlgorithms = [] } = {}) {\n+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'encore-entrypoints-'));\n+\n+        const plugin = new EntryPointsPlugin({\n+            publicPath,\n+            outputPath: tmpDir,\n+            integrityAlgorithms,\n+        });\n+\n+        const compilation = {\n+            getStats: () => ({\n+                toJson: () => ({\n+                    entrypoints,\n+                }),\n+            }),\n+        };\n+\n+        let done = false;\n+        const compiler = {\n+            hooks: {\n+                afterEmit: {\n+                    tapAsync: (_opts, cb) => {\n+                        cb(compilation, () => {\n+                            done = true;\n+                        });\n+                    },\n+                },\n+            },\n+        };\n+\n+        plugin.apply(compiler);\n+        expect(done).toBe(true);\n+\n+        return JSON.parse(fs.readFileSync(path.join(tmpDir, 'entrypoints.json'), 'utf8'));\n+    }\n+\n+    it('groups assets by extension without query strings', function () {\n+        const manifest = runPlugin({\n+            app: {\n+                assets: [{ name: 'runtime.js' }, { name: 'app.js' }, { name: 'app.css' }],\n+            },\n+        });\n+\n+        expect(manifest).toEqual({\n+            entrypoints: {\n+                app: {\n+                    js: ['/build/runtime.js', '/build/app.js'],\n+                    css: ['/build/app.css'],\n+                },\n+            },\n+        });\n+    });\n+\n+    it('groups assets by extension when query strings contain dots and preserves full URLs', function () {\n+        const manifest = runPlugin({\n+            app: {\n+                assets: [\n+                    { name: 'runtime.js?v=1.2.3' },\n+                    { name: 'app.js?v=1.2.3' },\n+                    { name: 'app.css?v=1.2.3' },\n+                ],\n+            },\n+            styles: {\n+                assets: [{ name: 'styles.css?v=1.2.3' }],\n+            },\n+        });\n+\n+        expect(manifest).toEqual({\n+            entrypoints: {\n+                app: {\n+                    js: ['/build/runtime.js?v=1.2.3', '/build/app.js?v=1.2.3'],\n+                    css: ['/build/app.css?v=1.2.3'],\n+                },\n+                styles: {\n+                    css: ['/build/styles.css?v=1.2.3'],\n+                },\n+            },\n+        });\n+    });\n+});"
+  }
+ ],
+ "test_files": [
+  "test/webpack/delete-unused-entries-js-plugin.js",
+  "test/webpack/entry-points-plugin.js"
+ ]
+}

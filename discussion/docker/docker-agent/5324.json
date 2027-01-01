@@ -39,6 +39,18 @@
    "state": "CHANGES_REQUESTED",
    "submitted_at": "2026-12-31T18:06:42Z",
    "body": "Two blocking issues remain in the retry path: it can deliver a retired job’s output to the new conversation and append duplicate messages after a persistence error."
+  },
+  {
+   "role": "collaborator",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2027-01-01T14:39:51Z",
+   "body": "Two blocking issues: a delayed background task can still deliver a recall to the replacement conversation, and a failed metadata write can erase unrelated live history. There's also one should-fix issue with preserving queued user messages."
+  },
+  {
+   "role": "collaborator",
+   "state": "APPROVED",
+   "submitted_at": "2027-01-01T18:59:14Z",
+   "body": "No outstanding code issues. The previous feedback is addressed."
   }
  ],
  "review_comments": [
@@ -113,6 +125,24 @@
    "path": "pkg/tools/builtin/backgroundjobs/backgroundjobs.go",
    "created_at": "2026-12-31T18:06:42Z",
    "body": "[blocking] Not every recall error means the message was rejected before delivery. In a headless session, `session_manager.go:1487` appends the recall to the live transcript before calling `UpdateSession`. If that write fails, this loop retries the same completion and appends it again, even if the next write succeeds. Retry only errors known to occur before acceptance, or make recall submission idempotent. Please cover a metadata write failure followed by recovery and verify that the transcript contains only one copy."
+  },
+  {
+   "role": "collaborator",
+   "path": "pkg/runtime/background_runtime.go",
+   "created_at": "2027-01-01T14:39:51Z",
+   "body": "[blocking] Capture the parent generation from the dispatch context, not when the child runtime is constructed. `run_background_agent` detaches before calling `RunAgent` (`pkg/tools/builtin/agent/agent.go:392,461`), and worktree setup can run a slow hook before `deriveBackground`. If `/new` happens during that setup, this load gives the old task the replacement generation. Its handover can then steer the old recall directly into an active replacement turn, bypassing the app's event-generation check. Add coverage for retirement after dispatch but before child construction."
+  },
+  {
+   "role": "collaborator",
+   "path": "pkg/server/session_manager.go",
+   "created_at": "2027-01-01T14:39:51Z",
+   "body": "[blocking] This rollback removes every transcript item after `idx`, not just the failed recall. A detached background agent can finish while the metadata write is in flight and append its result through `parent.AddLiveSubSession` (`pkg/runtime/agent_delegation.go:692`), which doesn't take the server's stream or metadata lock. If the write fails, the completed sub-session disappears from the live transcript. Since `UpdateSession` only writes metadata, append the recall after it succeeds, or roll back only that exact item. Please cover a background result arriving during the failed write and verify it survives the retry."
+  },
+  {
+   "role": "collaborator",
+   "path": "pkg/runtime/stream_control.go",
+   "created_at": "2027-01-01T14:39:51Z",
+   "body": "[should-fix] `recallMu` doesn't protect ordinary `Steer` calls (`stream_control.go:196`). A concurrent steer can take capacity freed by `Drain` before this loop restores the existing user messages. If that fills the queue, `Enqueue` returns false here and a previously accepted message is silently lost. Filter the queue atomically with respect to ordinary enqueues so non-recall messages keep their order and aren't dropped."
   }
  ],
  "comments": [
@@ -150,6 +180,11 @@
    "role": "author",
    "created_at": "2026-12-31T18:53:34Z",
    "body": "Both items from the review are addressed:\n\n- **Conversation generation check before either recall path (`pkg/runtime/runtime.go`, `pkg/runtime/stream_control.go`, `pkg/runtime/loop.go`, `pkg/runtime/tool_dispatch.go`, `pkg/runtime/agent_delegation.go`, `pkg/runtime/background_runtime.go`, `pkg/app/events.go`):** `LocalRuntime` now tracks a `recallGeneration` counter incremented by `RetireRecalls()` (called from `App.RetireEvents()` on `/new` and session replacement), which also purges any recalls already buffered in `steerQueue` under `recallMu.Lock()`. Tool recall handles capture the generation at `runStream` start, background task runtimes capture `parentRecallGen` in `withParent`, and `recallForGeneration` synchronizes the generation check and steer path under `recallMu.RLock()` (releasing before invoking the idle handler). Added `TestRetireRecalls_DropsRejectedRetryAfterReplacementTurnStarts`, `TestRetireRecalls_PurgesQueuedRecallsFromSteerQueue`, `TestBackgroundTaskRecallsDroppedWhenParentRetiresBeforeHandOver`, and `TestApp_RetireEvents_RetiresRuntimeRecalls`.\n- **Metadata write failure rollback (`pkg/session/session.go`, `pkg/server/session_manager.go`):** `SessionManager.recallSession` now rolls back the appended recall message via `Session.TruncateMessages` if `UpdateSession` fails, so retrying after recovery leaves only a single copy in the transcript. Added `TestRecallSession_MetadataWriteFailureAndRecoveryHasSingleCopy`.\n\nRan `go test -race -count=1 -run 'TestRetireRecalls|TestRecall|TestBackgroundTaskRecalls|TestApp_InjectRecall|TestApp_RetireEvents|TestBackgroundJobs' ./pkg/runtime ./pkg/server ./pkg/app ./pkg/tools/builtin/backgroundjobs` — all green.\n\nThis comment was prepared with AI assistance (Gemini).\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2027-01-01T15:24:56Z",
+   "body": "All three are fixed in 564a36db9:\n\n- **Generation captured at dispatch (`pkg/runtime/background_runtime.go`, `tool_dispatch.go`, `loop.go`):** a background task now takes its parent generation from the dispatch context instead of loading it when the child runtime is built. The context value is keyed by runtime, so a nested task still gets the generation of the conversation it came from. Sub-sessions on the same runtime inherit their caller's generation too. `TestBackgroundTaskRecallsBelongToDispatchingConversation` retires the conversation after dispatch and before child construction, and checks that direct and nested tasks of the current conversation still deliver.\n- **Recall appended after the write (`pkg/server/session_manager.go`):** `recallSession` appends the recall once `UpdateSession` has succeeded, so there is nothing to roll back, and `Session.TruncateMessages` is gone. `TestRecallSession_MetadataWriteFailureKeepsConcurrentBackgroundResult` attaches a background result during the failed write and checks that it survives the retry, with one copy of the recall.\n- **Atomic purge (`pkg/runtime/stream_control.go`):** the runtime's steer, cancel, drain and purge operations now share a lock, which also covers custom `MessageQueue` implementations. `TestRetireRecalls_KeepsAcceptedSteersDuringConcurrentSteer` steers while the purge has the queue empty and checks that accepted messages keep their place.\n\n**Before** (previous head, new tests):\n```\n--- FAIL: TestRetireRecalls_KeepsAcceptedSteersDuringConcurrentSteer (0.00s)\n--- FAIL: TestBackgroundTaskRecallsBelongToDispatchingConversation (0.00s)\n    --- FAIL: TestBackgroundTaskRecallsBelongToDispatchingConversation/retired_during_setup (0.02s)\n--- FAIL: TestRecallSession_MetadataWriteFailureKeepsConcurrentBackgroundResult (0.00s)\n```\n**After:**\n```\nok  \tgithub.com/docker/docker-agent/pkg/runtime\t1.403s\nok  \tgithub.com/docker/docker-agent/pkg/server\t1.484s\n```\n\nRan `go test -race -count=1 -run 'TestRetireRecalls|TestBackgroundTaskRecalls|TestRecallSession' ./pkg/runtime ./pkg/server`. The full `pkg/runtime`, `pkg/server`, `pkg/session`, `pkg/app`, `pkg/tools/builtin/agent` and `pkg/tools/builtin/backgroundjobs` tests also pass (without `-race`). `golangci-lint` v2.16.0 and the repository's `lint` cops report nothing on `pkg/runtime`, `pkg/server` and `pkg/session`.\n\n`RunSession` also appends the user's prompt before its metadata write. That order is already on `main`, so it is not changed here.\n\nThis comment was prepared with AI assistance (Claude).\n"
   }
  ]
 }

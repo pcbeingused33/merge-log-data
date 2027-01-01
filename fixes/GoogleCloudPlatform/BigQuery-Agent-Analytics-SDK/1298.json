@@ -1,0 +1,78 @@
+{
+ "repo": "GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK",
+ "number": 1298,
+ "url": "https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK/pull/1298",
+ "title": "fix(feedback): read the most recent questions and sessions, the same ones on every run",
+ "merged_at": "2027-01-01T18:45:19Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 0,
+   "patch": "@@ -302,6 +302,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n   which runs one query per criterion, could miss a criterion for a session and\n   fail it. All three now take the newest sessions first, with `session_id` as\n   the tiebreaker, as `list_traces` and `evaluate_categorical` do.\n+- **Drift detection, question grouping and `BatchEvaluator` read the most\n+  recent rows** — `Client.drift_detection`, the semantic grouping in\n+  `Client.deep_analysis` and `BatchEvaluator.evaluate_recent_sessions` also had\n+  a `LIMIT` without an `ORDER BY`, so BigQuery was free to return any of the\n+  matching questions or sessions. They now take the newest first, with\n+  `session_id` as the tiebreaker, and then the question text in the queries\n+  that read questions. The `AI.EMBED` drift query picks those\n+  questions in a subquery and embeds only them. `BigFramesEvaluator` and\n+  `Client.insights` already took the newest sessions and now use the same\n+  tiebreaker. In the `frequently_asked` and `frequently_unanswered` modes of\n+  `Client.deep_analysis`, questions with the same count are now ordered by\n+  their text, so the same ones make the `top_k` cut on every run.\n - **`LLMAsJudge` sees what the agent's tools returned** — through\n   `Client.evaluate`, the judge's transcript showed a tool call as an empty\n   line (`TOOL_COMPLETED: `), so the hallucination and correctness judges could"
+  },
+  {
+   "filename": "src/bigquery_agent_analytics/ai_ml_integration.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -1761,6 +1761,7 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):\n       )\n     GROUP BY session_id\n     HAVING LENGTH(trace_text) > 10\n+    ORDER BY MAX(timestamp) DESC, session_id\n     LIMIT @limit\n   )\n   SELECT"
+  },
+  {
+   "filename": "src/bigquery_agent_analytics/bigframes_evaluator.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -294,7 +294,7 @@ def evaluate_sessions(\n         f\"{where}\"\n         \"GROUP BY session_id \"\n         \"HAVING LENGTH(trace_text) > 10 \"\n-        \"ORDER BY MAX(timestamp) DESC \"\n+        \"ORDER BY MAX(timestamp) DESC, session_id \"\n         f\"LIMIT {max_sessions}\"\n     )\n \n@@ -399,7 +399,7 @@ def extract_facets(\n         f\".{self.table_id}` \"\n         f\"WHERE {where} \"\n         \"GROUP BY session_id \"\n-        \"ORDER BY MAX(timestamp) DESC \"\n+        \"ORDER BY MAX(timestamp) DESC, session_id \"\n     )\n     if session_ids is None:\n       query += f\"LIMIT {max_sessions}\""
+  },
+  {
+   "filename": "src/bigquery_agent_analytics/feedback.py",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 12,
+   "patch": "@@ -103,6 +103,7 @@ def summary(self) -> str:\n   AND JSON_EXTRACT_SCALAR(content, '$.text_summary') IS NOT NULL\n   AND TRIM(JSON_EXTRACT_SCALAR(content, '$.text_summary')) != ''\n   AND {where}\n+ORDER BY timestamp DESC, session_id, question\n LIMIT @trace_limit\n \"\"\"\n \n@@ -130,19 +131,25 @@ def summary(self) -> str:\n production AS (\n   SELECT\n     session_id,\n-    JSON_EXTRACT_SCALAR(content, '$.text_summary') AS question,\n+    question,\n     AI.EMBED(\n-      JSON_EXTRACT_SCALAR(content, '$.text_summary'),\n+      question,\n       endpoint => '{endpoint}'\n     ).result AS embedding\n-  FROM `{project}.{dataset}.{table}`\n-  WHERE event_type = 'USER_MESSAGE_RECEIVED'\n-    AND JSON_EXTRACT_SCALAR(\n-      content, '$.text_summary'\n-    ) IS NOT NULL\n-    AND TRIM(JSON_EXTRACT_SCALAR(content, '$.text_summary')) != ''\n-    AND {where}\n-  LIMIT @trace_limit\n+  FROM (\n+    SELECT\n+      session_id,\n+      JSON_EXTRACT_SCALAR(content, '$.text_summary') AS question\n+    FROM `{project}.{dataset}.{table}`\n+    WHERE event_type = 'USER_MESSAGE_RECEIVED'\n+      AND JSON_EXTRACT_SCALAR(\n+        content, '$.text_summary'\n+      ) IS NOT NULL\n+      AND TRIM(JSON_EXTRACT_SCALAR(content, '$.text_summary')) != ''\n+      AND {where}\n+    ORDER BY timestamp DESC, session_id, question\n+    LIMIT @trace_limit\n+  )\n )\n SELECT\n   g.question AS golden_question,\n@@ -202,6 +209,7 @@ def summary(self) -> str:\n         ) IS NOT NULL\n         AND TRIM(JSON_EXTRACT_SCALAR(content, '$.text_summary')) != ''\n         AND {where}\n+      ORDER BY timestamp DESC, session_id, question\n       LIMIT @trace_limit\n     )\n   )\n@@ -319,7 +327,7 @@ class AnalysisConfig(BaseModel):\n   ) IS NOT NULL\n   AND {where}\n GROUP BY question\n-ORDER BY frequency DESC\n+ORDER BY frequency DESC, question\n LIMIT @top_k\n \"\"\"\n \n@@ -355,7 +363,7 @@ class AnalysisConfig(BaseModel):\n FROM user_msgs u\n JOIN errors e ON u.session_id = e.session_id\n GROUP BY u.question\n-ORDER BY frequency DESC\n+ORDER BY frequency DESC, u.question\n LIMIT @top_k\n \"\"\"\n )\n@@ -373,6 +381,7 @@ class AnalysisConfig(BaseModel):\n       content, '$.text_summary'\n     ) IS NOT NULL\n     AND {where}\n+  ORDER BY timestamp DESC, session_id, question\n   LIMIT @trace_limit\n )\n SELECT\n@@ -411,6 +420,7 @@ class AnalysisConfig(BaseModel):\n       content, '$.text_summary'\n     ) IS NOT NULL\n     AND {where}\n+  ORDER BY timestamp DESC, session_id, question\n   LIMIT @trace_limit\n )\n SELECT"
+  },
+  {
+   "filename": "src/bigquery_agent_analytics/insights.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -434,7 +434,7 @@ def get_section(self, title: str) -> Optional[AnalysisSection]:\n GROUP BY session_id\n HAVING event_count >= @min_events\n   AND turn_count >= @min_turns\n-ORDER BY start_time DESC\n+ORDER BY start_time DESC, session_id\n LIMIT @max_sessions\n \"\"\"\n )"
+  },
+  {
+   "filename": "tests/test_ai_ml_integration.py",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 0,
+   "patch": "@@ -1411,6 +1411,15 @@ def test_default_endpoint(self, mock_client):\n     )\n     assert ev.endpoint == \"gemini-3.8-flash\"\n \n+  def test_limit_keeps_the_latest_sessions(self):\n+    \"\"\"The newest sessions are kept, the same ones on every run.\"\"\"\n+    before_limit, _ = BatchEvaluator._BATCH_EVALUATION_QUERY.split(\n+        \"LIMIT @limit\"\n+    )\n+    assert before_limit.rstrip().endswith(\n+        \"ORDER BY MAX(timestamp) DESC, session_id\"\n+    )\n+\n   def test_custom_endpoint(self, mock_client):\n     \"\"\"Test custom endpoint.\"\"\"\n     ev = BatchEvaluator("
+  },
+  {
+   "filename": "tests/test_bigframes_evaluator.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 3,
+   "patch": "@@ -560,8 +560,7 @@ def test_evaluate_query_filters_days_and_uses_content_fallbacks(self):\n \n     query = mock_bpd.read_gbq.call_args.args[0]\n     assert \"INTERVAL 3 DAY\" in query\n-    assert \"ORDER BY MAX(timestamp) DESC\" in query\n-    assert \"LIMIT 12\" in query\n+    assert query.endswith(\"ORDER BY MAX(timestamp) DESC, session_id LIMIT 12\")\n     assert \"$.text_summary\" in query\n     assert \"$.response\" in query\n     assert \"$.tool\" in query\n@@ -1012,6 +1011,9 @@ def test_extract_facets_no_session_ids(self):\n       # Verify read_gbq was called with WHERE TRUE\n       call_args = mock_bpd.read_gbq.call_args[0][0]\n       assert \"TRUE\" in call_args\n+      assert call_args.endswith(\n+          \"ORDER BY MAX(timestamp) DESC, session_id LIMIT 25\"\n+      )\n       gen_kwargs = mock_bbq.ai.generate.call_args.kwargs\n       assert \"connection_id\" in gen_kwargs\n       assert gen_kwargs[\"connection_id\"] is None\n@@ -1060,7 +1062,7 @@ def test_extract_facets_orders_and_does_not_limit_explicit_ids(self):\n     query = mock_bpd.read_gbq.call_args.args[0]\n     assert \"customer/order 1\\\\'s\" in query\n     assert \"INTERVAL 7 DAY\" in query\n-    assert \"ORDER BY MAX(timestamp) DESC\" in query\n+    assert query.rstrip().endswith(\"ORDER BY MAX(timestamp) DESC, session_id\")\n     assert \"LIMIT\" not in query\n \n   @pytest.mark.parametrize("
+  },
+  {
+   "filename": "tests/test_sdk_feedback.py",
+   "status": "modified",
+   "additions": 119,
+   "deletions": 0,
+   "patch": "@@ -14,10 +14,23 @@\n \n \"\"\"Tests for the SDK feedback module.\"\"\"\n \n+import asyncio\n+import contextlib\n+import json\n+import sqlite3\n+from unittest.mock import MagicMock\n+\n import pytest\n \n+from bigquery_agent_analytics.feedback import _AI_EMBED_SEMANTIC_DRIFT_QUERY\n from bigquery_agent_analytics.feedback import _AI_GENERATE_SEMANTIC_GROUPING_QUERY\n+from bigquery_agent_analytics.feedback import _FREQUENTLY_ASKED_QUERY\n+from bigquery_agent_analytics.feedback import _FREQUENTLY_UNANSWERED_QUERY\n+from bigquery_agent_analytics.feedback import _LEGACY_SEMANTIC_DRIFT_QUERY\n+from bigquery_agent_analytics.feedback import _LEGACY_SEMANTIC_GROUPING_QUERY\n+from bigquery_agent_analytics.feedback import _PRODUCTION_QUESTIONS_QUERY\n from bigquery_agent_analytics.feedback import AnalysisConfig\n+from bigquery_agent_analytics.feedback import compute_drift\n from bigquery_agent_analytics.feedback import DriftReport\n from bigquery_agent_analytics.feedback import QuestionCategory\n from bigquery_agent_analytics.feedback import QuestionDistribution\n@@ -165,3 +178,109 @@ def test_contains_category_string(self):\n \n   def test_does_not_contain_ml_generate_text(self):\n     assert \"ML.GENERATE_TEXT\" not in _AI_GENERATE_SEMANTIC_GROUPING_QUERY\n+\n+\n+class TestLimitKeepsTheLatestQuestions:\n+  \"\"\"``limit`` keeps the most recent questions, the same ones on every run.\"\"\"\n+\n+  @pytest.mark.parametrize(\n+      \"query\",\n+      [\n+          _PRODUCTION_QUESTIONS_QUERY,\n+          _AI_EMBED_SEMANTIC_DRIFT_QUERY,\n+          _LEGACY_SEMANTIC_DRIFT_QUERY,\n+          _AI_GENERATE_SEMANTIC_GROUPING_QUERY,\n+          _LEGACY_SEMANTIC_GROUPING_QUERY,\n+      ],\n+      ids=[\n+          \"production_questions\",\n+          \"ai_embed_drift\",\n+          \"ml_generate_embedding_drift\",\n+          \"ai_generate_grouping\",\n+          \"ml_generate_text_grouping\",\n+      ],\n+  )\n+  def test_latest_first_with_fixed_tiebreakers(self, query):\n+    before_limit, _ = query.split(\"LIMIT @trace_limit\")\n+    assert before_limit.rstrip().endswith(\n+        \"ORDER BY timestamp DESC, session_id, question\"\n+    )\n+\n+  def test_ai_embed_runs_on_the_limited_rows(self):\n+    # The sort needs every matching row; the embedding call must not.\n+    production = _AI_EMBED_SEMANTIC_DRIFT_QUERY.split(\"production AS (\")[1]\n+    assert \"FROM (\" in production\n+    embed, limited = production.split(\"FROM (\", 1)\n+    assert \"AI.EMBED(\" in embed\n+    assert \"AI.EMBED(\" not in limited\n+    assert \"LIMIT @trace_limit\" in limited\n+\n+  def test_drift_compares_the_latest_questions(self):\n+    with contextlib.closing(\n+        sqlite3.connect(\":memory:\", check_same_thread=False)\n+    ) as db:\n+      db.row_factory = sqlite3.Row\n+      db.create_function(\n+          \"JSON_EXTRACT_SCALAR\",\n+          2,\n+          lambda doc, path: json.loads(doc).get(path.removeprefix(\"$.\")),\n+      )\n+      db.execute(\n+          \"CREATE TABLE `p.d.agent_events`\"\n+          \" (session_id, event_type, content, timestamp)\"\n+      )\n+      db.execute(\"CREATE TABLE `p.d.golden` (question)\")\n+      db.execute(\"INSERT INTO `p.d.golden` VALUES ('newest')\")\n+      db.executemany(\n+          \"INSERT INTO `p.d.agent_events`\"\n+          \" VALUES (?, 'USER_MESSAGE_RECEIVED', ?, ?)\",\n+          [\n+              (\"s1\", json.dumps({\"text_summary\": \"oldest\"}), 1),\n+              # Same timestamp: session_id, then the text, decides which one\n+              # is kept.\n+              (\"s4\", json.dumps({\"text_summary\": \"tie, dropped\"}), 2),\n+              (\"s3\", json.dumps({\"text_summary\": \"tie, same session\"}), 2),\n+              (\"s3\", json.dumps({\"text_summary\": \"tie, kept\"}), 2),\n+              (\"s2\", json.dumps({\"text_summary\": \"newest\"}), 3),\n+          ],\n+      )\n+\n+      def query(sql, job_config=None):\n+        job = MagicMock()\n+        params = {\"trace_limit\": 2} if \"@trace_limit\" in sql else {}\n+        job.result.return_value = [dict(r) for r in db.execute(sql, params)]\n+        return job\n+\n+      report = asyncio.run(\n+          compute_drift(\n+              bq_client=MagicMock(query=query),\n+              project_id=\"p\",\n+              dataset_id=\"d\",\n+              table_id=\"agent_events\",\n+              golden_table=\"golden\",\n+              where_clause=\"1=1\",\n+              query_params=[],\n+          )\n+      )\n+\n+    assert report.covered_questions == [\"newest\"]\n+    assert report.new_questions == [\"tie, kept\"]\n+\n+\n+class TestTopKKeepsTheSameQuestions:\n+  \"\"\"Questions with the same count make the ``top_k`` cut in a fixed order.\"\"\"\n+\n+  @pytest.mark.parametrize(\n+      \"query, order_by\",\n+      [\n+          (_FREQUENTLY_ASKED_QUERY, \"ORDER BY frequency DESC, question\"),\n+          (\n+              _FREQUENTLY_UNANSWERED_QUERY,\n+              \"ORDER BY frequency DESC, u.question\",\n+          ),\n+      ],\n+      ids=[\"frequently_asked\", \"frequently_unanswered\"],\n+  )\n+  def test_question_text_breaks_ties(self, query, order_by):\n+    before_limit, _ = query.split(\"LIMIT @top_k\")\n+    assert before_limit.rstrip().endswith(order_by)"
+  },
+  {
+   "filename": "tests/test_sdk_insights.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -835,6 +835,14 @@ def test_contains_state_changes(self):\n \n     assert \"state_changes\" in _SESSION_METADATA_QUERY\n \n+  def test_sessions_with_the_same_start_have_a_fixed_order(self):\n+    from bigquery_agent_analytics.insights import _SESSION_METADATA_QUERY\n+\n+    before_limit, _ = _SESSION_METADATA_QUERY.split(\"LIMIT @max_sessions\")\n+    assert before_limit.rstrip().endswith(\n+        \"ORDER BY start_time DESC, session_id\"\n+    )\n+\n   def test_uses_json_value(self):\n     from bigquery_agent_analytics.insights import _SESSION_METADATA_QUERY\n "
+  }
+ ],
+ "test_files": [
+  "tests/test_ai_ml_integration.py",
+  "tests/test_bigframes_evaluator.py",
+  "tests/test_sdk_feedback.py",
+  "tests/test_sdk_insights.py"
+ ]
+}

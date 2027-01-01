@@ -1,0 +1,71 @@
+{
+ "repo": "Kong/unirest-java",
+ "number": 711,
+ "url": "https://github.com/Kong/unirest-java/pull/711",
+ "title": "fix: honor custom fileName on File parts in MultiPartBuilder",
+ "merged_at": "2027-01-01T12:09:53Z",
+ "files": [
+  {
+   "filename": "unirest-bdd-tests/src/test/java/BehaviorTests/MultiPartFormPostingTest.java",
+   "status": "modified",
+   "additions": 23,
+   "deletions": 0,
+   "patch": "@@ -524,6 +524,29 @@ void partBuilderWithFiles() {\n                 });\n     }\n \n+    @Test\n+    void partBuilderWithFileAndCustomFileName() {\n+        Unirest.post(MockServer.POST)\n+                .field(MultiPartBuilder.named(\"content\")\n+                        .value(rezFile(\"/test.txt\"))\n+                        .fileName(\"moby-dick.txt\")\n+                        .contentType(ContentType.TEXT_PLAIN)\n+                        .header(\"foo\", \"bar\"))\n+                .asObject(RequestCapture.class)\n+                .getBody()\n+                .assertHeader(\"Content-Type\", h -> {\n+                    h.assertMainValue(\"multipart/form-data\");\n+                    h.assertHasParam(\"boundary\");\n+                    h.assertParam(\"charset\", \"UTF-8\");\n+                })\n+                .assertBodyPart(\"content\", p -> {\n+                    p.assertFileName(\"moby-dick.txt\");\n+                    p.assertContentType(\"text/plain\");\n+                    p.assertContentDisposition(\"form-data; name=\\\"content\\\"; filename=\\\"moby-dick.txt\\\"\");\n+                    p.assertHeader(\"foo\", \"bar\");\n+                });\n+    }\n+\n     @Test\n     void partBuilderWithInputStream() throws Exception {\n         Unirest.post(MockServer.POST)"
+  },
+  {
+   "filename": "unirest/src/main/java/kong/unirest/core/FilePart.java",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1,
+   "patch": "@@ -39,8 +39,12 @@ public FilePart(File file, String name, String contentType) {\n     }\n \n     public FilePart(File file, String name, String contentType, Headers headers) {\n+        this(file, name, contentType, null, headers);\n+    }\n+\n+    public FilePart(File file, String name, String contentType, String fileName, Headers headers) {\n         super(file, name, contentType, headers);\n-        this.fileName = file.getName();\n+        this.fileName = fileName != null ? fileName : file.getName();\n     }\n \n     @Override"
+  },
+  {
+   "filename": "unirest/src/main/java/kong/unirest/core/MultiPartBuilder.java",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -195,7 +195,7 @@ public BodyPart<?> toBodyPart() {\n         if (fieldValue instanceof InputStream) {\n             return new InputStreamPart(partName, (InputStream) fieldValue, getMimeType(), fName, headers);\n         } else if (fieldValue instanceof File) {\n-            return new FilePart((File) fieldValue, partName, getMimeType(), headers);\n+            return new FilePart((File) fieldValue, partName, getMimeType(), fName, headers);\n         } else if (fieldValue instanceof byte[]) {\n             var contentType = partContentType == null ? ContentType.APPLICATION_OCTET_STREAM : partContentType;\n             return new ByteArrayPart(partName, (byte[]) fieldValue, contentType, fName, headers);"
+  },
+  {
+   "filename": "unirest/src/main/java/kong/unirest/core/java/BodyBuilder.java",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 4,
+   "patch": "@@ -132,10 +132,8 @@ private void setMultiPart(Body o, MultipartBodyPublisher.Builder builder, BodyPa\n         if (part.isFile()) {\n             if (part instanceof FilePart) {\n                 try {\n-                    builder.filePart(part.getName(),\n-                            ((File) part.getValue()).toPath(),\n-                            contentType,\n-                            part.getHeaders());\n+                    builder.filePart(part.getName(), standardizeName(part, o.getMode()),\n+                            ((File) part.getValue()).toPath(), contentType, part.getHeaders());\n                 } catch (FileNotFoundException e) {\n                     throw new UnirestException(e);\n                 }"
+  },
+  {
+   "filename": "unirest/src/main/java/kong/unirest/core/java/MultipartBodyPublisher.java",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 2,
+   "patch": "@@ -202,11 +202,27 @@ MultipartBodyPublisher.Builder textPart(String name, Object value, Charset chars\n          */\n         MultipartBodyPublisher.Builder filePart(String name, Path file, String mediaType, Headers additionalHeaders)\n                 throws FileNotFoundException {\n-            requireNonNull(name, \"name\");\n             requireNonNull(file, \"file\");\n-            requireNonNull(mediaType, \"mediaType\");\n             Path filenameComponent = file.getFileName();\n             String filename = filenameComponent != null ? filenameComponent.toString() : \"\";\n+            return filePart(name, filename, file, mediaType, additionalHeaders);\n+        }\n+\n+        /**\n+         * Adds a file form field with given name, filename, file and media type.\n+         *\n+         * @param name the field's name\n+         * @param filename the field's filename\n+         * @param file the file's path\n+         * @param mediaType the part's media type\n+         * @throws FileNotFoundException if a file with the given path cannot be found\n+         */\n+        MultipartBodyPublisher.Builder filePart(String name, String filename, Path file, String mediaType, Headers additionalHeaders)\n+                throws FileNotFoundException {\n+            requireNonNull(name, \"name\");\n+            requireNonNull(filename, \"filename\");\n+            requireNonNull(file, \"file\");\n+            requireNonNull(mediaType, \"mediaType\");\n             PartPublisher publisher =\n                     new PartPublisher(BodyPublishers.ofFile(file), mediaType);\n             return formPart(name, filename, publisher, mediaType, additionalHeaders);"
+  },
+  {
+   "filename": "unirest/src/test/java/kong/unirest/core/FilePartTest.java",
+   "status": "modified",
+   "additions": 16,
+   "deletions": 0,
+   "patch": "@@ -45,4 +45,20 @@ void filePartsAreFiles() {\n     void filePartToString() {\n         assertEquals(\"uploadFile=foo.xml\", part.toString());\n     }\n+\n+    @Test\n+    void customFileNameOverridesFileBaseName() {\n+        var customPart = new FilePart(new File(\"./pequod.xml\"), \"uploadFile\", \"application/xml\", \"moby-dick.xml\", null);\n+\n+        assertEquals(\"moby-dick.xml\", customPart.getFileName());\n+        assertEquals(\"uploadFile=moby-dick.xml\", customPart.toString());\n+    }\n+\n+    @Test\n+    void nullCustomFileNameFallsBackToFileBaseName() {\n+        var fallbackPart = new FilePart(new File(\"./pequod.xml\"), \"uploadFile\", \"application/xml\", null, null);\n+\n+        assertEquals(\"pequod.xml\", fallbackPart.getFileName());\n+        assertEquals(\"uploadFile=pequod.xml\", fallbackPart.toString());\n+    }\n }\n\\ No newline at end of file"
+  },
+  {
+   "filename": "unirest/src/test/java/kong/unirest/core/MultiPartBuilderTest.java",
+   "status": "modified",
+   "additions": 39,
+   "deletions": 0,
+   "patch": "@@ -79,6 +79,45 @@ void buildFilePart() {\n         assertEquals(\"jazzy.json\", part.getFileName());\n     }\n \n+    @Test\n+    void buildFilePartWithCustomFileName() {\n+        var value = new File(\"/pequod.txt\");\n+        var part = MultiPartBuilder.named(\"ishmael\")\n+                .value(value)\n+                .fileName(\"moby-dick.txt\")\n+                .contentType(\"text/plain\")\n+                .toBodyPart();\n+\n+        assertInstanceOf(FilePart.class, part);\n+        assertEquals(\"ishmael\", part.getName());\n+        assertSame(value, part.getValue());\n+        assertEquals(\"text/plain\", part.getContentType());\n+        assertEquals(\"moby-dick.txt\", part.getFileName());\n+    }\n+\n+    @Test\n+    void buildFilePartDefaultsToFileNameWhenOmitted() {\n+        var value = new File(\"/pequod.txt\");\n+        var part = MultiPartBuilder.named(\"ishmael\")\n+                .value(value)\n+                .toBodyPart();\n+\n+        assertInstanceOf(FilePart.class, part);\n+        assertEquals(\"pequod.txt\", part.getFileName());\n+    }\n+\n+    @Test\n+    void buildFilePartWithObjectAndCustomFileName() {\n+        Object value = new File(\"/pequod.txt\");\n+        var part = MultiPartBuilder.named(\"ishmael\")\n+                .value(value)\n+                .fileName(\"ahab.txt\")\n+                .toBodyPart();\n+\n+        assertInstanceOf(FilePart.class, part);\n+        assertEquals(\"ahab.txt\", part.getFileName());\n+    }\n+\n     @Test\n     void byteArrayPart() {\n         var value = new byte[]{};"
+  },
+  {
+   "filename": "unirest/src/test/java/kong/unirest/core/java/BodyBuilderTest.java",
+   "status": "modified",
+   "additions": 70,
+   "deletions": 0,
+   "patch": "@@ -25,11 +25,13 @@\n \n package kong.unirest.core.java;\n \n+import kong.unirest.core.MultiPartBuilder;\n import kong.unirest.core.MultipartBody;\n import kong.unirest.core.MultipartMode;\n import kong.unirest.core.Unirest;\n import kong.unirest.core.UnirestInstance;\n import org.junit.jupiter.api.Test;\n+import org.junit.jupiter.api.io.TempDir;\n import org.junit.jupiter.params.ParameterizedTest;\n import org.junit.jupiter.params.provider.CsvSource;\n import org.junit.jupiter.params.provider.EnumSource;\n@@ -39,6 +41,8 @@\n import java.net.http.HttpRequest;\n import java.nio.ByteBuffer;\n import java.nio.charset.StandardCharsets;\n+import java.nio.file.Files;\n+import java.nio.file.Path;\n import java.util.List;\n import java.util.concurrent.CompletableFuture;\n import java.util.concurrent.Flow;\n@@ -137,6 +141,72 @@ void sendsAByteArrayPartWithoutAFileName(MultipartMode mode) throws Exception {\n         }\n     }\n \n+    @Test\n+    void sendsAFilePartWithCustomFileName(@TempDir Path tempDir) throws Exception {\n+        var file = tempDir.resolve(\"pequod.txt\");\n+        Files.writeString(file, \"Call me Ishmael\", StandardCharsets.UTF_8);\n+\n+        try (var client = Unirest.spawnInstance()) {\n+            var request = client.post(\"http://localhost/upload\")\n+                    .field(MultiPartBuilder.named(\"log\")\n+                            .value(file.toFile())\n+                            .fileName(\"moby-dick.txt\")\n+                            .contentType(\"text/plain\"))\n+                    .boundary(\"b\");\n+\n+            assertEquals(\"--b\\r\\n\"\n+                    + \"Content-Disposition: form-data; name=\\\"log\\\"; filename=\\\"moby-dick.txt\\\"\\r\\n\"\n+                    + \"Content-Type: text/plain\\r\\n\"\n+                    + \"\\r\\n\"\n+                    + \"Call me Ishmael\\r\\n\"\n+                    + \"--b--\\r\\n\", body(request));\n+        }\n+    }\n+\n+    @Test\n+    void sendsAFilePartWithDefaultFileNameWhenOmitted(@TempDir Path tempDir) throws Exception {\n+        var file = tempDir.resolve(\"pequod.txt\");\n+        Files.writeString(file, \"Call me Ishmael\", StandardCharsets.UTF_8);\n+\n+        try (var client = Unirest.spawnInstance()) {\n+            var request = client.post(\"http://localhost/upload\")\n+                    .field(MultiPartBuilder.named(\"log\")\n+                            .value(file.toFile())\n+                            .contentType(\"text/plain\"))\n+                    .boundary(\"b\");\n+\n+            assertEquals(\"--b\\r\\n\"\n+                    + \"Content-Disposition: form-data; name=\\\"log\\\"; filename=\\\"pequod.txt\\\"\\r\\n\"\n+                    + \"Content-Type: text/plain\\r\\n\"\n+                    + \"\\r\\n\"\n+                    + \"Call me Ishmael\\r\\n\"\n+                    + \"--b--\\r\\n\", body(request));\n+        }\n+    }\n+\n+    @Test\n+    void standardizesFilePartCustomFileNameInStrictMode(@TempDir Path tempDir) throws Exception {\n+        var file = tempDir.resolve(\"pequod.txt\");\n+        Files.writeString(file, \"Call me Ishmael\", StandardCharsets.UTF_8);\n+\n+        try (var client = Unirest.spawnInstance()) {\n+            var request = client.post(\"http://localhost/upload\")\n+                    .field(MultiPartBuilder.named(\"log\")\n+                            .value(file.toFile())\n+                            .fileName(\"moby-äöü.txt\")\n+                            .contentType(\"text/plain\"))\n+                    .mode(MultipartMode.STRICT)\n+                    .boundary(\"b\");\n+\n+            assertEquals(\"--b\\r\\n\"\n+                    + \"Content-Disposition: form-data; name=\\\"log\\\"; filename=\\\"moby-???.txt\\\"\\r\\n\"\n+                    + \"Content-Type: text/plain\\r\\n\"\n+                    + \"\\r\\n\"\n+                    + \"Call me Ishmael\\r\\n\"\n+                    + \"--b--\\r\\n\", body(request));\n+        }\n+    }\n+\n     @Test\n     void theMultipartContentTypeReplacesOneTheRequestAlreadyHas() {\n         try (UnirestInstance client = Unirest.spawnInstance()) {"
+  }
+ ],
+ "test_files": [
+  "unirest-bdd-tests/src/test/java/BehaviorTests/MultiPartFormPostingTest.java",
+  "unirest/src/test/java/kong/unirest/core/FilePartTest.java",
+  "unirest/src/test/java/kong/unirest/core/MultiPartBuilderTest.java",
+  "unirest/src/test/java/kong/unirest/core/java/BodyBuilderTest.java"
+ ]
+}

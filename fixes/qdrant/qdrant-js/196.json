@@ -1,0 +1,26 @@
+{
+ "repo": "qdrant/qdrant-js",
+ "number": 196,
+ "url": "https://github.com/qdrant/qdrant-js/pull/196",
+ "title": "fix(js-client-rest): do not truncate Retry-After header on 429 responses",
+ "merged_at": "2027-01-01T14:00:07Z",
+ "files": [
+  {
+   "filename": "packages/js-client-rest/src/api-client.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -61,7 +61,7 @@ export function createClient(baseUrl: string, {headers, timeout, connections}: R\n             }\n         } catch (error) {\n             if (error instanceof ApiError && error.status === 429) {\n-                const retryAfterHeader = error.headers.get('retry-after')?.[0];\n+                const retryAfterHeader = error.headers.get('retry-after');\n                 if (retryAfterHeader) {\n                     throw new QdrantClientResourceExhaustedError(error.message, retryAfterHeader);\n                 }"
+  },
+  {
+   "filename": "packages/js-client-rest/tests/unit/api-client.test.ts",
+   "status": "modified",
+   "additions": 52,
+   "deletions": 1,
+   "patch": "@@ -1,7 +1,11 @@\n import http from 'node:http';\n import {createApis, createClient} from '../../src/api-client.js';\n import {QdrantClient} from '../../src/qdrant-client.js';\n-import {QdrantClientTimeoutError, QdrantClientUnexpectedResponseError} from '../../src/errors.js';\n+import {\n+    QdrantClientResourceExhaustedError,\n+    QdrantClientTimeoutError,\n+    QdrantClientUnexpectedResponseError,\n+} from '../../src/errors.js';\n import {vi, describe, test, expect, beforeEach, afterEach} from 'vitest';\n \n describe('apiClient', () => {\n@@ -69,6 +73,53 @@ describe('apiClient', () => {\n         await expect(telemetry({})).rejects.toThrowError(QdrantClientUnexpectedResponseError);\n     });\n \n+    test('status 429 with multi-digit Retry-After header', async () => {\n+        const rateLimitHeaders = new Headers({\n+            'content-type': 'application/json',\n+            'retry-after': '15',\n+        });\n+        global.fetch = vi.fn().mockResolvedValue({\n+            headers: rateLimitHeaders,\n+            ok: false,\n+            status: 429,\n+            statusText: 'Too Many Requests',\n+            json: () => Promise.resolve({status: {error: 'rate limited'}}),\n+            text: () => Promise.resolve(JSON.stringify({status: {error: 'rate limited'}})),\n+        });\n+\n+        const apis = createApis('http://my-domain.com', {\n+            timeout: Infinity,\n+            headers,\n+        });\n+\n+        const error = await apis.telemetry({}).catch((e: unknown) => e);\n+        expect(error).toBeInstanceOf(QdrantClientResourceExhaustedError);\n+        expect(error).toMatchObject({retry_after: 15});\n+    });\n+\n+    test('status 429 without Retry-After header rethrows ApiError', async () => {\n+        const rateLimitHeaders = new Headers({\n+            'content-type': 'application/json',\n+        });\n+        global.fetch = vi.fn().mockResolvedValue({\n+            headers: rateLimitHeaders,\n+            ok: false,\n+            status: 429,\n+            statusText: 'Too Many Requests',\n+            json: () => Promise.resolve({status: {error: 'rate limited'}}),\n+            text: () => Promise.resolve(JSON.stringify({status: {error: 'rate limited'}})),\n+        });\n+\n+        const apis = createApis('http://my-domain.com', {\n+            timeout: Infinity,\n+            headers,\n+        });\n+\n+        const error = await apis.telemetry({}).catch((e: unknown) => e);\n+        expect(error).not.toBeInstanceOf(QdrantClientResourceExhaustedError);\n+        expect(error).toMatchObject({status: 429});\n+    });\n+\n     test('collection snapshot recovery still requires a result for a 200 response', async () => {\n         global.fetch = vi.fn().mockResolvedValue(createFetchResponse(200));\n         const client = new QdrantClient({checkCompatibility: false});"
+  }
+ ],
+ "test_files": [
+  "packages/js-client-rest/tests/unit/api-client.test.ts"
+ ]
+}

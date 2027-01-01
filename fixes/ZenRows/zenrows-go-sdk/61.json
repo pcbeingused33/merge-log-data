@@ -1,0 +1,26 @@
+{
+ "repo": "ZenRows/zenrows-go-sdk",
+ "number": 61,
+ "url": "https://github.com/ZenRows/zenrows-go-sdk/pull/61",
+ "title": "fix(api): respect context cancellation when waiting on concurrency semaphore",
+ "merged_at": "2027-01-01T18:42:39Z",
+ "files": [
+  {
+   "filename": "service/api/client.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 2,
+   "patch": "@@ -97,8 +97,12 @@ func (c *Client) Scrape(ctx context.Context, method, targetURL string, params *R\n \t// if the concurrency semaphore is initialized, acquire a token before sending the request\n \t// and release it after the request is done\n \tif c.concurrencySemaphore != nil {\n-\t\tc.concurrencySemaphore <- struct{}{}\n-\t\tdefer func() { <-c.concurrencySemaphore }()\n+\t\tselect {\n+\t\tcase c.concurrencySemaphore <- struct{}{}:\n+\t\t\tdefer func() { <-c.concurrencySemaphore }()\n+\t\tcase <-ctx.Done():\n+\t\t\treturn nil, ctx.Err()\n+\t\t}\n \t}\n \n \t// execute the request, and return the response or an error if one occurred"
+  },
+  {
+   "filename": "service/api/client_test.go",
+   "status": "modified",
+   "additions": 64,
+   "deletions": 0,
+   "patch": "@@ -248,6 +248,70 @@ func TestWithMaxConcurrentRequestsLimitsInFlightRequests(t *testing.T) {\n \t}\n }\n \n+func TestWithMaxConcurrentRequestsRespectsContextCancellation(t *testing.T) {\n+\tstarted := make(chan struct{})\n+\trelease := make(chan struct{})\n+\tvar hits atomic.Int32\n+\tserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tif hits.Add(1) == 1 {\n+\t\t\tclose(started)\n+\t\t\t<-release\n+\t\t}\n+\t\tw.WriteHeader(http.StatusOK)\n+\t}))\n+\tdefer server.Close()\n+\n+\tclient := scraperapi.NewClient(\n+\t\tscraperapi.WithBaseURL(server.URL),\n+\t\tscraperapi.WithAPIKey(\"k\"),\n+\t\tscraperapi.WithMaxConcurrentRequests(1),\n+\t)\n+\n+\tfirstDone := make(chan error, 1)\n+\tgo func() {\n+\t\t_, err := client.Get(context.Background(), \"https://example.com\", nil)\n+\t\tfirstDone <- err\n+\t}()\n+\t<-started\n+\n+\tctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)\n+\tdefer cancel()\n+\n+\tsecondDone := make(chan error, 1)\n+\tgo func() {\n+\t\t_, err := client.Get(ctx, \"https://example.com\", nil)\n+\t\tsecondDone <- err\n+\t}()\n+\n+\tselect {\n+\tcase err := <-secondDone:\n+\t\tif !errors.Is(err, context.DeadlineExceeded) {\n+\t\t\tclose(release)\n+\t\t\t<-firstDone\n+\t\t\tt.Fatalf(\"expected context.DeadlineExceeded, got %v\", err)\n+\t\t}\n+\tcase <-time.After(500 * time.Millisecond):\n+\t\tclose(release)\n+\t\t<-firstDone\n+\t\t<-secondDone\n+\t\tt.Fatal(\"Scrape blocked on concurrency semaphore after context cancellation\")\n+\t}\n+\n+\tclose(release)\n+\tif err := <-firstDone; err != nil {\n+\t\tt.Fatalf(\"expected first request to succeed, got %v\", err)\n+\t}\n+\n+\t// Ensure the semaphore slot was not leaked and subsequent requests still succeed.\n+\tres, err := client.Get(context.Background(), \"https://example.com\", nil)\n+\tif err != nil {\n+\t\tt.Fatalf(\"expected subsequent request to succeed, got %v\", err)\n+\t}\n+\tif !res.IsSuccess() {\n+\t\tt.Fatalf(\"expected 200 OK, got %d\", res.StatusCode())\n+\t}\n+}\n+\n func TestTransportErrorsHideAPIKey(t *testing.T) {\n \tconst apiKey = \"secret+key/=\" // needs escaping in a query string\n "
+  }
+ ],
+ "test_files": [
+  "service/api/client_test.go"
+ ]
+}
