@@ -1,0 +1,26 @@
+{
+ "repo": "arcee-ai/mergekit",
+ "number": 740,
+ "url": "https://github.com/arcee-ai/mergekit/pull/740",
+ "title": "fix(evo): don't cache a failed or interrupted reshard",
+ "merged_at": "2027-01-02T17:41:55Z",
+ "files": [
+  {
+   "filename": "mergekit/scripts/evolve.py",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 14,
+   "patch": "@@ -4,6 +4,7 @@\n import importlib.util\n import logging\n import os\n+import tempfile\n import time\n import warnings\n from typing import List, Optional\n@@ -393,9 +394,9 @@ def _reshard_model(\n         trust_remote_code=trust_remote_code,\n         lora_merge_dtype=\"bfloat16\",\n     )\n+    input_models_dir = os.path.join(storage_path, \"input_models\")\n     out_path = os.path.join(\n-        storage_path,\n-        \"input_models\",\n+        input_models_dir,\n         merged.model._unique_id(),\n     )\n \n@@ -410,19 +411,32 @@ def _reshard_model(\n         torch_dtype=torch.bfloat16,\n         cache_dir=os.path.join(storage_path, \"transformers_cache\"),\n     )\n-    model_hf.save_pretrained(\n-        out_path, safe_serialization=True, out_shard_size=1_000_000_000_000\n-    )\n-    try:\n-        tokenizer = transformers.AutoTokenizer.from_pretrained(\n-            model.model.path,\n-            revision=model.model.revision,\n-            trust_remote_code=trust_remote_code,\n-            use_fast=True,\n+\n+    # save to a scratch directory so that a failed or interrupted\n+    # reshard is never mistaken for a cached result\n+    os.makedirs(input_models_dir, exist_ok=True)\n+    with tempfile.TemporaryDirectory(dir=input_models_dir) as tmp_dir:\n+        staging_path = os.path.join(tmp_dir, \"resharded\")\n+        model_hf.save_pretrained(\n+            staging_path, safe_serialization=True, out_shard_size=1_000_000_000_000\n         )\n-        tokenizer.save_pretrained(out_path)\n-    except Exception as e:\n-        logging.warning(f\"Could not save tokenizer for {model.model}\", exc_info=e)\n+        try:\n+            tokenizer = transformers.AutoTokenizer.from_pretrained(\n+                model.model.path,\n+                revision=model.model.revision,\n+                trust_remote_code=trust_remote_code,\n+                use_fast=True,\n+            )\n+            tokenizer.save_pretrained(staging_path)\n+        except Exception as e:\n+            logging.warning(f\"Could not save tokenizer for {model.model}\", exc_info=e)\n+\n+        try:\n+            os.rename(staging_path, out_path)\n+        except OSError:\n+            # another process may have finished the same reshard first\n+            if not os.path.exists(out_path):\n+                raise\n \n     return ModelReference(model=out_path)\n "
+  },
+  {
+   "filename": "tests/test_evolve_reshard.py",
+   "status": "added",
+   "additions": 60,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,60 @@\n+import os\n+import sys\n+import types\n+\n+import pytest\n+import transformers\n+\n+pytest.importorskip(\"ray\")\n+pytest.importorskip(\"cma\")\n+pytest.importorskip(\"lm_eval\")\n+\n+import lm_eval.models.huggingface  # noqa: E402\n+\n+_lm_eval = sys.modules[\"lm_eval\"]\n+if not hasattr(_lm_eval.models, \"vllm_causallms\"):\n+    _stub = types.ModuleType(\"lm_eval.models.vllm_causallms\")\n+    _stub.VLLM = type(\"VLLM\", (), {\"__init__\": lambda self, **kw: None})\n+    sys.modules[\"lm_eval.models.vllm_causallms\"] = _stub\n+    _lm_eval.models.vllm_causallms = _stub\n+\n+from mergekit.common import ModelPath, ModelReference  # noqa: E402\n+from mergekit.scripts.evolve import _reshard_model  # noqa: E402\n+from tests.common import make_picollama  # noqa: E402\n+\n+\n+class TestReshardModel:\n+    def test_interrupted_save_is_not_cached(self, tmp_path, monkeypatch):\n+        base = str(tmp_path / \"base\")\n+        make_picollama(base)\n+        ref = ModelReference(model=ModelPath(path=base))\n+        storage_path = str(tmp_path / \"storage\")\n+\n+        def interrupted_save(self, path, **kwargs):\n+            os.makedirs(path, exist_ok=True)\n+            with open(os.path.join(path, \"config.json\"), \"w\") as f:\n+                f.write(\"{\")\n+            raise KeyboardInterrupt\n+\n+        with monkeypatch.context() as m:\n+            m.setattr(transformers.PreTrainedModel, \"save_pretrained\", interrupted_save)\n+            with pytest.raises(KeyboardInterrupt):\n+                _reshard_model(\n+                    ref,\n+                    storage_path=storage_path,\n+                    merge_cache=None,\n+                    trust_remote_code=False,\n+                )\n+\n+        input_models_dir = os.path.join(storage_path, \"input_models\")\n+        if os.path.exists(input_models_dir):\n+            assert os.listdir(input_models_dir) == []\n+\n+        resharded = _reshard_model(\n+            ref,\n+            storage_path=storage_path,\n+            merge_cache=None,\n+            trust_remote_code=False,\n+        )\n+        assert os.path.isfile(os.path.join(resharded.model.path, \"model.safetensors\"))\n+        assert os.listdir(input_models_dir) == [os.path.basename(resharded.model.path)]"
+  }
+ ],
+ "test_files": [
+  "tests/test_evolve_reshard.py"
+ ]
+}

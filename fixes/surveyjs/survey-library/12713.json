@@ -1,0 +1,34 @@
+{
+ "repo": "surveyjs/survey-library",
+ "number": 12713,
+ "url": "https://github.com/surveyjs/survey-library/pull/12713",
+ "title": "fix(expressions): add a string offset passed to today() as a number",
+ "merged_at": "2027-01-02T13:45:20Z",
+ "files": [
+  {
+   "filename": "packages/survey-core/src/functionsfactory.ts",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 2,
+   "patch": "@@ -987,8 +987,11 @@ function today(params: any[]) {\n   } else {\n     res.setUTCHours(0, 0, 0, 0);\n   }\n-  if (Array.isArray(params) && params.length == 1) {\n-    res.setDate(res.getDate() + params[0]);\n+  if (Array.isArray(params) && params.length == 1 && !Helpers.isValueEmpty(params[0])) {\n+    // a string offset (\"1\") must be added as a number, not concatenated; getNumber gives NaN for a boolean\n+    const daysToAdd = typeof params[0] === \"boolean\" ? Number(params[0]) : Helpers.getNumber(params[0]);\n+    if (isNaN(daysToAdd)) return null;\n+    res.setDate(res.getDate() + daysToAdd);\n   }\n   return res;\n }"
+  },
+  {
+   "filename": "packages/survey-core/tests/expressions/expressionParserTest.ts",
+   "status": "modified",
+   "additions": 37,
+   "deletions": 0,
+   "patch": "@@ -1811,6 +1811,43 @@ describe(\"Expressions\", () => {\n     expect(runner.runValues({}), \"today(1) <= today(10)\").toEqual(true);\n   });\n \n+  test(\"today(daysToAdd) adds a string offset as a number\", () => {\n+    const base = new ExpressionRunner(\"today()\").runValues({}) as Date;\n+    const addDays = (n: number) => { const d = new Date(base.getTime()); d.setDate(d.getDate() + n); return d.getTime(); };\n+    expect(new ExpressionRunner(\"today('1')\").runValues({}).getTime(), \"string literal\").toBe(addDays(1));\n+    expect(new ExpressionRunner(\"today('-3')\").runValues({}).getTime(), \"negative string literal\").toBe(addDays(-3));\n+    expect(new ExpressionRunner(\"today(iif({a} = 1, '2', '3'))\").runValues({ a: 1 }).getTime(), \"string from a function\").toBe(addDays(2));\n+    // \"2\" is converted to a number before the function is called, \"02\" reaches the function as a string\n+    expect(new ExpressionRunner(\"today({n})\").runValues({ n: \"2\" }).getTime(), \"string value\").toBe(addDays(2));\n+    expect(new ExpressionRunner(\"today({n})\").runValues({ n: \"02\" }).getTime(), \"string value with a leading zero\").toBe(addDays(2));\n+    expect(new ExpressionRunner(\"today(1)\").runValues({}).getTime(), \"number\").toBe(addDays(1));\n+    expect(new ExpressionRunner(\"today(0)\").runValues({}).getTime(), \"zero\").toBe(addDays(0));\n+    expect(new ExpressionRunner(\"today()\").runValues({}).getTime(), \"no offset\").toBe(addDays(0));\n+  });\n+\n+  test(\"today(daysToAdd) returns null if the offset is not a number\", () => {\n+    expect(new ExpressionRunner(\"today('abc')\").runValues({}), \"string literal\").toBe(null);\n+    expect(new ExpressionRunner(\"today({n})\").runValues({ n: \"2 days\" }), \"string value\").toBe(null);\n+    expect(new ExpressionRunner(\"{d} >= today({n})\").runValues({ d: \"2099-01-01\", n: \"two\" }), \"comparison\").toBe(false);\n+  });\n+\n+  test(\"today(daysToAdd) returns today if the offset is empty\", () => {\n+    const today = (new ExpressionRunner(\"today()\").runValues({}) as Date).getTime();\n+    expect(new ExpressionRunner(\"today({n})\").runValues({}).getTime(), \"no value\").toBe(today);\n+    expect(new ExpressionRunner(\"today({n})\").runValues({ n: null }).getTime(), \"null\").toBe(today);\n+    expect(new ExpressionRunner(\"today({n})\").runValues({ n: \"\" }).getTime(), \"empty string\").toBe(today);\n+    expect(new ExpressionRunner(\"today('')\").runValues({}).getTime(), \"empty string literal\").toBe(today);\n+  });\n+\n+  test(\"today(daysToAdd) adds a day for a true offset\", () => {\n+    const today = new ExpressionRunner(\"today()\").runValues({}) as Date;\n+    const tomorrow = new Date(today.getTime());\n+    tomorrow.setDate(tomorrow.getDate() + 1);\n+    expect(new ExpressionRunner(\"today({n})\").runValues({ n: true }).getTime(), \"true\").toBe(tomorrow.getTime());\n+    expect(new ExpressionRunner(\"today(5 > 3)\").runValues({}).getTime(), \"comparison\").toBe(tomorrow.getTime());\n+    expect(new ExpressionRunner(\"today({n})\").runValues({ n: false }).getTime(), \"false\").toBe(today.getTime());\n+  });\n+\n   test(\"year, month, day, weekday\", () => {\n     let runner = new ExpressionRunner(\"year('2023-07-28')\");\n     expect(runner.runValues({}), \"year\").toEqual(2023);"
+  },
+  {
+   "filename": "packages/survey-core/tests/question_texttests.ts",
+   "status": "modified",
+   "additions": 13,
+   "deletions": 0,
+   "patch": "@@ -1492,4 +1492,17 @@ describe(\"question text tests\", () => {\n     survey.regionalFormat.datePattern = \"yyyy-mm-dd\";\n     expect(q1.errors[0].getText(), \"min error, regional datePattern\").toBe(\"Der Wert sollte nicht kleiner als 2026-11-02 sein\");\n   });\n+  test(\"minValueExpression: today({n}) gives no limit if {n} is not a number\", () => {\n+    const survey = new SurveyModel({\n+      elements: [\n+        { type: \"text\", name: \"n\" },\n+        { type: \"text\", name: \"d\", inputType: \"date\", minValueExpression: \"today({n})\" }\n+      ]\n+    });\n+    const q = <QuestionTextModel>survey.getQuestionByName(\"d\");\n+    survey.setValue(\"n\", \"two\");\n+    expect(q.renderedMin, \"not a number\").toBeFalsy();\n+    survey.setValue(\"n\", \"2\");\n+    expect(q.renderedMin, \"a number\").toBeTruthy();\n+  });\n });"
+  }
+ ],
+ "test_files": [
+  "packages/survey-core/tests/expressions/expressionParserTest.ts",
+  "packages/survey-core/tests/question_texttests.ts"
+ ]
+}

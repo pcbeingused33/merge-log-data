@@ -1,0 +1,69 @@
+{
+ "repo": "ludo-technologies/pyscn",
+ "number": 931,
+ "url": "https://github.com/ludo-technologies/pyscn/pull/931",
+ "title": "fix(config): honor the cbo enabled key",
+ "merged_at": "2027-01-02T14:59:02Z",
+ "files": [
+  {
+   "filename": "app/analyze_usecase.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -444,6 +444,9 @@ func (uc *AnalyzeUseCase) executeProject(ctx context.Context, useCaseCfg Analyze\n \tif !executionCfg.DeadCodeEnabled {\n \t\tuseCaseCfg.SkipDeadCode = true\n \t}\n+\tif !executionCfg.CBOEnabled {\n+\t\tuseCaseCfg.SkipCBO = true\n+\t}\n \tif !executionCfg.SystemEnabled {\n \t\tuseCaseCfg.SkipSystem = true\n \t}"
+  },
+  {
+   "filename": "app/analyze_usecase_test.go",
+   "status": "modified",
+   "additions": 57,
+   "deletions": 0,
+   "patch": "@@ -830,6 +830,63 @@ enabled = false\n \t}\n }\n \n+func TestAnalyzeUseCase_Execute_HonorsCBOEnabledFromConfig(t *testing.T) {\n+\ttests := []struct {\n+\t\tname     string\n+\t\tfileName string\n+\t\tcontent  string\n+\t\twant     bool\n+\t}{\n+\t\t{\"disabled in .pyscn.toml\", \".pyscn.toml\", \"[cbo]\\nenabled = false\\n\", false},\n+\t\t{\"disabled in pyproject.toml\", \"pyproject.toml\", \"[tool.pyscn.cbo]\\nenabled = false\\n\", false},\n+\t\t{\"enabled in .pyscn.toml\", \".pyscn.toml\", \"[cbo]\\nenabled = true\\n\", true},\n+\t\t{\"section without enabled\", \".pyscn.toml\", \"[cbo]\\nmin_cbo = 0\\n\", true},\n+\t\t{\"no config file\", \"\", \"\", true},\n+\t}\n+\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\ttempDir := t.TempDir()\n+\t\t\tif err := os.WriteFile(filepath.Join(tempDir, \"sample.py\"), []byte(\"class Sample:\\n    pass\\n\"), 0644); err != nil {\n+\t\t\t\tt.Fatalf(\"Failed to write source file: %v\", err)\n+\t\t\t}\n+\t\t\tif tt.fileName != \"\" {\n+\t\t\t\tif err := os.WriteFile(filepath.Join(tempDir, tt.fileName), []byte(tt.content), 0644); err != nil {\n+\t\t\t\t\tt.Fatalf(\"Failed to write config file: %v\", err)\n+\t\t\t\t}\n+\t\t\t}\n+\n+\t\t\tuseCase, err := NewAnalyzeUseCaseBuilder().\n+\t\t\t\tWithFileReader(service.NewFileReader()).\n+\t\t\t\tWithFormatter(service.NewAnalyzeFormatter()).\n+\t\t\t\tWithProgressManager(service.NewProgressManager()).\n+\t\t\t\tWithParallelExecutor(service.NewParallelExecutor()).\n+\t\t\t\tWithErrorCategorizer(service.NewErrorCategorizer()).\n+\t\t\t\tWithCBOUseCase(NewSnapshotCBOUseCase(\n+\t\t\t\t\tservice.NewCBOService(),\n+\t\t\t\t\tservice.NewFileReader(),\n+\t\t\t\t\tservice.NewCBOFormatter(),\n+\t\t\t\t\tservice.NewCBOConfigurationLoader(),\n+\t\t\t\t)).\n+\t\t\t\tBuild()\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatalf(\"Failed to build AnalyzeUseCase: %v\", err)\n+\t\t\t}\n+\n+\t\t\tresponse, err := useCase.Execute(context.Background(), AnalyzeUseCaseConfig{}, []string{tempDir})\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatalf(\"Execute returned error: %v\", err)\n+\t\t\t}\n+\t\t\tif response.Summary.CBOEnabled != tt.want {\n+\t\t\t\tt.Errorf(\"Expected CBO enabled %v, got %v\", tt.want, response.Summary.CBOEnabled)\n+\t\t\t}\n+\t\t\tif got := response.CBO != nil; got != tt.want {\n+\t\t\t\tt.Errorf(\"Expected CBO response present %v, got %v\", tt.want, got)\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n func TestAnalyzeUseCase_LoadExecutionConfig(t *testing.T) {\n \tuseCase := &AnalyzeUseCase{configLoader: service.NewAnalyzeConfigurationLoader()}\n "
+  },
+  {
+   "filename": "domain/analyze.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -38,6 +38,7 @@ type AnalyzeExecutionConfig struct {\n \tFunctionSLOCCriticalThreshold int\n \n \tDeadCodeEnabled bool\n+\tCBOEnabled      bool\n \n \tCloneLSHEnabled       string\n \tCloneLSHAutoThreshold int"
+  },
+  {
+   "filename": "internal/config/pyproject_loader.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -342,6 +342,9 @@ func mergeAnalysisSection(defaults *PyscnConfig, analysis *AnalysisTomlConfig) {\n \n // mergeCboSection merges settings from the [cbo] section\n func mergeCboSection(defaults *PyscnConfig, cbo *CboTomlConfig) {\n+\tif cbo.Enabled != nil {\n+\t\tdefaults.CboEnabled = cbo.Enabled\n+\t}\n \tif cbo.LowThreshold != nil {\n \t\tdefaults.CboLowThreshold = *cbo.LowThreshold\n \t}"
+  },
+  {
+   "filename": "internal/config/pyscn_config.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -80,6 +80,7 @@ type PyscnConfig struct {\n \tanalysisIncludeExplicit bool     `mapstructure:\"-\" yaml:\"-\" json:\"-\"`\n \n \t// CBO Configuration (from [cbo] section in TOML)\n+\tCboEnabled               *bool    `mapstructure:\"cbo_enabled\" yaml:\"cbo_enabled\" json:\"cbo_enabled\"`\n \tCboLowThreshold          int      `mapstructure:\"cbo_low_threshold\" yaml:\"cbo_low_threshold\" json:\"cbo_low_threshold\"`\n \tCboMediumThreshold       int      `mapstructure:\"cbo_medium_threshold\" yaml:\"cbo_medium_threshold\" json:\"cbo_medium_threshold\"`\n \tCboMinCbo                int      `mapstructure:\"cbo_min_cbo\" yaml:\"cbo_min_cbo\" json:\"cbo_min_cbo\"`\n@@ -395,6 +396,7 @@ func DefaultPyscnConfig() *PyscnConfig {\n \t\tAnalysisFollowSymlinks:  domain.BoolPtr(false),\n \n \t\t// CBO defaults (from [cbo] section)\n+\t\tCboEnabled:               domain.BoolPtr(true),\n \t\tCboLowThreshold:          domain.DefaultCBOLowThreshold,\n \t\tCboMediumThreshold:       domain.DefaultCBOMediumThreshold,\n \t\tCboMinCbo:                0,"
+  },
+  {
+   "filename": "internal/config/toml_loader.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -93,6 +93,7 @@ func (c *AnalysisTomlConfig) hasIncludePatterns() bool {\n \n // CboTomlConfig represents the [cbo] section\n type CboTomlConfig struct {\n+\tEnabled               *bool    `toml:\"enabled\"`\n \tLowThreshold          *int     `toml:\"low_threshold\"`\n \tMediumThreshold       *int     `toml:\"medium_threshold\"`\n \tMinCbo                *int     `toml:\"min_cbo\"`"
+  },
+  {
+   "filename": "internal/config/unknown_keys_test.go",
+   "status": "modified",
+   "additions": 11,
+   "deletions": 0,
+   "patch": "@@ -86,6 +86,17 @@ group_mode = \"connected\"\n \t}\n }\n \n+func TestUnknownTomlKeys_DefaultConfigHasNone(t *testing.T) {\n+\tcontent, err := GenerateDefaultConfigTOML()\n+\tif err != nil {\n+\t\tt.Fatalf(\"GenerateDefaultConfigTOML: %v\", err)\n+\t}\n+\n+\tif unknown := UnknownTomlKeys([]byte(content), PyscnTomlConfig{}); len(unknown) != 0 {\n+\t\tt.Errorf(\"the config written by pyscn init has unknown keys: %v\", unknown)\n+\t}\n+}\n+\n func TestLoadFromPyscnToml_WarnsOnUnknownKeys(t *testing.T) {\n \tdir := t.TempDir()\n \tconfigPath := filepath.Join(dir, pyscnTomlFileName)"
+  },
+  {
+   "filename": "service/analyze_config_loader.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -48,6 +48,7 @@ func (l *AnalyzeConfigurationLoaderImpl) LoadAnalyzeExecutionConfig(configPath s\n \texecutionCfg := analyzeExecutionConfigFromConfig(cfg, overrides)\n \texecutionCfg.ConfigPath = resolvedConfigPath\n \texecutionCfg.ProjectRoot = pyscnCfg.ProjectRoot\n+\texecutionCfg.CBOEnabled = domain.BoolValue(pyscnCfg.CboEnabled, true)\n \n \treturn executionCfg, nil\n }\n@@ -84,6 +85,7 @@ func defaultAnalyzeExecutionConfig() domain.AnalyzeExecutionConfig {\n \t\tFunctionSLOCCriticalThreshold: defaultCfg.Complexity.FunctionSLOCCriticalThreshold,\n \n \t\tDeadCodeEnabled:           defaultCfg.DeadCode.Enabled,\n+\t\tCBOEnabled:                true,\n \t\tCloneLSHEnabled:           defaultCloneReq.LSHEnabled,\n \t\tCloneLSHAutoThreshold:     defaultCloneReq.LSHAutoThreshold,\n \t\tSystemEnabled:             true,"
+  }
+ ],
+ "test_files": [
+  "app/analyze_usecase_test.go",
+  "internal/config/unknown_keys_test.go"
+ ]
+}

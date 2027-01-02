@@ -1,0 +1,48 @@
+{
+ "repo": "cocoindex-io/cocoindex",
+ "number": 2920,
+ "url": "https://github.com/cocoindex-io/cocoindex/pull/2920",
+ "title": "fix(connectors): reading an empty Azure blob returns empty bytes",
+ "merged_at": "2027-01-02T18:04:29Z",
+ "files": [
+  {
+   "filename": "pyproject.toml",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -173,6 +173,7 @@ ci-enabled-optional-deps = [\n     \"pymysql>=1.1.0\",\n     \"aiohttp>=3.9.0\",\n     \"valkey-glide>=2.5.2; sys_platform != 'win32'\",\n+    \"azure-storage-blob>=12.19.0\",\n     # The Google Drive and Google Docs connectors' tests, including the OAuth\n     # sign-in, run offline.\n     \"google-api-python-client>=2.0.0\","
+  },
+  {
+   "filename": "python/cocoindex/connectors/azure_blob/_source.py",
+   "status": "modified",
+   "additions": 29,
+   "deletions": 6,
+   "patch": "@@ -17,6 +17,16 @@\n from typing import Protocol, cast\n from urllib.parse import urlparse\n \n+from cocoindex._internal.extras import install_hint\n+\n+try:\n+    from azure.core.exceptions import HttpResponseError\n+except ImportError as e:\n+    raise ImportError(\n+        \"azure-storage-blob is required to use the Azure Blob source connector. \"\n+        + install_hint(\"azure_blob\")\n+    ) from e\n+\n from cocoindex.connectorkits._object_store import (\n     ObjectStoreFilePath,\n     folder_prefix,\n@@ -208,9 +218,24 @@ async def _read_impl(self, size: int = -1) -> bytes:\n         blob_client = _get_blob_client(\n             self._container_client, self._file_path.blob_name\n         )\n-        length = None if size < 0 else size\n-        downloader = await blob_client.download_blob(offset=0, length=length)\n-        return bytes(await downloader.readall())\n+        return await _download(blob_client, size)\n+\n+\n+async def _download(blob_client: _BlobClient, size: int) -> bytes:\n+    \"\"\"Download a blob, or its first ``size`` bytes if ``size`` is not negative.\"\"\"\n+    if size < 0:\n+        # With no range requested, the SDK reads a zero-byte blob as empty.\n+        downloader = await blob_client.download_blob()\n+    else:\n+        try:\n+            downloader = await blob_client.download_blob(offset=0, length=size)\n+        except HttpResponseError as e:\n+            if e.status_code == 416:\n+                # A range read of a zero-byte blob is not satisfiable; its\n+                # first bytes are no bytes.\n+                return b\"\"\n+            raise\n+    return bytes(await downloader.readall())\n \n \n async def get_blob(container_client: _ContainerClient, blob_name: str) -> AzureBlobFile:\n@@ -239,9 +264,7 @@ async def read(\n         return b\"\"\n \n     blob_client = _get_blob_client(container_client, blob_name)\n-    length = None if size < 0 else size\n-    downloader = await blob_client.download_blob(offset=0, length=length)\n-    return bytes(await downloader.readall())\n+    return await _download(blob_client, size)\n \n \n class AzureBlobWalker:"
+  },
+  {
+   "filename": "python/tests/connectors/test_azure_blob.py",
+   "status": "modified",
+   "additions": 32,
+   "deletions": 3,
+   "patch": "@@ -8,6 +8,7 @@\n from typing import AsyncIterator\n \n import pytest\n+from azure.core.exceptions import HttpResponseError\n \n from cocoindex.connectors import azure_blob\n from cocoindex.resources.file import PatternFilePathMatcher\n@@ -51,9 +52,13 @@ async def get_blob_properties(self) -> _FakeBlobProperties:\n     async def download_blob(\n         self, *, offset: int | None = None, length: int | None = None\n     ) -> _FakeDownloader:\n-        return _FakeDownloader(\n-            self._container.data_for(self._blob_name), offset, length\n-        )\n+        data = self._container.data_for(self._blob_name)\n+        if offset is not None and not data:\n+            # The service rejects any range on a zero-byte blob.\n+            error = HttpResponseError(message=\"InvalidRange\")\n+            error.status_code = 416\n+            raise error\n+        return _FakeDownloader(data, offset, length)\n \n \n class _FakeContainerClient:\n@@ -283,6 +288,30 @@ async def test_read_zero_bytes(\n         data = await azure_blob.read(container_client, \"file1.txt\", size=0)\n         assert data == b\"\"\n \n+    @pytest.mark.parametrize(\"size\", [-1, 2])\n+    async def test_read_empty_blob(self, size: int) -> None:\n+        container_client = _FakeContainerClient({\"empty.bin\": b\"\"})\n+        f = await azure_blob.get_blob(container_client, \"empty.bin\")\n+\n+        assert await f.read(size) == b\"\"\n+        assert await azure_blob.read(container_client, \"empty.bin\", size) == b\"\"\n+\n+    async def test_sized_read_keeps_other_errors(\n+        self,\n+        container_client: _FakeContainerClient,\n+        monkeypatch: pytest.MonkeyPatch,\n+    ) -> None:\n+        async def forbidden(*args: object, **kwargs: object) -> None:\n+            error = HttpResponseError(message=\"AuthorizationFailure\")\n+            error.status_code = 403\n+            raise error\n+\n+        monkeypatch.setattr(_FakeBlobClient, \"download_blob\", forbidden)\n+\n+        with pytest.raises(HttpResponseError) as exc_info:\n+            await azure_blob.read(container_client, \"file1.txt\", size=2)\n+        assert exc_info.value.status_code == 403\n+\n \n @pytest.mark.asyncio\n class TestMemoization:"
+  },
+  {
+   "filename": "python/tests/internal/test_extras.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -24,6 +24,7 @@\n # (BigQuery and Snowflake import theirs only when they connect.)\n _CONNECTORS = [\n     (\"amazon_s3\", \"aiobotocore\", \"amazon_s3\"),\n+    (\"azure_blob\", \"azure\", \"azure_blob\"),\n     (\"discord\", \"httpx\", \"discord\"),\n     (\"falkordb\", \"falkordb\", \"falkordb\"),\n     (\"google_drive\", \"googleapiclient\", \"google_drive\"),"
+  },
+  {
+   "filename": "uv.lock",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -918,6 +918,7 @@ ci = [\n     { name = \"aiomoto\", extra = [\"s3\"] },\n     { name = \"asyncpg\" },\n     { name = \"asyncpg-stubs\" },\n+    { name = \"azure-storage-blob\" },\n     { name = \"google-api-python-client\" },\n     { name = \"google-auth\" },\n     { name = \"google-auth-httplib2\" },\n@@ -939,6 +940,7 @@ ci = [\n ci-enabled-optional-deps = [\n     { name = \"aiohttp\" },\n     { name = \"asyncpg\" },\n+    { name = \"azure-storage-blob\" },\n     { name = \"google-api-python-client\" },\n     { name = \"google-auth\" },\n     { name = \"google-auth-httplib2\" },\n@@ -954,6 +956,7 @@ dev = [\n     { name = \"aiomoto\", extra = [\"s3\"] },\n     { name = \"asyncpg\" },\n     { name = \"asyncpg-stubs\" },\n+    { name = \"azure-storage-blob\" },\n     { name = \"google-api-python-client\" },\n     { name = \"google-auth\" },\n     { name = \"google-auth-httplib2\" },\n@@ -1089,6 +1092,7 @@ ci = [\n     { name = \"aiomoto\", extras = [\"s3\"], specifier = \">=0.3.0\" },\n     { name = \"asyncpg\", specifier = \">=0.31.0\" },\n     { name = \"asyncpg-stubs\" },\n+    { name = \"azure-storage-blob\", specifier = \">=12.19.0\" },\n     { name = \"google-api-python-client\", specifier = \">=2.0.0\" },\n     { name = \"google-auth\", specifier = \">=2.0.0\" },\n     { name = \"google-auth-httplib2\", specifier = \">=0.2.0\" },\n@@ -1110,6 +1114,7 @@ ci = [\n ci-enabled-optional-deps = [\n     { name = \"aiohttp\", specifier = \">=3.9.0\" },\n     { name = \"asyncpg\", specifier = \">=0.31.0\" },\n+    { name = \"azure-storage-blob\", specifier = \">=12.19.0\" },\n     { name = \"google-api-python-client\", specifier = \">=2.0.0\" },\n     { name = \"google-auth\", specifier = \">=2.0.0\" },\n     { name = \"google-auth-httplib2\", specifier = \">=0.2.0\" },\n@@ -1125,6 +1130,7 @@ dev = [\n     { name = \"aiomoto\", extras = [\"s3\"], specifier = \">=0.3.0\" },\n     { name = \"asyncpg\", specifier = \">=0.31.0\" },\n     { name = \"asyncpg-stubs\" },\n+    { name = \"azure-storage-blob\", specifier = \">=12.19.0\" },\n     { name = \"google-api-python-client\", specifier = \">=2.0.0\" },\n     { name = \"google-auth\", specifier = \">=2.0.0\" },\n     { name = \"google-auth-httplib2\", specifier = \">=0.2.0\" },"
+  }
+ ],
+ "test_files": [
+  "python/tests/connectors/test_azure_blob.py",
+  "python/tests/internal/test_extras.py"
+ ]
+}

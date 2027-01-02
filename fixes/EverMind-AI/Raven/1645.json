@@ -1,0 +1,33 @@
+{
+ "repo": "EverMind-AI/Raven",
+ "number": 1645,
+ "url": "https://github.com/EverMind-AI/Raven/pull/1645",
+ "title": "fix(channels): strip trailing slash in WeixinChannel POST and CDN URLs",
+ "merged_at": "2027-01-02T09:19:11Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -627,6 +627,11 @@ All notable changes to Raven are documented here.\n   braces inside JSON string values and stray `{` or `}` characters in\n   surrounding prose no longer corrupt or drop the parsed judge score payload.\n \n+- Weixin channel POST requests and CDN media download/upload fallback URLs now\n+  strip trailing slashes from `base_url` and `cdn_base_url`, matching `_get`\n+  and avoiding double-slash paths (`//ilink/bot/...`, `//download`, `//upload`)\n+  when a configured base URL ends with `/`.\n+\n - A message containing U+2028, U+2029 or another Unicode line separator (common\n   in pasted text) no longer splits its record when trajectory tools read\n   `session.jsonl` and `spans.jsonl`: bug reports keep the message instead of"
+  },
+  {
+   "filename": "raven/channels/adapters/weixin/channel.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 3,
+   "patch": "@@ -246,7 +246,9 @@ async def _post(self, endpoint: str, body: dict | None = None, *, auth: bool = T\n         assert self._client is not None\n         payload = dict(body or {})\n         payload.setdefault(\"base_info\", p.BASE_INFO)\n-        resp = await self._client.post(f\"{self._base_url}/{endpoint}\", json=payload, headers=self._headers(auth=auth))\n+        resp = await self._client.post(\n+            f\"{self._base_url.rstrip('/')}/{endpoint}\", json=payload, headers=self._headers(auth=auth)\n+        )\n         resp.raise_for_status()\n         return resp.json()\n \n@@ -791,7 +793,7 @@ async def _download_media(self, typed: dict, media_type: str, filename: str | No\n             if full_url:\n                 candidates.append((\"full_url\", full_url))\n             fallback = (\n-                f\"{self.config.cdn_base_url}/download?encrypted_query_param={quote(encrypt_param)}\"\n+                f\"{self.config.cdn_base_url.rstrip('/')}/download?encrypted_query_param={quote(encrypt_param)}\"\n                 if encrypt_param\n                 else \"\"\n             )\n@@ -956,7 +958,7 @@ async def _send_media_file(self, to_user: str, media_path: str, ctx_token: str)\n \n         encrypted = crypto.encrypt(raw, base64.b64encode(aes_key_raw).decode())\n         cdn_url = upload_full_url or (\n-            f\"{self.config.cdn_base_url}/upload?encrypted_query_param={quote(upload_param)}&filekey={quote(file_key)}\"\n+            f\"{self.config.cdn_base_url.rstrip('/')}/upload?encrypted_query_param={quote(upload_param)}&filekey={quote(file_key)}\"\n         )\n         assert self._client is not None\n         cdn_resp = await self._client.post("
+  },
+  {
+   "filename": "tests/test_channels_weixin.py",
+   "status": "modified",
+   "additions": 84,
+   "deletions": 0,
+   "patch": "@@ -1186,3 +1186,87 @@ def test_a_turn_that_ended_without_a_reply_stops_typing_the_way_send_does():\n     asyncio.run(ch.end_turn(\"u1\"))\n \n     ch._stop_typing.assert_awaited_once_with(\"u1\", clear_remote=True)\n+\n+\n+async def test_post_strips_trailing_slash_from_base_url():\n+    ch = _channel()\n+    ch._base_url = \"https://ilinkai.weixin.qq.com/\"\n+    seen_urls: list[str] = []\n+\n+    class _FakeResp:\n+        def raise_for_status(self) -> None:\n+            pass\n+\n+        def json(self) -> dict:\n+            return {\"ret\": 0}\n+\n+    class _FakeClient:\n+        async def post(self, url: str, **kwargs):\n+            seen_urls.append(url)\n+            return _FakeResp()\n+\n+    ch._client = _FakeClient()\n+    await ch._post(\"ilink/bot/getupdates\", {\"get_updates_buf\": \"\"})\n+    assert seen_urls == [\"https://ilinkai.weixin.qq.com/ilink/bot/getupdates\"]\n+\n+\n+async def test_download_media_strips_trailing_slash_from_cdn_base_url(tmp_path, monkeypatch):\n+    ch = _channel()\n+    ch.config = with_channel_fields(ch.config, cdn_base_url=\"https://novac2c.cdn.weixin.qq.com/c2c/\")\n+    seen_urls: list[str] = []\n+\n+    class _FakeResp:\n+        content = b\"raw-image-bytes\"\n+\n+        def raise_for_status(self) -> None:\n+            pass\n+\n+    class _FakeClient:\n+        async def get(self, url: str, **kwargs):\n+            seen_urls.append(url)\n+            return _FakeResp()\n+\n+    ch._client = _FakeClient()\n+    monkeypatch.setattr(\n+        \"raven.channels.adapters.weixin.channel.save_media_bytes\", lambda ch_name, data, name: tmp_path / name\n+    )\n+    saved = await ch._download_media({\"media\": {\"encrypt_query_param\": \"abc\"}}, \"image\")\n+    assert saved is not None\n+    assert seen_urls == [\"https://novac2c.cdn.weixin.qq.com/c2c/download?encrypted_query_param=abc\"]\n+\n+\n+async def test_upload_media_strips_trailing_slash_from_base_and_cdn_urls(tmp_path):\n+    ch = _channel()\n+    ch._base_url = \"https://ilinkai.weixin.qq.com/\"\n+    ch.config = with_channel_fields(ch.config, cdn_base_url=\"https://novac2c.cdn.weixin.qq.com/c2c/\")\n+    media_file = tmp_path / \"photo.jpg\"\n+    media_file.write_bytes(b\"fake-jpeg-data\")\n+    seen_urls: list[str] = []\n+\n+    class _FakeResp:\n+        status_code = 200\n+\n+        def __init__(self, body: dict | None = None, headers: dict | None = None):\n+            self._body = body or {}\n+            self.headers = headers or {}\n+\n+        def raise_for_status(self) -> None:\n+            pass\n+\n+        def json(self) -> dict:\n+            return self._body\n+\n+    class _FakeClient:\n+        async def post(self, url: str, **kwargs):\n+            seen_urls.append(url)\n+            if url.endswith(\"/getuploadurl\"):\n+                return _FakeResp(body={\"upload_param\": \"up123\"})\n+            if \"/upload?\" in url:\n+                return _FakeResp(headers={\"x-encrypted-param\": \"dl456\"})\n+            return _FakeResp(body={\"ret\": 0})\n+\n+    ch._client = _FakeClient()\n+    await ch._send_media_file(\"u1\", str(media_file), \"ctx1\")\n+    assert seen_urls[0] == \"https://ilinkai.weixin.qq.com/ilink/bot/getuploadurl\"\n+    assert seen_urls[1].startswith(\"https://novac2c.cdn.weixin.qq.com/c2c/upload?encrypted_query_param=up123&filekey=\")\n+    assert seen_urls[2] == \"https://ilinkai.weixin.qq.com/ilink/bot/sendmessage\""
+  }
+ ],
+ "test_files": [
+  "tests/test_channels_weixin.py"
+ ]
+}

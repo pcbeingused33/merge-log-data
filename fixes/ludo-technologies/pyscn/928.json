@@ -1,0 +1,34 @@
+{
+ "repo": "ludo-technologies/pyscn",
+ "number": 928,
+ "url": "https://github.com/ludo-technologies/pyscn/pull/928",
+ "title": "fix(parser): keep the exception type of except ... as handlers",
+ "merged_at": "2027-01-02T14:58:42Z",
+ "files": [
+  {
+   "filename": "internal/analyzer/cbo_test.go",
+   "status": "modified",
+   "additions": 31,
+   "deletions": 0,
+   "patch": "@@ -1445,6 +1445,37 @@ class Worker:\n \tassert.Equal(t, 2, worker.CouplingCount)\n }\n \n+func TestCBOAnalyzer_AliasedExceptCountsExceptionType(t *testing.T) {\n+\t// Binding the exception with `as` must not change which class is caught.\n+\tfor _, clause := range []string{\n+\t\t\"except httpx.HTTPError:\",\n+\t\t\"except httpx.HTTPError as exc:\",\n+\t\t\"except (httpx.HTTPError, ValueError) as exc:\",\n+\t\t\"except* httpx.HTTPError as exc:\",\n+\t} {\n+\t\tt.Run(clause, func(t *testing.T) {\n+\t\t\tast, err := parseCode(`\n+import httpx\n+\n+class Client:\n+    def fetch(self):\n+        try:\n+            self.send()\n+        ` + clause + `\n+            self.close()\n+`)\n+\t\t\trequire.NoError(t, err)\n+\n+\t\t\tresults, err := NewCBOAnalyzer(DefaultCBOOptions()).AnalyzeClasses(ast, \"client.py\")\n+\t\t\trequire.NoError(t, err)\n+\t\t\trequire.Len(t, results, 1)\n+\n+\t\t\tassert.Equal(t, []string{\"httpx.HTTPError\"}, results[0].DependentClasses)\n+\t\t\tassert.Equal(t, 1, results[0].CouplingCount)\n+\t\t})\n+\t}\n+}\n+\n func TestCBOAnalyzer_ImportedEnumMembersCollapseToEnumClass(t *testing.T) {\n \tpythonCode := `\n from rules import RuleGranularity, RuleMode, RuleRisk"
+  },
+  {
+   "filename": "internal/parser/ast_builder.go",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 12,
+   "patch": "@@ -1891,19 +1891,11 @@ func (b *ASTBuilder) populateWithItemFromAsPattern(node *Node, tsNode *sitter.No\n \t\treturn nil\n \t}\n \n-\t// tree-sitter-python leaves the context expression unnamed; only the alias has a field name.\n-\tchildCount := int(tsNode.ChildCount())\n-\tfor i := 0; i < childCount; i++ {\n-\t\tchild := tsNode.Child(i)\n-\t\tif child == nil || b.isTrivia(child) || !child.IsNamed() || tsNode.FieldNameForChild(i) == \"alias\" {\n-\t\t\tcontinue\n-\t\t}\n-\t\tnode.Value = b.buildNode(child)\n-\t\tbreak\n-\t}\n-\tif node.Value == nil {\n+\tvalue := b.asPatternValue(tsNode)\n+\tif value == nil {\n \t\treturn nil\n \t}\n+\tnode.Value = b.buildNode(value)\n \n \tif alias := b.getChildByFieldName(tsNode, \"alias\"); alias != nil {\n \t\t// tree-sitter-python wraps the actual target in an `as_pattern_target` node;\n@@ -1934,6 +1926,20 @@ func (b *ASTBuilder) populateWithItemFromAsPattern(node *Node, tsNode *sitter.No\n \treturn node\n }\n \n+// asPatternValue returns the expression before `as` in an as_pattern node.\n+// tree-sitter-python leaves it unnamed; only the alias has a field name.\n+func (b *ASTBuilder) asPatternValue(tsNode *sitter.Node) *sitter.Node {\n+\tchildCount := int(tsNode.ChildCount())\n+\tfor i := 0; i < childCount; i++ {\n+\t\tchild := tsNode.Child(i)\n+\t\tif child == nil || b.isTrivia(child) || !child.IsNamed() || tsNode.FieldNameForChild(i) == \"alias\" {\n+\t\t\tcontinue\n+\t\t}\n+\t\treturn child\n+\t}\n+\treturn nil\n+}\n+\n // buildExceptHandler builds an except handler node\n func (b *ASTBuilder) buildExceptHandler(tsNode *sitter.Node) *Node {\n \tnode := NewNode(NodeExceptHandler)\n@@ -1951,7 +1957,7 @@ func (b *ASTBuilder) buildExceptHandler(tsNode *sitter.Node) *Node {\n \t\tswitch child.Type() {\n \t\tcase \"as_pattern\":\n \t\t\t// Exception type and optional name\n-\t\t\tif exType := b.getChildByFieldName(child, \"type\"); exType != nil {\n+\t\t\tif exType := b.asPatternValue(child); exType != nil {\n \t\t\t\ttypes = append(types, b.buildNode(exType))\n \t\t\t}\n \t\t\tif alias := b.getChildByFieldName(child, \"alias\"); alias != nil {"
+  },
+  {
+   "filename": "internal/parser/ast_test.go",
+   "status": "modified",
+   "additions": 36,
+   "deletions": 1,
+   "patch": "@@ -941,6 +941,8 @@ except* ValueError as err:\n     handle(err)\n `,\n \t\t\twantHandlers:   1,\n+\t\t\twantFirstType:  NodeName,\n+\t\t\twantFirstNames: []string{\"ValueError\"},\n \t\t\twantFirstAlias: \"err\",\n \t\t\twantBodyCount:  1,\n \t\t},\n@@ -953,6 +955,8 @@ except* (ValueError, TypeError) as eg:\n         handle(eg)\n `,\n \t\t\twantHandlers:   1,\n+\t\t\twantFirstType:  NodeTuple,\n+\t\t\twantFirstNames: []string{\"ValueError\", \"TypeError\"},\n \t\t\twantFirstAlias: \"eg\",\n \t\t\twantBodyCount:  1,\n \t\t},\n@@ -970,6 +974,8 @@ finally:\n     cleanup()\n `,\n \t\t\twantHandlers:   2,\n+\t\t\twantFirstType:  NodeName,\n+\t\t\twantFirstNames: []string{\"ValueError\"},\n \t\t\twantFirstAlias: \"ve\",\n \t\t\twantBodyCount:  1,\n \t\t\twantHasElse:    true,\n@@ -986,13 +992,42 @@ except* ValueError, TypeError:\n \t\t\twantBodyCount: 1,\n \t\t},\n \t\t{\n-\t\t\tname: \"regular except unchanged\",\n+\t\t\tname: \"regular except with alias\",\n \t\t\tsource: `try:\n     risky()\n except ValueError as err:\n     handle(err)\n `,\n \t\t\twantHandlers:   1,\n+\t\t\twantFirstType:  NodeName,\n+\t\t\twantFirstNames: []string{\"ValueError\"},\n+\t\t\twantFirstAlias: \"err\",\n+\t\t\twantBodyCount:  1,\n+\t\t},\n+\t\t{\n+\t\t\tname: \"dotted type with alias\",\n+\t\t\tsource: `try:\n+    risky()\n+except errors.PaymentError as err:\n+    handle(err)\n+`,\n+\t\t\twantHandlers:   1,\n+\t\t\twantFirstType:  NodeAttribute,\n+\t\t\twantFirstNames: []string{\"errors\"},\n+\t\t\twantFirstAlias: \"err\",\n+\t\t\twantBodyCount:  1,\n+\t\t},\n+\t\t{\n+\t\t\tname: \"line continuation before the type with alias\",\n+\t\t\tsource: `try:\n+    risky()\n+except \\\n+        ValueError as err:\n+    handle(err)\n+`,\n+\t\t\twantHandlers:   1,\n+\t\t\twantFirstType:  NodeName,\n+\t\t\twantFirstNames: []string{\"ValueError\"},\n \t\t\twantFirstAlias: \"err\",\n \t\t\twantBodyCount:  1,\n \t\t},"
+  }
+ ],
+ "test_files": [
+  "internal/analyzer/cbo_test.go",
+  "internal/parser/ast_test.go"
+ ]
+}

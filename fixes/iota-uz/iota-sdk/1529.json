@@ -1,0 +1,98 @@
+{
+ "repo": "iota-uz/iota-sdk",
+ "number": 1529,
+ "url": "https://github.com/iota-uz/iota-sdk/pull/1529",
+ "title": "fix(warehouse): decode the shared search box into FindParams.Query",
+ "merged_at": "2027-01-02T10:04:23Z",
+ "files": [
+  {
+   "filename": ".changes/warehouse-search-box-query.json",
+   "status": "added",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1 @@\n+{\"bump\":\"patch\",\"summary\":\"Fix the warehouse search box so typing filters positions, products and inventory checks.\"}"
+  },
+  {
+   "filename": "modules/warehouse/domain/aggregates/position/position_repository.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -12,7 +12,7 @@ type FindParams struct {\n \tLimit     int\n \tOffset    int\n \tSortBy    []string\n-\tQuery     string\n+\tQuery     string `form:\"Search\"`\n \tField     string\n \tFields    []string\n \tUnitID    string"
+  },
+  {
+   "filename": "modules/warehouse/domain/aggregates/product/product_repository.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -12,7 +12,7 @@ type FindParams struct {\n \tLimit      int\n \tOffset     int\n \tSortBy     []string\n-\tQuery      string\n+\tQuery      string `form:\"Search\"`\n \tField      string\n \tStatus     string\n \tPositionID uint"
+  },
+  {
+   "filename": "modules/warehouse/domain/entities/inventory/inventory_repository.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -12,7 +12,7 @@ type FindParams struct {\n \tLimit          int\n \tOffset         int\n \tSortBy         []string\n-\tQuery          string\n+\tQuery          string `form:\"Search\"`\n \tField          string\n \tStatus         string\n \tType           string"
+  },
+  {
+   "filename": "modules/warehouse/infrastructure/persistence/inventory_repository.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -61,7 +61,7 @@ func (g *GormInventoryRepository) GetPaginated(\n \t\twhere, args = append(where, fmt.Sprintf(\"ic.created_at BETWEEN $%d and $%d\", len(args)+1, len(args)+2)), append(args, params.CreatedAt.From, params.CreatedAt.To)\n \t}\n \n-\tif params.Query != \"\" && params.Field != \"\" {\n+\tif params.Query != \"\" && allowedSearchField(inventorySearchColumns, params.Field) {\n \t\twhere, args = append(where, fmt.Sprintf(\"ic.%s::VARCHAR ILIKE $%d\", params.Field, len(args)+1)), append(args, \"%\"+params.Query+\"%\")\n \t}\n "
+  },
+  {
+   "filename": "modules/warehouse/infrastructure/persistence/list_search_test.go",
+   "status": "added",
+   "additions": 80,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,80 @@\n+package persistence_test\n+\n+import (\n+\t\"testing\"\n+\n+\t\"github.com/stretchr/testify/require\"\n+\n+\t\"github.com/iota-uz/iota-sdk/modules/warehouse/domain/aggregates/order\"\n+\t\"github.com/iota-uz/iota-sdk/modules/warehouse/domain/aggregates/position\"\n+\t\"github.com/iota-uz/iota-sdk/modules/warehouse/domain/aggregates/product\"\n+\t\"github.com/iota-uz/iota-sdk/modules/warehouse/domain/entities/unit\"\n+\t\"github.com/iota-uz/iota-sdk/modules/warehouse/infrastructure/persistence\"\n+)\n+\n+func TestWarehouseLists_SearchOnlyKnownColumns(t *testing.T) {\n+\tt.Parallel()\n+\tf := setupTest(t)\n+\n+\tunits := persistence.NewUnitRepository()\n+\tpositions := persistence.NewPositionRepository()\n+\tproducts := persistence.NewProductRepository()\n+\torders := persistence.NewOrderRepository(products)\n+\n+\tpiece := &unit.Unit{Title: \"Piece\", ShortTitle: \"pc\"}\n+\trequire.NoError(t, units.Create(f.Ctx, piece))\n+\tfor title, barcode := range map[string]string{\"Drill\": \"B-1\", \"Hammer\": \"B-2\"} {\n+\t\tcreated, err := positions.Create(f.Ctx, position.New(title, barcode, position.WithUnitID(piece.ID)))\n+\t\trequire.NoError(t, err)\n+\t\t_, err = products.Create(f.Ctx, product.New(\"RFID-\"+title, product.InStock, product.WithPosition(created)))\n+\t\trequire.NoError(t, err)\n+\t}\n+\t_, err := orders.Create(f.Ctx, order.New(order.TypeIn, order.WithStatus(order.Pending)))\n+\trequire.NoError(t, err)\n+\n+\tfor _, tc := range []struct {\n+\t\tname   string\n+\t\tparams position.FindParams\n+\t\twant   []string\n+\t}{\n+\t\t{\"one column\", position.FindParams{Query: \"dri\", Field: \"title\"}, []string{\"Drill\"}},\n+\t\t{\"several columns\", position.FindParams{Query: \"b-2\", Fields: []string{\"title\", \"barcode\"}}, []string{\"Hammer\"}},\n+\t\t{\"several columns keep the other filters\", position.FindParams{Query: \"b-\", Field: \"title\", Fields: []string{\"title\", \"barcode\"}}, nil},\n+\t\t{\"unknown column\", position.FindParams{Query: \"dri\", Field: \"unit_id\"}, []string{\"Drill\", \"Hammer\"}},\n+\t\t{\"unknown columns\", position.FindParams{Query: \"dri\", Fields: []string{\"unit_id\", \"\"}}, []string{\"Drill\", \"Hammer\"}},\n+\t\t{\"columns without a query\", position.FindParams{Fields: []string{\"title\", \"no_such_column\"}}, []string{\"Drill\", \"Hammer\"}},\n+\t} {\n+\t\tt.Run(\"positions/\"+tc.name, func(t *testing.T) {\n+\t\t\ttc.params.Limit = 10\n+\t\t\tfound, err := positions.GetPaginated(f.Ctx, &tc.params)\n+\t\t\trequire.NoError(t, err)\n+\t\t\tvar titles []string\n+\t\t\tfor _, p := range found {\n+\t\t\t\ttitles = append(titles, p.Title())\n+\t\t\t}\n+\t\t\trequire.ElementsMatch(t, tc.want, titles)\n+\t\t})\n+\t}\n+\n+\tfor _, tc := range []struct {\n+\t\tfield, query string\n+\t\twant         int\n+\t}{{\"position\", \"dri\", 1}, {\"rfid\", \"hamm\", 1}, {\"position\", \"saw\", 0}, {\"no_such_column\", \"dri\", 2}} {\n+\t\tt.Run(\"products/\"+tc.field+\"/\"+tc.query, func(t *testing.T) {\n+\t\t\tfound, err := products.GetPaginated(f.Ctx, &product.FindParams{Limit: 10, Field: tc.field, Query: tc.query})\n+\t\t\trequire.NoError(t, err)\n+\t\t\trequire.Len(t, found, tc.want)\n+\t\t})\n+\t}\n+\n+\tfor _, tc := range []struct {\n+\t\tfield, query string\n+\t\twant         int\n+\t}{{\"status\", \"pend\", 1}, {\"status\", \"complete\", 0}, {\"no_such_column\", \"x\", 1}} {\n+\t\tt.Run(\"orders/\"+tc.field+\"/\"+tc.query, func(t *testing.T) {\n+\t\t\tfound, err := orders.GetPaginated(f.Ctx, &order.FindParams{Limit: 10, Field: tc.field, Query: tc.query})\n+\t\t\trequire.NoError(t, err)\n+\t\t\trequire.Len(t, found, tc.want)\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "modules/warehouse/infrastructure/persistence/order_repository.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -111,7 +111,7 @@ func (g *GormOrderRepository) GetPaginated(ctx context.Context, params *order.Fi\n \tif params.CreatedAt.To != \"\" && params.CreatedAt.From != \"\" {\n \t\twhere, args = append(where, fmt.Sprintf(\"wo.created_at BETWEEN $%d and $%d\", len(args)+1, len(args)+2)), append(args, params.CreatedAt.From, params.CreatedAt.To)\n \t}\n-\tif params.Query != \"\" && params.Field != \"\" {\n+\tif params.Query != \"\" && allowedSearchField(orderSearchColumns, params.Field) {\n \t\twhere, args = append(where, fmt.Sprintf(\"wo.%s::VARCHAR ILIKE $%d\", params.Field, len(args)+1)), append(args, \"%\"+params.Query+\"%\")\n \t}\n \tif params.Status != \"\" {"
+  },
+  {
+   "filename": "modules/warehouse/infrastructure/persistence/position_repository.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 5,
+   "patch": "@@ -114,20 +114,20 @@ func (g *GormPositionRepository) GetPaginated(\n \t\twhere, args = append(where, fmt.Sprintf(\"wp.created_at BETWEEN $%d and $%d\", len(args)+1, len(args)+2)), append(args, params.CreatedAt.From, params.CreatedAt.To)\n \t}\n \n-\tif params.Query != \"\" && params.Field != \"\" {\n+\tif params.Query != \"\" && allowedSearchField(positionSearchColumns, params.Field) {\n \t\twhere, args = append(where, fmt.Sprintf(\"wp.%s::VARCHAR ILIKE $%d\", params.Field, len(args)+1)), append(args, \"%\"+params.Query+\"%\")\n \t}\n \n-\tif len(params.Fields) > 0 {\n+\tif params.Query != \"\" {\n \t\tqueries := []string{}\n \t\tfor _, field := range params.Fields {\n-\t\t\tif field == \"\" {\n+\t\t\tif !allowedSearchField(positionSearchColumns, field) {\n \t\t\t\tcontinue\n \t\t\t}\n-\t\t\tqueries, args = append(queries, fmt.Sprintf(\"%s::varchar ILIKE ?\", field)), append(args, \"%\"+params.Query+\"%\")\n+\t\t\tqueries, args = append(queries, fmt.Sprintf(\"wp.%s::VARCHAR ILIKE $%d\", field, len(args)+1)), append(args, \"%\"+params.Query+\"%\")\n \t\t}\n \t\tif len(queries) > 0 {\n-\t\t\twhere = append(where, strings.Join(queries, \" OR \"))\n+\t\t\twhere = append(where, \"(\"+strings.Join(queries, \" OR \")+\")\")\n \t\t}\n \t}\n \treturn g.queryPositions("
+  },
+  {
+   "filename": "modules/warehouse/infrastructure/persistence/product_repository.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -113,13 +113,13 @@ func (g *GormProductRepository) GetPaginated(ctx context.Context, params *produc\n \t\targs = append(args, params.Rfids)\n \t}\n \n-\tif params.Query != \"\" && params.Field != \"\" {\n+\tif params.Query != \"\" && allowedSearchField(productSearchColumns, params.Field) {\n \t\tif params.Field == \"position\" {\n \t\t\twhere = append(where, fmt.Sprintf(\n \t\t\t\t\"EXISTS (SELECT FROM warehouse_positions WHERE id = wp.position_id AND title ILIKE $%d)\",\n \t\t\t\tlen(args)+1,\n \t\t\t))\n-\t\t\targs = append(args, params.Query)\n+\t\t\targs = append(args, \"%\"+params.Query+\"%\")\n \t\t} else {\n \t\t\twhere = append(where, fmt.Sprintf(\"wp.%s::VARCHAR ILIKE $%d\", params.Field, len(args)+1))\n \t\t\targs = append(args, \"%\"+params.Query+\"%\")"
+  },
+  {
+   "filename": "modules/warehouse/infrastructure/persistence/search_field.go",
+   "status": "added",
+   "additions": 14,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,14 @@\n+package persistence\n+\n+// Columns a warehouse list may be searched by. Field and Fields arrive raw from\n+// the query string and must never be interpolated into SQL unless listed here.\n+var (\n+\tpositionSearchColumns  = map[string]bool{\"title\": true, \"barcode\": true}\n+\tproductSearchColumns   = map[string]bool{\"position\": true, \"rfid\": true}\n+\tinventorySearchColumns = map[string]bool{\"name\": true}\n+\torderSearchColumns     = map[string]bool{\"id\": true, \"type\": true, \"status\": true}\n+)\n+\n+func allowedSearchField(allowed map[string]bool, field string) bool {\n+\treturn allowed[field]\n+}"
+  },
+  {
+   "filename": "modules/warehouse/infrastructure/persistence/search_field_test.go",
+   "status": "added",
+   "additions": 29,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,29 @@\n+package persistence\n+\n+import \"testing\"\n+\n+func TestAllowedSearchField(t *testing.T) {\n+\tt.Parallel()\n+\tcases := []struct {\n+\t\tallowed map[string]bool\n+\t\tfield   string\n+\t\twant    bool\n+\t}{\n+\t\t{positionSearchColumns, \"title\", true},\n+\t\t{positionSearchColumns, \"barcode\", true},\n+\t\t{positionSearchColumns, \"tenant_id = wp.tenant_id OR 1=1 --\", false},\n+\t\t{productSearchColumns, \"position\", true},\n+\t\t{productSearchColumns, \"rfid\", true},\n+\t\t{productSearchColumns, \"rfid) OR (1=1\", false},\n+\t\t{orderSearchColumns, \"status\", true},\n+\t\t{orderSearchColumns, \"created_at\", false},\n+\t\t{inventorySearchColumns, \"name\", true},\n+\t\t{inventorySearchColumns, \"id::text) OR (1=1\", false},\n+\t\t{inventorySearchColumns, \"\", false},\n+\t}\n+\tfor _, c := range cases {\n+\t\tif got := allowedSearchField(c.allowed, c.field); got != c.want {\n+\t\t\tt.Errorf(\"allowedSearchField(%q) = %v, want %v\", c.field, got, c.want)\n+\t\t}\n+\t}\n+}"
+  },
+  {
+   "filename": "modules/warehouse/presentation/controllers/search_query_test.go",
+   "status": "added",
+   "additions": 35,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,35 @@\n+package controllers_test\n+\n+import (\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"testing\"\n+\n+\t\"github.com/stretchr/testify/require\"\n+\n+\t\"github.com/iota-uz/iota-sdk/modules/warehouse/domain/aggregates/position\"\n+\t\"github.com/iota-uz/iota-sdk/modules/warehouse/domain/aggregates/product\"\n+\t\"github.com/iota-uz/iota-sdk/modules/warehouse/domain/entities/inventory\"\n+\t\"github.com/iota-uz/iota-sdk/pkg/composables\"\n+)\n+\n+// The shared search box submits its text as \"Search\" and the column as \"Field\".\n+func TestFindParams_SearchBoxQueryIsDecoded(t *testing.T) {\n+\tt.Parallel()\n+\tr := httptest.NewRequest(http.MethodGet, \"/?Search=bolt&Field=title\", nil)\n+\n+\tpos, err := composables.UseQuery(&position.FindParams{}, r)\n+\trequire.NoError(t, err)\n+\trequire.Equal(t, \"bolt\", pos.Query)\n+\trequire.Equal(t, \"title\", pos.Field)\n+\n+\tprod, err := composables.UseQuery(&product.FindParams{}, r)\n+\trequire.NoError(t, err)\n+\trequire.Equal(t, \"bolt\", prod.Query)\n+\trequire.Equal(t, \"title\", prod.Field)\n+\n+\tinv, err := composables.UseQuery(&inventory.FindParams{}, r)\n+\trequire.NoError(t, err)\n+\trequire.Equal(t, \"bolt\", inv.Query)\n+\trequire.Equal(t, \"title\", inv.Field)\n+}"
+  }
+ ],
+ "test_files": [
+  "modules/warehouse/infrastructure/persistence/list_search_test.go",
+  "modules/warehouse/infrastructure/persistence/search_field_test.go",
+  "modules/warehouse/presentation/controllers/search_query_test.go"
+ ]
+}

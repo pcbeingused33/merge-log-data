@@ -3,7 +3,27 @@
  "number": 314,
  "url": "https://github.com/1Password/onepassword-operator/pull/314",
  "state": "open",
- "reviews": [],
- "review_comments": [],
- "comments": []
+ "reviews": [
+  {
+   "role": "contributor",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2027-01-02T18:04:54Z",
+   "body": "Thanks @pcbeingused33 for tracking down both causes. I confirmed that the original Secret now survives background deletion when another Deployment references it through `envFrom`, a Secret volume alongside an `emptyDir`, or a projected volume.\n\nOne case still loses the Secret when the remaining Deployment has its 1Password annotations only on the Pod template. I’ve suggested a fix inline.\n\nCould you also add a note to `USAGEGUIDE.md` explaining when manual cleanup is needed? I confirmed that if the last consumer is unannotated, the Secret remains in the namespace after that consumer is deleted."
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "contributor",
+   "path": "internal/controller/deployment_controller.go",
+   "created_at": "2027-01-02T18:04:54Z",
+   "body": "Reconciliation falls back to `spec.template.metadata.annotations`, but `IsDeploymentUsingSecrets` only checks top-level annotations alongside container and volume references. I created a second Deployment with the same item name and path only on its Pod template, waited for its finalizer, then deleted the creator. The Secret disappeared.\n\nCould we use the same annotation lookup here on a local copy?\n\n```suggestion\n\t\tdeployment := deployments.Items[i]\n\t\tif deployment.Name != deletedDeployment.Name && deployment.DeletionTimestamp.IsZero() {\n\t\t\tdeployment.Annotations, _ = op.GetAnnotationsForDeployment(&deployment, r.OpAnnotationRegExp)\n\t\t\tif op.IsDeploymentUsingSecrets(&deployment, updatedSecrets) {\n```\n\nWith this change, the original Secret survived with both Connect and a service account, and deleting the last annotated Deployment removed it. Could you add a regression test that checks the Secret still exists without the creator’s owner reference after the first Deployment is gone?"
+  }
+ ],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2027-01-02T18:40:18Z",
+   "body": "Thanks for the review, @rr3khan! Addressed all points in the new commit:\n\n- Updated `areMultipleDeploymentsUsingSecret` in `internal/controller/deployment_controller.go` to resolve annotations on a local copy with `op.GetAnnotationsForDeployment(&deployment, r.OpAnnotationRegExp)` before calling `op.IsDeploymentUsingSecrets`.\n- Added an integration test in `internal/controller/deployment_controller_test.go` (`Should not delete secret created via deployment if it's used in another deployment via pod template annotations`) checking that after the creator Deployment is deleted, the Secret remains with empty `OwnerReferences`, and that deleting the remaining pod-template-annotated Deployment removes the Secret.\n- Added a note to `USAGEGUIDE.md` under \"How 1Password Items Map to Kubernetes Secrets\" explaining when manual Secret cleanup is needed if only unannotated Deployments remain.\n\nThis comment was drafted with AI assistance (Gemini).\n"
+  }
+ ]
 }

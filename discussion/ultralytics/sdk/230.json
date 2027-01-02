@@ -1,0 +1,64 @@
+{
+ "repo": "ultralytics/sdk",
+ "number": 230,
+ "url": "https://github.com/ultralytics/sdk/pull/230",
+ "state": "open",
+ "reviews": [
+  {
+   "role": "member",
+   "state": "COMMENTED",
+   "submitted_at": "2027-01-02T09:59:09Z",
+   "body": "## 🔍 PR Review\n\n<sub>Made with ❤️ by [Ultralytics Actions](https://www.ultralytics.com/actions)</sub>\n\nNot ready to merge: `ul cloud train` now drops `quantize=8`, `tile` and `split` and still starts a paid job with different training behavior, and `ul cloud export` still clones or uploads a model before sending settings the schema disallows. I reproduced both with a mocked client; the local CLI tests and CI pass, but their loopback server does not enforce the request schemas.\n\n<details><summary>💬 Posted 2 inline comments</summary>\n\n- ⚠️ **HIGH** `cli.py:628` This silently changes what a paid training job trains. `quantize`, `tile`/`tile_overlap` and `split` are not local output options. In `ultralytics` 8.4.272, `quantize=8` enables quantization-aware training (`engine/trainer.py:363`), `tile` splits classification training images (`data/dataset.py:1333`), and `split` selects the validation data behind best-checkpoint selection (`engine/trainer.py:324`).\n\nReproduced with a mocked client: `ul cloud train model=yolo26n.pt data=ul://jane/datasets/d epochs=3 quantize=8 split=test tile=True` starts the job with only `model`, `data` and `epochs`, after a warning that calls the three \"local options\". On `main` these keys were forwarded, and the `trainArgs` schema (`additionalProperties: false`) disallows them, so no job should have started.\n\nDrop these keys only when they equal `DEFAULT_CFG_DICT`, as a full `cfg=` file needs. Otherwise raise `ValueError` here, before the first request. Export needs the same check (see the other comment), so one shared check can serve both commands.\n- 💡 **MEDIUM** `cli.py:893` `changed` identifies settings that the export schema disallows (`args` has `additionalProperties: false`), but only after the upload or clone, and then sends them anyway. Reproduced with a mocked client: `ul cloud export model=yolo26n.pt format=onnx max_det=100` calls `models.clone` first, then `exports.create` with `args={'max_det': 100}`. Each attempt can leave a cloned or uploaded model in the account. That is the problem the PR describes, and AGENTS.md says to \"Reject bad input before the first request\".\n\nA common trigger is `cfg=args.yaml` from a training run, because its `data` value is non-default.\n\nMove this check into the existing `if export_id is None:` validation block above `platform_model(...)`, and raise `ValueError` naming the unsupported keys. The `- changed` exception on the next line can then go. The export test should expect exit code 2 and no requests for `max_det=100`; it currently asserts that the disallowed key is sent, which passes only because the loopback server does not validate the schema.\n</details>"
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2027-01-02T10:15:31Z",
+   "body": ""
+  },
+  {
+   "role": "author",
+   "state": "COMMENTED",
+   "submitted_at": "2027-01-02T10:15:47Z",
+   "body": ""
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "member",
+   "path": "cli.py",
+   "created_at": "2027-01-02T09:59:09Z",
+   "body": "⚠️ **HIGH**: This silently changes what a paid training job trains. `quantize`, `tile`/`tile_overlap` and `split` are not local output options. In `ultralytics` 8.4.272, `quantize=8` enables quantization-aware training (`engine/trainer.py:363`), `tile` splits classification training images (`data/dataset.py:1333`), and `split` selects the validation data behind best-checkpoint selection (`engine/trainer.py:324`).\n\nReproduced with a mocked client: `ul cloud train model=yolo26n.pt data=ul://jane/datasets/d epochs=3 quantize=8 split=test tile=True` starts the job with only `model`, `data` and `epochs`, after a warning that calls the three \"local options\". On `main` these keys were forwarded, and the `trainArgs` schema (`additionalProperties: false`) disallows them, so no job should have started.\n\nDrop these keys only when they equal `DEFAULT_CFG_DICT`, as a full `cfg=` file needs. Otherwise raise `ValueError` here, before the first request. Export needs the same check (see the other comment), so one shared check can serve both commands."
+  },
+  {
+   "role": "member",
+   "path": "cli.py",
+   "created_at": "2027-01-02T09:59:09Z",
+   "body": "💡 **MEDIUM**: `changed` identifies settings that the export schema disallows (`args` has `additionalProperties: false`), but only after the upload or clone, and then sends them anyway. Reproduced with a mocked client: `ul cloud export model=yolo26n.pt format=onnx max_det=100` calls `models.clone` first, then `exports.create` with `args={'max_det': 100}`. Each attempt can leave a cloned or uploaded model in the account. That is the problem the PR describes, and AGENTS.md says to \"Reject bad input before the first request\".\n\nA common trigger is `cfg=args.yaml` from a training run, because its `data` value is non-default.\n\nMove this check into the existing `if export_id is None:` validation block above `platform_model(...)`, and raise `ValueError` naming the unsupported keys. The `- changed` exception on the next line can then go. The export test should expect exit code 2 and no requests for `max_det=100`; it currently asserts that the disallowed key is sent, which passes only because the loopback server does not validate the schema."
+  },
+  {
+   "role": "author",
+   "path": "cli.py",
+   "created_at": "2027-01-02T10:15:31Z",
+   "body": "Confirmed and fixed in ae856b4. `quantize`, `tile`, `tile_overlap` and `split` now stop `ul cloud train` with exit code 2 before the first request, unless they repeat `DEFAULT_CFG_DICT`.\n\nI added `conf`, `nms` and `agnostic_nms` to that list. They change the validation pass that picks the best checkpoint, so dropping them had the same effect as dropping `split`.\n\nThe check lives in `drop_local_options`, and export uses it too.\n\nThis reply was drafted with Claude Code.\n"
+  },
+  {
+   "role": "author",
+   "path": "cli.py",
+   "created_at": "2027-01-02T10:15:47Z",
+   "body": "Confirmed and fixed in ae856b4. The check now runs in the `if export_id is None:` block, above `platform_model(...)`, and the `- changed` exception is gone. `ul cloud export model=yolo26n.pt format=onnx data=coco8.yaml max_det=100` exits with code 2, names both keys and sends nothing. The export test now expects that.\n\nThe export list now also has `split`, `tile` and `tile_overlap`. Like `data` and `fraction`, they select the images used for INT8 calibration.\n\nResuming with `export_id=` skips the check, because no export settings are sent then.\n\nThis reply was drafted with Claude Code.\n"
+  }
+ ],
+ "comments": [
+  {
+   "role": "member",
+   "created_at": "2027-01-02T09:57:09Z",
+   "body": "👋 Hello @pcbeingused33, thank you for submitting a `ultralytics/sdk` 🚀 PR! This automated message confirms your contribution was received, and an Ultralytics engineer will assist with the review. To ensure a seamless integration of your work, please review the following checklist:\n\n- ✅ **Define a Purpose**: Clearly explain the purpose of your fix or feature in your PR description, and link to any [relevant issues](https://github.com/ultralytics/sdk/issues). Ensure your commit messages are clear, concise, and adhere to the project's conventions.\n- ✅ **Synchronize with Source**: Confirm your PR is synchronized with the `ultralytics/sdk` `main` branch. If it's behind, update it by clicking the 'Update branch' button or by running `git pull` and `git merge main` locally.\n- ✅ **Ensure CI Checks Pass**: Verify all Ultralytics [Continuous Integration (CI)](https://docs.ultralytics.com/help/CI) checks are passing. If any checks fail, please address the issues.\n- ✅ **Update Documentation**: Update the relevant [documentation](https://docs.ultralytics.com) for any new or modified features.\n- ✅ **Add Tests**: If applicable, include or update tests to cover your changes, and confirm that all tests are passing.\n- ✅ **Sign the CLA**: Please ensure you have signed our [Contributor License Agreement](https://docs.ultralytics.com/help/CLA) if this is your first Ultralytics PR; the CLA check will comment with signing instructions if needed.\n- ✅ **Minimize Changes**: Limit your changes to the **minimum** necessary for your bug fix or feature addition. _\"It is not daily increase but daily decrease, hack away the unessential. The closer to the source, the less wastage there is.\"_ — Bruce Lee\n\nFor more guidance, please refer to our [Contributing Guide](https://docs.ultralytics.com/help/contributing). Don't hesitate to leave a comment if you have any questions. Thank you for contributing to Ultralytics! 🚀"
+  },
+  {
+   "role": "bot",
+   "created_at": "2027-01-02T09:58:13Z",
+   "body": "## [Codecov](https://app.codecov.io/gh/ultralytics/sdk/pull/230?dropdown=coverage&src=pr&el=h1&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=ultralytics) Report\n:white_check_mark: All modified and coverable lines are covered by tests.\n\n:loudspeaker: Thoughts on this report? [Let us know!](https://github.com/codecov/feedback/issues/255)"
+  }
+ ]
+}

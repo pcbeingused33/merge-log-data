@@ -1,0 +1,26 @@
+{
+ "repo": "StarTrail-org/LEANN",
+ "number": 648,
+ "url": "https://github.com/StarTrail-org/LEANN/pull/648",
+ "title": "fix(parallel-mcp): handle null fields and non-dict warnings in responses",
+ "merged_at": "2027-01-02T08:31:08Z",
+ "files": [
+  {
+   "filename": "apps/parallel_data/parallel_mcp_reader.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 6,
+   "patch": "@@ -31,7 +31,8 @@ def _tool_payload(result: Any) -> dict[str, Any]:\n     if not isinstance(payload, dict) or not isinstance(payload.get(\"results\"), list):\n         raise RuntimeError(\"Parallel MCP response is missing its results list\")\n     for warning in payload.get(\"warnings\") or []:\n-        logger.warning(\"Parallel MCP: %s\", warning.get(\"message\", warning))\n+        message = warning.get(\"message\", warning) if isinstance(warning, dict) else warning\n+        logger.warning(\"Parallel MCP: %s\", message)\n     return payload\n \n \n@@ -118,18 +119,18 @@ async def _read(\n                             )\n                         )\n                         fetched = {item[\"url\"]: item for item in extraction[\"results\"]}\n-                        for error in extraction.get(\"errors\", []):\n+                        for error in extraction.get(\"errors\") or []:\n                             logger.warning(\n                                 \"Fetch failed for %s (%s); retaining search excerpts\",\n-                                error.get(\"url\"),\n-                                error.get(\"error_type\"),\n+                                error.get(\"url\") if isinstance(error, dict) else error,\n+                                error.get(\"error_type\") if isinstance(error, dict) else None,\n                             )\n         documents = []\n         for url, search_item in selected.items():\n             item = fetched.get(url, search_item)\n-            text = \"\\n\\n\".join(item.get(\"excerpts\", [])).strip()\n+            text = \"\\n\\n\".join(item.get(\"excerpts\") or []).strip()\n             if not text:\n-                text = \"\\n\\n\".join(search_item.get(\"excerpts\", [])).strip()\n+                text = \"\\n\\n\".join(search_item.get(\"excerpts\") or []).strip()\n             if text:\n                 documents.append(\n                     {"
+  },
+  {
+   "filename": "tests/test_parallel_mcp_reader.py",
+   "status": "modified",
+   "additions": 34,
+   "deletions": 0,
+   "patch": "@@ -136,6 +136,40 @@ def test_structured_output_and_invalid_json():\n         reader._tool_payload(result)\n \n \n+def test_string_warnings_logged_without_error(caplog):\n+    result = SimpleNamespace(\n+        isError=False,\n+        structuredContent={\n+            \"results\": [],\n+            \"warnings\": [\"rate limit approaching\", {\"message\": \"ok\"}],\n+        },\n+        content=[],\n+    )\n+    with caplog.at_level(\"WARNING\"):\n+        assert reader._tool_payload(result)[\"results\"] == []\n+    assert \"Parallel MCP: rate limit approaching\" in caplog.text\n+    assert \"Parallel MCP: ok\" in caplog.text\n+\n+\n+def test_null_errors_and_null_excerpts_handled(monkeypatch):\n+    first = item(\"https://example.com/one\", \"Search fallback\")\n+    second = {\"url\": \"https://example.com/two\", \"title\": \"No excerpts\", \"excerpts\": None}\n+    install_server(\n+        monkeypatch,\n+        {\"results\": [first, second]},\n+        {\n+            \"results\": [{\"url\": first[\"url\"], \"title\": \"Fetched title\", \"excerpts\": None}],\n+            \"errors\": None,\n+        },\n+    )\n+    documents = asyncio.run(\n+        reader.ParallelMCPReader().read_web_data(\"Research\", [\"web sources\"], 2, True)\n+    )\n+    assert len(documents) == 1\n+    assert documents[0][\"text\"] == \"Search fallback\"\n+    assert documents[0][\"metadata\"][\"title\"] == \"Fetched title\"\n+\n+\n @pytest.mark.parametrize(\n     \"objective,queries,limit\", [(\"\", [\"x\"], 1), (\"x\", [], 1), (\"x\", [\" \"], 1), (\"x\", [\"y\"], 21)]\n )"
+  }
+ ],
+ "test_files": [
+  "tests/test_parallel_mcp_reader.py"
+ ]
+}

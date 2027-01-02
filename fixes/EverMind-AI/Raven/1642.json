@@ -1,0 +1,33 @@
+{
+ "repo": "EverMind-AI/Raven",
+ "number": 1642,
+ "url": "https://github.com/EverMind-AI/Raven/pull/1642",
+ "title": "fix(providers): strip whitespace from Groq transcription API keys",
+ "merged_at": "2027-01-02T09:41:41Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -637,6 +637,10 @@ All notable changes to Raven are documented here.\n   `Unsupported parameter` errors while keeping `max_output_tokens` for models\n   outside the `gpt-5.6+` profile.\n \n+- A Groq API key with trailing whitespace or a newline no longer makes voice\n+  transcription fail with an illegal-header error, and a blank configured key\n+  now falls back to `GROQ_API_KEY` (or returns the missing-key diagnosis).\n+\n - A message containing U+2028, U+2029 or another Unicode line separator (common\n   in pasted text) no longer splits its record when trajectory tools read\n   `session.jsonl` and `spans.jsonl`: bug reports keep the message instead of"
+  },
+  {
+   "filename": "raven/providers/transcription.py",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2,
+   "patch": "@@ -29,7 +29,7 @@ class TranscriptionResult:\n def transcription_api_key(config) -> str:\n     \"\"\"The key channels transcribe voice with: the configured groq provider's.\"\"\"\n     groq = config.providers.get(\"groq\")\n-    return getattr(groq, \"api_key\", \"\") or \"\"\n+    return (getattr(groq, \"api_key\", \"\") or \"\").strip()\n \n \n class GroqTranscriptionProvider:\n@@ -40,7 +40,7 @@ class GroqTranscriptionProvider:\n     \"\"\"\n \n     def __init__(self, api_key: str | None = None):\n-        self.api_key = api_key or os.environ.get(\"GROQ_API_KEY\")\n+        self.api_key = (api_key or \"\").strip() or (os.environ.get(\"GROQ_API_KEY\") or \"\").strip() or None\n         self.api_url = \"https://api.groq.com/openai/v1/audio/transcriptions\"\n \n     async def transcribe(self, file_path: str | Path) -> TranscriptionResult:"
+  },
+  {
+   "filename": "tests/test_providers_transcription.py",
+   "status": "modified",
+   "additions": 109,
+   "deletions": 0,
+   "patch": "@@ -135,3 +135,112 @@ class _Config:\n         providers = {\"groq\": _Groq()}\n \n     assert transcription_api_key(_Config()) == \"cfg-key\"\n+\n+\n+def _capturing_client(response: httpx.Response, captured: list[dict]):\n+    class _Client:\n+        async def __aenter__(self):\n+            return self\n+\n+        async def __aexit__(self, *exc_info):\n+            return False\n+\n+        async def post(self, *args, **kwargs):\n+            captured.append(kwargs.get(\"headers\") or {})\n+            return response\n+\n+    return _Client\n+\n+\n+def test_whitespace_only_explicit_key_falls_back_to_stripped_env_key(monkeypatch, tmp_path):\n+    monkeypatch.setenv(\"GROQ_API_KEY\", \"  env-key  \")\n+    audio = tmp_path / \"audio.ogg\"\n+    audio.write_bytes(b\"audio\")\n+    captured: list[dict] = []\n+    monkeypatch.setattr(\n+        \"raven.providers.transcription.httpx.AsyncClient\",\n+        _capturing_client(_response(200, {\"text\": \"hello\"}), captured),\n+    )\n+\n+    provider = GroqTranscriptionProvider(api_key=\"   \")\n+    result = asyncio.run(provider.transcribe(audio))\n+\n+    assert result == TranscriptionResult(text=\"hello\")\n+    assert captured == [{\"Authorization\": \"Bearer env-key\"}]\n+\n+\n+def test_whitespace_only_keys_return_no_key_diagnosis(monkeypatch):\n+    monkeypatch.setenv(\"GROQ_API_KEY\", \" \\t \")\n+    provider = GroqTranscriptionProvider(api_key=\"  \\n \")\n+\n+    result = asyncio.run(provider.transcribe(\"/no/such/audio.ogg\"))\n+\n+    assert result == TranscriptionResult(diagnosis=_NO_KEY_DIAGNOSIS)\n+\n+\n+def test_whitespace_only_env_key_without_explicit_key_returns_no_key_diagnosis(monkeypatch):\n+    monkeypatch.setenv(\"GROQ_API_KEY\", \"   \")\n+    provider = GroqTranscriptionProvider(api_key=None)\n+\n+    result = asyncio.run(provider.transcribe(\"/no/such/audio.ogg\"))\n+\n+    assert result == TranscriptionResult(diagnosis=_NO_KEY_DIAGNOSIS)\n+\n+\n+def test_padded_explicit_key_is_stripped_in_authorization_header(monkeypatch, tmp_path):\n+    monkeypatch.delenv(\"GROQ_API_KEY\", raising=False)\n+    audio = tmp_path / \"audio.ogg\"\n+    audio.write_bytes(b\"audio\")\n+    captured: list[dict] = []\n+    monkeypatch.setattr(\n+        \"raven.providers.transcription.httpx.AsyncClient\",\n+        _capturing_client(_response(200, {\"text\": \"hello\"}), captured),\n+    )\n+\n+    provider = GroqTranscriptionProvider(api_key=\"  explicit-key  \")\n+    result = asyncio.run(provider.transcribe(audio))\n+\n+    assert result == TranscriptionResult(text=\"hello\")\n+    assert captured == [{\"Authorization\": \"Bearer explicit-key\"}]\n+\n+\n+def test_transcription_api_key_strips_whitespace():\n+    class _PaddedGroq:\n+        api_key = \"  cfg-key  \"\n+\n+    class _BlankGroq:\n+        api_key = \"   \"\n+\n+    class _PaddedConfig:\n+        providers = {\"groq\": _PaddedGroq()}\n+\n+    class _BlankConfig:\n+        providers = {\"groq\": _BlankGroq()}\n+\n+    assert transcription_api_key(_PaddedConfig()) == \"cfg-key\"\n+    assert transcription_api_key(_BlankConfig()) == \"\"\n+\n+\n+def test_transcribe_audio_with_blank_config_key_falls_back_to_env_key(monkeypatch, tmp_path):\n+    from raven.channels.transcribe import transcribe_audio\n+\n+    class _BlankGroq:\n+        api_key = \"   \"\n+\n+    class _Config:\n+        providers = {\"groq\": _BlankGroq()}\n+\n+    monkeypatch.setenv(\"GROQ_API_KEY\", \"env-key\")\n+    audio = tmp_path / \"audio.ogg\"\n+    audio.write_bytes(b\"audio\")\n+    captured: list[dict] = []\n+    monkeypatch.setattr(\n+        \"raven.providers.transcription.httpx.AsyncClient\",\n+        _capturing_client(_response(200, {\"text\": \"hello\"}), captured),\n+    )\n+\n+    key = transcription_api_key(_Config())\n+    result = asyncio.run(transcribe_audio(audio, key, channel=\"telegram\"))\n+\n+    assert result == TranscriptionResult(text=\"hello\")\n+    assert captured == [{\"Authorization\": \"Bearer env-key\"}]"
+  }
+ ],
+ "test_files": [
+  "tests/test_providers_transcription.py"
+ ]
+}

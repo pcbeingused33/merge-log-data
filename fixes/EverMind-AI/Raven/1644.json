@@ -1,0 +1,33 @@
+{
+ "repo": "EverMind-AI/Raven",
+ "number": 1644,
+ "url": "https://github.com/EverMind-AI/Raven/pull/1644",
+ "title": "fix(providers): omit temperature for reasoning and gpt-5 models in OpenAIResponsesProvider",
+ "merged_at": "2027-01-02T09:30:43Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -632,6 +632,11 @@ All notable changes to Raven are documented here.\n   and avoiding double-slash paths (`//ilink/bot/...`, `//download`, `//upload`)\n   when a configured base URL ends with `/`.\n \n+- `OpenAIResponsesProvider` no longer sends `temperature` for OpenAI reasoning\n+  models (`o1`, `o3`, `o4-mini`) and `gpt-5*` models, avoiding HTTP 400\n+  `Unsupported parameter` errors while keeping `max_output_tokens` for models\n+  outside the `gpt-5.6+` profile.\n+\n - A message containing U+2028, U+2029 or another Unicode line separator (common\n   in pasted text) no longer splits its record when trajectory tools read\n   `session.jsonl` and `spans.jsonl`: bug reports keep the message instead of"
+  },
+  {
+   "filename": "raven/providers/openai_responses_provider.py",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 1,
+   "patch": "@@ -36,6 +36,7 @@\n from raven.providers.usage import responses_usage\n \n _GPT_VERSION = re.compile(r\"(?:^|/)gpt-(\\d+)\\.(\\d+)(?:$|[-/])\", re.IGNORECASE)\n+_NO_TEMPERATURE_MODEL = re.compile(r\"(?:^|/)(?:gpt-5|o[134])(?:$|[-./])\", re.IGNORECASE)\n _DEFAULT_BASE = \"https://api.openai.com/v1\"\n \n \n@@ -140,7 +141,8 @@ def _build_request(\n         if instructions:\n             body[\"instructions\"] = instructions\n         if not _uses_gpt56_profile(stored_model):\n-            body[\"temperature\"] = temperature\n+            if _supports_temperature(stored_model):\n+                body[\"temperature\"] = temperature\n             if max_tokens is not None:\n                 body[\"max_output_tokens\"] = max(1, max_tokens)\n         if reasoning_effort:\n@@ -430,5 +432,9 @@ def _uses_gpt56_profile(model: str) -> bool:\n     return bool(match and (int(match.group(1)), int(match.group(2))) >= (5, 6))\n \n \n+def _supports_temperature(model: str) -> bool:\n+    return not _NO_TEMPERATURE_MODEL.search(model)\n+\n+\n def _prompt_cache_key(instructions: str, model: str) -> str:\n     return hashlib.sha256(f\"openai-responses\\0{model}\\0{instructions}\".encode()).hexdigest()"
+  },
+  {
+   "filename": "tests/test_openai_responses_provider.py",
+   "status": "modified",
+   "additions": 106,
+   "deletions": 0,
+   "patch": "@@ -752,3 +752,109 @@ def test_responses_perplexity_attribution_skips_proxy_and_named_gateway():\n \n     assert not any(name.lower() == \"x-pplx-integration\" for name in _responses_headers(proxy))\n     assert not any(name.lower() == \"x-pplx-integration\" for name in _responses_headers(gateway))\n+\n+\n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\n+    \"model\",\n+    [\n+        \"o1\",\n+        \"openai/o1-mini\",\n+        \"o3\",\n+        \"openai/o3-mini\",\n+        \"o4-mini\",\n+        \"gpt-5\",\n+        \"GPT-5\",\n+        \"openai/gpt-5-mini\",\n+        \"openai/gpt-5.1\",\n+    ],\n+)\n+async def test_reasoning_and_gpt5_models_omit_temperature_on_the_wire(monkeypatch, model):\n+    requests: list[httpx.Request] = []\n+\n+    def respond(request: httpx.Request) -> httpx.Response:\n+        requests.append(request)\n+        return httpx.Response(200, text='data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\\n\\n')\n+\n+    monkeypatch.setattr(mod.httpx, \"AsyncClient\", partial(httpx.AsyncClient, transport=httpx.MockTransport(respond)))\n+    provider = mod.OpenAIResponsesProvider(api_key=\"k\", default_model=model)\n+\n+    deltas = [\n+        d\n+        async for d in provider.chat_stream(\n+            messages=[{\"role\": \"user\", \"content\": \"hi\"}],\n+            max_tokens=256,\n+            temperature=0.7,\n+        )\n+    ]\n+\n+    assert deltas[-1].finish_reason == \"stop\"\n+    (request,) = requests\n+    body = json.loads(request.content)\n+    assert \"temperature\" not in body\n+    assert body[\"max_output_tokens\"] == 256\n+\n+\n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\n+    \"model\",\n+    [\n+        \"gpt-4o\",\n+        \"openai/gpt-4.1\",\n+        \"deepseek/deepseek-flash\",\n+        \"o1x\",\n+        \"gpt-50\",\n+        \"foo1\",\n+    ],\n+)\n+async def test_standard_models_keep_temperature_on_the_wire(monkeypatch, model):\n+    requests: list[httpx.Request] = []\n+\n+    def respond(request: httpx.Request) -> httpx.Response:\n+        requests.append(request)\n+        return httpx.Response(200, text='data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\\n\\n')\n+\n+    monkeypatch.setattr(mod.httpx, \"AsyncClient\", partial(httpx.AsyncClient, transport=httpx.MockTransport(respond)))\n+    provider = mod.OpenAIResponsesProvider(api_key=\"k\", default_model=model)\n+\n+    deltas = [\n+        d\n+        async for d in provider.chat_stream(\n+            messages=[{\"role\": \"user\", \"content\": \"hi\"}],\n+            max_tokens=256,\n+            temperature=0.7,\n+        )\n+    ]\n+\n+    assert deltas[-1].finish_reason == \"stop\"\n+    (request,) = requests\n+    body = json.loads(request.content)\n+    assert body[\"temperature\"] == 0.7\n+    assert body[\"max_output_tokens\"] == 256\n+\n+\n+@pytest.mark.asyncio\n+async def test_gpt56_profile_still_omits_both_temperature_and_max_output_tokens(monkeypatch):\n+    requests: list[httpx.Request] = []\n+\n+    def respond(request: httpx.Request) -> httpx.Response:\n+        requests.append(request)\n+        return httpx.Response(200, text='data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\\n\\n')\n+\n+    monkeypatch.setattr(mod.httpx, \"AsyncClient\", partial(httpx.AsyncClient, transport=httpx.MockTransport(respond)))\n+    provider = mod.OpenAIResponsesProvider(api_key=\"k\", default_model=\"openai/gpt-5.6\")\n+\n+    deltas = [\n+        d\n+        async for d in provider.chat_stream(\n+            messages=[{\"role\": \"user\", \"content\": \"hi\"}],\n+            max_tokens=256,\n+            temperature=0.7,\n+        )\n+    ]\n+\n+    assert deltas[-1].finish_reason == \"stop\"\n+    (request,) = requests\n+    body = json.loads(request.content)\n+    assert \"temperature\" not in body\n+    assert \"max_output_tokens\" not in body"
+  }
+ ],
+ "test_files": [
+  "tests/test_openai_responses_provider.py"
+ ]
+}

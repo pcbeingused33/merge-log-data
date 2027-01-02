@@ -3,7 +3,39 @@
  "number": 2952,
  "url": "https://github.com/cocoindex-io/cocoindex/pull/2952",
  "state": "open",
- "reviews": [],
- "review_comments": [],
- "comments": []
+ "reviews": [
+  {
+   "role": "member",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2027-01-02T15:49:37Z",
+   "body": "Thanks for tracking this down. For single-part objects the fix is right: the new test fails on `main` and passes here (46 passed), and the listing side keeps the fingerprints scans already recorded.\n\nTwo blocking points, both about multipart objects:\n\n- `_source.py:250`: HEAD still gives a multipart object a different fingerprint from the listing, so those objects are still reprocessed on every event.\n- `test_oci_object_storage.py:122`: the mock gives a multipart object no MD5 on either path, which is why the `multipart` case passes. OCI gives it one on both.\n\nThe other comments are optional."
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "member",
+   "path": "python/cocoindex/connectors/oci_object_storage/_source.py",
+   "created_at": "2027-01-02T15:49:37Z",
+   "body": "For a multipart object the two paths still disagree, so the bug stays for those objects. ListObjects does return an `md5` for them: the multipart MD5, `<base64>-<parts>` (Oracle's SDK team confirms the `-<n>` suffix in oracle/oci-java-sdk#190), and `_metadata_from_summary` records it. HEAD has no `content-md5` for such an object (the OCI SDKs document it as \"Unavailable for objects uploaded using multipart upload\"). It sends the same multipart MD5 as `opc-multipart-md5` instead: Oracle's pre-authenticated request docs show `opc-multipart-md5: AgQlttlYM7ya/tH0Fosu9A==-3` on a `curl --head`. So this call falls back to the ETag. An event for an unchanged multipart object then reprocesses it, and the next scan reprocesses it again. Reproduced on this branch with the mock changed to return what OCI returns (next comment): the `multipart` case fails at the event step (line 1366).\n\nReading `opc-multipart-md5` after `content-md5` fixes it. With this and the mock change, all 46 tests pass:\n\n```suggestion\n        content_fingerprint=_content_fingerprint(\n            headers.get(\"content-md5\") or headers.get(\"opc-multipart-md5\"),\n            headers.get(\"etag\"),\n        ),\n```\n\nThe docstring of `_content_fingerprint` (line 228) then needs updating, since a multipart upload does have an MD5. For example: \"Prefer the MD5, falling back to the ETag. For a multipart upload the MD5 is the multipart one (`<base64>-<parts>`), which ListObjects returns as `md5` and HEAD as `opc-multipart-md5`.\"\n\nOptional, on line 227: `md5: object, etag: object` rather than `Any`, as the S3 and Azure `_etag_to_fingerprint` helpers type theirs (AGENTS.md prefers specific types over `Any`).\n\nWith this, the description's note that multipart objects are processed once more after upgrading no longer applies: their listing fingerprint doesn't change."
+  },
+  {
+   "role": "member",
+   "path": "python/tests/connectors/test_oci_object_storage.py",
+   "created_at": "2027-01-02T15:49:37Z",
+   "body": "The `multipart` case passes only because the mock gives a multipart object no MD5 on either path, so both sides fall back to the ETag. OCI doesn't do that (see the previous comment): the listing's `md5` is the multipart MD5, and HEAD sends it as `opc-multipart-md5`. With the mock below, the case fails on this head and passes with the fix above, so it pins the multipart path:\n\n```suggestion\n    def _md5(self, object_name: str) -> str:\n        \"\"\"The object's ``md5`` in the listing, unrelated to the ETag. For a\n        multipart upload it is the MD5 of the parts' MD5s, then ``-<parts>``.\"\"\"\n        body, _, _ = self._objects[object_name]\n        digest = hashlib.md5(body).digest()\n        if object_name in self._multipart:\n            return base64.b64encode(hashlib.md5(digest).digest()).decode() + \"-1\"\n        return base64.b64encode(digest).decode()\n```\n\nIn `head_object` (lines 167–169):\n\n```python\n        md5_header = \"opc-multipart-md5\" if name in self._multipart else \"content-md5\"\n        headers[md5_header] = self._md5(name)\n```\n\nThe comment on line 87 then becomes \"Objects uploaded in parts: HEAD gives their MD5 as opc-multipart-md5.\""
+  },
+  {
+   "role": "member",
+   "path": "python/tests/connectors/test_oci_object_storage.py",
+   "created_at": "2027-01-02T15:49:37Z",
+   "body": "Optional: every `run()` starts with a scan, so the change here is caught by the listing, not by the event. The test therefore still passes if HEAD gives no fingerprint at all: with `_metadata_from_head` returning `content_fingerprint=None`, all 46 tests pass. An event-only phase would pin that a live event catches a same-mtime overwrite through HEAD's fingerprint. Passing `logic_version=\"v1\"` to `list_objects` skips the scan after the first clean one, as `test_oci_live_view_skips_scan_after_a_clean_scan` does, so a second test (or a second app in this one) could run:\n\n```python\n    assert await run() == [\"a.txt\"]  # scan, records v1\n    events.append(_event(\"ns\", \"bucket\", \"a.txt\"))\n    assert await run() == []  # scan skipped, event for the unchanged object\n    oci_client.put(\"a.txt\", b\"b\", etag=\"etag-2\")  # same mtime\n    assert await run() == [\"a.txt\"]  # only the event can see this change\n```\n\nThat shape fails when HEAD gives no fingerprint, and passes for both parametrizations with the two fixes above."
+  }
+ ],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2027-01-02T17:59:56Z",
+   "body": "Thanks for catching the `opc-multipart-md5` header and the scan-vs-event test gap! Addressed all points in `a8262bf7`:\n\n- **`_source.py` (`_metadata_from_head`, `_content_fingerprint`)**: HEAD now reads `headers.get(\"content-md5\") or headers.get(\"opc-multipart-md5\")` before falling back to `etag`, matching the multipart MD5 (`<base64>-<parts>`) returned by `ListObjects`. Updated `_content_fingerprint`'s docstring accordingly and narrowed its parameter types from `Any` to `object`.\n- **`test_oci_object_storage.py` (`MockObjectStorageClient`)**: `_md5` now returns the multipart `<base64>-1` MD5 for multipart objects, and `head_object` sends it via `opc-multipart-md5` (with `content-md5` for single-part objects), matching OCI behavior.\n- **Event-only same-mtime overwrite test**: added `test_oci_live_event_detects_same_mtime_overwrite` (parametrized over `single_part` and `multipart`, with `logic_version=\"v1\"` to skip the startup scan after the first clean run) so the overwrite can only be detected via HEAD's fingerprint.\n\nAll 48 tests in `test_oci_object_storage.py` pass (`48 passed`, up from `2 failed, 46 passed` against the previous commit and `4 failed, 44 passed` on `main`; mutating `_metadata_from_head` to return `content_fingerprint=None` fails both parametrizations of the new test). Note that the earlier PR description remark about multipart objects being reprocessed once after upgrading no longer applies, as their listing fingerprint is unchanged.\n\nThis follow-up was prepared with AI assistance (Gemini).\n"
+  }
+ ]
 }

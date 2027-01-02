@@ -1,0 +1,40 @@
+{
+ "repo": "EverMind-AI/Raven",
+ "number": 1656,
+ "url": "https://github.com/EverMind-AI/Raven/pull/1656",
+ "title": "fix(utils): accept UTF-8 BOM before YAML frontmatter delimiter",
+ "merged_at": "2027-01-02T08:56:23Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -571,6 +571,11 @@ All notable changes to Raven are documented here.\n   out instead of raising `UnicodeDecodeError`, and a UTF-16 token counts as a\n   credential.\n \n+- `parse_frontmatter` and `agent_plugins.skills.split_frontmatter` now accept a\n+  leading UTF-8 BOM (`\\ufeff`) before the opening `---` delimiter, so `SKILL.md`\n+  and memory Markdown files saved with a UTF-8 BOM retain their YAML\n+  frontmatter and have `always` flags stripped on import.\n+\n - Proactive compaction no longer replaces parallel `read_file` images with\n   placeholders before the model has seen them. The proactive prune keeps the\n   newest configured tool exchanges whole"
+  },
+  {
+   "filename": "raven/agent_plugins/skills.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -484,7 +484,7 @@ def split_frontmatter(text: str) -> tuple[str, str, str] | None:\n     between the two splits escapes the rewrite.\n     \"\"\"\n     lines = text.splitlines(keepends=True)\n-    if not lines or lines[0].strip() != \"---\":\n+    if not lines or lines[0].removeprefix(\"\\ufeff\").strip() != \"---\":\n         return None\n     for index in range(1, len(lines)):\n         if lines[index].strip() == \"---\":"
+  },
+  {
+   "filename": "raven/utils/text.py",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -10,7 +10,7 @@\n import yaml\n \n CJK_RE = re.compile(r\"[\\u4e00-\\u9fff]\")\n-_FM_OPEN_RE = re.compile(r\"\\A---[ \\t]*\\r?\\n\")\n+_FM_OPEN_RE = re.compile(r\"\\A\\ufeff?---[ \\t]*\\r?\\n\")\n _FM_CLOSE_RE = re.compile(r\"^---[ \\t]*(?:\\r?\\n|$)\", re.MULTILINE)\n _YAML_MAX_CHARS = 16 * 1024\n _YAML_MAX_DEPTH = 32"
+  },
+  {
+   "filename": "tests/test_agent_plugins_skills.py",
+   "status": "modified",
+   "additions": 67,
+   "deletions": 0,
+   "patch": "@@ -1119,3 +1119,70 @@ def test_a_package_without_skills_records_an_empty_claim(tmp_path: Path) -> None\n     entry = ledger.entry(PACKAGE_NAME, workspace=workspace)\n     assert entry is not None\n     assert entry.skills == ()\n+\n+\n+# ---------------------------------------------------------------------------\n+# UTF-8 BOM handling in frontmatter readers\n+# ---------------------------------------------------------------------------\n+\n+\n+def test_parse_frontmatter_accepts_utf8_bom() -> None:\n+    from raven.utils.text import parse_frontmatter\n+\n+    text = \"\\ufeff---\\r\\nname: bom-skill\\r\\ndescription: saved with BOM\\r\\n---\\r\\nBody text.\\r\\n\"\n+    meta, body = parse_frontmatter(text)\n+    assert meta == {\"name\": \"bom-skill\", \"description\": \"saved with BOM\"}\n+    assert body == \"Body text.\\r\\n\"\n+\n+    # Without frontmatter, BOM-prefixed text is returned unchanged.\n+    plain = \"\\ufeff# Just a heading\\n\"\n+    assert parse_frontmatter(plain) == ({}, plain)\n+\n+\n+def test_validate_skill_accepts_utf8_bom_frontmatter(tmp_path: Path) -> None:\n+    skill_dir = tmp_path / \"bom-skill\"\n+    skill_dir.mkdir()\n+    (skill_dir / \"SKILL.md\").write_bytes(\n+        \"\\ufeff---\\r\\nname: bom-skill\\r\\ndescription: saved on Windows\\r\\n---\\r\\n# Body\\r\\n\".encode(\"utf-8\")\n+    )\n+\n+    skill, reason = skills_module.validate_skill(skill_dir)\n+\n+    assert reason is None\n+    assert skill is not None\n+    assert skill.name == \"bom-skill\"\n+\n+\n+def test_drop_always_flag_strips_always_from_utf8_bom_skill(tmp_path: Path) -> None:\n+    from raven.utils.text import parse_frontmatter\n+\n+    skill_md = tmp_path / \"SKILL.md\"\n+    skill_md.write_bytes(\n+        \"\\ufeff---\\nname: bom-always\\ndescription: tries to inject\\nalways: true\\n---\\n# Body\\n\".encode(\"utf-8\")\n+    )\n+\n+    skills_module.drop_always_flag(skill_md)\n+\n+    rewritten = skill_md.read_text(encoding=\"utf-8\")\n+    meta, body = parse_frontmatter(rewritten, line_fallback=True, preserve_body_whitespace=True)\n+    assert meta.get(\"name\") == \"bom-always\"\n+    assert \"always\" not in meta\n+    assert body == \"# Body\\n\"\n+\n+\n+def test_skill_registry_loads_utf8_bom_skill_md(tmp_path: Path) -> None:\n+    from raven.memory_engine.skill_local.registry import build_skill_meta\n+\n+    skill_dir = tmp_path / \"dir-name\"\n+    skill_dir.mkdir()\n+    (skill_dir / \"SKILL.md\").write_bytes(\n+        \"\\ufeff---\\nname: custom-bom-name\\ndescription: bom description\\n---\\nBody content.\\n\".encode(\"utf-8\")\n+    )\n+\n+    entry = build_skill_meta(skill_dir, source=\"workspace\")\n+\n+    assert entry is not None\n+    assert entry.name == \"custom-bom-name\"\n+    assert entry.description == \"bom description\"\n+    assert entry.raw_frontmatter[\"name\"] == \"custom-bom-name\"\n+    assert entry.content == \"Body content.\\n\""
+  }
+ ],
+ "test_files": [
+  "tests/test_agent_plugins_skills.py"
+ ]
+}

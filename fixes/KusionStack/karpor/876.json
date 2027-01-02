@@ -1,0 +1,41 @@
+{
+ "repo": "KusionStack/karpor",
+ "number": 876,
+ "url": "https://github.com/KusionStack/karpor/pull/876",
+ "title": "fix(search): honor pageSize=1 in the search API",
+ "merged_at": "2027-01-02T13:19:16Z",
+ "files": [
+  {
+   "filename": "pkg/core/handler/search/search.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 4,
+   "patch": "@@ -69,10 +69,10 @@ func SearchForResource(searchMgr *search.SearchManager, aiMgr *ai.AIManager, sea\n \t\t\treturn\n \t\t}\n \n-\t\tif searchPageSize <= 1 {\n+\t\tif searchPageSize < 1 {\n \t\t\tsearchPageSize = 10\n \t\t}\n-\t\tif searchPage <= 1 {\n+\t\tif searchPage < 1 {\n \t\t\tsearchPage = 1\n \t\t}\n \t\tif searchKeyword != \"\" && searchQuery != \"\" {\n@@ -91,7 +91,7 @@ func SearchForResource(searchMgr *search.SearchManager, aiMgr *ai.AIManager, sea\n \t\t\t\thandler.FailureRender(ctx, w, r, err)\n \t\t\t\treturn\n \t\t\t}\n-\t\t\tres, err := aiMgr.ConvertTextToSQL(searchQuery)\n+\t\t\tres, err := aiMgr.ConvertTextToSQL(ctx, searchQuery)\n \t\t\tif err != nil {\n \t\t\t\thandler.FailureRender(ctx, w, r, err)\n \t\t\t\treturn\n@@ -104,7 +104,7 @@ func SearchForResource(searchMgr *search.SearchManager, aiMgr *ai.AIManager, sea\n \t\tres, err := searchStorage.Search(ctx, searchQuery, searchPattern, &storage.Pagination{Page: searchPage, PageSize: searchPageSize})\n \t\tif err != nil {\n \t\t\tif searchPattern == storage.NLPatternType {\n-\t\t\t\tfixedQuery, fixErr := aiMgr.FixSQL(query, searchQuery, err.Error())\n+\t\t\t\tfixedQuery, fixErr := aiMgr.FixSQL(ctx, query, searchQuery, err.Error())\n \t\t\t\tif fixErr != nil {\n \t\t\t\t\thandler.FailureRender(ctx, w, r, err)\n \t\t\t\t\treturn"
+  },
+  {
+   "filename": "pkg/core/handler/search/search_test.go",
+   "status": "added",
+   "additions": 64,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,64 @@\n+// Copyright The Karpor Authors.\n+//\n+// Licensed under the Apache License, Version 2.0 (the \"License\");\n+// you may not use this file except in compliance with the License.\n+// You may obtain a copy of the License at\n+//\n+// http://www.apache.org/licenses/LICENSE-2.0\n+//\n+// Unless required by applicable law or agreed to in writing, software\n+// distributed under the License is distributed on an \"AS IS\" BASIS,\n+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n+// See the License for the specific language governing permissions and\n+// limitations under the License.\n+\n+package search\n+\n+import (\n+\t\"context\"\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"testing\"\n+\n+\t\"github.com/KusionStack/karpor/pkg/infra/search/storage\"\n+)\n+\n+type fakeSearchStorage struct {\n+\tstorage.SearchStorage\n+\tgot *storage.Pagination\n+}\n+\n+func (f *fakeSearchStorage) Search(_ context.Context, _, _ string, p *storage.Pagination) (*storage.SearchResult, error) {\n+\tf.got = p\n+\treturn &storage.SearchResult{}, nil\n+}\n+\n+func TestSearchForResourcePagination(t *testing.T) {\n+\tcases := []struct {\n+\t\tname         string\n+\t\tquery        string\n+\t\twantPage     int\n+\t\twantPageSize int\n+\t}{\n+\t\t{\"defaults\", \"\", 1, 10},\n+\t\t{\"page size 1 is honored\", \"&pageSize=1&page=2\", 2, 1},\n+\t\t{\"page size 5\", \"&pageSize=5\", 1, 5},\n+\t\t{\"zero page size falls back to default\", \"&pageSize=0\", 1, 10},\n+\t\t{\"negative values fall back to defaults\", \"&pageSize=-3&page=-1\", 1, 10},\n+\t}\n+\tfor _, tc := range cases {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tfs := &fakeSearchStorage{}\n+\t\t\th := SearchForResource(nil, nil, fs)\n+\t\t\treq := httptest.NewRequest(http.MethodGet, \"/rest-api/v1/search?query=select%20*%20from%20resources&pattern=sql\"+tc.query, nil)\n+\t\t\th(httptest.NewRecorder(), req)\n+\t\t\tif fs.got == nil {\n+\t\t\t\tt.Fatal(\"storage.Search was not called\")\n+\t\t\t}\n+\t\t\tif fs.got.Page != tc.wantPage || fs.got.PageSize != tc.wantPageSize {\n+\t\t\t\tt.Errorf(\"got page=%d pageSize=%d, want page=%d pageSize=%d\",\n+\t\t\t\t\tfs.got.Page, fs.got.PageSize, tc.wantPage, tc.wantPageSize)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "pkg/core/manager/ai/search.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 4,
+   "patch": "@@ -20,10 +20,10 @@ import (\n )\n \n // ConvertTextToSQL converts natural language text to an SQL query\n-func (a *AIManager) ConvertTextToSQL(query string) (string, error) {\n+func (a *AIManager) ConvertTextToSQL(ctx context.Context, query string) (string, error) {\n \tservicePrompt := ServicePromptMap[Text2sqlType]\n \tprompt := fmt.Sprintf(servicePrompt, query)\n-\tres, err := a.client.Generate(context.Background(), prompt)\n+\tres, err := a.client.Generate(ctx, prompt)\n \tif err != nil {\n \t\treturn \"\", err\n \t}\n@@ -35,10 +35,10 @@ func (a *AIManager) ConvertTextToSQL(query string) (string, error) {\n }\n \n // FixSQL fix the error SQL\n-func (a *AIManager) FixSQL(sql string, query string, sqlErr string) (string, error) {\n+func (a *AIManager) FixSQL(ctx context.Context, sql string, query string, sqlErr string) (string, error) {\n \tservicePrompt := ServicePromptMap[SQLFixType]\n \tprompt := fmt.Sprintf(servicePrompt, query, sql, sqlErr)\n-\tres, err := a.client.Generate(context.Background(), prompt)\n+\tres, err := a.client.Generate(ctx, prompt)\n \tif err != nil {\n \t\treturn \"\", err\n \t}"
+  },
+  {
+   "filename": "pkg/core/manager/ai/search_test.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -67,7 +67,7 @@ func TestConvertTextToSQL(t *testing.T) {\n \tfor _, tc := range testCases {\n \t\tt.Run(tc.name, func(t *testing.T) {\n \t\t\tmgr := &AIManager{client: &fakeAIProvider{response: tc.response}}\n-\t\t\tsql, err := mgr.ConvertTextToSQL(\"some query\")\n+\t\t\tsql, err := mgr.ConvertTextToSQL(context.Background(), \"some query\")\n \t\t\tif tc.expectedErr != nil {\n \t\t\t\trequire.ErrorIs(t, err, tc.expectedErr)\n \t\t\t\treturn"
+  }
+ ],
+ "test_files": [
+  "pkg/core/handler/search/search_test.go",
+  "pkg/core/manager/ai/search_test.go"
+ ]
+}

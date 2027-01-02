@@ -1,0 +1,41 @@
+{
+ "repo": "GoogleCloudPlatform/gce-rescue",
+ "number": 426,
+ "url": "https://github.com/GoogleCloudPlatform/gce-rescue/pull/426",
+ "title": "fix(diagnose): do not read the boot disk name as the OS when it has a license",
+ "merged_at": "2027-01-02T12:32:12Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -95,6 +95,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n - `diagnose` / `repair`: mount errors from startup scripts and kubelet are no longer read as fstab errors, and an fstab finding without a target no longer blocks another repair (#304)\n - `diagnose` / `repair`: `PARTUUID=` and `PARTLABEL=` entries are no longer shown as `UUID=` and `LABEL=` (#380)\n - `diagnose` / `rescue` / `repair`: a Windows data disk no longer makes a Linux VM look like Windows; the boot disk decides (#381)\n+- `diagnose` / `rescue` / `repair`: a Linux VM whose boot disk or project has `windows` in its name, for example `windows-exporter`, is no longer treated as Windows when the disk has a license\n - `diagnose`: mounting a device that does not exist is no longer reported as filesystem corruption (#379)\n - `rescue` / `repair`: the trusted image policy check also reads the denied projects when the policy has an allowed list, and accepts values with the `is:` prefix (#392)\n - `restore` / `repair`: all pages of the snapshot list are read, so the newest safety snapshot is also found in a project with many snapshots (#391)"
+  },
+  {
+   "filename": "gce_rescue_v2/tests/test_diagnose.py",
+   "status": "modified",
+   "additions": 19,
+   "deletions": 0,
+   "patch": "@@ -5741,6 +5741,25 @@ def test_windows_data_disk_keeps_linux_checks(self):\n         assert [e['name'] for e in data['boot_errors']] == [\n             'fstab_device_not_exist']\n \n+    def test_windows_in_the_disk_name_keeps_linux_checks(self):\n+        \"\"\"The license of the boot disk tells the OS, not its name.\"\"\"\n+        vm_info = {\n+            'status': 'RUNNING',\n+            'disks': [{\n+                'boot': True,\n+                'source': 'projects/proj/zones/zone-a/disks/windows-exporter',\n+                'licenses': [\n+                    'projects/debian-cloud/global/licenses/debian-12'],\n+            }],\n+        }\n+        compute = _make_compute(vm_info, (\n+            \"[    0.000000] Linux version 6.1.0-18-cloud-amd64 (gcc) #1 SMP\\n\"\n+            \"mount: /mnt/data: special device /dev/sdb does not exist.\\n\"))\n+        op = DiagnoseOperation(compute, 'proj', 'zone-a', _make_logger())\n+        data = op.execute('windows-exporter').rollback_data\n+        assert [e['name'] for e in data['boot_errors']] == [\n+            'fstab_device_not_exist']\n+\n \n # ---------------------------------------------------------------------------\n # TestDiagnoseWindowsSerialPort2"
+  },
+  {
+   "filename": "gce_rescue_v2/tests/test_windows_support.py",
+   "status": "modified",
+   "additions": 26,
+   "deletions": 0,
+   "patch": "@@ -89,6 +89,15 @@ def test_detect_windows_source_image(self):\n         }\n         assert detect_os_type(vm) == OS_TYPE_WINDOWS\n \n+    @pytest.mark.parametrize('source', [\n+        '/projects/p/zones/z/disks/windows-exporter',\n+        '/projects/windows-tools/zones/z/disks/web-1',\n+    ])\n+    def test_license_wins_over_windows_in_the_disk_path(self, source):\n+        \"\"\"Users choose the disk and project names, not the license.\"\"\"\n+        vm = {'disks': [{**LINUX_BOOT_DISK, 'source': source}]}\n+        assert detect_os_type(vm) == OS_TYPE_LINUX\n+\n     @pytest.mark.parametrize('data_first', [False, True])\n     @pytest.mark.parametrize('data_disk', [WINDOWS_FEATURE, WINDOWS_LICENSE])\n     def test_windows_data_disk_on_linux_vm(self, data_disk, data_first):\n@@ -202,6 +211,23 @@ def test_windows_data_disk_keeps_the_linux_rescue(self, data_first):\n         script = orchestrator._generate_startup_script()\n         assert script.startswith('#!/bin/bash')\n \n+    def test_windows_in_the_disk_name_keeps_the_linux_rescue(self):\n+        from gce_rescue_v2.orchestration.rescue import RescueOrchestrator\n+\n+        mock_compute = Mock()\n+        mock_compute.instances().get().execute.return_value = {'disks': [{\n+            **LINUX_BOOT_DISK,\n+            'source': '/projects/p/zones/z/disks/windows-exporter',\n+            'deviceName': 'windows-exporter'}]}\n+        orchestrator = RescueOrchestrator(\n+            compute=mock_compute, project='test-project', zone='us-central1-a',\n+            vm_name='windows-exporter', config=RescueConfig(), logger=None)\n+\n+        orchestrator._get_original_disk_info()\n+        assert orchestrator.os_type == OS_TYPE_LINUX\n+        script = orchestrator._generate_startup_script()\n+        assert script.startswith('#!/bin/bash')\n+\n \n class TestRestoreOrchestratorWindows:\n     \"\"\"Tests for Windows handling in restore orchestrator.\"\"\""
+  },
+  {
+   "filename": "gce_rescue_v2/utils/os_detection.py",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 3,
+   "patch": "@@ -51,7 +51,8 @@ def detect_os_type(vm: Dict[str, Any]) -> str:\n     Detection methods (in order of reliability):\n     1. guestOsFeatures - GCP sets WINDOWS feature for Windows VMs\n     2. Disk licenses - Windows disks have windows license URLs\n-    3. Boot disk source image - Check if image name contains 'windows'\n+    3. Boot disk name - Check if it contains 'windows', only when the disk has\n+       no licenses\n     \"\"\"\n \n     # A data disk does not tell which OS the VM boots. All disks are only\n@@ -73,9 +74,10 @@ def detect_os_type(vm: Dict[str, Any]) -> str:\n             if 'windows' in license_url.lower():\n                 return OS_TYPE_WINDOWS\n \n-    # Method 3: Check boot disk source image name\n+    # Method 3: Check boot disk name. Users choose it, so it is only a guess for\n+    # a disk without licenses.\n     for disk in vm.get('disks', []):\n-        if disk.get('boot'):\n+        if disk.get('boot') and not disk.get('licenses'):\n             source = disk.get('source', '').lower()\n             if 'windows' in source:\n                 return OS_TYPE_WINDOWS"
+  }
+ ],
+ "test_files": [
+  "gce_rescue_v2/tests/test_diagnose.py",
+  "gce_rescue_v2/tests/test_windows_support.py"
+ ]
+}

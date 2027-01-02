@@ -1,0 +1,33 @@
+{
+ "repo": "EverMind-AI/Raven",
+ "number": 1649,
+ "url": "https://github.com/EverMind-AI/Raven/pull/1649",
+ "title": "fix(agent): read long SSE lines in a streamed openai sub-agent turn",
+ "merged_at": "2027-01-02T09:52:38Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -641,6 +641,10 @@ All notable changes to Raven are documented here.\n   transcription fail with an illegal-header error, and a blank configured key\n   now falls back to `GROQ_API_KEY` (or returns the missing-key diagnosis).\n \n+- A streamed turn of a `kind: openai` sub-agent no longer fails with\n+  `LineTooLong` when one `data:` line is longer than 512 KiB, as a deep-research\n+  step that carries a whole fetched page can be.\n+\n - A message containing U+2028, U+2029 or another Unicode line separator (common\n   in pasted text) no longer splits its record when trajectory tools read\n   `session.jsonl` and `spans.jsonl`: bug reports keep the message instead of"
+  },
+  {
+   "filename": "raven/agent/subagent/backends/openai_api.py",
+   "status": "modified",
+   "additions": 18,
+   "deletions": 1,
+   "patch": "@@ -63,6 +63,23 @@ def _with_files(task: str, media: Sequence[Media], target: Machine | None) -> st\n     return f\"{task}\\n\\n{note}\" if note else task\n \n \n+async def _sse_lines(stream: aiohttp.StreamReader) -> AsyncIterator[bytes]:\n+    \"\"\"The lines of an SSE body, however long.\n+\n+    Iterating the reader itself goes through ``readline``, which raises\n+    ``LineTooLong`` past 512 KiB, and a deep-research step can carry a whole\n+    fetched page in one ``data:`` line.\n+    \"\"\"\n+    pending: list[bytes] = []\n+    async for chunk in stream.iter_any():\n+        head, *rest = chunk.split(b\"\\n\")\n+        pending.append(head)\n+        for piece in rest:\n+            yield b\"\".join(pending)\n+            pending = [piece]\n+    yield b\"\".join(pending)\n+\n+\n class OpenAIApiBackend:\n     kind = \"openai\"\n     streams = True\n@@ -212,7 +229,7 @@ async def _stream_chat(\n         async with aiohttp.ClientSession(timeout=timeout, trust_env=not self.machine) as session:\n             async with session.post(url, json=payload, headers=headers) as resp:\n                 await self._raise_for_status(resp)\n-                async for raw in resp.content:\n+                async for raw in _sse_lines(resp.content):\n                     line = raw.decode(\"utf-8\", \"replace\").strip()\n                     if not line.startswith(\"data:\"):\n                         continue"
+  },
+  {
+   "filename": "tests/test_subagent_openai_backend.py",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -413,3 +413,31 @@ async def test_a_streamed_call_skips_keep_alives_unreadable_frames_and_a_null_er\n         reply = await backend.run(\"q\", task_id=\"t12\", workspace=None, executor=None, on_delta=_no_delta)\n \n     assert reply == \"fine\"\n+\n+\n+async def test_a_streamed_frame_longer_than_aiohttps_line_limit_is_read_whole() -> None:\n+    \"\"\"A deep-research step can carry a whole fetched page in one `data:` line,\n+    which is past what aiohttp's own line reader accepts.\"\"\"\n+    answer = \"x\" * (3 * 1024 * 1024)\n+    frame = json.dumps({\"choices\": [{\"delta\": {\"content\": answer}}]})\n+    frames = [f\"data: {frame}\\n\\n\".encode(), b\"data: [DONE]\\n\\n\"]\n+\n+    async with _sse_endpoint(frames) as base_url:\n+        backend = OpenAIApiBackend(name=\"miro\", base_url=base_url, model=\"m\", max_output_chars=len(answer))\n+        reply = await backend.run(\"q\", task_id=\"t\", workspace=Path(\".\"), executor=None, on_delta=_no_delta)\n+\n+    assert reply == answer\n+\n+\n+async def test_a_streamed_reply_reads_lines_split_across_writes_and_an_unterminated_last_one() -> None:\n+    frames = [\n+        b'data: {\"choices\":[{\"delta\":{\"con',\n+        b'tent\":\"one \"}}]}\\r\\n\\r\\ndata: {\"choices\":[{\"delta\":{\"content\":\"two \"}}]}\\n\\nda',\n+        b'ta: {\"choices\":[{\"delta\":{\"content\":\"three\"}}]}',\n+    ]\n+\n+    async with _sse_endpoint(frames) as base_url:\n+        backend = OpenAIApiBackend(name=\"miro\", base_url=base_url, model=\"m\")\n+        reply = await backend.run(\"q\", task_id=\"t\", workspace=Path(\".\"), executor=None, on_delta=_no_delta)\n+\n+    assert reply == \"one two three\""
+  }
+ ],
+ "test_files": [
+  "tests/test_subagent_openai_backend.py"
+ ]
+}

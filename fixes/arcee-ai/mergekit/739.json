@@ -1,0 +1,26 @@
+{
+ "repo": "arcee-ai/mergekit",
+ "number": 739,
+ "url": "https://github.com/arcee-ai/mergekit/pull/739",
+ "title": "fix(lora): don't cache a failed or interrupted LoRA merge",
+ "merged_at": "2027-01-02T17:13:32Z",
+ "files": [
+  {
+   "filename": "mergekit/common.py",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 3,
+   "patch": "@@ -5,6 +5,7 @@\n import logging\n import os\n import os.path\n+import tempfile\n from typing import (\n     Any,\n     Callable,\n@@ -116,8 +117,6 @@ def merged(\n         )\n \n         if not os.path.exists(out_path):\n-            os.makedirs(out_path, exist_ok=True)\n-\n             config = self.config(trust_remote_code)\n             auto_cls = get_auto_cls(config.architectures[0])\n \n@@ -134,7 +133,19 @@ def merged(\n             )\n             logging.info(f\"Merging {self.lora} into {self.model}\")\n             model = model.merge_and_unload()\n-            model.save_pretrained(out_path, safe_serialization=True)\n+\n+            # save to a scratch directory so that a failed or interrupted\n+            # merge is never mistaken for a cached result\n+            os.makedirs(cache_dir, exist_ok=True)\n+            with tempfile.TemporaryDirectory(dir=cache_dir) as tmp_dir:\n+                staging_path = os.path.join(tmp_dir, \"merged\")\n+                model.save_pretrained(staging_path, safe_serialization=True)\n+                try:\n+                    os.rename(staging_path, out_path)\n+                except OSError:\n+                    # another process may have finished the same merge first\n+                    if not os.path.exists(out_path):\n+                        raise\n             del model\n \n         return ModelReference(model=ModelPath(path=out_path))"
+  },
+  {
+   "filename": "tests/test_modelref.py",
+   "status": "modified",
+   "additions": 50,
+   "deletions": 0,
+   "patch": "@@ -1,6 +1,11 @@\n+import os\n+\n+import peft\n import pytest\n+import transformers\n \n from mergekit.common import ModelPath, ModelReference\n+from tests.common import make_picollama\n \n \n class TestModelReference:\n@@ -41,3 +46,48 @@ def test_parse_bad(self):\n \n         with pytest.raises(RuntimeError):\n             ModelReference.parse(\"a+b+c@d+e@f@g\")\n+\n+\n+class TestMergedLora:\n+    @pytest.fixture\n+    def base_and_lora(self, tmp_path):\n+        base = str(tmp_path / \"base\")\n+        make_picollama(base)\n+        lora = str(tmp_path / \"lora\")\n+        model = transformers.AutoModelForCausalLM.from_pretrained(base)\n+        lora_config = peft.LoraConfig(target_modules=[\"q_proj\"])\n+        peft.get_peft_model(model, lora_config).save_pretrained(lora)\n+        return base, lora\n+\n+    def test_failed_load_is_not_cached(self, base_and_lora, tmp_path):\n+        base, _ = base_and_lora\n+        ref = ModelReference(\n+            model=ModelPath(path=base),\n+            lora=ModelPath(path=str(tmp_path / \"missing_lora\")),\n+        )\n+        cache_dir = str(tmp_path / \"cache\")\n+\n+        for _ in range(2):\n+            with pytest.raises(ValueError):\n+                ref.merged(cache_dir=cache_dir)\n+\n+    def test_interrupted_save_is_not_cached(self, base_and_lora, tmp_path, monkeypatch):\n+        base, lora = base_and_lora\n+        ref = ModelReference(model=ModelPath(path=base), lora=ModelPath(path=lora))\n+        cache_dir = str(tmp_path / \"cache\")\n+\n+        def interrupted_save(self, path, **kwargs):\n+            os.makedirs(path, exist_ok=True)\n+            with open(os.path.join(path, \"config.json\"), \"w\") as f:\n+                f.write(\"{\")\n+            raise KeyboardInterrupt\n+\n+        with monkeypatch.context() as m:\n+            m.setattr(transformers.PreTrainedModel, \"save_pretrained\", interrupted_save)\n+            with pytest.raises(KeyboardInterrupt):\n+                ref.merged(cache_dir=cache_dir)\n+        assert os.listdir(cache_dir) == []\n+\n+        merged = ref.merged(cache_dir=cache_dir)\n+        assert os.path.isfile(os.path.join(merged.model.path, \"model.safetensors\"))\n+        assert os.listdir(cache_dir) == [os.path.basename(merged.model.path)]"
+  }
+ ],
+ "test_files": [
+  "tests/test_modelref.py"
+ ]
+}

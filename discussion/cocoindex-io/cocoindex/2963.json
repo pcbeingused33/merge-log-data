@@ -3,7 +3,45 @@
  "number": 2963,
  "url": "https://github.com/cocoindex-io/cocoindex/pull/2963",
  "state": "open",
- "reviews": [],
- "review_comments": [],
- "comments": []
+ "reviews": [
+  {
+   "role": "member",
+   "state": "CHANGES_REQUESTED",
+   "submitted_at": "2027-01-02T16:05:38Z",
+   "body": "Thanks for this. Keys of the built-in types now reach the DELETE exactly as the MERGE wrote them: I ran UUID, `bytes`, `int` as `NUMERIC`, `bool`, and a `str` column with an encoder through this branch with the fake client, and the values and parameter types match. The new test fails on main as you say.\n\nThree changes are needed before this merges:\n\n- `_target.py:389`: the encoder runs on the key as stored, which for an enum key is not the value the MERGE encoded. This needs a docs sentence.\n- `_target.py:390`: `zip` cuts a key of the old length short, so a primary-key change on a user-managed table deletes unrelated rows.\n- `test_bigquery_target.py:382`: the filter drops the DELETE that `test_live_bigquery_upsert_and_delete` checks for, so that test fails against a real project.\n\nThe comment on `_target.py:523` is optional."
+  }
+ ],
+ "review_comments": [
+  {
+   "role": "member",
+   "path": "python/cocoindex/connectors/bigquery/_target.py",
+   "created_at": "2027-01-02T16:05:38Z",
+   "body": "The DELETE runs the column's encoder on the key as CocoIndex stores it, but the MERGE runs it on the value from the row. For `str`, `int`, `bool`, `bytes` and `uuid.UUID` these are the same value. The stored key keeps only the base type, though: an enum member comes back as its plain `str` or `int` value, and a list comes back as a tuple. Reproduced on this branch with the fake client:\n\n```python\nclass Region(str, enum.Enum):\n    EU = \"eu-west\"\n\n@dataclasses.dataclass\nclass Row:\n    region: Annotated[Region, BigQueryType(\"STRING\", encoder=lambda r: r.name)]\n    text: str\n```\n\nThe MERGE writes `\"EU\"`. Removing the row calls the encoder on `\"eu-west\"`, which raises `AttributeError`, so that component's update now fails on every run (on main the DELETE matched nothing). With `encoder=str` the MERGE writes `\"Region.EU\"` and the DELETE sends `\"eu-west\"`, so the row stays. A key column whose Python type changes while its BigQuery type stays has the same problem: after `ext: str` becomes `Annotated[uuid.UUID, BigQueryType(\"STRING\", encoder=lambda u: u.hex)]`, the old keys reach the new encoder as `str` and raise.\n\nThe delete has no row value to encode, so please document the contract in the `BigQueryType` section of `docs/src/content/docs/connectors/bigquery.mdx`: an encoder on a primary-key column is also called with the key as stored (a `str`, `int`, `bool`, `bytes`, `uuid.UUID` or tuple; an enum member arrives as its value) and must return the same result for it. The same paragraph is the place for your Limit: keys that encode to the same value share one table row, and removing either one deletes it. (Keeping the encoded key in each row's tracking record would remove the need for the first rule, but it changes what is stored for every row, so I would leave that for a later change.)"
+  },
+  {
+   "role": "member",
+   "path": "python/cocoindex/connectors/bigquery/_target.py",
+   "created_at": "2027-01-02T16:05:38Z",
+   "body": "With `zip`, a key longer than the primary key is now cut short instead of failing. On a table with `managed_by=ManagedBy.USER`, changing `primary_key` from `[\"tenant\", \"id\"]` to `[\"id\"]` replaces no table, so this handler deletes the rows tracked under the old keys: `(3, 7)` becomes `(3,)`, and the DELETE is `WHERE id IN (3)`, which removes whichever row has `id = 3` (reproduced on this branch with the fake client). On main, the same key raised `IndexError` in `_delete_query_params`. `strict=True` keeps it an error:\n\n```suggestion\n        for pk, value in zip(table_schema.primary_key, key, strict=True)\n```"
+  },
+  {
+   "role": "member",
+   "path": "python/cocoindex/connectors/bigquery/_target.py",
+   "created_at": "2027-01-02T16:05:38Z",
+   "body": "Optional: the filter compares against `_encode_key(action.key)`, but the row just written is the one the MERGE sent, which encodes `action.value`. The two differ for the keys in the comment on line 389, and this line also calls the encoder on stored keys for every upsert in a batch that has a delete. Encoding each upsert once and reading its key from that keeps the filter and the MERGE on the same values:\n\n```python\n        upsert_rows = [\n            _encode_row(self._table_schema, action.value)\n            for action in actions\n            if action.value is not None\n        ]\n        # ... deletes as now ...\n        if deletes and upsert_rows:\n            columns = list(self._table_schema.columns)\n            pk_positions = [columns.index(pk) for pk in self._table_schema.primary_key]\n            upserted_keys = {tuple(row[i] for i in pk_positions) for row in upsert_rows}\n            deletes = [key for key in deletes if key not in upserted_keys]\n```\n\nThe MERGE loop (lines 529-538) then iterates `upsert_rows`. The BigQuery tests and mypy pass with this change."
+  },
+  {
+   "role": "member",
+   "path": "python/tests/connectors/test_bigquery_target.py",
+   "created_at": "2027-01-02T16:05:38Z",
+   "body": "The new filter also drops the DELETE in `test_live_bigquery_upsert_and_delete` (line 499). Its single `_apply_actions` call upserts `(2,)` and then deletes `(2,)`, so `(2,)` is in `upserted_keys`, no DELETE runs, and `assert len(rows) == 1` (line 511) fails against a real project. CI skips that test without credentials, so CI stays green. The engine sends at most one action per key in a call, so the test should change, not the filter: move `_target._RowAction(key=(2,), value=None)` into a second `_apply_actions` call on the same handler. With the fake client, the original batch sends three MERGEs and no DELETE on this branch, and the split version sends the DELETE."
+  }
+ ],
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2027-01-02T18:03:11Z",
+   "body": "Thanks for the detailed review. All three required items and the optional cleanup are addressed in the new commit:\n\n1. **Primary-key encoder docs (`docs/src/content/docs/connectors/bigquery.mdx`):** documented in the Python `BigQueryType` section that an `encoder` on a primary-key column is also called on deletes with the stored key value (`str`, `int`, `bool`, `bytes`, `uuid.UUID`, or `tuple`; enum members arrive as their underlying value) and must return the same encoded result as for the row value, and that keys encoding to the same value share one table row and removing either deletes it.\n2. **Strict key length check (`python/cocoindex/connectors/bigquery/_target.py`):** added `strict=True` to `zip(table_schema.primary_key, key, strict=True)` in `_encode_key` so a key whose length does not match `primary_key` raises `ValueError` before running any query, with regression tests for longer, shorter, and empty keys.\n3. **Live test split (`python/tests/connectors/test_bigquery_target.py`):** moved `_target._RowAction(key=(2,), value=None)` in `test_live_bigquery_upsert_and_delete` into a second `_apply_actions` call on the same `_RowHandler` so the same-batch filter does not drop the `DELETE` (the split sequence sends the three `MERGE`s followed by the `DELETE` against the fake client; this has not been run against a live BigQuery project).\n4. **Single-pass upsert encoding (`python/cocoindex/connectors/bigquery/_target.py`):** `_apply_actions` now encodes each upserted row once via `_encode_row`, derives `upserted_keys` from those encoded rows, and passes them directly to the `MERGE` loop, with a test covering single-pass encoding from row values and delete filtering when column order differs from `primary_key`.\n\nThis follow-up was prepared with AI assistance (Gemini).\n"
+  }
+ ]
 }

@@ -1,0 +1,33 @@
+{
+ "repo": "moov-io/achgateway",
+ "number": 551,
+ "url": "https://github.com/moov-io/achgateway/pull/551",
+ "title": "notify: count IAT entries in upload notifications",
+ "merged_at": "2027-01-02T13:50:12Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -24,6 +24,7 @@ IMPROVEMENTS\n - pipeline: cap merge `MaxDollarAmount` at Nacha's file debit/credit limit\n - pipeline: add `ach_unmapped_input_files` Prometheus metric\n - upload,notify: return permanent errors when `Retry` is configured instead of reporting success\n+- notify: count IAT entries in the email and Slack upload notifications\n - odfi: treat missing local inbound/recon/return dirs as empty instead of failing cleanup/process\n - odfi: only create dest dirs when a real file is saved; skip directory-marker listings\n - odfi: fix always-true return/correction detectors so ExcludeReturns/ExcludeCorrections work"
+  },
+  {
+   "filename": "internal/notify/email.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -207,5 +207,8 @@ func countEntries(file *ach.File) int {\n \tfor i := range file.Batches {\n \t\ttotal += len(file.Batches[i].GetEntries())\n \t}\n+\tfor i := range file.IATBatches {\n+\t\ttotal += len(file.IATBatches[i].GetEntries())\n+\t}\n \treturn total\n }"
+  },
+  {
+   "filename": "internal/notify/email_test.go",
+   "status": "modified",
+   "additions": 42,
+   "deletions": 0,
+   "patch": "@@ -161,3 +161,45 @@ func TestEmail__marshalDefaultTemplate(t *testing.T) {\n \t\trequire.Contains(t, contents, `Total Entries: 1`, \"Test: \"+test.desc)\n \t}\n }\n+\n+func TestMarshal__IATEntries(t *testing.T) {\n+\tfile, err := ach.ReadFile(filepath.Join(\"..\", \"incoming\", \"odfi\", \"testdata\", \"iat-credit.ach\"))\n+\trequire.NoError(t, err)\n+\trequire.Empty(t, file.Batches)\n+\trequire.Len(t, file.IATBatches, 1)\n+\n+\tmsg := &Message{\n+\t\tDirection: Upload,\n+\t\tFile:      file,\n+\t\tFilename:  \"iat-credit.ach\",\n+\t\tHostname:  \"ftp.bank.com:3294\",\n+\t}\n+\n+\tt.Run(\"email\", func(t *testing.T) {\n+\t\tcontents, err := marshalEmail(&service.Email{CompanyName: \"Moov\"}, msg, true)\n+\t\trequire.NoError(t, err)\n+\t\trequire.Contains(t, contents, \"Credits: $1,000.00\")\n+\t\trequire.Contains(t, contents, \"Batches: 1\")\n+\t\trequire.Contains(t, contents, \"Total Entries: 1\")\n+\t})\n+\n+\tt.Run(\"slack\", func(t *testing.T) {\n+\t\tcontents := marshalSlackMessage(success, msg)\n+\t\trequire.Contains(t, contents, \"1 Entries | Debits: 0.00 | Credits: 1,000.00\")\n+\t})\n+\n+\tt.Run(\"kafka\", func(t *testing.T) {\n+\t\tevt := marshalKafkaMessage(success, msg)\n+\t\trequire.Equal(t, 1, evt.Entries)\n+\t\trequire.Equal(t, \"1,000.00\", evt.CreditTotal)\n+\t})\n+\n+\tt.Run(\"mixed with other batches\", func(t *testing.T) {\n+\t\tmixed, err := ach.ReadFile(filepath.Join(\"..\", \"..\", \"testdata\", \"ppd-debit.ach\"))\n+\t\trequire.NoError(t, err)\n+\t\trequire.Equal(t, 1, countEntries(mixed))\n+\n+\t\tmixed.IATBatches = file.IATBatches\n+\t\trequire.Equal(t, 2, countEntries(mixed))\n+\t})\n+}"
+  }
+ ],
+ "test_files": [
+  "internal/notify/email_test.go"
+ ]
+}

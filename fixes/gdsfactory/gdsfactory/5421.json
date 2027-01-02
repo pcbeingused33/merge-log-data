@@ -1,0 +1,26 @@
+{
+ "repo": "gdsfactory/gdsfactory",
+ "number": 5421,
+ "url": "https://github.com/gdsfactory/gdsfactory/pull/5421",
+ "title": "fix(difftest): clean up temporary directory in report()",
+ "merged_at": "2027-01-02T10:03:14Z",
+ "files": [
+  {
+   "filename": "python/gdsfactory/difftest.py",
+   "status": "modified",
+   "additions": 27,
+   "deletions": 26,
+   "patch": "@@ -815,35 +815,36 @@ def report(\n     from gdsfactory._session import _store\n \n     references = pathlib.Path(references)\n-    run_dir = pathlib.Path(tempfile.mkdtemp()) / \"gdsf-report\"\n     rank = {\"identical\": 0, \"diverged\": 1, \"different\": 2, \"failing\": 3}\n     graded = {}\n     divergences = []\n-    for name in sorted(cases):\n-        ref = references / f\"{name}.gds\"\n-        try:\n-            case = cases[name]\n-            component = case() if callable(case) else case\n-            run = run_dir / f\"{name}.gds\"\n-            run.parent.mkdir(parents=True, exist_ok=True)\n-            write_gds(_store(), [component], str(run))\n-            if not ref.exists():\n-                bucket, why = \"failing\", f\"no reference at {ref}\"\n-            else:\n-                with contextlib.redirect_stdout(None):\n-                    bucket, _ = classify(ref, run, tolerance=tolerance)\n-                why = None\n-        except Exception as exc:  # a build or read error is `failing`\n-            bucket, why = \"failing\", f\"{type(exc).__name__}: {exc}\"\n-        graded[name] = bucket\n-        if bucket != \"identical\":\n-            divergences.append(\n-                {\n-                    \"cell\": name,\n-                    \"bucket\": bucket,\n-                    \"reason\": (gaps or {}).get(name) or why or \"\",\n-                }\n-            )\n+    with tempfile.TemporaryDirectory() as tmp_dir:\n+        run_dir = pathlib.Path(tmp_dir) / \"gdsf-report\"\n+        for name in sorted(cases):\n+            ref = references / f\"{name}.gds\"\n+            try:\n+                case = cases[name]\n+                component = case() if callable(case) else case\n+                run = run_dir / f\"{name}.gds\"\n+                run.parent.mkdir(parents=True, exist_ok=True)\n+                write_gds(_store(), [component], str(run))\n+                if not ref.exists():\n+                    bucket, why = \"failing\", f\"no reference at {ref}\"\n+                else:\n+                    with contextlib.redirect_stdout(None):\n+                        bucket, _ = classify(ref, run, tolerance=tolerance)\n+                    why = None\n+            except Exception as exc:  # a build or read error is `failing`\n+                bucket, why = \"failing\", f\"{type(exc).__name__}: {exc}\"\n+            graded[name] = bucket\n+            if bucket != \"identical\":\n+                divergences.append(\n+                    {\n+                        \"cell\": name,\n+                        \"bucket\": bucket,\n+                        \"reason\": (gaps or {}).get(name) or why or \"\",\n+                    }\n+                )\n \n     previous = None\n     if out is not None and pathlib.Path(out).exists():"
+  },
+  {
+   "filename": "tests/test_difftest.py",
+   "status": "modified",
+   "additions": 40,
+   "deletions": 0,
+   "patch": "@@ -141,3 +141,43 @@ def test_diff_missing_layer(tmp_path: Path) -> None:\n     assert layer.polygon_count_ref == 1\n \n     gf.clear_cache()\n+\n+\n+def test_report_cleans_up_temp_directory(\n+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch\n+) -> None:\n+    \"\"\"gf.report() removes its temporary working directory after grading.\"\"\"\n+    import tempfile\n+\n+    ref_dir = tmp_path / \"refs\"\n+    ref_dir.mkdir()\n+    scratch_tmp = tmp_path / \"scratch_tmp\"\n+    scratch_tmp.mkdir()\n+    monkeypatch.setattr(tempfile, \"tempdir\", str(scratch_tmp))\n+\n+    comp = gf.Component()\n+    comp.add_polygon([(0, 0), (10, 0), (10, 10), (0, 10)], layer=(1, 0))\n+    comp.write_gds(ref_dir / \"rect.gds\")\n+\n+    ledger = gf.report({\"rect\": comp}, ref_dir)\n+    buckets = ledger[\"buckets\"]\n+    assert isinstance(buckets, dict)\n+    assert buckets[\"identical\"] == 1\n+    assert list(scratch_tmp.iterdir()) == []\n+\n+    empty_ledger = gf.report({}, ref_dir)\n+    empty_buckets = empty_ledger[\"buckets\"]\n+    assert isinstance(empty_buckets, dict)\n+    assert empty_buckets[\"identical\"] == 0\n+    assert list(scratch_tmp.iterdir()) == []\n+\n+    def _boom() -> gf.Component:\n+        raise RuntimeError(\"boom\")\n+\n+    failing_ledger = gf.report({\"broken\": _boom}, ref_dir)\n+    failing_buckets = failing_ledger[\"buckets\"]\n+    assert isinstance(failing_buckets, dict)\n+    assert failing_buckets[\"failing\"] == 1\n+    assert list(scratch_tmp.iterdir()) == []\n+\n+    gf.clear_cache()"
+  }
+ ],
+ "test_files": [
+  "tests/test_difftest.py"
+ ]
+}

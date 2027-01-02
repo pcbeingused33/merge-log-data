@@ -1,0 +1,26 @@
+{
+ "repo": "cocoindex-io/cocoindex",
+ "number": 2962,
+ "url": "https://github.com/cocoindex-io/cocoindex/pull/2962",
+ "title": "fix(iggy): deliver the first message that arrives after ready",
+ "merged_at": "2027-01-02T16:27:42Z",
+ "files": [
+  {
+   "filename": "python/cocoindex/connectors/iggy/_source.py",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 1,
+   "patch": "@@ -397,7 +397,14 @@ async def _process_message(message: ReceiveMessage) -> None:\n                         await _process_message(message)\n                     continue\n \n-                message = await anext(iterator)\n+                if active_next_task is not None:\n+                    # Readiness won the race while this call was still waiting.\n+                    # It will receive the next message, so finish it before\n+                    # calling anext() again.\n+                    message = await active_next_task\n+                    active_next_task = None\n+                else:\n+                    message = await anext(iterator)\n                 await _process_message(message)\n         except StopAsyncIteration:\n             return"
+  },
+  {
+   "filename": "python/tests/connectors/test_iggy_source.py",
+   "status": "modified",
+   "additions": 52,
+   "deletions": 0,
+   "patch": "@@ -78,6 +78,34 @@ async def mark_ready(self) -> None:\n         self.ready_called = True\n \n \n+class LiveMessageIterator:\n+    \"\"\"Waits for each message, and serves overlapping calls in order.\"\"\"\n+\n+    def __init__(self, messages: asyncio.Queue[MockReceiveMessage | None]) -> None:\n+        self._messages = messages\n+\n+    def __aiter__(self) -> LiveMessageIterator:\n+        return self\n+\n+    async def __anext__(self) -> MockReceiveMessage:\n+        message = await self._messages.get()\n+        if message is None:\n+            raise StopAsyncIteration\n+        return message\n+\n+\n+class LiveIggyConsumer(MockIggyConsumer):\n+    \"\"\"Consumer of an empty topic that receives messages while it is watched.\"\"\"\n+\n+    def __init__(self) -> None:\n+        super().__init__([])\n+        # ``None`` ends the stream.\n+        self.live_messages: asyncio.Queue[MockReceiveMessage | None] = asyncio.Queue()\n+\n+    def iter_messages(self) -> LiveMessageIterator:  # type: ignore[override]\n+        return LiveMessageIterator(self.live_messages)\n+\n+\n class TestPartitionState:\n     @pytest.mark.asyncio\n     async def test_stores_last_consumed_offset_after_contiguous_completion(\n@@ -185,6 +213,30 @@ async def test_stream_skips_duplicate_offsets_from_live_consumer(self) -> None:\n         assert consumer.stored_offsets[-1] == (2, 0)\n         assert subscriber.ready_called\n \n+    @pytest.mark.asyncio\n+    async def test_stream_delivers_messages_that_arrive_after_ready(self) -> None:\n+        consumer = LiveIggyConsumer()\n+        client = MockIggyClient(consumer, messages_count=0)\n+        stream = topic_as_stream(\n+            client,  # type: ignore[arg-type]\n+            \"group\",\n+            \"stream\",\n+            \"topic\",\n+        )\n+        subscriber = MockStreamSubscriber()\n+\n+        watch_task = asyncio.create_task(stream.watch(subscriber))  # type: ignore[arg-type]\n+        await asyncio.sleep(0.05)\n+        assert subscriber.ready_called\n+        assert subscriber.messages == []\n+\n+        consumer.live_messages.put_nowait(MockReceiveMessage(payload=b\"v1\", offset=0))\n+        consumer.live_messages.put_nowait(MockReceiveMessage(payload=b\"v2\", offset=1))\n+        consumer.live_messages.put_nowait(None)\n+        await asyncio.wait_for(watch_task, timeout=5)\n+\n+        assert [m.payload() for m in subscriber.messages] == [b\"v1\", b\"v2\"]\n+\n     @pytest.mark.asyncio\n     async def test_payloads_view_forwards_bytes(self) -> None:\n         consumer = MockIggyConsumer([MockReceiveMessage(payload=b\"payload\", offset=0)])"
+  }
+ ],
+ "test_files": [
+  "python/tests/connectors/test_iggy_source.py"
+ ]
+}

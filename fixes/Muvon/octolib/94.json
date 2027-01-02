@@ -1,0 +1,24 @@
+{
+ "repo": "Muvon/octolib",
+ "number": 94,
+ "url": "https://github.com/Muvon/octolib/pull/94",
+ "title": "fix(openrouter): surface refusals when assistant content is empty",
+ "merged_at": "2027-01-02T11:43:47Z",
+ "files": [
+  {
+   "filename": "src/llm/providers/openrouter.rs",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 1,
+   "patch": "@@ -907,6 +907,7 @@ struct OpenRouterChoice {\n #[derive(Deserialize, Debug)]\n struct OpenRouterResponseMessage {\n \tcontent: Option<String>,\n+\trefusal: Option<String>,\n \ttool_calls: Option<Vec<OpenRouterToolCall>>,\n \treasoning_details: Option<serde_json::Value>, // Gemini thought signatures\n }\n@@ -1230,7 +1231,12 @@ async fn execute_openrouter_request(\n \t\t.next()\n \t\t.ok_or_else(|| anyhow::anyhow!(\"No choices in OpenRouter response\"))?;\n \n-\tlet content = choice.message.content.unwrap_or_default();\n+\tlet content = choice\n+\t\t.message\n+\t\t.content\n+\t\t.filter(|text| !text.is_empty())\n+\t\t.or(choice.message.refusal)\n+\t\t.unwrap_or_default();\n \n \t// Extract reasoning_details as thinking (for Gemini and other providers)\n \tlet reasoning_details = &choice.message.reasoning_details;"
+  },
+  {
+   "filename": "src/llm/providers/openrouter_tests.rs",
+   "status": "modified",
+   "additions": 36,
+   "deletions": 0,
+   "patch": "@@ -829,6 +829,42 @@ fn tool_images_follow_tool_results_without_losing_call_association() {\n \t);\n }\n \n+#[tokio::test]\n+#[serial_test::serial]\n+async fn chat_completion_uses_refusal_only_when_content_is_empty() {\n+\tuse serde_json::json;\n+\n+\tfor (message, expected) in [\n+\t\t(json!({\"content\": null, \"refusal\": \"Cannot answer\"}), \"Cannot answer\"),\n+\t\t(json!({\"content\": \"\", \"refusal\": \"Cannot answer\"}), \"Cannot answer\"),\n+\t\t(json!({\"content\": \"Answer\", \"refusal\": \"Ignored\"}), \"Answer\"),\n+\t\t(json!({\"content\": null}), \"\"),\n+\t] {\n+\t\tlet body = json!({\"id\":\"mock-or\",\"choices\":[{\"message\":message,\"finish_reason\":\"stop\"}],\"usage\":{}});\n+\t\tlet mock = crate::test_support::mock_http::MockHttp::start(vec![(200, body.to_string())]);\n+\t\tlet _env = EnvGuard::new().set(\"OPENROUTER_API_URL\", mock.url.clone());\n+\t\tlet params = ChatCompletionParams::new(&[], \"openai/gpt-4o\", 10).with_api_key(\"mock-key\".to_owned());\n+\t\tlet response = OpenRouterProvider::new().chat_completion(params).await.unwrap();\n+\t\tassert_eq!(response.content, expected);\n+\t}\n+}\n+\n+#[tokio::test]\n+#[serial_test::serial]\n+async fn chat_completion_preserves_streamed_refusal() {\n+\tlet body = concat!(\n+\t\tr#\"data: {\"id\":\"mock-or\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"refusal\":\"Cannot \"}}]}\"#,\n+\t\t\"\\n\\n\",\n+\t\tr#\"data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"answer\"},\"finish_reason\":\"stop\"}],\"usage\":{}}\"#,\n+\t\t\"\\n\\ndata: [DONE]\\n\\n\"\n+\t);\n+\tlet mock = crate::test_support::mock_http::MockHttp::start(vec![(200, body.to_owned())]);\n+\tlet _env = EnvGuard::new().set(\"OPENROUTER_API_URL\", mock.url.clone());\n+\tlet params = ChatCompletionParams::new(&[], \"openai/gpt-4o\", 10).with_api_key(\"mock-key\".to_owned());\n+\tlet response = OpenRouterProvider::new().chat_completion(params).await.unwrap();\n+\tassert_eq!(response.content, \"Cannot answer\");\n+}\n+\n #[tokio::test]\n #[serial_test::serial]\n async fn chat_completion_via_mock_http_parses_text_and_usage() {"
+  }
+ ],
+ "test_files": []
+}

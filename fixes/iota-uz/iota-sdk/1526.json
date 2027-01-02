@@ -1,0 +1,61 @@
+{
+ "repo": "iota-uz/iota-sdk",
+ "number": 1526,
+ "url": "https://github.com/iota-uz/iota-sdk/pull/1526",
+ "title": "Preserve page size and filters across warehouse list pages",
+ "merged_at": "2027-01-02T09:58:51Z",
+ "files": [
+  {
+   "filename": ".changes/warehouse-pagination-query.json",
+   "status": "added",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,4 @@\n+{\n+  \"bump\": \"patch\",\n+  \"summary\": \"Preserve page size and filters when opening the next page of a warehouse list.\"\n+}"
+  },
+  {
+   "filename": "modules/warehouse/presentation/controllers/inventory_controller.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -105,7 +105,7 @@ func (c *InventoryController) viewModelChecks(r *http.Request) (*InventoryCheckP\n \t\treturn nil, errors.Wrap(err, \"Error counting inventory checks\")\n \t}\n \treturn &InventoryCheckPaginatedResponse{\n-\t\tPaginationState: pagination.New(c.basePath, paginationParams.Page, int(total), params.Limit),\n+\t\tPaginationState: pagination.NewWithQuery(c.basePath, r.URL.Query(), paginationParams.Page, int(total), params.Limit),\n \t\tChecks:          viewChecks,\n \t}, nil\n }"
+  },
+  {
+   "filename": "modules/warehouse/presentation/controllers/order_controller.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -160,7 +160,7 @@ func (c *OrdersController) viewModelOrders(r *http.Request) (*OrderPaginatedResp\n \t\treturn nil, errors.Wrap(err, \"Error counting orders\")\n \t}\n \treturn &OrderPaginatedResponse{\n-\t\tPaginationState: pagination.New(c.basePath, paginationParams.Page, int(total), params.Limit),\n+\t\tPaginationState: pagination.NewWithQuery(c.basePath, r.URL.Query(), paginationParams.Page, int(total), params.Limit),\n \t\tOrders:          OrdersToViewModels(entities),\n \t}, nil\n }"
+  },
+  {
+   "filename": "modules/warehouse/presentation/controllers/pagination_query_test.go",
+   "status": "added",
+   "additions": 124,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,124 @@\n+package controllers_test\n+\n+import (\n+\t\"net/url\"\n+\t\"strconv\"\n+\t\"strings\"\n+\t\"testing\"\n+\n+\t\"github.com/iota-uz/iota-sdk/modules\"\n+\t\"github.com/iota-uz/iota-sdk/modules/core/domain/aggregates/user\"\n+\t\"github.com/iota-uz/iota-sdk/modules/core/domain/value_objects/internet\"\n+\tcorepersistence \"github.com/iota-uz/iota-sdk/modules/core/infrastructure/persistence\"\n+\t\"github.com/iota-uz/iota-sdk/modules/warehouse/domain/aggregates/order\"\n+\t\"github.com/iota-uz/iota-sdk/modules/warehouse/domain/aggregates/position\"\n+\t\"github.com/iota-uz/iota-sdk/modules/warehouse/domain/aggregates/product\"\n+\t\"github.com/iota-uz/iota-sdk/modules/warehouse/domain/entities/unit\"\n+\t\"github.com/iota-uz/iota-sdk/modules/warehouse/permissions\"\n+\t\"github.com/iota-uz/iota-sdk/modules/warehouse/presentation/controllers\"\n+\t\"github.com/iota-uz/iota-sdk/modules/warehouse/services\"\n+\t\"github.com/iota-uz/iota-sdk/modules/warehouse/services/orderservice\"\n+\t\"github.com/iota-uz/iota-sdk/modules/warehouse/services/positionservice\"\n+\t\"github.com/iota-uz/iota-sdk/modules/warehouse/services/productservice\"\n+\t\"github.com/iota-uz/iota-sdk/pkg/itf\"\n+\t\"github.com/stretchr/testify/require\"\n+)\n+\n+// TestWarehouseLists_PaginationPreservesQuery locks the next-page link of every\n+// filtered warehouse list. Two rows and limit=1 force a second page; the link\n+// must keep the page size and the filter instead of collapsing to ?page=2.\n+func TestWarehouseLists_PaginationPreservesQuery(t *testing.T) {\n+\tt.Parallel()\n+\n+\tsuite := itf.NewSuiteBuilder(t).\n+\t\tWithComponents(modules.Components()...).\n+\t\tWithUser(itf.User(permissions.Permissions...)).\n+\t\tBuild()\n+\n+\tenv := suite.Env()\n+\tctx := itf.TestExecution(env.Ctx)\n+\tunits := itf.GetService[services.UnitService](env)\n+\tpositions := itf.GetService[positionservice.PositionService](env)\n+\tproducts := itf.GetService[productservice.ProductService](env)\n+\torders := itf.GetService[orderservice.OrderService](env)\n+\tchecks := itf.GetService[services.InventoryService](env)\n+\trequire.NotNil(t, units)\n+\trequire.NotNil(t, positions)\n+\trequire.NotNil(t, products)\n+\trequire.NotNil(t, orders)\n+\trequire.NotNil(t, checks)\n+\t// Register only these controllers. MountAll also mounts the dashboard,\n+\t// which panics without a built Lens asset bundle.\n+\tsuite.Register(controllers.NewUnitsController(units))\n+\tsuite.Register(controllers.NewPositionsController())\n+\tsuite.Register(controllers.NewProductsController(products, positions))\n+\tsuite.Register(controllers.NewOrdersController(orders, positions, products))\n+\tsuite.Register(controllers.NewInventoryController(checks, positions))\n+\n+\tpiece, err := units.Create(ctx, &unit.CreateDTO{Title: \"Piece\", ShortTitle: \"pc\"})\n+\trequire.NoError(t, err)\n+\t_, err = units.Create(ctx, &unit.CreateDTO{Title: \"Box\", ShortTitle: \"bx\"})\n+\trequire.NoError(t, err)\n+\n+\tfor _, barcode := range []string{\"B-1\", \"B-2\"} {\n+\t\t_, err = positions.Create(ctx, &position.CreateDTO{Title: \"Drill\", Barcode: barcode, UnitID: piece.ID})\n+\t\trequire.NoError(t, err)\n+\t}\n+\t// The inventory repository insert omits the required type column, so a check\n+\t// cannot be stored through InventoryService.Create. Seed the rows directly.\n+\temail, err := internet.NewEmail(\"auditor@example.com\")\n+\trequire.NoError(t, err)\n+\tauditor, err := corepersistence.NewUserRepository(corepersistence.NewUploadRepository()).Create(env.Ctx,\n+\t\tuser.New(\"Inventory\", \"Auditor\", email, user.UILanguageEN, user.WithTenantID(env.TenantID())))\n+\trequire.NoError(t, err)\n+\tfor _, name := range []string{\"Morning\", \"Evening\"} {\n+\t\t_, err = env.Tx.Exec(env.Ctx, `INSERT INTO inventory_checks (tenant_id, status, name, type, created_by_id)\n+\t\t\tVALUES ($1, 'incomplete', $2, 'full', $3)`, env.TenantID(), name, auditor.ID())\n+\t\trequire.NoError(t, err)\n+\t}\n+\tpos, err := positions.GetPaginated(ctx, &position.FindParams{Limit: 1})\n+\trequire.NoError(t, err)\n+\trequire.NotEmpty(t, pos)\n+\n+\tfor _, rfid := range []string{\"RFID-1\", \"RFID-2\"} {\n+\t\trequire.NoError(t, products.Create(ctx, &product.CreateDTO{\n+\t\t\tPositionID: pos[0].ID(),\n+\t\t\tRfid:       rfid,\n+\t\t\tStatus:     string(product.InStock),\n+\t\t}))\n+\t}\n+\tfor range 2 {\n+\t\trequire.NoError(t, orders.Create(ctx, order.CreateDTO{Type: string(order.TypeIn), Status: string(order.Pending)}))\n+\t}\n+\n+\tunitID := strconv.FormatUint(uint64(piece.ID), 10)\n+\tcases := []struct {\n+\t\tname  string\n+\t\tpath  string\n+\t\tquery string\n+\t}{\n+\t\t{name: \"units\", path: \"/warehouse/units\", query: \"limit=1\"},\n+\t\t{name: \"positions\", path: \"/warehouse/positions\", query: \"limit=1&UnitID=\" + unitID},\n+\t\t{name: \"products\", path: \"/warehouse/products\", query: \"limit=1&Status=in_stock\"},\n+\t\t{name: \"orders\", path: \"/warehouse/orders\", query: \"limit=1&Status=pending&Type=in\"},\n+\t\t{name: \"inventory\", path: \"/warehouse/inventory\", query: \"limit=1&Status=incomplete\"},\n+\t}\n+\tfor _, tc := range cases {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tsuite.GET(tc.path + \"?\" + tc.query).\n+\t\t\t\tHTMX().\n+\t\t\t\tExpect(t).\n+\t\t\t\tStatus(200).\n+\t\t\t\tContains(htmlQuery(t, tc.query))\n+\t\t})\n+\t}\n+}\n+\n+// htmlQuery is the next-page query as it appears in the rendered href.\n+func htmlQuery(t *testing.T, raw string) string {\n+\tt.Helper()\n+\tq, err := url.ParseQuery(raw)\n+\trequire.NoError(t, err)\n+\tq.Set(\"page\", \"2\")\n+\treturn strings.ReplaceAll(q.Encode(), \"&\", \"&amp;\")\n+}"
+  },
+  {
+   "filename": "modules/warehouse/presentation/controllers/position_controller.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -334,7 +334,7 @@ func (c *PositionsController) viewModelPositions(\n \t\treturn nil, errors.Wrap(err, \"Error counting positions\")\n \t}\n \treturn &PositionPaginatedResponse{\n-\t\tPaginationState: pagination.New(c.basePath, paginationParams.Page, int(total), params.Limit),\n+\t\tPaginationState: pagination.NewWithQuery(c.basePath, r.URL.Query(), paginationParams.Page, int(total), params.Limit),\n \t\tPositions:       mapping.MapViewModels(entities, mappers.PositionToViewModel),\n \t}, nil\n }"
+  },
+  {
+   "filename": "modules/warehouse/presentation/controllers/product_controller.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -116,7 +116,7 @@ func (c *ProductsController) getViewModelProducts(r *http.Request) (*PaginatedRe\n \n \treturn &PaginatedResponse{\n \t\tProducts:        viewProducts,\n-\t\tPaginationState: pagination.New(c.basePath, paginationParams.Page, int(total), params.Limit),\n+\t\tPaginationState: pagination.NewWithQuery(c.basePath, r.URL.Query(), paginationParams.Page, int(total), params.Limit),\n \t}, nil\n }\n "
+  },
+  {
+   "filename": "modules/warehouse/presentation/controllers/unit_controller.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1,
+   "patch": "@@ -101,7 +101,7 @@ func (c *UnitsController) viewModelUnits(r *http.Request) (*UnitPaginatedRespons\n \t\treturn nil, errors.Wrap(err, \"Error counting units\")\n \t}\n \treturn &UnitPaginatedResponse{\n-\t\tPaginationState: pagination.New(c.basePath, paginationParams.Page, int(total), params.Limit),\n+\t\tPaginationState: pagination.NewWithQuery(c.basePath, r.URL.Query(), paginationParams.Page, int(total), params.Limit),\n \t\tUnits:           viewUnits,\n \t}, nil\n }"
+  }
+ ],
+ "test_files": [
+  "modules/warehouse/presentation/controllers/pagination_query_test.go"
+ ]
+}

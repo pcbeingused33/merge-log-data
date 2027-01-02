@@ -1,0 +1,55 @@
+{
+ "repo": "EverMind-AI/Raven",
+ "number": 1672,
+ "url": "https://github.com/EverMind-AI/Raven/pull/1672",
+ "title": "fix(ui-web): send a one-time schedule as an instant, not a bare local time",
+ "merged_at": "2027-01-02T08:31:03Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -719,6 +719,10 @@ All notable changes to Raven are documented here.\n   is refused with the rule it broke, and a hand-written row holding a preset's\n   old name without a `preset` field now counts as that name already taken.\n \n+- A one-time schedule set in the WebUI fires at the time picked in the browser\n+  when the Raven server runs in another time zone. It was saved in the server's\n+  zone, and every later save of the job moved it by the difference again.\n+\n ## v0.2.7 - 2026-11-03\n \n Raven 0.2.7 is a patch release. Each conversation now keeps a Task Board of the matters it is pushing, with a Task Board page across conversations; the trajectory page is redrawn as an agent waterfall that shows an external agent's own steps and can replay a session from its first instant; a stuck DAG node can be handed to another sub-agent mid-run; Raven's own product agents share memory with their host, so five of them cost about half of what they did; and the trace store compresses what it writes. Also in this release: a conversation can ask for more or less reasoning than the configured default, DeepSeek joins the web search and fetch vendors, Skill Hub retrieval is on for onboarded installs with a switch, a self-signed model gateway can be reached with a per-section `tls_verify` opt-out, and an owner can name a registered machine by address, port or nickname."
+  },
+  {
+   "filename": "ui-web/src/features/cron/CronPage.test.tsx",
+   "status": "modified",
+   "additions": 28,
+   "deletions": 0,
+   "patch": "@@ -11,6 +11,7 @@ import { _resetForTests as resetToasts } from '../../state/toast'\n import { domSnapshot } from '../../test/domSnapshot'\n import { mountPageRoot } from '../../test/pageRoot'\n import { CronApp } from './CronPage'\n+import { cronToRow, jobToSave } from './source'\n import * as store from './store'\n \n import type { CronJob, CronSource } from './types'\n@@ -230,6 +231,33 @@ describe('cron island', () => {\n     expect(screen.queryByText('gui.cron.save')).toBeNull()\n   })\n \n+  it('preserves seconds on rename but drops them once the minute has been edited', async () => {\n+    const at_ms = new Date(2027, 6, 1, 12, 0, 37, 456).getTime()\n+    const row = cronToRow({ id: 'j1', name: 'morning digest', message: 'read', kind: 'at', at_ms, enabled: true })\n+    const saved: Array<string | undefined> = []\n+    install([row], {\n+      save: async (draft) => {\n+        saved.push(jobToSave(draft).at_iso)\n+        return { row, outcome: 'updated' }\n+      },\n+    })\n+    await mount()\n+    await act(async () => { rowText(row.name).click() })\n+    await retype('renamed')\n+    const input = document.querySelector<HTMLInputElement>('input[type=\"datetime-local\"]')!\n+    for (const value of ['2027-07-01T12:01', '2027-07-01T12:00']) {\n+      await act(async () => {\n+        fireEvent.input(input, { target: { value } })\n+        fireEvent.blur(input)\n+      })\n+    }\n+    expect(saved).toEqual([\n+      new Date(at_ms).toISOString(),\n+      new Date(2027, 6, 1, 12, 1).toISOString(),\n+      new Date(2027, 6, 1, 12, 0).toISOString(),\n+    ])\n+  })\n+\n   it('lands a refused save under the schedule control', async () => {\n     install([job({ freq: 'once', at_local: '' })], {\n       save: async () => {"
+  },
+  {
+   "filename": "ui-web/src/features/cron/CronPage.tsx",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -436,6 +436,7 @@ function JobForm({ draft, onCommit }: { draft: CronDraft; onCommit?(d: CronDraft\n   const commit = (field: keyof typeof seen.current, now: string): void => {\n     if (!onCommit || seen.current[field] === now) return\n     seen.current[field] = now\n+    if (field === 'at_local') delete draft.original_at_local\n     onCommit(draft)\n   }\n   const pick = (v: string): void => {"
+  },
+  {
+   "filename": "ui-web/src/features/cron/source.test.ts",
+   "status": "modified",
+   "additions": 46,
+   "deletions": 4,
+   "patch": "@@ -4,7 +4,7 @@\n  * carry a rule that a reading of the code alone does not make obvious.\n  */\n \n-import { beforeEach, describe, expect, it, vi } from 'vitest'\n+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'\n \n import { setTranslator } from '../../i18n/t'\n import * as confirmStore from '../../state/confirm'\n@@ -35,6 +35,10 @@ const draft = (over: Partial<CronDraft>): CronDraft => ({\n beforeEach(() => {\n })\n \n+afterEach(() => {\n+  vi.unstubAllEnvs()\n+})\n+\n describe('one job, contract shape to page shape', () => {\n   /* Every schedule but an interval and a one-shot is stored as a cron job, so\n      a row read back as `cron` was a weekly job reopening as a raw expression\n@@ -151,9 +155,47 @@ describe('one draft, page shape back to contract shape', () => {\n     expect(jobToSave(draft({ freq: 'hour' }))).toMatchObject({ kind: 'every', every_seconds: 3600 })\n   })\n \n-  it('sends a one-shot as the instant the control produced', () => {\n-    expect(jobToSave(draft({ freq: 'once', at_local: '2026-07-01T12:00' })))\n-      .toMatchObject({ kind: 'at', at_iso: '2026-07-01T12:00' })\n+  /* The control's value carries no zone, and the server reads a bare one in its\n+     own. The reader's zone is pinned so the instant can be written out. */\n+  it.each([\n+    ['2026-07-01T12:00', '2026-07-01T10:00:00.000Z'],\n+    ['2026-01-15T12:00', '2026-01-15T11:00:00.000Z'],\n+  ])('sends a one-shot picked at %s in Madrid as %s', (at_local, at_iso) => {\n+    vi.stubEnv('TZ', 'Europe/Madrid')\n+    expect(jobToSave(draft({ freq: 'once', at_local }))).toMatchObject({ kind: 'at', at_iso })\n+  })\n+\n+  it.each([\n+    ['2026-07-01T10:00:00.000Z', '2026-07-01T12:00'],\n+    ['2026-07-01T10:00:37.456Z', '2026-07-01T12:00'],\n+    ['2026-10-25T00:30:00.000Z', '2026-10-25T02:30'],\n+    ['2026-10-25T01:30:00.000Z', '2026-10-25T02:30'],\n+  ])('keeps the exact instant %s when only the name changes', (at_iso, local) => {\n+    vi.stubEnv('TZ', 'Europe/Madrid')\n+    const row = cronToRow(job({ kind: 'at', expr: undefined, at_ms: Date.parse(at_iso) }))\n+    expect(row.at_local).toBe(local)\n+    expect(jobToSave({ ...row, name: 'renamed' })).toMatchObject({ kind: 'at', at_iso })\n+  })\n+\n+  it('keeps an untouched instant if the browser changes zones while editing', () => {\n+    vi.stubEnv('TZ', 'Europe/Madrid')\n+    const at_iso = '2026-10-25T01:30:37.456Z'\n+    const row = cronToRow(job({ kind: 'at', expr: undefined, at_ms: Date.parse(at_iso) }))\n+    vi.stubEnv('TZ', 'America/New_York')\n+    expect(jobToSave(row)).toMatchObject({ kind: 'at', at_iso })\n+  })\n+\n+  it('converts an edited minute in the browser zone without reusing the stored instant', () => {\n+    vi.stubEnv('TZ', 'Europe/Madrid')\n+    const row = cronToRow(job({ kind: 'at', expr: undefined, at_ms: Date.parse('2026-10-25T01:30:37.456Z') }))\n+    expect(jobToSave({ ...row, at_local: '2026-10-25T03:15' }))\n+      .toMatchObject({ kind: 'at', at_iso: '2026-10-25T02:15:00.000Z' })\n+  })\n+\n+  it('interprets a fresh copy of a repeated minute as a new local pick', () => {\n+    vi.stubEnv('TZ', 'Europe/Madrid')\n+    const row = cronToRow(job({ kind: 'at', expr: undefined, at_ms: Date.parse('2026-10-25T01:30:37.456Z') }))\n+    expect(jobToSave({ ...row, fresh: true })).toMatchObject({ kind: 'at', at_iso: '2026-10-25T00:30:00.000Z' })\n   })\n \n   /* Refused by throwing, which is what the source turns into a rejection the"
+  },
+  {
+   "filename": "ui-web/src/features/cron/source.ts",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 3,
+   "patch": "@@ -88,12 +88,12 @@ export function cronToRow(j: CronJobWire): CronJob {\n      -- and re-saved -- an hour off. Same shape as the bug above it, one layer\n      down: a value re-derived through a conversion that does not know which\n      instant it is converting. */\n-  const local = j.kind === 'at' && j.at_ms\n+  const local = j.kind === 'at' && j.at_ms != null\n     ? new Date(j.at_ms - new Date(j.at_ms).getTimezoneOffset() * 60000).toISOString().slice(0, 16) : ''\n   const shape = j.kind === 'cron' ? exprShape(j.expr as string) : null\n   return { id: j.id, name: j.name, on: j.enabled, what: j.message,\n     freq: shape ? shape.freq : j.kind === 'every' ? 'hour' : 'once',\n-    at: shape ? shape.at : '', at_local: local,\n+    at: shape ? shape.at : '', at_local: local, original_at_local: local,\n     ...(shape && shape.wd !== undefined ? { wd: shape.wd } : {}),\n     ...(shape && shape.dom !== undefined ? { dom: shape.dom } : {}),\n     when, next: j.enabled ? fmtStamp(j.next_run_at_ms) : t('gui.cron.paused'),\n@@ -109,7 +109,10 @@ export function jobToSave(j: CronDraft): CronSaveParams {\n   if (j.freq === 'cron') return { ...base, kind: 'cron', expr: j.at.trim() }\n   if (j.freq === 'once') {\n     if (!j.at_local) throw new Error('no instant')\n-    return { ...base, kind: 'at', at_iso: j.at_local }\n+    /* The displayed minute loses seconds and can occur twice at a DST fold.\n+       Only interpret a new or edited value in the browser's time zone. */\n+    const instant = !j.fresh && j.at_ms != null && j.at_local === j.original_at_local ? j.at_ms : j.at_local\n+    return { ...base, kind: 'at', at_iso: new Date(instant).toISOString() }\n   }\n   /* A time the reader typed, and nothing else read back out of prose: the\n      weekday is a number the control produced. */"
+  },
+  {
+   "filename": "ui-web/src/features/cron/types.ts",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -13,6 +13,7 @@ export interface CronJob {\n   freq: 'hour' | 'day' | 'week' | 'month' | 'once' | 'cron'\n   at: string\n   at_local?: string\n+  original_at_local?: string\n   wd?: number\n   /* Day of the month, for a monthly job. */\n   dom?: number"
+  }
+ ],
+ "test_files": [
+  "ui-web/src/features/cron/CronPage.test.tsx",
+  "ui-web/src/features/cron/source.test.ts"
+ ]
+}

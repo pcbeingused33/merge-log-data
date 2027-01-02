@@ -1,0 +1,40 @@
+{
+ "repo": "pb33f/libopenapi",
+ "number": 764,
+ "url": "https://github.com/pb33f/libopenapi/pull/764",
+ "title": "fix(what-changed): report minContains and maxContains changes",
+ "merged_at": "2027-01-02T15:09:09Z",
+ "files": [
+  {
+   "filename": "what-changed/model/breaking_rules.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -330,6 +330,8 @@ func buildDefaultRules() *BreakingRulesConfig {\n \t\t\tPattern:               rule(false, true, false),\n \t\t\tMaxItems:              rule(false, true, false),\n \t\t\tMinItems:              rule(false, true, false),\n+\t\t\tMaxContains:           rule(false, true, false),\n+\t\t\tMinContains:           rule(false, true, false),\n \t\t\tMaxProperties:         rule(false, true, false),\n \t\t\tMinProperties:         rule(false, true, false),\n \t\t\tUniqueItems:           rule(false, true, false),"
+  },
+  {
+   "filename": "what-changed/model/breaking_rules_constants.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -114,10 +114,12 @@ const (\n \tPropKind                 = \"kind\"\n \tPropLicense              = \"license\"\n \tPropMapping              = \"mapping\"\n+\tPropMaxContains          = \"maxContains\"\n \tPropMaxItems             = \"maxItems\"\n \tPropMaxLength            = \"maxLength\"\n \tPropMaxProperties        = \"maxProperties\"\n \tPropMaximum              = \"maximum\"\n+\tPropMinContains          = \"minContains\"\n \tPropMinItems             = \"minItems\"\n \tPropMinLength            = \"minLength\"\n \tPropMinProperties        = \"minProperties\""
+  },
+  {
+   "filename": "what-changed/model/schema.go",
+   "status": "modified",
+   "additions": 22,
+   "deletions": 0,
+   "patch": "@@ -1097,6 +1097,28 @@ func (c *schemaComparison) checkSchemaPropertyChanges(\n \tlnv = nil\n \trnv = nil\n \n+\tif lSchema != nil && lSchema.MaxContains.ValueNode != nil {\n+\t\tlnv = lSchema.MaxContains.ValueNode\n+\t}\n+\tif rSchema != nil && rSchema.MaxContains.ValueNode != nil {\n+\t\trnv = rSchema.MaxContains.ValueNode\n+\t}\n+\t// MaxContains\n+\taddCheck(lnv, rnv, v3.MaxContainsLabel, PropMaxContains)\n+\tlnv = nil\n+\trnv = nil\n+\n+\tif lSchema != nil && lSchema.MinContains.ValueNode != nil {\n+\t\tlnv = lSchema.MinContains.ValueNode\n+\t}\n+\tif rSchema != nil && rSchema.MinContains.ValueNode != nil {\n+\t\trnv = rSchema.MinContains.ValueNode\n+\t}\n+\t// MinContains\n+\taddCheck(lnv, rnv, v3.MinContainsLabel, PropMinContains)\n+\tlnv = nil\n+\trnv = nil\n+\n \tif lSchema != nil && lSchema.MaxProperties.ValueNode != nil {\n \t\tlnv = lSchema.MaxProperties.ValueNode\n \t}"
+  },
+  {
+   "filename": "what-changed/model/schema_test.go",
+   "status": "modified",
+   "additions": 81,
+   "deletions": 0,
+   "patch": "@@ -1717,6 +1717,87 @@ components:\n \tassert.Equal(t, v3.UnevaluatedItemsLabel, changes.Changes[0].Property)\n }\n \n+func TestCompareSchemas_ContainsBounds(t *testing.T) {\n+\tconst spec = `openapi: 3.1\n+components:\n+  schemas:\n+    OK:\n+      type: array\n+      contains:\n+        type: string`\n+\n+\ttests := []struct {\n+\t\tname, left, right string\n+\t\tproperty          string\n+\t\tchangeType        int\n+\t\toriginal, new     string\n+\t\tbreaking          int\n+\t}{\n+\t\t{\"minContains modified\", \"minContains: 1\", \"minContains: 2\", v3.MinContainsLabel, Modified, \"1\", \"2\", 1},\n+\t\t{\"minContains added\", \"\", \"minContains: 2\", v3.MinContainsLabel, PropertyAdded, \"\", \"2\", 0},\n+\t\t{\"minContains removed\", \"minContains: 2\", \"\", v3.MinContainsLabel, PropertyRemoved, \"2\", \"\", 0},\n+\t\t{\"minContains modified to zero\", \"minContains: 1\", \"minContains: 0\", v3.MinContainsLabel, Modified, \"1\", \"0\", 1},\n+\t\t{\"maxContains modified\", \"maxContains: 3\", \"maxContains: 2\", v3.MaxContainsLabel, Modified, \"3\", \"2\", 1},\n+\t\t{\"maxContains added\", \"\", \"maxContains: 2\", v3.MaxContainsLabel, PropertyAdded, \"\", \"2\", 0},\n+\t\t{\"maxContains removed\", \"maxContains: 2\", \"\", v3.MaxContainsLabel, PropertyRemoved, \"2\", \"\", 0},\n+\t}\n+\tfor _, tt := range tests {\n+\t\tt.Run(tt.name, func(t *testing.T) {\n+\t\t\t// Clear hash cache to ensure deterministic results in concurrent test environments\n+\t\t\tlow.ClearHashCache()\n+\t\t\tleftDoc, rightDoc := test_BuildDoc(spec+\"\\n      \"+tt.left, spec+\"\\n      \"+tt.right)\n+\n+\t\t\tchanges := CompareSchemas(leftDoc.Components.Value.FindSchema(\"OK\").Value,\n+\t\t\t\trightDoc.Components.Value.FindSchema(\"OK\").Value)\n+\t\t\trequire.NotNil(t, changes)\n+\t\t\trequire.Len(t, changes.GetAllChanges(), 1)\n+\t\t\tassert.Equal(t, tt.breaking, changes.TotalBreakingChanges())\n+\n+\t\t\tchange := changes.GetAllChanges()[0]\n+\t\t\tassert.Equal(t, tt.property, change.Property)\n+\t\t\tassert.Equal(t, tt.changeType, change.ChangeType)\n+\t\t\tassert.Equal(t, tt.original, change.Original)\n+\t\t\tassert.Equal(t, tt.new, change.New)\n+\t\t})\n+\t}\n+}\n+\n+func TestCompareSchemas_ContainsBounds_CustomRule(t *testing.T) {\n+\tlow.ClearHashCache()\n+\tResetActiveBreakingRulesConfig()\n+\tdefer ResetActiveBreakingRulesConfig()\n+\n+\tleft := `openapi: 3.1\n+components:\n+  schemas:\n+    OK:\n+      minContains: 1\n+      maxContains: 3`\n+\n+\tright := `openapi: 3.1\n+components:\n+  schemas:\n+    OK:\n+      minContains: 2\n+      maxContains: 2`\n+\n+\tSetActiveBreakingRulesConfig(&BreakingRulesConfig{\n+\t\tSchema: &SchemaRules{\n+\t\t\tMinContains: rule(false, false, false),\n+\t\t\tMaxContains: rule(false, true, false),\n+\t\t},\n+\t})\n+\n+\tleftDoc, rightDoc := test_BuildDoc(left, right)\n+\tchanges := CompareSchemas(leftDoc.Components.Value.FindSchema(\"OK\").Value,\n+\t\trightDoc.Components.Value.FindSchema(\"OK\").Value)\n+\trequire.NotNil(t, changes)\n+\trequire.Len(t, changes.GetAllChanges(), 2)\n+\tfor _, change := range changes.GetAllChanges() {\n+\t\tassert.Equal(t, change.Property == v3.MaxContainsLabel, change.Breaking, change.Property)\n+\t}\n+}\n+\n func TestCompareSchemas_ItemsBoolean(t *testing.T) {\n \t// Clear hash cache to ensure deterministic results in concurrent test environments\n \tlow.ClearHashCache()"
+  }
+ ],
+ "test_files": [
+  "what-changed/model/schema_test.go"
+ ]
+}

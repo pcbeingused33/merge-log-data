@@ -1,0 +1,49 @@
+{
+ "repo": "craftcms/cms",
+ "number": 22460,
+ "url": "https://github.com/craftcms/cms/pull/22460",
+ "title": "[5.x] Tell MCP clients that Money field values are in the minor unit",
+ "merged_at": "2027-01-02T13:56:11Z",
+ "files": [
+  {
+   "filename": "CHANGELOG.md",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -15,6 +15,7 @@\n - Fixed a bug where copying and pasting a draft created a published entry instead of a draft. ([#22423](https://github.com/craftcms/cms/issues/22423))\n - Fixed a bug where replacing a file to resolve a filename conflict could delete an unindexed file with a similar name. ([#22436](https://github.com/craftcms/cms/pull/22436))\n - Fixed a bug where assets’ alternative text wasn’t copied when they were added to another site, and could be lost for all sites the next time they were saved. ([#22427](https://github.com/craftcms/cms/issues/22427))\n+- Fixed a bug where MCP clients weren’t told that Money field values are integers in the currency’s minor unit, so an amount such as `12.5` could be saved as `0.12`.\n \n ## 5.12.10 - 2026-12-30\n "
+  },
+  {
+   "filename": "src/fields/Money.php",
+   "status": "modified",
+   "additions": 14,
+   "deletions": 1,
+   "patch": "@@ -390,6 +390,8 @@ public function getContentGqlMutationArgumentType(): Type|array\n             'name' => $this->handle,\n             'type' => MoneyType::getType(),\n             'description' => $this->instructions,\n+            // MCP describes values nested in other fields’ input, such as Matrix entries, with this field’s own schema\n+            'inputSchema' => $this->getInputSchema(),\n         ];\n     }\n \n@@ -398,6 +400,17 @@ public function getContentGqlMutationArgumentType(): Type|array\n      */\n     public function getInputSchema(): array\n     {\n-        return ['type' => 'number'];\n+        $currency = new Currency($this->currency);\n+        $description = \"An integer amount in the minor unit of $this->currency.\";\n+\n+        if ($this->_isoCurrencies->contains($currency)) {\n+            $example = MoneyHelper::toDecimal(new MoneyLibrary(1234, $currency));\n+            $description .= \" For example, 1234 is $example $this->currency.\";\n+        }\n+\n+        return [\n+            'type' => 'integer',\n+            'description' => $description,\n+        ];\n     }\n }"
+  },
+  {
+   "filename": "tests/fixtures/data/nem-field-layout.php",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 0,
+   "patch": "@@ -10,6 +10,7 @@\n use craft\\fieldlayoutelements\\entries\\EntryTitleField;\n use craft\\fields\\Link;\n use craft\\fields\\Matrix;\n+use craft\\fields\\Money;\n use craft\\fields\\PlainText;\n use craft\\fields\\Time;\n \n@@ -63,6 +64,13 @@\n                         'type' => Time::class,\n                         'required' => false,\n                     ],\n+                    [\n+                        'uid' => 'nem-field-price------------------uid',\n+                        'name' => 'NEM Price',\n+                        'handle' => 'nemPrice',\n+                        'type' => Money::class,\n+                        'required' => false,\n+                    ],\n                     [\n                         'uid' => 'nem-field-link-------------------uid',\n                         'name' => 'NEM Link',"
+  },
+  {
+   "filename": "tests/unit/mcp/CustomFieldSchemaMatrixTest.php",
+   "status": "modified",
+   "additions": 21,
+   "deletions": 0,
+   "patch": "@@ -136,6 +136,27 @@ public function testNestedTimeFieldsRejectUnparseableValues(): void\n         ]]);\n     }\n \n+    public function testNestedMoneyFieldsTakeIntegersInTheMinorUnit(): void\n+    {\n+        $owner = $this->save($this->owner(), [\n+            'entries' => [['nemBlock' => ['nemPrice' => 1250]]],\n+        ]);\n+\n+        $entry = Entry::find()->ownerId($owner->id)->status(null)->one();\n+        self::assertSame('1250', $entry->getFieldValue('nemPrice')?->getAmount());\n+\n+        $schema = (new CustomFieldSchema())->forElement($owner);\n+        $price = $schema['properties']['nemMatrix']['properties']['entries']['items']['properties']['nemBlock']['properties']['nemPrice'];\n+        self::assertSame(['type' => ['integer', 'null'], 'description' => 'An integer amount in the minor unit of USD. For example, 1234 is 12.34 USD.'], $price);\n+\n+        $this->expectException(ToolCallException::class);\n+        $this->expectExceptionMessage('Invalid fields: /nemMatrix/entries/0/nemBlock/nemPrice: ');\n+\n+        (new CustomFieldSchema())->prepareValues($this->owner(), ['nemMatrix' => [\n+            'entries' => [['nemBlock' => ['nemPrice' => 12.5]]],\n+        ]]);\n+    }\n+\n     public function testSortOrderMustListNewEntries(): void\n     {\n         $this->expectException(ToolCallException::class);"
+  },
+  {
+   "filename": "tests/unit/mcp/CustomFieldSchemaTest.php",
+   "status": "modified",
+   "additions": 33,
+   "deletions": 0,
+   "patch": "@@ -14,6 +14,7 @@\n use craft\\fields\\Dropdown;\n use craft\\fields\\Email;\n use craft\\fields\\Link;\n+use craft\\fields\\Money;\n use craft\\fields\\MultiSelect;\n use craft\\fields\\Number;\n use craft\\fields\\PlainText;\n@@ -119,6 +120,38 @@ public function testDateValuesTheFieldCannotParseAreRejected(): void\n         $schema->prepareValues($element, ['published' => 'next Tuesday-ish']);\n     }\n \n+    public function testMoneyValuesMustBeIntegers(): void\n+    {\n+        $element = $this->element([$this->layoutField(new Money(['name' => 'Price', 'handle' => 'price']))]);\n+        $schema = new CustomFieldSchema();\n+\n+        foreach ([1250, -1250, 0, null] as $value) {\n+            self::assertSame(['price' => $value], $schema->prepareValues($element, ['price' => $value]));\n+        }\n+\n+        $this->expectException(ToolCallException::class);\n+        $this->expectExceptionMessage('Invalid fields: /price: ');\n+\n+        $schema->prepareValues($element, ['price' => 12.5]);\n+    }\n+\n+    public function testMoneySchemasDescribeTheMinorUnit(): void\n+    {\n+        $descriptions = [\n+            'USD' => 'An integer amount in the minor unit of USD. For example, 1234 is 12.34 USD.',\n+            'JPY' => 'An integer amount in the minor unit of JPY. For example, 1234 is 1234 JPY.',\n+            // Currencies can be withdrawn from ISO 4217 after a field is set to them\n+            'XXQ' => 'An integer amount in the minor unit of XXQ.',\n+        ];\n+\n+        foreach ($descriptions as $currency => $description) {\n+            $field = new Money(['name' => 'Price', 'handle' => 'price', 'currency' => $currency]);\n+            $schema = (new CustomFieldSchema())->forElement($this->element([$this->layoutField($field)]));\n+\n+            self::assertSame(['type' => ['integer', 'null'], 'description' => $description, 'title' => 'Price'], $schema['properties']['price']);\n+        }\n+    }\n+\n     public function testLinkValuesSetEnabledAdvancedAttributesAndKeepTheOnesLeftOut(): void\n     {\n         // Link types are components, which need the plugins service"
+  }
+ ],
+ "test_files": [
+  "tests/fixtures/data/nem-field-layout.php",
+  "tests/unit/mcp/CustomFieldSchemaMatrixTest.php",
+  "tests/unit/mcp/CustomFieldSchemaTest.php"
+ ]
+}
