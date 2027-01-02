@@ -1,0 +1,26 @@
+{
+ "repo": "ardanlabs/bucky",
+ "number": 37,
+ "url": "https://github.com/ardanlabs/bucky/pull/37",
+ "title": "fix(download): handle downloads without a Content-Length",
+ "merged_at": "2027-01-01T22:40:44Z",
+ "files": [
+  {
+   "filename": "pkg/download/getmodel_test.go",
+   "status": "modified",
+   "additions": 49,
+   "deletions": 0,
+   "patch": "@@ -167,6 +167,55 @@ func TestGetModelSuccess(t *testing.T) {\n \t}\n }\n \n+// TestGetModelUnknownSize downloads from a server that sends the body without\n+// a Content-Length, both from scratch and on top of a partial file, and\n+// verifies the default progress tracker copes with the missing total.\n+func TestGetModelUnknownSize(t *testing.T) {\n+\tpayload := \"hello whisper\"\n+\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tif r.Method == http.MethodHead {\n+\t\t\tw.Header().Set(\"Accept-Ranges\", \"bytes\")\n+\t\t\tw.Header().Set(\"Content-Length\", fmt.Sprint(len(payload)))\n+\t\t\treturn\n+\t\t}\n+\n+\t\tbody := payload\n+\t\tif r.Header.Get(\"Range\") == \"bytes=5-\" {\n+\t\t\tbody = payload[5:]\n+\t\t\tw.WriteHeader(http.StatusPartialContent)\n+\t\t}\n+\n+\t\t// Flushing the headers first makes the response chunked.\n+\t\tw.(http.Flusher).Flush()\n+\t\t_, _ = io.WriteString(w, body)\n+\t}))\n+\tdefer srv.Close()\n+\n+\tfor name, partial := range map[string]string{\"new\": \"\", \"resumed\": payload[:5]} {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\tdestDir := t.TempDir()\n+\t\t\ttarget := filepath.Join(destDir, \"ggml-fake.bin\")\n+\t\t\tif partial != \"\" {\n+\t\t\t\tif err := os.WriteFile(target, []byte(partial), 0o644); err != nil {\n+\t\t\t\t\tt.Fatalf(\"WriteFile: %v\", err)\n+\t\t\t\t}\n+\t\t\t}\n+\n+\t\t\tif err := getModel(context.Background(), srv.URL+\"/ggml-fake.bin\", destDir, DefaultProgressTracker()); err != nil {\n+\t\t\t\tt.Fatalf(\"getModel: %v\", err)\n+\t\t\t}\n+\n+\t\t\tgot, err := os.ReadFile(target)\n+\t\t\tif err != nil {\n+\t\t\t\tt.Fatalf(\"ReadFile: %v\", err)\n+\t\t\t}\n+\t\t\tif string(got) != payload {\n+\t\t\t\tt.Errorf(\"payload: got %q, want %q\", got, payload)\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n // TestGetModelContextCanceled drives getModel against a server that blocks\n // forever, cancels the context mid-flight, and verifies the call aborts.\n // A bug that severs ctx propagation through go-getter would block this"
+  },
+  {
+   "filename": "pkg/download/progress.go",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 0,
+   "patch": "@@ -19,6 +19,16 @@ var ProgressTracker = DefaultProgressTracker()\n // download progress to stdout.\n func DefaultProgressTracker() getter.ProgressTracker {\n \tprogFunc := func(src string, currentSize int64, totalSize int64, mibPerSec float64, complete bool) {\n+\t\t// Without a Content-Length, go-getter reports a total one byte below the\n+\t\t// starting offset, so there is no percentage to show.\n+\t\tif currentSize > totalSize {\n+\t\t\tfmt.Printf(\"\\r%s: %d MiB (%.2f MiB/s)\\033[K\", src, currentSize/mib, mibPerSec)\n+\t\t\tif complete {\n+\t\t\t\tfmt.Println()\n+\t\t\t}\n+\t\t\treturn\n+\t\t}\n+\n \t\tpct := float64(currentSize) / float64(totalSize) * 100\n \t\tbar := int(pct / 2)\n \t\tfmt.Printf(\"\\r[%-50s] %6.1f%% - %d/%d MiB (%.2f MiB/s)\\033[K\", strings.Repeat(\"#\", bar)+strings.Repeat(\".\", 50-bar), pct, currentSize/(1024*1024), totalSize/(1024*1024), mibPerSec)"
+  }
+ ],
+ "test_files": [
+  "pkg/download/getmodel_test.go"
+ ]
+}

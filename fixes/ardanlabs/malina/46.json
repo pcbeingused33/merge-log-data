@@ -1,0 +1,33 @@
+{
+ "repo": "ardanlabs/malina",
+ "number": 46,
+ "url": "https://github.com/ardanlabs/malina/pull/46",
+ "title": "fix(sd): stop Convert from aborting on empty strings",
+ "merged_at": "2027-01-01T23:02:27Z",
+ "files": [
+  {
+   "filename": "pkg/sd/api.go",
+   "status": "modified",
+   "additions": 9,
+   "deletions": 9,
+   "patch": "@@ -450,11 +450,11 @@ func Convert(params ConvertParams) error {\n \tif err != nil {\n \t\treturn err\n \t}\n-\toutput, err := refs.add(params.OutputPath)\n+\toutput, err := refs.addNonNull(params.OutputPath)\n \tif err != nil {\n \t\treturn err\n \t}\n-\trules, err := refs.add(params.TensorTypeRules)\n+\trules, err := refs.addNonNull(params.TensorTypeRules)\n \tif err != nil {\n \t\treturn err\n \t}\n@@ -474,18 +474,19 @@ func ConvertWithComponents(params ComponentConvertParams) error {\n \t}\n \tvar refs cStringRefs\n \tvalues := make([]uintptr, 0, 8)\n-\tfor _, value := range []string{params.ModelPath, params.ClipLPath, params.ClipGPath, params.T5XXLPath, params.DiffusionModelPath, params.VAEPath, params.OutputPath, params.TensorTypeRules} {\n+\tfor _, value := range []string{params.ModelPath, params.ClipLPath, params.ClipGPath, params.T5XXLPath, params.DiffusionModelPath, params.VAEPath} {\n \t\tptr, err := refs.add(value)\n \t\tif err != nil {\n \t\t\treturn err\n \t\t}\n \t\tvalues = append(values, ptr)\n \t}\n-\t// Upstream constructs std::string from tensor_type_rules without a null\n-\t// check. Unlike optional component paths, empty rules must be non-null.\n-\tvar emptyRules byte\n-\tif params.TensorTypeRules == \"\" {\n-\t\tvalues[7] = uintptr(unsafe.Pointer(&emptyRules))\n+\tfor _, value := range []string{params.OutputPath, params.TensorTypeRules} {\n+\t\tptr, err := refs.addNonNull(value)\n+\t\tif err != nil {\n+\t\t\treturn err\n+\t\t}\n+\t\tvalues = append(values, ptr)\n \t}\n \ttypeValue := int32(params.OutputType)\n \tconvertName := boolToU8(params.ConvertName)\n@@ -509,7 +510,6 @@ func ConvertWithComponents(params ComponentConvertParams) error {\n \t\tunsafe.Pointer(&values[7]), unsafe.Pointer(&convertName), unsafe.Pointer(&threads), unsafe.Pointer(&loraPtr), unsafe.Pointer(&loraCount))\n \truntime.KeepAlive(refs.keep)\n \truntime.KeepAlive(loras)\n-\truntime.KeepAlive(&emptyRules)\n \tif !ok {\n \t\treturn errors.New(\"convert_with_components failed\")\n \t}"
+  },
+  {
+   "filename": "pkg/sd/api_test.go",
+   "status": "modified",
+   "additions": 43,
+   "deletions": 0,
+   "patch": "@@ -89,6 +89,49 @@ func TestPreprocessCannyTargetAPI(t *testing.T) {\n \t}\n }\n \n+func TestConvertWithoutTensorTypeRules(t *testing.T) {\n+\ttestSetup(t)\n+\tdir := t.TempDir()\n+\tmodel, output := filepath.Join(dir, \"model.safetensors\"), filepath.Join(dir, \"output.safetensors\")\n+\tweights := []float32{1, 2, 3, 2}\n+\twriteTestSafetensors(t, model, `{\"model.diffusion_model.input_blocks.0.0.weight\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]}}`, weights)\n+\tif err := Convert(ConvertParams{InputPath: model, OutputPath: output, OutputType: SDTypeF32}); err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tdata, err := os.ReadFile(output)\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\twant, err := binary.Append(nil, binary.LittleEndian, weights)\n+\tif err != nil {\n+\t\tt.Fatal(err)\n+\t}\n+\tif !bytes.HasSuffix(data, want) {\n+\t\tt.Errorf(\"output does not end with weights %v\", weights)\n+\t}\n+}\n+\n+func TestConvertEmptyOutputPath(t *testing.T) {\n+\ttestSetup(t)\n+\tmodel := filepath.Join(t.TempDir(), \"model.safetensors\")\n+\twriteTestSafetensors(t, model, `{\"model.diffusion_model.input_blocks.0.0.weight\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]}}`, []float32{1, 2, 3, 2})\n+\tfor _, tc := range []struct {\n+\t\tname    string\n+\t\tconvert func() error\n+\t}{\n+\t\t{\"convert\", func() error { return Convert(ConvertParams{InputPath: model, OutputType: SDTypeF32}) }},\n+\t\t{\"components\", func() error {\n+\t\t\treturn ConvertWithComponents(ComponentConvertParams{ModelPath: model, OutputType: SDTypeF32, NThreads: 1})\n+\t\t}},\n+\t} {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\tif err := tc.convert(); err == nil {\n+\t\t\t\tt.Error(\"empty output path accepted\")\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n func TestConvertWithComponentsLoras(t *testing.T) {\n \ttestSetup(t)\n \tdir := t.TempDir()"
+  },
+  {
+   "filename": "pkg/sd/context.go",
+   "status": "modified",
+   "additions": 12,
+   "deletions": 0,
+   "patch": "@@ -190,6 +190,18 @@ func (r *cStringRefs) add(s string) (uintptr, error) {\n \treturn uintptr(unsafe.Pointer(p)), err\n }\n \n+// addNonNull passes an empty string as \"\" instead of null. Upstream constructs\n+// std::string from some parameters, such as tensor_type_rules, without a null\n+// check, and that aborts the process.\n+func (r *cStringRefs) addNonNull(s string) (uintptr, error) {\n+\tp, err := utils.BytePtrFromString(s)\n+\tif err != nil {\n+\t\treturn 0, err\n+\t}\n+\tr.keep = append(r.keep, p)\n+\treturn uintptr(unsafe.Pointer(p)), nil\n+}\n+\n func (r *cStringRefs) addPointer(s string) (*byte, error) {\n \tif s == \"\" {\n \t\treturn nil, nil"
+  }
+ ],
+ "test_files": [
+  "pkg/sd/api_test.go"
+ ]
+}

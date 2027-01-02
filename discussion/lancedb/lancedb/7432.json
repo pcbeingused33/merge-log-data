@@ -15,6 +15,24 @@
    "state": "COMMENTED",
    "submitted_at": "2026-12-26T03:51:10Z",
    "body": "❌ **Gate recommendation: request changes.**\n\nObject serialization addresses the Node.js limitation, but accepting struct keys without checking the destination schema introduces silent data loss and field misassignment. Prepare object values against that schema recursively and reject unknown keys before committing. The analogous Python safeguard in [#6674](https://github.com/lancedb/lancedb/pull/6674) does not protect this Node.js path.\n\n**Documentation:** Please add an object update example to `Table.update` explaining that assigning a struct replaces it and omitted fields become null."
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2027-01-02T00:59:44Z",
+   "body": ""
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2027-01-02T00:59:53Z",
+   "body": "✅ **Gate recommendation: approve.**\n\nThe [earlier data-loss finding](https://github.com/lancedb/lancedb/pull/7432#discussion_r5058664400) is fixed: object updates are checked recursively against the destination schema, including nested paths, and rendered in schema order. The `Table.update` example now explains whole-struct replacement and nulls for omitted fields.\n\n**Documentation:** Please narrow the [update guide’s statement](https://github.com/lancedb/lancedb/blob/5c8b3bb32979c8d398927b26dee05b4ff0a552b5/docs/web/ingestion/update.mdx#L88) that nested-field updates are unsupported to reflect the supported Node.js dotted and backtick-quoted paths."
+  },
+  {
+   "role": "bot",
+   "state": "COMMENTED",
+   "submitted_at": "2027-01-02T01:15:34Z",
+   "body": "✅ **Gate recommendation: approve.**\n\nThe [guide correction and clarification](https://github.com/lancedb/lancedb/pull/7432#issuecomment-8295472875) address the remaining documentation feedback: the guide now describes dotted and backtick-quoted paths for Embedded struct fields. The Arrow 19/20 adjustment is confined to test typing.\n\nThe earlier data-loss fix remains intact: object updates reject unknown fields recursively against the destination schema and emit fields in destination order before writing."
   }
  ],
  "review_comments": [
@@ -23,7 +41,19 @@
    "path": "nodejs/lancedb/util.ts",
    "created_at": "2026-12-26T03:51:10Z",
    "body": "Unknown object keys can now commit under a different field name while `update` reports success. These keys come from the input, and [`updateIn`](https://github.com/lancedb/lancedb/blob/d8293a451682e73f031297f227d26f63bc46074d/nodejs/lancedb/table.ts#L2363-L2371) supplies a destination type only for extended dates. For a fixed-size or large list of `Struct<src, dst>`, `[{src: \"S\", label: \"L\"}]` is stored as `[{src: \"S\", dst: \"L\"}]`. Plain structs and ordinary lists instead drop `label` and null `dst`. The base serializer rejected these inputs.\n\nReject unknown keys against the destination schema before rendering, recursively through structs and every list container, or enforce this at the update planner. Cover rejection before a commit and preservation of the previous values/version; normal key reordering must remain valid.\n\n<details><summary>Reproducer</summary>\n\nThis regression case fails because the promise resolves with `{rowsUpdated: 1, version: 2}`. Reading the row returns `[{src: \"S\", dst: \"L\"}]`.\n\n```ts\nimport { connect } from \"../lancedb\";\nimport { Field, FixedSizeList, Schema, Struct, Utf8 } from \"apache-arrow\";\nimport * as tmp from \"tmp\";\n\ntest(\"rejects unknown struct fields before committing\", async () => {\n  const dir = tmp.dirSync({ unsafeCleanup: true });\n  try {\n    const db = await connect(dir.name);\n    const pair = new Struct([\n      new Field(\"src\", new Utf8(), true),\n      new Field(\"dst\", new Utf8(), true),\n    ]);\n    const schema = new Schema([\n      new Field(\"value\", new FixedSizeList(1, new Field(\"item\", pair, true)), true),\n    ]);\n    const table = await db.createTable(\"pairs\", [\n      { value: [{ src: \"oldS\", dst: \"oldD\" }] },\n    ], { schema });\n    const version = await table.version();\n    await expect(table.update({\n      values: { value: [{ src: \"S\", label: \"L\" }] },\n    })).rejects.toThrow();\n    expect(await table.version()).toBe(version);\n  } finally {\n    dir.removeCallback();\n  }\n});\n```\n\nReproduced with this head's TypeScript and the published `0.43.0-beta.16` native binary. The relevant destination-cast functions are identical in that binary's Lance version and the currently pinned Lance source. The same rejection check also fails for plain structs, `List`, and `LargeList`.\n</details>"
+  },
+  {
+   "role": "bot",
+   "path": "nodejs/lancedb/util.ts",
+   "created_at": "2027-01-02T00:59:44Z",
+   "body": "Fixed in [d8293a4…5c8b3bb](https://github.com/lancedb/lancedb/compare/d8293a451682e73f031297f227d26f63bc46074d...5c8b3bb32979c8d398927b26dee05b4ff0a552b5): object updates now reject unknown keys recursively against the destination schema, including structs inside List, LargeList and FixedSizeList and nested dotted/backtick-quoted paths. Fields are emitted in destination order, so reordered input and omitted fields no longer cause positional misassignment. Verified that rejected updates preserve the rows and table version.\n\n<!-- lance-gatekeeper-review-feedback:v2 agent=c36f756266617cfe70d2e9362979ba14 root=PRRC_kwDOJDTTIs8AAAABLYUX0A head=5c8b3bb32979c8d398927b26dee05b4ff0a552b5 action=addressed -->"
   }
  ],
- "comments": []
+ "comments": [
+  {
+   "role": "author",
+   "created_at": "2027-01-02T01:12:32Z",
+   "body": "The update guide is corrected in e5e5083b. Nested paths work on LanceDB Embedded beyond Node.js too, because the Rust core that the SDKs share resolves them. In Python, `lancedb==0.43.0b16` updated a dotted path, a backtick-quoted path and a `values_sql` path correctly. The guide therefore describes them for Embedded tables in general. Enterprise was not tested, so the guide does not claim support there.\n\nThe same commit fixes the failing Arrow 19.0.1 and 20.0.0 jobs. They stopped at type-checking the new `LargeList` test, because those releases do not have that type. With each of those versions swapped in as CI does, type-checking and the update, util and table tests now pass.\n\nThis comment was drafted with Claude Code.\n\n"
+  }
+ ]
 }

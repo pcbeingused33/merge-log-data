@@ -1,0 +1,26 @@
+{
+ "repo": "mlcommons/chakra",
+ "number": 342,
+ "url": "https://github.com/mlcommons/chakra/pull/342",
+ "title": "fix(converter): map NCCL Reduce kernels to REDUCE collective type",
+ "merged_at": "2027-01-02T02:48:22Z",
+ "files": [
+  {
+   "filename": "src/converter/pytorch_converter.py",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 0,
+   "patch": "@@ -11,6 +11,7 @@\n     COMM_SEND_NODE,\n     COMP_NODE,\n     METADATA_NODE,\n+    REDUCE,\n     REDUCE_SCATTER,\n     GlobalMetadata,\n     NodeType,\n@@ -338,6 +339,8 @@ def get_collective_comm_type(self, name: str) -> int:\n             \"allgather\": ALL_GATHER,\n             \"reducescatter\": REDUCE_SCATTER,\n             \"broadcast\": BROADCAST,\n+            # Keep \"reduce\" after \"allreduce\" and \"reducescatter\" because matching is by substring.\n+            \"reduce\": REDUCE,\n             # Additional cases can be added here\n         }\n         normalized_name = name.replace(\"_\", \"\").replace(\"-\", \"\").lower()"
+  },
+  {
+   "filename": "tests/converter/test_pytorch_converter.py",
+   "status": "modified",
+   "additions": 24,
+   "deletions": 0,
+   "patch": "@@ -13,6 +13,7 @@\n     COMM_SEND_NODE,\n     COMP_NODE,\n     METADATA_NODE,\n+    REDUCE,\n     REDUCE_SCATTER,\n )\n from chakra.schema.protobuf.et_def_pb2 import Node as ChakraNode\n@@ -258,6 +259,10 @@ def test_get_protobuf_node_type_from_json_node(pytorch_node_data: Dict, expected\n         (\"allgather\", ALL_GATHER),\n         (\"reducescatter\", REDUCE_SCATTER),\n         (\"broadcast\", BROADCAST),\n+        (\"reduce\", REDUCE),\n+        (\"ncclDevKernel_Reduce_Sum_f32_Ring_LL\", REDUCE),\n+        (\"ncclDevKernel_AllReduce_Sum_f32_Ring_LL\", ALL_REDUCE),\n+        (\"ncclDevKernel_ReduceScatter_Sum_f32_Ring_LL\", REDUCE_SCATTER),\n     ],\n )\n def test_get_collective_comm_type(name: str, expected_comm_type: int) -> None:\n@@ -266,6 +271,25 @@ def test_get_collective_comm_type(name: str, expected_comm_type: int) -> None:\n     assert comm_type == expected_comm_type\n \n \n+@pytest.mark.parametrize(\"name\", [\"\", \"unknown_kernel\"])\n+def test_get_collective_comm_type_rejects_unknown(name: str) -> None:\n+    converter = PyTorchConverter()\n+    with pytest.raises(ValueError, match=\"does not correspond to a recognized collective communication type\"):\n+        converter.get_collective_comm_type(name)\n+\n+\n+def test_convert_reduce_collective_kernel(sample_pytorch_data: Dict) -> None:\n+    sample_pytorch_data[\"nodes\"] = [\n+        linked_node(1, THREAD, None, 0),\n+        linked_node(2, \"nccl:reduce\", 1, 10),\n+        linked_node(3, \"ncclDevKernel_Reduce_Sum_f32_Ring_LL\", 2, 100, cat=\"kernel\", stream=23),\n+    ]\n+    nodes = converted_nodes(sample_pytorch_data)\n+    kernel = nodes[3]\n+    assert kernel.type == COMM_COLL_NODE\n+    assert [a.int64_val for a in kernel.attr if a.name == \"comm_type\"] == [REDUCE]\n+\n+\n @pytest.mark.parametrize(\"key\", [\"schema\", \"pid\", \"time\", \"start_ts\", \"finish_ts\"])\n def test_missing_metadata_key_is_an_error_naming_it(key: str, make_trace_data) -> None:\n     data = make_trace_data()"
+  }
+ ],
+ "test_files": [
+  "tests/converter/test_pytorch_converter.py"
+ ]
+}

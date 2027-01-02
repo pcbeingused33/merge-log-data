@@ -2,19 +2,41 @@
  "repo": "falcosecurity/falco-talon",
  "number": 889,
  "url": "https://github.com/falcosecurity/falco-talon/pull/889",
- "state": "open",
- "reviews": [],
+ "state": "merged",
+ "reviews": [
+  {
+   "role": "member",
+   "state": "APPROVED",
+   "submitted_at": "2027-01-01T21:56:36Z",
+   "body": "Thank you for this. Going to real `kube-apiserver` binaries in two versions is more than I asked for, and the result settles it cleanly.\n\nIt also did something useful beyond this PR: your `remove /metadata/labels/absent → 422` line confirms #887 against a real API server, where I had only been able to test the `evanphx/json-patch` library. That was the one caveat I had left on my own analysis there, and it is now closed.\n\nThe rewritten test is the right shape. Asserting what the actionner sends — one patch request, `MergePatchType`, body exactly `{\"spec\":{\"unschedulable\":true}}` — and that an API error surfaces as a failure, tests this code rather than a belief about Kubernetes. Verified on my side: rebases cleanly on current `main`, builds, `go test -race ./actionners/kubernetes/cordon/...` passes, `golangci-lint` reports 0 issues.\n\n**No need to reword the first commit.** I checked before answering: nothing in this repository generates a changelog from commit messages — `.goreleaser.yml` has no `changelog` section, and release notes come from the `release-note` block in the PR description, which you have already corrected. The recent history also carries plenty of `style(...)` and `test(...)` commits inside PRs titled `fix(...)`. It would be a standard the project does not apply to itself, and not worth a force-push on your side.\n\nThe `client` field on `Actionner` stays as it is for now — that is tracked separately in #894 and we will align the actionners ourselves rather than send it back to you.\n\nApproving. Nice work on the follow-up, and no time lost worth apologising for: a wrong hypothesis checked properly is how this is supposed to go.\n"
+  }
+ ],
  "review_comments": [],
  "comments": [
-  {
-   "role": "none",
-   "created_at": "2027-01-01T01:07:00Z",
-   "body": "[APPROVALNOTIFIER] This PR is **NOT APPROVED**\n\nThis pull-request has been approved by: *<a href=\"https://github.com/falcosecurity/falco-talon/pull/889#\" title=\"Author self-approved\">pcbeingused33</a>*\n**Once this PR has been reviewed and has the lgtm label**, please assign [issif](https://github.com/issif) for approval. For more information see [the Code Review Process](https://git.k8s.io/community/contributors/guide/owners.md#the-code-review-process).\n\nThe full list of commands accepted by this bot can be found [here](https://prow.falco.org/command-help?repo=falcosecurity%2Ffalco-talon).\n\n<details open>\nNeeds approval from an approver in each of these files:\n\n- **[OWNERS](https://github.com/falcosecurity/falco-talon/blob/main/OWNERS)**\n\nApprovers can indicate their approval by writing `/approve` in a comment\nApprovers can cancel approval by writing `/approve cancel` in a comment\n</details>\n<!-- META={\"approvers\":[\"issif\"]} -->"
-  },
   {
    "role": "author",
    "created_at": "2027-01-01T01:26:16Z",
    "body": "Fixed the `govet` `fieldalignment` lint failure in `actionners/kubernetes/cordon/cordon_test.go` by reordering the test struct fields (`name` before `node`), reducing leading pointer data from 792 to 784 bytes. The `fieldalignment` check and `go test -count=1 ./actionners/kubernetes/cordon` pass.\n\nAI assistance (Codex) was used for this change.\n"
+  },
+  {
+   "role": "member",
+   "created_at": "2027-01-01T20:28:35Z",
+   "body": "Thanks for digging into this one. I went to verify the premise before approving, and I cannot reproduce it — I think the diagnosis is off, even though the proposed change is defensible on other grounds.\n\nThe `omitempty` part is correct: `NodeSpec.Unschedulable` is `json:\"unschedulable,omitempty\"` (`k8s.io/api/core/v1/types.go:6171`), so the field is genuinely absent from the JSON of a schedulable node. What does not follow is the 422.\n\nThe API server applies `JSONPatchType` with `evanphx/json-patch`, and that implementation is **not** RFC 6902-strict on `replace`: it creates the missing key instead of rejecting. I ran the exact operations against both versions in this project's dependency graph — `gopkg.in/evanphx/json-patch.v4 v4.13.0` (the one in `go.sum`) and `v5.9.11`:\n\n```\nreplace /spec/unschedulable, field ABSENT  → OK   {\"spec\":{\"providerID\":\"aws://x\",\"unschedulable\":true}}\nremove  /metadata/labels/absent, ABSENT    → ERROR: Unable to remove nonexistent key: absent\n```\n\nBoth versions behave identically. So `replace` on the missing path succeeds, while `remove` on a missing key fails — which is exactly the asymmetry that makes #887 a real bug and, as far as I can tell, makes this one a non-bug.\n\nThe reason the tests here do not catch that is that the fake API server encodes the assumed failure by hand:\n\n```go\nif op.Op == \"replace\" && op.Path == \"/spec/unschedulable\" {\n    specMap, _ := doc[\"spec\"].(map[string]any)\n    if _, exists := specMap[\"unschedulable\"]; !exists {\n        writeError(w, enc, http.StatusUnprocessableEntity, `replace operation does not apply: doc is missing path: \"/spec/unschedulable\"`)\n```\n\nSo the test asserts a hypothesis about Kubernetes rather than Kubernetes' behaviour, which is why the before/after output looks conclusive. Worth keeping in mind generally: a fake server that reimplements the failure it is meant to demonstrate cannot demonstrate it.\n\nMy own check is on the library, not on a live API server, so I could still be wrong. Could you confirm the 422 **against a real cluster**? A kind cluster is enough — @shanurwan did exactly that on #869 and it made the review much easier. If it does reproduce, I will happily take this as-is and I would like to understand why.\n\nIf it does not, the change still has merit: merge patch is more idiomatic here and idempotent by construction. In that case I would just ask you to requalify it as a robustness improvement rather than a bug fix, and adjust the release note accordingly.\n"
+  },
+  {
+   "role": "author",
+   "created_at": "2027-01-01T20:56:10Z",
+   "body": "You're right, the 422 does not happen. The exact patch from `main` was sent to real API servers, `kube-apiserver` v1.38.0 and v1.32.0 with etcd. These are the envtest binaries, not a full kind cluster. Both versions gave the same results:\n\n```\nJSON Patch replace /spec/unschedulable, field absent, other spec fields set   -> 200, unschedulable: true\nJSON Patch replace /spec/unschedulable, field absent, node created with {}    -> 200, unschedulable: true\nMerge Patch {\"spec\":{\"unschedulable\":true}}, same two cases                   -> 200, unschedulable: true\nJSON Patch remove /metadata/labels/absent                                     -> 422\n```\n\nSo this was not a bug. The error in the description came only from the fake server in the test, and it should have been checked against a real API server before opening the PR. Sorry for the time it cost you.\n\nWhat changed:\n- The test no longer emulates the API server. It checks the content type and body that the actionner sends, and that an API error is reported as a failure.\n- The title, kind, description and release note now present this as a robustness improvement with no change in behavior.\n\nThe first commit is still titled `fix(actionners): ...`. It can be reworded if you want that to match before merging.\n\nThe red `test (1.22.x)` job on the previous commit is the data race in the `actionners` package that #881 addresses; the `cordon` package passed there.\n\n/remove-kind bug\n/kind cleanup\n\n_AI assistance: this follow-up was prepared with Claude Code._\n"
+  },
+  {
+   "role": "none",
+   "created_at": "2027-01-01T21:56:41Z",
+   "body": "[APPROVALNOTIFIER] This PR is **APPROVED**\n\nThis pull-request has been approved by: *<a href=\"https://github.com/falcosecurity/falco-talon/pull/889#pullrequestreview-6586290258\" title=\"Approved\">Issif</a>*, *<a href=\"https://github.com/falcosecurity/falco-talon/pull/889#\" title=\"Author self-approved\">pcbeingused33</a>*\n\nThe full list of commands accepted by this bot can be found [here](https://prow.falco.org/command-help?repo=falcosecurity%2Ffalco-talon).\n\nThe pull request process is described [here](https://git.k8s.io/community/contributors/guide/owners.md#the-code-review-process)\n\n<details >\nNeeds approval from an approver in each of these files:\n\n- ~~[OWNERS](https://github.com/falcosecurity/falco-talon/blob/main/OWNERS)~~ [Issif]\n\nApprovers can indicate their approval by writing `/approve` in a comment\nApprovers can cancel approval by writing `/approve cancel` in a comment\n</details>\n<!-- META={\"approvers\":[]} -->"
+  },
+  {
+   "role": "none",
+   "created_at": "2027-01-01T21:56:43Z",
+   "body": "LGTM label has been added.  <details>Git tree hash: a1a02e3f926809830a10190cdf5519176d0d625e</details>"
   }
  ]
 }

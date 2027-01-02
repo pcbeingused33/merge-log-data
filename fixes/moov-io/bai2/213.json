@@ -1,0 +1,34 @@
+{
+ "repo": "moov-io/bai2",
+ "number": 213,
+ "url": "https://github.com/moov-io/bai2/pull/213",
+ "title": "util: do not end a record at any position past the physical record length",
+ "merged_at": "2027-01-01T21:01:06Z",
+ "files": [
+  {
+   "filename": "pkg/bai2/spec_samples_test.go",
+   "status": "modified",
+   "additions": 46,
+   "deletions": 0,
+   "patch": "@@ -286,6 +286,52 @@ func TestSpecPhysicalRecordLengthText(t *testing.T) {\n \t}\n }\n \n+func TestSpecPhysicalRecordLengthLongRecords(t *testing.T) {\n+\t// Records longer than the physical record length. Only the end of a physical\n+\t// record can end a record, not any position after the first 80 characters.\n+\tpad := func(s string) string {\n+\t\treturn s + strings.Repeat(\" \", (80-len(s)%80)%80)\n+\t}\n+\n+\tprefix := \"PAYMENT FOR THE CONSULTING SERVICES DELIVERED TO THE CUSTOMER \"\n+\ttexts := []string{\n+\t\tprefix + \"VALUE DATE 12/31 REF 7\",\n+\t\tprefix + \"BRANCH A / BRANCH B\",\n+\t\tprefix + \"USD 1,188,250.00\",\n+\t}\n+\tseparators := map[string]string{\"blocked\": \"\", \"LF\": \"\\n\", \"CRLF\": \"\\r\\n\"}\n+\n+\tfor name, separator := range separators {\n+\t\tfor _, text := range texts {\n+\t\t\tt.Run(name+\"/\"+text, func(t *testing.T) {\n+\t\t\t\trecords := []string{\n+\t\t\t\t\t\"01,122099999,123456789,040621,0200,1,80,,2/\",\n+\t\t\t\t\t\"02,031001234,122099999,1,040620,2359,,2/\",\n+\t\t\t\t\t\"03,0975312468,USD,010,5000000,,,015,5000000,,,040,5000000,,,045,5000000,,,072,100049,,,074,0,,/\",\n+\t\t\t\t\t\"16,165,1500000,1,DD1620,,\" + text,\n+\t\t\t\t\t\"49,21600049,3/\",\n+\t\t\t\t\t\"98,21600049,1,5/\",\n+\t\t\t\t\t\"99,21600049,1,7/\",\n+\t\t\t\t}\n+\t\t\t\tvar raw strings.Builder\n+\t\t\t\tfor _, record := range records {\n+\t\t\t\t\traw.WriteString(pad(record) + separator)\n+\t\t\t\t}\n+\n+\t\t\t\tscan := NewBai2Scanner(strings.NewReader(raw.String()))\n+\t\t\t\tfile := NewBai2With(Options{StrictControlTotals: true})\n+\t\t\t\trequire.NoError(t, file.Read(&scan))\n+\n+\t\t\t\taccount := file.Groups[0].Accounts[0]\n+\t\t\t\trequire.Len(t, account.Summaries, 6)\n+\t\t\t\trequire.Equal(t, \"100049\", account.Summaries[4].Amount)\n+\t\t\t\trequire.Len(t, account.Details, 1)\n+\t\t\t\trequire.Equal(t, text, account.Details[0].Text)\n+\t\t\t})\n+\t\t}\n+\t}\n+}\n+\n func TestMissingFileTrailer(t *testing.T) {\n \traw := \"01,122099999,123456789,040621,0200,1,,,2/\\n02,031001234,122099999,1,040620,2359,,2/\\n\"\n \tscan := NewBai2Scanner(strings.NewReader(raw))"
+  },
+  {
+   "filename": "pkg/util/scanner.go",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1,
+   "patch": "@@ -101,7 +101,7 @@ func (b *Scanner) ScanLine(arg ...bool) string {\n \t\tdefault:\n \t\t\t// Each physical record starts with its record code. Blank characters before the code are the\n \t\t\t// padding of the previous record, so they are not part of this one.\n-\t\t\tif b.physicalRecordLength > 0 && physicalCount == 0 && unicode.IsSpace(r) {\n+\t\t\tif b.physicalRecordLength > 0 && b.currentLine.Len() == 0 && unicode.IsSpace(r) {\n \t\t\t\tcontinue\n \t\t\t}\n \t\t\tphysicalCount++\n@@ -162,6 +162,8 @@ func (b *Scanner) ScanLine(arg ...bool) string {\n \n \t\t// Here, the current line \"continued\" onto the next line without a delimiter and without a new record code on\n \t\t// the subsequent line. Parse the next line as though it is a continuation of the current line.\n+\t\t// The next character is the first one of a new physical record.\n+\t\tphysicalCount = 0\n \t\tcontinue\n \t}\n "
+  },
+  {
+   "filename": "pkg/util/scanner_test.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -54,6 +54,13 @@ func TestScannerScanLine(t *testing.T) {\n \t\t{name: \"fixed length transaction record ends at limit\", input: \"16,a/     88,b/     \", limit: 10, want: []string{\"16,a/\", \"88,b/\"}},\n \t\t{name: \"fixed length transaction record with slash at limit\", input: \"16,abcd/16,efgh/\", limit: 8, want: []string{\"16,abcd/\", \"16,efgh/\"}},\n \t\t{name: \"blanks before a fixed length record are not counted\", input: \"       16,ab/cdef16,gh\", limit: 10, want: []string{\"16,ab/cdef/\", \"16,gh\"}},\n+\t\t{name: \"slash in text past the limit\", input: \"16,abcdefgh 12/31 x\\n49,1/\", limit: 10, want: []string{\"16,abcdefgh 12/31 x/\", \"49,1/\"}},\n+\t\t{name: \"slash and blank in text past the limit\", input: \"88,abcdefgh A / B\\n49,1/\", limit: 10, want: []string{\"88,abcdefgh A / B/\", \"49,1/\"}},\n+\t\t{name: \"record code in text past the limit\", input: \"16,abcdefgh 1,188,250\\n49,1/\", limit: 10, want: []string{\"16,abcdefgh 1,188,250/\", \"49,1/\"}},\n+\t\t{name: \"record code at the end of a field past the limit\", input: \"03,1,,010,500049,,/\\n49,1/\", limit: 10, want: []string{\"03,1,,010,500049,,/\", \"49,1/\"}},\n+\t\t{name: \"text on the next line starts a new physical record\", input: \"16,abcd\\nefgh/ijk\\n49,1/\", limit: 10, want: []string{\"16,abcdefgh/ijk/\", \"49,1/\"}},\n+\t\t{name: \"text over two fixed length records\", input: \"16,abcdefg h/ij     49,1/     \", limit: 10, want: []string{\"16,abcdefg h/ij/\", \"49,1/\"}},\n+\t\t{name: \"slash terminated record over two fixed length records\", input: \"03,1,,010,5,,/      49,1/     \", limit: 10, want: []string{\"03,1,,010,5,,/\", \"49,1/\"}},\n \t\t{name: \"non positive limit disables fixed length\", input: \"01,a/  02,b/\", limit: -1, want: []string{\"01,a/\", \"02,b/\"}},\n \t}\n "
+  }
+ ],
+ "test_files": [
+  "pkg/bai2/spec_samples_test.go",
+  "pkg/util/scanner_test.go"
+ ]
+}

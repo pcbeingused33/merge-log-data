@@ -1,0 +1,26 @@
+{
+ "repo": "HKUDS/DeepTutor",
+ "number": 3210,
+ "url": "https://github.com/HKUDS/DeepTutor/pull/3210",
+ "title": "fix(embedding): send configured API key in Ollama adapter",
+ "merged_at": "2027-01-01T23:33:24Z",
+ "files": [
+  {
+   "filename": "deeptutor/services/embedding/adapters/ollama.py",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 1,
+   "patch": "@@ -61,7 +61,16 @@ async def embed(self, request: EmbeddingRequest) -> EmbeddingResponse:\n         payload[\"keep_alive\"] = \"5m\"\n \n         url = self.base_url\n-        headers = {str(k): str(v) for k, v in self.extra_headers.items()}\n+\n+        # Ollama itself ignores auth, but reverse proxies in front of it\n+        # (Open WebUI, gateways) need the configured key. Skip the local\n+        # placeholder key; explicit extra headers still take precedence.\n+        # httpx.Headers so that e.g. `authorization` replaces `Authorization`.\n+        headers = httpx.Headers()\n+        api_key = self._key_pool.next() if self._key_pool else str(self.api_key or \"\").strip()\n+        if api_key and api_key != \"sk-no-key-required\":\n+            headers[\"Authorization\"] = f\"Bearer {api_key}\"\n+        headers.update({str(k): str(v) for k, v in self.extra_headers.items()})\n \n         logger.debug(f\"Sending embedding request to {url} with {len(request.texts)} texts\")\n "
+  },
+  {
+   "filename": "tests/services/embedding/test_url_transparency.py",
+   "status": "modified",
+   "additions": 48,
+   "deletions": 0,
+   "patch": "@@ -154,6 +154,54 @@ async def test_ollama_url_verbatim(monkeypatch: pytest.MonkeyPatch) -> None:\n     assert captured[\"url\"] == CUSTOM_URL\n \n \n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\n+    (\"api_key\", \"expected\"),\n+    [\n+        (\"proxy-secret\", \"Bearer proxy-secret\"),\n+        (\"\", None),\n+        (\"sk-no-key-required\", None),\n+    ],\n+)\n+async def test_ollama_sends_configured_api_key(\n+    monkeypatch: pytest.MonkeyPatch, api_key: str, expected: str | None\n+) -> None:\n+    \"\"\"Ollama behind an authenticating proxy needs the configured key as a Bearer token.\"\"\"\n+    captured = _capture_url(monkeypatch)\n+    adapter = OllamaEmbeddingAdapter(\n+        {\n+            \"api_key\": api_key,\n+            \"base_url\": CUSTOM_URL,\n+            \"model\": \"nomic-embed-text\",\n+            \"dimensions\": 0,\n+            \"request_timeout\": 5,\n+        }\n+    )\n+    await adapter.embed(EmbeddingRequest(texts=[\"hello\"], model=\"nomic-embed-text\"))\n+    assert captured[\"headers\"].get(\"Authorization\") == expected\n+\n+\n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\"header_name\", [\"Authorization\", \"authorization\"])\n+async def test_ollama_extra_headers_override_api_key(\n+    monkeypatch: pytest.MonkeyPatch, header_name: str\n+) -> None:\n+    captured = _capture_url(monkeypatch)\n+    adapter = OllamaEmbeddingAdapter(\n+        {\n+            \"api_key\": \"proxy-secret\",\n+            \"base_url\": CUSTOM_URL,\n+            \"model\": \"nomic-embed-text\",\n+            \"dimensions\": 0,\n+            \"request_timeout\": 5,\n+            \"extra_headers\": {header_name: \"Basic abc\"},\n+        }\n+    )\n+    await adapter.embed(EmbeddingRequest(texts=[\"hello\"], model=\"nomic-embed-text\"))\n+    sent = httpx.Headers(captured[\"headers\"])\n+    assert sent.get_list(\"Authorization\") == [\"Basic abc\"]\n+\n+\n @pytest.mark.asyncio\n async def test_cohere_url_verbatim(monkeypatch: pytest.MonkeyPatch) -> None:\n     captured = _capture_url(monkeypatch)"
+  }
+ ],
+ "test_files": [
+  "tests/services/embedding/test_url_transparency.py"
+ ]
+}

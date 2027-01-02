@@ -1,0 +1,124 @@
+{
+ "repo": "falcosecurity/falco-talon",
+ "number": 893,
+ "url": "https://github.com/falcosecurity/falco-talon/pull/893",
+ "title": "fix(actionners): populate UseContext in Information() for context-enabled actionners",
+ "merged_at": "2027-01-01T23:01:31Z",
+ "files": [
+  {
+   "filename": "actionners/actionners_test.go",
+   "status": "modified",
+   "additions": 51,
+   "deletions": 0,
+   "patch": "@@ -192,3 +192,54 @@ func TestHandleEventPreservesLargeOutputFieldNumbers(t *testing.T) {\n \t\tt.Fatalf(\"expected evt.time=1766945163123456789, got %q\", got)\n \t}\n }\n+\n+func TestDefaultActionnersUseContext(t *testing.T) {\n+\ttests := []struct {\n+\t\tname string\n+\t\twant bool\n+\t}{\n+\t\t{name: \"kubernetes:exec\", want: true},\n+\t\t{name: \"kubernetes:script\", want: true},\n+\t\t{name: \"kubernetes:download\", want: true},\n+\t\t{name: \"aws:lambda\", want: true},\n+\t\t{name: \"gcp:function\", want: true},\n+\t\t{name: \"kubernetes:terminate\", want: false},\n+\t\t{name: \"kubernetes:evict\", want: false},\n+\t}\n+\n+\tdefaults := ListDefaultActionners()\n+\tfor _, tc := range tests {\n+\t\tt.Run(tc.name, func(t *testing.T) {\n+\t\t\ta := defaults.FindActionner(tc.name)\n+\t\t\tif a == nil {\n+\t\t\t\tt.Fatalf(\"actionner %q not found in ListDefaultActionners()\", tc.name)\n+\t\t\t}\n+\t\t\tif got := a.Information().UseContext; got != tc.want {\n+\t\t\t\tt.Fatalf(\"%s Information().UseContext = %v, want %v\", tc.name, got, tc.want)\n+\t\t\t}\n+\t\t})\n+\t}\n+}\n+\n+func TestKubernetesContextActionnersDeclareNodePermission(t *testing.T) {\n+\tconst nodeRule = `- apiGroups:\n+  - \"\"\n+  resources:\n+  - nodes\n+  verbs:\n+  - get\n+`\n+\n+\tdefaults := ListDefaultActionners()\n+\tfor _, name := range []string{\"kubernetes:exec\", \"kubernetes:script\", \"kubernetes:download\"} {\n+\t\tt.Run(name, func(t *testing.T) {\n+\t\t\ta := defaults.FindActionner(name)\n+\t\t\tif a == nil {\n+\t\t\t\tt.Fatalf(\"actionner %q not found in ListDefaultActionners()\", name)\n+\t\t\t}\n+\t\t\tif got := a.Information().Permissions; !strings.Contains(got, nodeRule) {\n+\t\t\t\tt.Fatalf(\"the k8snode context needs get on nodes, missing from the permissions of %s:\\n%s\", name, got)\n+\t\t\t}\n+\t\t})\n+\t}\n+}"
+  },
+  {
+   "filename": "actionners/aws/lambda/lambda.go",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 0,
+   "patch": "@@ -94,6 +94,7 @@ func (a Actionner) Information() models.Information {\n \t\tPermissions:          Permissions,\n \t\tExample:              Example,\n \t\tContinue:             Continue,\n+\t\tUseContext:           UseContext,\n \t\tAllowOutput:          AllowOutput,\n \t\tRequireOutput:        RequireOutput,\n \t}"
+  },
+  {
+   "filename": "actionners/aws/lambda/lambda_test.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -202,3 +202,10 @@ func TestRunFunctionError(t *testing.T) {\n \t\t})\n \t}\n }\n+\n+func TestInformationUseContext(t *testing.T) {\n+\tinfo := Actionner{}.Information()\n+\tif info.UseContext != UseContext {\n+\t\tt.Fatalf(\"Information().UseContext = %v, want %v\", info.UseContext, UseContext)\n+\t}\n+}"
+  },
+  {
+   "filename": "actionners/gcp/function/function.go",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 0,
+   "patch": "@@ -27,6 +27,7 @@ const (\n \tDescription   string = \"Invoke a GCP function forwarding the Falco event payload\"\n \tSource        string = \"any\"\n \tContinue      bool   = true\n+\tUseContext    bool   = true\n \tAllowOutput   bool   = false\n \tRequireOutput bool   = false\n \tPermissions   string = `{\n@@ -73,6 +74,7 @@ func (a Actionner) Information() models.Information {\n \t\tPermissions:          Permissions,\n \t\tExample:              Example,\n \t\tContinue:             Continue,\n+\t\tUseContext:           UseContext,\n \t\tAllowOutput:          AllowOutput,\n \t\tRequireOutput:        RequireOutput,\n \t}"
+  },
+  {
+   "filename": "actionners/gcp/function/function_test.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -53,3 +53,9 @@ func TestFunctionHTTPClient(t *testing.T) {\n \t\tt.Errorf(\"fallback timeout = %v, want 10s\", fallbackClient.Timeout)\n \t}\n }\n+\n+func TestInformationUseContext(t *testing.T) {\n+\tif !(Actionner{}).Information().UseContext {\n+\t\tt.Fatal(\"Information().UseContext = false, want true: the event is forwarded with its context\")\n+\t}\n+}"
+  },
+  {
+   "filename": "actionners/kubernetes/download/download.go",
+   "status": "modified",
+   "additions": 8,
+   "deletions": 1,
+   "patch": "@@ -19,7 +19,7 @@ const (\n \tDescription   string = \"Download a file from a pod\"\n \tSource        string = \"syscalls\"\n \tContinue      bool   = true\n-\tUseContext    bool   = false\n+\tUseContext    bool   = true\n \tAllowOutput   bool   = false\n \tRequireOutput bool   = true\n \tPermissions   string = `apiVersion: rbac.authorization.k8s.io/v1\n@@ -41,6 +41,12 @@ rules:\n   verbs:\n   - get\n   - create\n+- apiGroups:\n+  - \"\"\n+  resources:\n+  - nodes\n+  verbs:\n+  - get\n `\n \tExample string = `- action: Get logs of the pod\n   actionner: kubernetes:download\n@@ -83,6 +89,7 @@ func (a Actionner) Information() models.Information {\n \t\tPermissions:          Permissions,\n \t\tExample:              Example,\n \t\tContinue:             Continue,\n+\t\tUseContext:           UseContext,\n \t\tAllowOutput:          AllowOutput,\n \t\tRequireOutput:        RequireOutput,\n \t}"
+  },
+  {
+   "filename": "actionners/kubernetes/download/download_test.go",
+   "status": "modified",
+   "additions": 6,
+   "deletions": 0,
+   "patch": "@@ -95,3 +95,9 @@ func TestRunReturnsFailureWhenPodDisappearsAfterChecks(t *testing.T) {\n \t\tt.Fatalf(\"expected pod not found error, got: %v\", err)\n \t}\n }\n+\n+func TestInformationUseContext(t *testing.T) {\n+\tif !(Actionner{}).Information().UseContext {\n+\t\tt.Fatal(\"Information().UseContext = false, want true: the file parameter expands context variables such as $NODE_HOSTNAME\")\n+\t}\n+}"
+  },
+  {
+   "filename": "actionners/kubernetes/exec/exec.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -41,6 +41,12 @@ rules:\n   verbs:\n   - get\n   - create\n+- apiGroups:\n+  - \"\"\n+  resources:\n+  - nodes\n+  verbs:\n+  - get\n `\n \tExample string = `- action: Exec a command into the pod\n   actionner: kubernetes:exec\n@@ -82,6 +88,7 @@ func (a Actionner) Information() models.Information {\n \t\tPermissions:          Permissions,\n \t\tExample:              Example,\n \t\tContinue:             Continue,\n+\t\tUseContext:           UseContext,\n \t\tAllowOutput:          AllowOutput,\n \t\tRequireOutput:        RequireOutput,\n \t}"
+  },
+  {
+   "filename": "actionners/kubernetes/exec/exec_test.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -95,3 +95,10 @@ func TestRunReturnsFailureWhenPodDisappearsAfterChecks(t *testing.T) {\n \t\tt.Fatalf(\"expected pod not found error, got: %v\", err)\n \t}\n }\n+\n+func TestInformationUseContext(t *testing.T) {\n+\tinfo := Actionner{}.Information()\n+\tif info.UseContext != UseContext {\n+\t\tt.Fatalf(\"Information().UseContext = %v, want %v\", info.UseContext, UseContext)\n+\t}\n+}"
+  },
+  {
+   "filename": "actionners/kubernetes/script/script.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -42,6 +42,12 @@ rules:\n   verbs:\n   - get\n   - create\n+- apiGroups:\n+  - \"\"\n+  resources:\n+  - nodes\n+  verbs:\n+  - get\n `\n \tExample string = `- action: Run a script into the pod\n   actionner: kubernetes:script\n@@ -91,6 +97,7 @@ func (a Actionner) Information() models.Information {\n \t\tPermissions:          Permissions,\n \t\tExample:              Example,\n \t\tContinue:             Continue,\n+\t\tUseContext:           UseContext,\n \t\tAllowOutput:          AllowOutput,\n \t\tRequireOutput:        RequireOutput,\n \t}"
+  },
+  {
+   "filename": "actionners/kubernetes/script/script_test.go",
+   "status": "modified",
+   "additions": 7,
+   "deletions": 0,
+   "patch": "@@ -95,3 +95,10 @@ func TestRunReturnsFailureWhenPodDisappearsAfterChecks(t *testing.T) {\n \t\tt.Fatalf(\"expected pod not found error, got: %v\", err)\n \t}\n }\n+\n+func TestInformationUseContext(t *testing.T) {\n+\tinfo := Actionner{}.Information()\n+\tif info.UseContext != UseContext {\n+\t\tt.Fatalf(\"Information().UseContext = %v, want %v\", info.UseContext, UseContext)\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/context/aws/aws.go",
+   "status": "modified",
+   "additions": 4,
+   "deletions": 0,
+   "patch": "@@ -2,13 +2,17 @@ package aws\n \n import (\n \t\"context\"\n+\t\"errors\"\n \n \taws \"github.com/falcosecurity/falco-talon/internal/aws/client\"\n \t\"github.com/falcosecurity/falco-talon/internal/events\"\n )\n \n func GetAwsContext(_ *events.Event) (map[string]any, error) {\n \timdsClient := aws.GetImdsClient()\n+\tif imdsClient == nil {\n+\t\treturn nil, errors.New(\"the aws client is not initialized\")\n+\t}\n \n \tinfo, err := imdsClient.GetIAMInfo(context.Background(), nil)\n \tif err != nil {"
+  },
+  {
+   "filename": "internal/context/aws/aws_test.go",
+   "status": "added",
+   "additions": 14,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,14 @@\n+package aws\n+\n+import (\n+\t\"testing\"\n+\n+\t\"github.com/falcosecurity/falco-talon/internal/events\"\n+)\n+\n+func TestGetAwsContextWithoutClient(t *testing.T) {\n+\telements, err := GetAwsContext(&events.Event{})\n+\tif err == nil {\n+\t\tt.Fatalf(\"expected an error when the aws client is not initialized, got elements %v\", elements)\n+\t}\n+}"
+  },
+  {
+   "filename": "internal/context/kubernetes/kubernetes.go",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 0,
+   "patch": "@@ -1,6 +1,8 @@\n package kubernetes\n \n import (\n+\t\"errors\"\n+\n \t\"github.com/falcosecurity/falco-talon/internal/events\"\n \tkubernetes \"github.com/falcosecurity/falco-talon/internal/kubernetes/client\"\n )\n@@ -10,6 +12,9 @@ func GetNodeContext(event *events.Event) (map[string]any, error) {\n \tnamespace := event.GetNamespaceName()\n \n \tclient := kubernetes.GetClient()\n+\tif client == nil || client.Clientset == nil {\n+\t\treturn nil, errors.New(\"the kubernetes client is not initialized\")\n+\t}\n \tpod, err := client.GetPod(podName, namespace)\n \tif err != nil {\n \t\treturn nil, err"
+  },
+  {
+   "filename": "internal/context/kubernetes/kubernetes_test.go",
+   "status": "added",
+   "additions": 27,
+   "deletions": 0,
+   "patch": "@@ -0,0 +1,27 @@\n+package kubernetes\n+\n+import (\n+\t\"testing\"\n+\n+\t\"github.com/falcosecurity/falco-talon/configuration\"\n+\t\"github.com/falcosecurity/falco-talon/internal/events\"\n+)\n+\n+func TestGetNodeContextWithoutClient(t *testing.T) {\n+\tt.Setenv(\"KUBERNETES_SERVICE_HOST\", \"\")\n+\tconfiguration.CreateConfiguration(\"\")\n+\tconfiguration.GetConfiguration().KubeConfig = \"\"\n+\n+\tevent := &events.Event{OutputFields: map[string]any{\n+\t\t\"k8s.pod.name\": \"demo\",\n+\t\t\"k8s.ns.name\":  \"default\",\n+\t}}\n+\n+\t// The first call gets no client at all, the next ones get a client without a clientset.\n+\tfor range 2 {\n+\t\telements, err := GetNodeContext(event)\n+\t\tif err == nil {\n+\t\t\tt.Fatalf(\"expected an error when the kubernetes client is not initialized, got elements %v\", elements)\n+\t\t}\n+\t}\n+}"
+  }
+ ],
+ "test_files": [
+  "actionners/actionners_test.go",
+  "actionners/aws/lambda/lambda_test.go",
+  "actionners/gcp/function/function_test.go",
+  "actionners/kubernetes/download/download_test.go",
+  "actionners/kubernetes/exec/exec_test.go",
+  "actionners/kubernetes/script/script_test.go",
+  "internal/context/aws/aws_test.go",
+  "internal/context/kubernetes/kubernetes_test.go"
+ ]
+}
